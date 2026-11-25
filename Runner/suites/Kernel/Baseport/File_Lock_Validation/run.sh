@@ -98,6 +98,8 @@ cleanup_file_lock() {
 trap cleanup_file_lock EXIT INT TERM
 
 # Command mode keeps the lock for the whole holder, including the wait.
+# $1 and $2 belong to the child shell, not this script.
+# shellcheck disable=SC2016
 flock -x "$lockfile" sh -c 'touch "$1"; while [ ! -f "$2" ]; do sleep 1; done' sh "$ready" "$release" &
 holder=$!
 
@@ -115,8 +117,17 @@ if [ ! -f "$ready" ]; then
     test_result_finish "FAIL"
 fi
 
-if flock -n -x "$lockfile" true 2>/dev/null; then
+contend_err="$KERNEL_EVIDENCE_DIR/file_lock_contend.err"
+flock -n -x "$lockfile" true 2>"$contend_err"
+contend_rc=$?
+if [ "$contend_rc" -eq 0 ]; then
     test_result_record "FAIL" "second exclusive flock succeeded while holder is alive"
+    test_result_finish "FAIL"
+fi
+# Contention is a bare exit 1 with no diagnostic. Any other status or stderr
+# text (for example ENOLCK) is a locking error, not proof of contention.
+if [ "$contend_rc" -ne 1 ] || [ -s "$contend_err" ]; then
+    test_result_record "FAIL" "second flock failed for a reason other than contention (rc=$contend_rc): $(head -n 1 "$contend_err" 2>/dev/null)"
     test_result_finish "FAIL"
 fi
 test_result_record "PASS" "exclusive flock contention is enforced"
