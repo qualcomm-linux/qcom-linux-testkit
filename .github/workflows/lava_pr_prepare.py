@@ -52,6 +52,20 @@ IMAGE_DISTROS = {profile: profile for profile in PREMERGE_PROFILES} | {
     "meta-qcom-main": "qcom-distro",
     "meta-qcom-lts-6.18": "qcom-distro_linux-qcom-6.18",
 }
+ROOTFS_BUILD_VALIDATION_PATH = "Runner/suites/System/Rootfs_Build_Validation/Rootfs_Build_Validation.yaml"
+KERNEL_BUILD_VALIDATION_PATH = "Runner/suites/System/Kernel_Build_Validation/Kernel_Build_Validation.yaml"
+FIRMWARE_BUILD_VALIDATION_PATH = "Runner/suites/System/Firmware_Build_Validation/Firmware_Build_Validation.yaml"
+BOOT_CPU_VALIDATION_PATH = "Runner/suites/Kernel/Baseport/ARM64_Boot_CPU_Validation/ARM64_Boot_CPU_Validation.yaml"
+BUILD_IDENTITY_PARAMETERS = {
+    ROOTFS_BUILD_VALIDATION_PATH: "EXPECTED_BUILD_ID",
+    KERNEL_BUILD_VALIDATION_PATH: "EXPECTED_RELEASE",
+    FIRMWARE_BUILD_VALIDATION_PATH: "EXPECTED_VERSION",
+    BOOT_CPU_VALIDATION_PATH: "EXPECTED_MPIDR",
+}
+MAX_KERNEL_IMAGE_BYTES = 256 * 1024 * 1024
+MAX_BUILD_METADATA_BYTES = 8 * 1024 * 1024
+KERNEL_RELEASE_PATTERN = re.compile(rb"Linux version ([0-9][A-Za-z0-9.+_-]{0,254})[\s(]")
+BUILD_ID_PATTERN = re.compile(r"\bBUILD_ID\s*=\s*[\"']?([1-9][0-9]*-[1-9][0-9]*)[\"']?")
 # Reuse the trusted repository's inventory parser, independent of the launch directory.
 sys.path.insert(1, str(ROOT / "scripts"))
 
@@ -112,8 +126,8 @@ class ArtifactUnavailable(ValueError):
     """A published object is missing, not an authentication or service failure."""
 
 
-def check_download(url, access=None, download_path=None):
-    """Probe access, or download bounded media for hashing, without retaining secrets."""
+def check_download(url, access=None, download_path=None, max_bytes=4 * 1024 ** 3):
+    """Probe access, or download a bounded artifact for hashing without retaining secrets."""
     parsed = urlsplit(url)
     public = (parsed.hostname == "github.com" and
               parsed.path.startswith(f"/{REPOSITORY}/releases/download/"))
@@ -221,8 +235,9 @@ def check_download(url, access=None, download_path=None):
                     with open(download_path, "wb") as output:
                         for chunk in response.iter_content(chunk_size=1024 * 1024):
                             size += len(chunk)
-                            if size > 4 * 1024 ** 3 or time.monotonic() > deadline:
-                                raise ValueError(f"Media download exceeds the 4 GiB or 10 minute limit: {parsed.path}")
+                            if size > max_bytes or time.monotonic() > deadline:
+                                raise ValueError(f"Artifact download exceeds the configured size or 10 minute limit: "
+                                                 f"{parsed.path}")
                             output.write(chunk)
                             checksum.update(chunk)
                     length = response.headers.get("Content-Length")
@@ -236,6 +251,211 @@ def check_download(url, access=None, download_path=None):
         except requests.RequestException:
             raise RuntimeError(f"Artifact access check failed for {parsed.path}, connection or TLS error") from None
     raise ValueError(f"Too many redirects checking artifact: {parsed.path}")
+
+
+def kernel_release_from_image(image_path):
+    """Read UTS_RELEASE from the selected build's published arm64 Image."""
+    opener = gzip.open if str(image_path).endswith(".gz") else open
+    matches = set()
+    tail = b""
+    total = 0
+    deadline = time.monotonic() + 90
+    with opener(image_path, "rb") as image:
+        while True:
+            chunk = image.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_KERNEL_IMAGE_BYTES:
+                raise ValueError("Expanded kernel Image exceeds the 256 MiB scan limit")
+            if time.monotonic() > deadline:
+                raise ValueError("Kernel Image scan exceeds the 90 second limit")
+            data = tail + chunk
+            matches.update(match.group(1).decode("ascii")
+                           for match in KERNEL_RELEASE_PATTERN.finditer(data))
+            if len(matches) > 1:
+                raise ValueError("Published kernel image contains conflicting release banners")
+            tail = data[-512:]
+    if not matches:
+        raise ValueError("Published kernel image does not contain a Linux version banner")
+    return matches.pop()
+
+
+def published_build_id(kas_build_path, expected_build_id):
+    """Read and verify the build ID in the selected build's published KAS config."""
+    with open(kas_build_path, encoding="utf-8") as build_file:
+        document = yaml.safe_load(build_file)
+    if not isinstance(document, dict):
+        raise ValueError("Published kas-build.yml is not a YAML mapping")
+
+    headers = []
+    pending = [document]
+    visited = set()
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            identity = id(value)
+            if identity in visited:
+                continue
+            visited.add(identity)
+            local_headers = value.get("local_conf_header")
+            if isinstance(local_headers, dict) and isinstance(local_headers.get("build-id"), str):
+                headers.append(local_headers["build-id"])
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            identity = id(value)
+            if identity in visited:
+                continue
+            visited.add(identity)
+            pending.extend(value)
+
+    matches = {match for header in headers for match in BUILD_ID_PATTERN.findall(header)}
+    if matches != {expected_build_id}:
+        raise ValueError("Published kas-build.yml does not confirm the selected run and attempt build ID")
+    return expected_build_id
+
+
+def build_identity_metadata(build, config, distro, target, required_paths, access, native=False):
+    """Derive only independent expectations exported by the selected image build."""
+    record = {"parameters": {}, "provenance": {}, "unavailable": {}}
+    rootfs_path = ROOTFS_BUILD_VALIDATION_PATH
+    kernel_path = KERNEL_BUILD_VALIDATION_PATH
+    firmware_path = FIRMWARE_BUILD_VALIDATION_PATH
+    boot_cpu_path = BOOT_CPU_VALIDATION_PATH
+    required_paths = set(required_paths)
+    repository = build.get("repository", config["artifact_repository"])
+    revision = build.get("sha") or build.get("revision", "")
+    build_reference = f"{build.get('id', '')}-{build.get('attempt', '')}"
+    source = f"{repository}@{revision}" if revision else repository
+
+    if rootfs_path in required_paths:
+        if native:
+            record["unavailable"][rootfs_path] = (
+                "The selected native distro build does not publish the Yocto kas-build.yml identity metadata"
+            )
+        elif not re.fullmatch(r"[1-9][0-9]*-[1-9][0-9]*", build_reference):
+            record["unavailable"][rootfs_path] = "The selected build has no valid run and attempt identity"
+        else:
+            kas_build_url = f"{build.get('prefix', '')}{distro}/{target}/kas-build.yml"
+            try:
+                with tempfile.TemporaryDirectory(prefix="testkit-build-identity-") as temporary:
+                    metadata_path = Path(temporary) / "kas-build.yml"
+                    artifact = check_download(kas_build_url, access, download_path=metadata_path,
+                                              max_bytes=MAX_BUILD_METADATA_BYTES)
+                    try:
+                        build_id = published_build_id(metadata_path, build_reference)
+                    except (OSError, ValueError, yaml.YAMLError) as error:
+                        record["unavailable"][rootfs_path] = f"Published build identity is not verifiable: {error}"
+                    else:
+                        record["parameters"][rootfs_path] = {"EXPECTED_BUILD_ID": build_id}
+                        record["provenance"][rootfs_path] = {
+                            "EXPECTED_BUILD_ID": f"{source}, {distro}/{target}/kas-build.yml, "
+                                                 f"SHA-256 {artifact['sha256sum']}"
+                        }
+            except ArtifactUnavailable as error:
+                record["unavailable"][rootfs_path] = f"Cannot verify published build identity: {error}"
+
+    if kernel_path in required_paths:
+        if native:
+            record["unavailable"][kernel_path] = (
+                "The selected native distro build does not publish a kernel Image through the Yocto artifact path"
+            )
+        else:
+            prefix = build.get("prefix", "")
+            image_urls = [prefix + f"{distro}/{target}/Image",
+                          prefix + f"{distro}/{target}/Image.gz"]
+            release = None
+            provenance = None
+            failures = []
+            for image_url in image_urls:
+                image_name = PurePosixPath(urlsplit(image_url).path).name
+                try:
+                    with tempfile.TemporaryDirectory(prefix="testkit-kernel-identity-") as temporary:
+                        image_path = Path(temporary) / image_name
+                        artifact = check_download(image_url, access, download_path=image_path,
+                                                  max_bytes=MAX_KERNEL_IMAGE_BYTES)
+                        try:
+                            release = kernel_release_from_image(image_path)
+                        except (EOFError, OSError, ValueError) as error:
+                            failures.append(f"{image_name}: {error}")
+                            continue
+                        provenance = (f"{source}, {distro}/{target}/{image_name}, "
+                                      f"SHA-256 {artifact['sha256sum']}")
+                        break
+                except ArtifactUnavailable as error:
+                    failures.append(f"{image_name}: {error}")
+            if release:
+                record["parameters"][kernel_path] = {"EXPECTED_RELEASE": release}
+                record["provenance"][kernel_path] = {"EXPECTED_RELEASE": provenance}
+            else:
+                detail = ", ".join(failures)
+                record["unavailable"][kernel_path] = (
+                    "The selected build did not provide a verifiable kernel Image banner" +
+                    (f" ({detail})" if detail else "")
+                )
+
+    if firmware_path in required_paths:
+        record["unavailable"][firmware_path] = (
+            "The selected build artifacts do not publish an independent SMBIOS BIOS version. "
+            "Do not infer the expected value from the running device."
+        )
+    if boot_cpu_path in required_paths:
+        record["unavailable"][boot_cpu_path] = (
+            "The selected build artifacts do not publish the target's firmware-selected physical boot MPIDR. "
+            "Do not infer the expected value from the running device."
+        )
+    return record
+
+
+def apply_build_identity_parameters(jobs, identity):
+    """Use selected-build identity unless the job explicitly overrides it."""
+    outcomes = []
+    for job in jobs.values():
+        for definition in entries(job):
+            path = definition.get("path")
+            generated = identity.get("parameters", {}).get(path, {})
+            if not generated:
+                continue
+            field = "params" if "params" in definition or "parameters" not in definition else "parameters"
+            parameters = definition.get(field)
+            if parameters is None:
+                parameters = {}
+                definition[field] = parameters
+            if not isinstance(parameters, dict):
+                raise ValueError(f"Invalid identity parameters for {path}")
+            for name, value in generated.items():
+                current = parameters.get(name)
+                if current not in (None, ""):
+                    outcomes.append({"definition": definition.get("name", path), "path": path,
+                                     "parameter": name, "value": current,
+                                     "source": "explicit selection", "status": "preserved"})
+                else:
+                    parameters[name] = value
+                    outcomes.append({"definition": definition.get("name", path), "path": path,
+                                     "parameter": name, "value": value,
+                                     "source": identity.get("provenance", {}).get(path, {}).get(name,
+                                                                                              "selected image build"),
+                                     "status": "populated"})
+    return outcomes
+
+
+def build_identity_paths_needed(jobs):
+    """Find selected identity tests without an explicit job-level expectation."""
+    needed = set()
+    for job in jobs.values():
+        for definition in entries(job):
+            path = definition.get("path")
+            parameter = BUILD_IDENTITY_PARAMETERS.get(path)
+            if not parameter:
+                continue
+            field = "params" if "params" in definition or "parameters" not in definition else "parameters"
+            values = definition.get(field) or {}
+            if not isinstance(values, dict):
+                raise ValueError(f"Invalid identity parameters for {path}")
+            if values.get(parameter) not in (None, ""):
+                continue
+            needed.add(path)
+    return sorted(needed)
 
 
 def media_asset(name, urls, saved, cache, access, dispatcher_access):
@@ -1464,7 +1684,7 @@ def prepare(folder):
                     test_names=test_names,
                     target_matrix=target_matrix,
                     plans_revision=plans_revision, jobs=[], selections=[], exclusions=[],
-                    baseline_helpers=[],
+                    baseline_helpers=[], build_identity=[],
                     audio_url=audio_url, audio_sha256=audio_sha256,
                     artifact_token_name=token_name,
                     artifact_verification="controller",
@@ -1472,6 +1692,7 @@ def prepare(folder):
                     submit_requested=os.environ.get("SUBMIT_REQUEST", "false").lower() == "true",
                     request_minutes=config["request_minutes"])
     media_cache = {}
+    build_identity_cache = {}
     if not legacy_media:
         manifest["media_assets"] = deepcopy(previous["media_assets"]) if previous else {}
         manifest["media_urls"] = deepcopy(previous["media_urls"]) if previous else config["media_urls"]
@@ -1546,6 +1767,27 @@ def prepare(folder):
         selection = append_tests(jobs, affected, documents, by_suite, selections, config, source_url, source,
                                  include_meta_qcom=include_meta_qcom,
                                  excluded_definitions=context["excluded_definitions"])
+        required_identity_paths = build_identity_paths_needed(jobs)
+        if required_identity_paths:
+            identity_key = (distro, target, tuple(required_identity_paths), native,
+                            build.get("prefix", ""), build.get("id", ""), build.get("attempt", ""))
+            identity = build_identity_cache.get(identity_key)
+            if identity is None:
+                identity = build_identity_metadata(build, config, distro, target,
+                                                  required_identity_paths, access, native=native)
+                build_identity_cache[identity_key] = identity
+            resolutions = apply_build_identity_parameters(jobs, identity)
+            identity_record = dict(target=target, **variant_fields,
+                                   parameters=identity["parameters"],
+                                   provenance=identity["provenance"],
+                                   unavailable=identity["unavailable"],
+                                   resolutions=resolutions)
+            manifest["build_identity"].append(identity_record)
+            for resolution in resolutions:
+                print(f"BUILD IDENTITY {target}/{variant}: {resolution['parameter']}="
+                      f"{resolution['value']} ({resolution['status']}, {resolution['source']})", flush=True)
+            for path, reason in identity["unavailable"].items():
+                print(f"BUILD IDENTITY UNAVAILABLE {target}/{variant}: {path}, {reason}", flush=True)
         pr_definitions = {(row["execution_group"], name) for row in selection
                           for name in row.get("definitions", [])}
         if not include_meta_qcom:
