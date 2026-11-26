@@ -1,0 +1,23 @@
+metadata:
+  name: msm_submitoverhead
+  format: "Lava-Test Test Definition 1.0"
+  description: "Measures msm submit ioctl overhead with varying buffer object counts. Uses the IGT msm_submitoverhead test."
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  # Empty: msm_submitoverhead from PATH, then /usr/libexec/igt-gpu-tools/msm/msm_submitoverhead, then
+  # /usr/libexec/igt-gpu-tools/msm_submitoverhead.
+  IGT_BIN_PATH: ""
+  IGT_TIMEOUT: "600"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/igt-gpu-tools/msm_submitoverhead
+    - rm -f "msm_submitoverhead.res"
+    - export IGT_TIMEOUT="${IGT_TIMEOUT}"
+    - if [ -n "${IGT_BIN_PATH}" ]; then ./run.sh --bin-path "${IGT_BIN_PATH}"; else ./run.sh; fi || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh msm_submitoverhead.res --strict --expected-testcase-id msm_submitoverhead
