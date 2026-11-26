@@ -1,0 +1,23 @@
+metadata:
+  name: msm_perfcntrs
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validates msm GPU performance counter group discovery, reservation and conflict handling. Counter samples are not read. Uses the IGT msm_perfcntrs test."
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  # Empty: msm_perfcntrs from PATH, then /usr/libexec/igt-gpu-tools/msm/msm_perfcntrs, then
+  # /usr/libexec/igt-gpu-tools/msm_perfcntrs.
+  IGT_BIN_PATH: ""
+  IGT_TIMEOUT: "300"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/igt-gpu-tools/msm_perfcntrs
+    - rm -f "msm_perfcntrs.res"
+    - export IGT_TIMEOUT="${IGT_TIMEOUT}"
+    - if [ -n "${IGT_BIN_PATH}" ]; then ./run.sh --bin-path "${IGT_BIN_PATH}"; else ./run.sh; fi || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh msm_perfcntrs.res --strict --expected-testcase-id msm_perfcntrs
