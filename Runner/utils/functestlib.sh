@@ -3658,6 +3658,54 @@ bounded_timeout_cancel() {
     return 1
 }
 
+# runner_finalize_interrupted_test STATUS [MESSAGE]
+# Stop the currently owned bounded child, publish FAIL through the shared
+# testcase result API, run any TEST_RESULT_CLEANUP callback, then preserve the
+# conventional signal exit status for HUP, INT or TERM.
+runner_finalize_interrupted_test() {
+    rfit_status="${1:-143}"
+    rfit_message="${2:-Test interrupted by signal (status $rfit_status)}"
+
+    case "$rfit_status" in
+        129|130|143)
+            ;;
+        *)
+            rfit_status=143
+            rfit_message="Test interrupted by an unexpected signal"
+            ;;
+    esac
+
+    trap '' HUP INT TERM
+
+    rfit_cleanup_failed=0
+    if ! bounded_timeout_cancel; then
+        rfit_cleanup_failed=1
+    fi
+
+    if [ -n "${TEST_RESULT_NAME:-}" ] && [ -n "${TEST_RESULT_FILE:-}" ]; then
+        (
+            if [ "$rfit_cleanup_failed" -eq 1 ]; then
+                test_result_record FAIL "Could not stop the active bounded command after interruption"
+            fi
+            test_result_record FAIL "$rfit_message"
+            # test_result_finish runs TEST_RESULT_CLEANUP and forces FAIL if
+            # restoration fails; run it in a child so this shell can retain
+            # the original signal status after the result has been written.
+            test_result_finish FAIL "$rfit_message"
+        )
+    fi
+
+    # init_env installs this cleanup for its stdout pipe/capture file. The
+    # signal handler replaced its signal traps, so invoke it explicitly after
+    # publishing the failed testcase and retain the conventional signal code.
+    if [ "${__RUN_STDOUT_ACTIVE:-0}" -eq 1 ] &&
+       command -v _runner_stdout_cleanup >/dev/null 2>&1; then
+        _runner_stdout_cleanup "$rfit_status"
+    fi
+
+    exit "$rfit_status"
+}
+
 # run_with_bounded_timeout SECONDS COMMAND [ARG...]
 # Opt-in deadline for a single executable, without an unbounded wait after KILL.
 # Preserve stdin and the process group. The command must not daemonize or spawn
@@ -3882,6 +3930,44 @@ log_file_with_label() {
     if [ "$lfwl_max_lines" -gt 0 ] &&
        [ "$lfwl_total" -gt "$lfwl_emitted" ]; then
         log_info "[$lfwl_label] omitted=$((lfwl_total - lfwl_emitted)) total=$lfwl_total artifact=$lfwl_file"
+    fi
+
+    return 0
+}
+
+# run_with_bounded_timeout_log SECONDS LABEL FILE COMMAND [ARG...]
+# Run one command under the shared bounded timeout, retain combined output in
+# FILE, and replay that output through the common labeled logger.
+# Output: BOUNDED_TIMEOUT_EXPIRED is set by run_with_bounded_timeout.
+# Return: 0 on success, nonzero when capture, command execution, or timeout fails.
+run_with_bounded_timeout_log() {
+    [ "$#" -ge 4 ] || return 125
+    rwbtl_seconds="$1"
+    rwbtl_label="$2"
+    rwbtl_file="$3"
+    shift 3
+
+    if ! : > "$rwbtl_file"; then
+        log_error "Could not create output file: $rwbtl_file"
+        return 1
+    fi
+
+    BOUNDED_TIMEOUT_EXPIRED=0
+    run_with_bounded_timeout "$rwbtl_seconds" "$@" > "$rwbtl_file" 2>&1
+    rwbtl_status=$?
+    rwbtl_timed_out="${BOUNDED_TIMEOUT_EXPIRED:-0}"
+
+    log_info "$rwbtl_label output retained in $rwbtl_file (status=$rwbtl_status)"
+    log_file_with_label "$rwbtl_label" "$rwbtl_file"
+
+    if [ "$rwbtl_timed_out" -eq 1 ]; then
+        log_error "$rwbtl_label exceeded its ${rwbtl_seconds}-second deadline"
+        return 1
+    fi
+
+    if [ "$rwbtl_status" -ne 0 ]; then
+        log_error "$rwbtl_label failed with status $rwbtl_status"
+        return 1
     fi
 
     return 0
