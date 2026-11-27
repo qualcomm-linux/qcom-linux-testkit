@@ -5891,3 +5891,107 @@ cpufreq_validate_policy() (
     done
     [ "$cpufreq_exercised" -gt 0 ] || exit 4
 )
+
+# cpufreq_read_current_freq <cpu-index> <cpufreq-dir>
+# Read-only check of the scaling_cur_freq that one online CPU reports through its
+# cpufreq link. Prints one report line: "cpu<N> <policy> <khz>" for a valid value,
+# or "cpu<N> <policy> MISSING_ATTRIBUTE|READ_ERROR|INVALID_VALUE(<value>)|
+# INVALID_LIMITS(min=<v> max=<v>)|OUT_OF_RANGE(<value> not in <min>..<max>)".
+# The value must be one positive integer exactly as read; only the trailing
+# newline is dropped. The policy name comes from the link target and is "unknown"
+# when it cannot be resolved. scaling_cur_freq, cpuinfo_min_freq and
+# cpuinfo_max_freq belong to the core cpufreq attribute group, so a cpufreq
+# directory without a usable one of them is a broken policy, not an optional
+# feature. Writes nothing and runs in a subshell, so it changes no shell state.
+# Returns: 0 the value is valid, 1 the CPU is invalid (including a missing file).
+cpufreq_read_current_freq() (
+    crc_cpu="$1"
+    crc_dir="$2"
+    crc_file="$crc_dir/scaling_cur_freq"
+    # Frequencies are in kHz. Twelve digits is far above any real value and keeps
+    # the numeric comparisons below inside the shell's integer range.
+    crc_max_digits=12
+
+    crc_link=$(readlink "$crc_dir" 2>/dev/null) || crc_link=""
+    crc_policy="${crc_link##*/}"
+    [ -n "$crc_policy" ] || crc_policy="unknown"
+    crc_prefix="cpu$crc_cpu $crc_policy"
+
+    if [ ! -e "$crc_file" ]; then
+        printf '%s MISSING_ATTRIBUTE\n' "$crc_prefix"
+        exit 1
+    fi
+
+    if ! crc_cur=$(cat "$crc_file" 2>/dev/null); then
+        printf '%s READ_ERROR\n' "$crc_prefix"
+        exit 1
+    fi
+
+    if ! is_unsigned_number "$crc_cur" ||
+       [ "${#crc_cur}" -gt "$crc_max_digits" ] ||
+       [ "$crc_cur" -le 0 ]; then
+        crc_shown=$(printf '%s' "$crc_cur" | tr -c '[:print:]' '?')
+        printf '%s INVALID_VALUE(%s)\n' "$crc_prefix" "$crc_shown"
+        exit 1
+    fi
+
+    # The limits are mandatory: skipping the range check without them would let an
+    # out-of-range value pass. The report shows what was read.
+    crc_min_shown="READ_ERROR"
+    crc_max_shown="READ_ERROR"
+    crc_limits_ok=1
+    if crc_min=$(cat "$crc_dir/cpuinfo_min_freq" 2>/dev/null); then
+        crc_min_shown=$(printf '%s' "$crc_min" | tr -c '[:print:]' '?')
+    else
+        crc_limits_ok=0
+    fi
+    if crc_max=$(cat "$crc_dir/cpuinfo_max_freq" 2>/dev/null); then
+        crc_max_shown=$(printf '%s' "$crc_max" | tr -c '[:print:]' '?')
+    else
+        crc_limits_ok=0
+    fi
+    if [ "$crc_limits_ok" -eq 1 ] &&
+       { ! is_unsigned_number "$crc_min" || ! is_unsigned_number "$crc_max" ||
+         [ "${#crc_min}" -gt "$crc_max_digits" ] || [ "${#crc_max}" -gt "$crc_max_digits" ] ||
+         [ "$crc_min" -le 0 ] || [ "$crc_max" -le 0 ] || [ "$crc_min" -gt "$crc_max" ]; }; then
+        crc_limits_ok=0
+    fi
+    if [ "$crc_limits_ok" -eq 0 ]; then
+        printf '%s INVALID_LIMITS(min=%s max=%s)\n' "$crc_prefix" "$crc_min_shown" "$crc_max_shown"
+        exit 1
+    fi
+
+    if [ "$crc_cur" -lt "$crc_min" ] || [ "$crc_cur" -gt "$crc_max" ]; then
+        printf '%s OUT_OF_RANGE(%s not in %s..%s)\n' "$crc_prefix" "$crc_cur" "$crc_min" "$crc_max"
+        exit 1
+    fi
+
+    printf '%s %s\n' "$crc_prefix" "$crc_cur"
+    exit 0
+)
+
+# cpufreq_cpu_dt_declared <cpu-sysfs-dir>
+# Tells whether the device tree gives one CPU a frequency domain, which means the
+# platform expects a cpufreq policy for it. The CPU node (the cpu<N>/of_node link)
+# counts as declared when it carries a performance-domains, qcom,freq-domain or
+# operating-points-v2 property, or a "perf" entry in power-domain-names (an SCMI
+# performance domain). The test looks at properties only, so it needs no board or
+# SoC names and covers every cpufreq provider that uses these bindings.
+# Reads only. Prints nothing.
+# Returns: 0 declared, 1 not declared, 2 no device-tree node for the CPU, so the
+# platform cannot be judged.
+cpufreq_cpu_dt_declared() (
+    ccd_node=""
+    [ -e "$1/of_node" ] && ccd_node=$(readlink -f "$1/of_node" 2>/dev/null)
+    [ -n "$ccd_node" ] && [ -d "$ccd_node" ] || exit 2
+    for ccd_prop in performance-domains qcom,freq-domain operating-points-v2; do
+        dt_node_has_property "$ccd_node" "$ccd_prop" && exit 0
+    done
+    ccd_names=$(dt_property_text "$ccd_node" power-domain-names 2>/dev/null) || ccd_names=""
+    case " $ccd_names " in
+        *" perf "*)
+            exit 0
+            ;;
+    esac
+    exit 1
+)
