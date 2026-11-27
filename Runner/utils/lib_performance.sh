@@ -5742,6 +5742,23 @@ cpufreq_policy_cpu() (
     exit 4
 )
 
+# cpufreq_active_policies
+# Print the canonical directory of the cpufreq policy of every online CPU, one per
+# line, repeats allowed because each CPU prints its own policy. The cpufreq link of
+# an online CPU always leads to an active policy, and no policy attribute is read.
+# A policy whose CPUs are all offline can stay in sysfs, but every attribute of it
+# then fails to read, so a caller may only check the policies printed here. A CPU
+# without a cpufreq link prints nothing. cpufreq_policy_cpu answers the reverse
+# question for one given policy. This helper changes no online/affinity state.
+cpufreq_active_policies() (
+    get_online_cpus | while IFS= read -r cap_cpu; do
+        is_unsigned_number "$cap_cpu" || continue
+        cap_link="/sys/devices/system/cpu/cpu$cap_cpu/cpufreq"
+        [ -e "$cap_link" ] || continue
+        readlink -f "$cap_link" 2>/dev/null
+    done
+)
+
 # cpufreq_dt_expected_cpu
 # Print the first devicetree CPU node declaring DVFS and the property found:
 # an OPP table, a Qualcomm frequency domain, a performance domain or a "perf"
