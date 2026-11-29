@@ -8,7 +8,7 @@ broken required interface on an applicable device is `FAIL`.
 
 ## Prerequisites
 
-- Image-provided utilities: `cat grep sed awk tr`, plus `mkdir`, `mktemp`, and `date`
+- Image-provided utilities: `cat grep sed awk tr sort sleep`, plus `mkdir`, `mktemp`, and `date`
   for the shared evidence directory
 - POSIX `/bin/sh` (BusyBox-capable)
 - Read access to the sysfs/proc nodes named in `run.sh`; root is not required
