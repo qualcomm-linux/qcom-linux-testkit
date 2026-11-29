@@ -86,7 +86,17 @@ if [ ! -e "$wd" ]; then
     test_result_finish "SKIP"
 fi
 
-kernel_record_attribute "lockup detector enable" "$wd" 1
+wd_val="$(kernel_attribute_value "$wd")"
+wd_rc=$?
+if [ "$wd_rc" -ne 0 ] || ! is_unsigned_number "$wd_val"; then
+    test_result_record "FAIL" "/proc/sys/kernel/watchdog is not an unsigned enable value ('${wd_val:-unreadable}')"
+    test_result_finish "FAIL"
+fi
+if [ "$wd_val" -eq 0 ]; then
+    test_result_record "FAIL" "/proc/sys/kernel/watchdog is 0, so the lockup detector is disabled"
+    test_result_finish "FAIL"
+fi
+test_result_record "PASS" "/proc/sys/kernel/watchdog is active ($wd_val)"
 if [ -e /proc/sys/kernel/watchdog_thresh ]; then
     kernel_record_attribute "watchdog_thresh" "/proc/sys/kernel/watchdog_thresh" 1
 fi
