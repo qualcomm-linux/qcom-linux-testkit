@@ -85,40 +85,69 @@ if [ ! -r /proc/stat ]; then
     test_result_finish "FAIL"
 fi
 
-if ! awk '
-    /^cpu[0-9]* / {
-        rows++
-        if (NF < 8) bad = 1
-        for (i = 2; i <= NF; i++) if ($i !~ /^[0-9]+$/) bad = 1
-    }
-    END { if (rows < 1 || bad) exit 1 }
-' /proc/stat; then
+stat_first="$KERNEL_EVIDENCE_DIR/proc-stat.first"
+stat_second="$KERNEL_EVIDENCE_DIR/proc-stat.second"
+cp /proc/stat "$stat_first" || {
+    test_result_record "FAIL" "could not snapshot /proc/stat"
+    test_result_finish "FAIL"
+}
+online_before="$(get_online_cpus | sort -n | awk 'NF { printf "%s%s", sep, $0; sep="," }')"
+sleep 1
+cp /proc/stat "$stat_second" || {
+    test_result_record "FAIL" "could not snapshot /proc/stat again"
+    test_result_finish "FAIL"
+}
+online_ids="$(get_online_cpus | sort -n | awk 'NF { printf "%s%s", sep, $0; sep="," }')"
+
+stat_sample_ok() {
+    awk '
+        /^cpu[0-9]* / {
+            rows++
+            if (NF < 8) bad = 1
+            for (i = 2; i <= NF; i++) if ($i !~ /^[0-9]+$/) bad = 1
+        }
+        END { if (rows < 1 || bad) exit 1 }
+    ' "$1"
+}
+if ! stat_sample_ok "$stat_first" || ! stat_sample_ok "$stat_second"; then
     test_result_record "FAIL" "/proc/stat cpu rows contain a missing or non-numeric counter"
     test_result_finish "FAIL"
 fi
 
-s1="$(awk '/^cpu / { sum = 0; for (i = 2; i <= NF; i++) sum += $i; print sum }' /proc/stat)"
-sleep 1
-s2="$(awk '/^cpu / { sum = 0; for (i = 2; i <= NF; i++) sum += $i; print sum }' /proc/stat)"
-if is_unsigned_number "$s1" && is_unsigned_number "$s2" && [ "$s2" -ge "$s1" ]; then
-    test_result_record "PASS" "/proc/stat cpu aggregate is monotonic ($s1 -> $s2)"
+if ! awk '
+    FNR == NR && /^cpu / {
+        for (i = 2; i <= NF; i++) before[i] = $i
+        before_nf = NF
+        next
+    }
+    /^cpu / {
+        if (NF < 8 || before_nf < 8) bad = 1
+        limit = NF < before_nf ? NF : before_nf
+        progress = 0
+        for (i = 2; i <= limit; i++) {
+            if ($i + 0 < before[i] + 0) bad = 1
+            if (i != 6) progress += $i - before[i]
+        }
+        if (progress <= 0) bad = 1
+    }
+    END { exit bad ? 1 : 0 }
+' "$stat_first" "$stat_second"; then
+    test_result_record "FAIL" "/proc/stat accounting did not advance outside iowait, or a counter went backwards"
 else
-    test_result_record "FAIL" "/proc/stat cpu aggregate is not monotonic ($s1 -> $s2)"
+    test_result_record "PASS" "/proc/stat accounting advanced across the two snapshots; iowait may stay flat"
 fi
 
-online_ids="$(get_online_cpus | sort -n | awk 'NF { printf "%s%s", sep, $0; sep="," }')"
-stat_ids="$(awk '/^cpu[0-9]+ / { sub(/^cpu/, "", $1); print $1 }' /proc/stat | sort -n | awk 'NF { printf "%s%s", sep, $0; sep="," }')"
-if [ "$stat_ids" != "$online_ids" ]; then
-    sleep 1
-    online_ids="$(get_online_cpus | sort -n | awk 'NF { printf "%s%s", sep, $0; sep="," }')"
-    stat_ids="$(awk '/^cpu[0-9]+ / { sub(/^cpu/, "", $1); print $1 }' /proc/stat | sort -n | awk 'NF { printf "%s%s", sep, $0; sep="," }')"
-fi
-if [ -n "$stat_ids" ] && [ "$stat_ids" = "$online_ids" ]; then
-    test_result_record "PASS" "/proc/stat per-CPU rows match online CPUs $online_ids"
-elif [ -n "$stat_ids" ]; then
-    test_result_record "FAIL" "/proc/stat CPUs ($stat_ids) do not match online CPUs ($online_ids)"
+if [ "$online_before" != "$online_ids" ]; then
+    test_result_record "SKIP" "online CPU set changed between /proc/stat snapshots ($online_before -> $online_ids)"
 else
-    test_result_record "FAIL" "/proc/stat has no per-CPU rows"
+    stat_ids="$(awk '/^cpu[0-9]+ / { sub(/^cpu/, "", $1); print $1 }' "$stat_second" | sort -n | awk 'NF { printf "%s%s", sep, $0; sep="," }')"
+    if [ -n "$stat_ids" ] && [ "$stat_ids" = "$online_ids" ]; then
+        test_result_record "PASS" "/proc/stat per-CPU rows match online CPUs $online_ids"
+    elif [ -n "$stat_ids" ]; then
+        test_result_record "FAIL" "/proc/stat CPUs ($stat_ids) do not match online CPUs ($online_ids)"
+    else
+        test_result_record "FAIL" "/proc/stat has no per-CPU rows"
+    fi
 fi
 
 if [ -r /proc/loadavg ]; then
