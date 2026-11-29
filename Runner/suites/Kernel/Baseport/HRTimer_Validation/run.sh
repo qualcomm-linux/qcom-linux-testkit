@@ -98,8 +98,14 @@ if [ ! -r /proc/timer_list ]; then
     test_result_finish "SKIP"
 fi
 
+hrt_snapshot="$KERNEL_EVIDENCE_DIR/timer_list.txt"
+cp /proc/timer_list "$hrt_snapshot" || {
+    test_result_record "FAIL" "could not capture /proc/timer_list"
+    test_result_finish "FAIL"
+}
+
 if [ "$hres_state" = "y" ] || [ "$hres_state" = "m" ]; then
-    if grep -Eq 'hres_active|HresTimer' /proc/timer_list; then
+    if grep -Eq 'hres_active|HresTimer' "$hrt_snapshot"; then
         test_result_record "PASS" "/proc/timer_list reports high-resolution timer state"
     else
         test_result_record "FAIL" "CONFIG_HIGH_RES_TIMERS is enabled but /proc/timer_list has no hres marker"
@@ -108,35 +114,51 @@ else
     test_result_record "SKIP" "high-resolution marker is not required when CONFIG_HIGH_RES_TIMERS is not enabled"
 fi
 
-clock_count="$(grep -cE '^[[:space:]]*clock[[:space:]]+[0-9]+:' /proc/timer_list 2>/dev/null || true)"
-if [ "${clock_count:-0}" -gt 0 ]; then
-    test_result_record "PASS" "timer_list exports clock bases (count=$clock_count)"
-else
-    test_result_record "FAIL" "timer_list has no clock-base lines"
-fi
-
-hrtimer_online_covered() {
+hrtimer_sections_ok() {
     hrt_online="$(get_online_cpus | sort -n | awk 'NF { printf "%s%s", sep, $0; sep="," }')"
-    hrt_missing=""
-    for hrt_cpu in $(get_online_cpus); do
-        if ! grep -Eq "^cpu: ${hrt_cpu}$" /proc/timer_list; then
-            hrt_missing="${hrt_missing}${hrt_cpu} "
-        fi
-    done
+    cp /proc/timer_list "$hrt_snapshot" || return 1
+    hrt_missing="$(awk -v expected="$hrt_online" '
+        function finish_section() {
+            if (cpu == "") return
+            seen[cpu] = 1
+            if (clocks == 0) bare[cpu] = 1
+        }
+        /^cpu:[[:space:]]*[0-9]+$/ {
+            finish_section()
+            cpu = $2
+            clocks = 0
+            next
+        }
+        /^[[:space:]]*clock[[:space:]]+[0-9]+:/ {
+            if (cpu != "") clocks++
+        }
+        END {
+            finish_section()
+            n = split(expected, want, ",")
+            missing = ""
+            for (i = 1; i <= n; i++) {
+                id = want[i]
+                if (id == "") continue
+                if (!seen[id] || bare[id]) missing = missing id " "
+            }
+            printf "%s", missing
+        }
+    ' "$hrt_snapshot")"
     [ -z "$hrt_missing" ]
 }
 
-if hrtimer_online_covered; then
-    test_result_record "PASS" "timer_list has a CPU section for online CPUs $hrt_online"
+if hrtimer_sections_ok; then
+    test_result_record "PASS" "each online CPU section in timer_list has a clock base ($hrt_online)"
 else
     hrt_before="$hrt_online"
+    hrt_missing_before="$hrt_missing"
     sleep 1
-    if hrtimer_online_covered; then
-        test_result_record "PASS" "timer_list matched online CPUs after one resnapshot ($hrt_online)"
+    if hrtimer_sections_ok; then
+        test_result_record "PASS" "timer_list CPU sections matched after one resnapshot ($hrt_online)"
     elif [ "$hrt_online" != "$hrt_before" ]; then
         test_result_record "SKIP" "online CPU set changed during timer_list capture ($hrt_before -> $hrt_online)"
     else
-        test_result_record "FAIL" "timer_list is missing CPU sections for online CPUs: ${hrt_missing:-unknown}"
+        test_result_record "FAIL" "timer_list CPU sections lack a clock base for: ${hrt_missing:-$hrt_missing_before}"
     fi
 fi
 

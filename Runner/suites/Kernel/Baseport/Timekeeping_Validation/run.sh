@@ -90,17 +90,17 @@ sleep 2
 tk_sleep_rc=$?
 u2="$(awk '{print $1}' /proc/uptime)"
 log_info "uptime before=$u1 after=$u2 sleep_rc=$tk_sleep_rc"
-# sleep 2 must move monotonic uptime by about two seconds. A quarter-second
-# tolerance covers scheduling delay without accepting a one-second step.
+# /proc/uptime is printed in centiseconds. Allow one displayed tick below
+# the requested sleep and do not cap scheduling delay.
 if [ "$tk_sleep_rc" -ne 0 ]; then
     test_result_record "FAIL" "sleep 2 failed rc=$tk_sleep_rc"
-elif ! awk -v before="$u1" -v after="$u2" 'BEGIN {
+elif ! awk -v before="$u1" -v after="$u2" -v request=2 -v tick=0.01 'BEGIN {
     if (before !~ /^[0-9]+([.][0-9]+)?$/ || after !~ /^[0-9]+([.][0-9]+)?$/) exit 1
     delta = after - before
-    if (delta >= 1.75 && delta < 8) exit 0
+    if (delta + tick >= request) exit 0
     exit 1
 }'; then
-    test_result_record "FAIL" "uptime interval is not within 0.25s of the 2s sleep (before=$u1 after=$u2)"
+    test_result_record "FAIL" "uptime advanced less than sleep 2 minus one 0.01s tick (before=$u1 after=$u2)"
 else
     test_result_record "PASS" "uptime advanced from $u1 to $u2 during sleep 2"
 fi

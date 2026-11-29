@@ -93,7 +93,14 @@ for ce_dir in "$ce_root"/clockevent* "$ce_root"/broadcast; do
     found=$((found + 1))
     log_info "Inspecting $ce_dir"
     if [ -e "$ce_dir/current_device" ]; then
-        if kernel_record_attribute "clockevent current_device" "$ce_dir/current_device"; then
+        ce_device="$(kernel_attribute_value "$ce_dir/current_device")"
+        ce_device_rc=$?
+        if [ "$ce_device_rc" -ne 0 ]; then
+            test_result_record "FAIL" "$ce_dir/current_device is not readable"
+        elif [ -z "$ce_device" ]; then
+            test_result_record "FAIL" "$ce_dir/current_device is empty"
+        else
+            test_result_record "PASS" "$ce_dir/current_device='$ce_device'"
             ce_ok=$((ce_ok + 1))
         fi
     else
