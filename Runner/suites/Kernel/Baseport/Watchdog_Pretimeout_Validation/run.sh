@@ -104,8 +104,11 @@ for wd_dir in $(watchdog_sysfs_dirs); do
         fi
     fi
     if [ -e "$wd_dir/pretimeout_governor" ]; then
-        wd_gov="$(kernel_attribute_value "$wd_dir/pretimeout_governor")" || wd_gov=""
-        if [ -z "$wd_gov" ]; then
+        wd_gov="$(kernel_attribute_value "$wd_dir/pretimeout_governor")"
+        wd_gov_rc=$?
+        if [ "$wd_gov_rc" -ne 0 ]; then
+            test_result_record "FAIL" "$wd_dir pretimeout governor is not readable"
+        elif [ -z "$wd_gov" ]; then
             test_result_record "PASS" "$wd_dir has no pretimeout governor"
         elif [ ! -r "$wd_dir/pretimeout_available_governors" ]; then
             test_result_record "FAIL" "$wd_dir governor '$wd_gov' has no available-governor list"

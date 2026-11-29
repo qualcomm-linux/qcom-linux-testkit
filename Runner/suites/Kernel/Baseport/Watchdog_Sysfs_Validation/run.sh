@@ -122,18 +122,7 @@ for wd_dir in $(watchdog_sysfs_dirs); do
         test_result_record "SKIP" "watchdog status not exported: $wd_dir/status"
     fi
     if [ -e "$wd_dir/bootstatus" ]; then
-        wd_boot="$(kernel_attribute_value "$wd_dir/bootstatus")" || wd_boot=""
-        case "$wd_boot" in
-            0x|0x*[!0-9a-fA-F]*)
-                test_result_record "FAIL" "watchdog bootstatus is not hexadecimal: $wd_dir/bootstatus='$wd_boot'"
-                ;;
-            0x*)
-                test_result_record "PASS" "watchdog bootstatus ok: $wd_dir/bootstatus='$wd_boot'"
-                ;;
-            *)
-                test_result_record "FAIL" "watchdog bootstatus is not hexadecimal: $wd_dir/bootstatus='${wd_boot:-unreadable}'"
-                ;;
-        esac
+        kernel_record_attribute "watchdog bootstatus" "$wd_dir/bootstatus" unsigned
     else
         test_result_record "SKIP" "watchdog bootstatus not exported: $wd_dir/bootstatus"
     fi
