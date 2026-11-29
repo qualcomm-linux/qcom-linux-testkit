@@ -1,6 +1,6 @@
 # Timekeeping_Validation
 
-Validate monotonic timekeeping: /proc/uptime advances, CLOCK-like counters do not go backwards, and nanosleep sleeps at least the requested interval.
+Validate monotonic timekeeping: /proc/uptime advances across a two-second sleep, exported timer_list time fields are present, and btime is not ahead of the wall clock.
 
 This suite discovers kernel interfaces at runtime. It does not hard-code SoC
 names, fixed CPU lists, or board maps. Missing optional ABI is `SKIP`. A

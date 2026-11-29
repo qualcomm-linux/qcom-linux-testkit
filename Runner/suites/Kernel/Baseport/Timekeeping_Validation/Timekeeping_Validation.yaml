@@ -1,7 +1,7 @@
 metadata:
   name: timekeeping-validation
   format: "Lava-Test Test Definition 1.0"
-  description: "Validate monotonic timekeeping: /proc/uptime advances, CLOCK-like counters do not go backwards, and nanosleep sleeps at least the requested interval."
+  description: "Validate monotonic timekeeping: /proc/uptime advances across a two-second sleep, exported timer_list time fields are present, and btime is not ahead of the wall clock."
   os:
     - linux
   scope:
