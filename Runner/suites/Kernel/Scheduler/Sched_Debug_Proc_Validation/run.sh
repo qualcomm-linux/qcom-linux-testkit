@@ -92,26 +92,46 @@ if [ -z "$sched_debug" ]; then
 elif ! kernel_record_attribute "sched debug" "$sched_debug"; then
     :
 else
+    sched_dump="$KERNEL_EVIDENCE_DIR/sched-debug.txt"
     sched_cpus_ok() {
         sched_online="$(get_online_cpus | sort -n | awk 'NF { printf "%s%s", sep, $0; sep="," }')"
-        sched_missing=""
-        for sched_cpu in $(get_online_cpus); do
-            if ! grep -Eq "^cpu#${sched_cpu}(,|[[:space:]]|$)" "$sched_debug"; then
-                sched_missing="${sched_missing}${sched_cpu} "
-            fi
-        done
-        if grep -Eq 'Sched Debug|^version' "$sched_debug" &&
-            [ -z "$sched_missing" ] &&
-            awk '
-                /\.nr_running/ {
-                    seen = 1
-                    if ($NF !~ /^-?[0-9]+$/) bad = 1
+        cp "$sched_debug" "$sched_dump" || return 1
+        sched_missing="$(awk -v expected="$sched_online" '
+            function finish_section() {
+                if (cpu == "") return
+                seen[cpu] = 1
+                if (!running) bare[cpu] = 1
+            }
+            /^cpu#[0-9]+/ {
+                finish_section()
+                cpu = $0
+                sub(/^cpu#/, "", cpu)
+                sub(/[^0-9].*/, "", cpu)
+                running = 0
+                next
+            }
+            /\.nr_running/ {
+                if (cpu != "" && $NF ~ /^-?[0-9]+$/) running = 1
+                else bad = 1
+            }
+            END {
+                finish_section()
+                if (bad) {
+                    printf "%s", "invalid"
+                    exit
                 }
-                END { exit !(seen && !bad) }
-            ' "$sched_debug"; then
-            return 0
-        fi
-        return 1
+                n = split(expected, want, ",")
+                missing = ""
+                for (i = 1; i <= n; i++) {
+                    id = want[i]
+                    if (id == "") continue
+                    if (!seen[id] || bare[id]) missing = missing id " "
+                }
+                printf "%s", missing
+            }
+        ' "$sched_dump")"
+        grep -Eq 'Sched Debug|^version' "$sched_dump" || return 1
+        [ -z "$sched_missing" ]
     }
     if sched_cpus_ok; then
         test_result_record "PASS" "$sched_debug has a header and runqueue fields for online CPUs $sched_online"
@@ -138,6 +158,16 @@ elif [ -r /sys/kernel/debug/sched_features ]; then
     kernel_record_attribute "sched_features" "/sys/kernel/debug/sched_features"
 else
     test_result_record "SKIP" "sched features debugfs is not present"
+fi
+
+if [ -r /proc/schedstat ]; then
+    if grep -q '^version ' /proc/schedstat; then
+        test_result_record "PASS" "/proc/schedstat has a version header"
+    else
+        test_result_record "FAIL" "/proc/schedstat is readable but has no version header"
+    fi
+else
+    test_result_record "SKIP" "/proc/schedstat is not present"
 fi
 
 if [ -r /proc/sys/kernel/sched_rt_runtime_us ] && [ -r /proc/sys/kernel/sched_rt_period_us ]; then
