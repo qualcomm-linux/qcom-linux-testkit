@@ -133,8 +133,8 @@ rm -f "$release"
 # inside a timeout of at least two seconds until the parent releases the hold.
 watchdog_hold() {
     wd_opened=0
-    # Invoked only from the signal trap. ShellCheck 0.9 reports that as SC2317.
-    # shellcheck disable=SC2317
+    # Invoked only from the signal trap. ShellCheck 0.9 reports SC2317; 0.11 reports SC2329.
+    # shellcheck disable=SC2317,SC2329
     watchdog_disarm() {
         [ "$wd_opened" = 1 ] || return 0
         printf 'V' >&3 2>/dev/null || true
