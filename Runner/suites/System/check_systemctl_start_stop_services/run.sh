@@ -62,6 +62,279 @@ read_service_unit() {
         "Id,ActiveState,SubState,Result,Job,LoadState" "$@"
 }
 
+# Confirm the runtime DT describes an enabled ADSP FastRPC channel. Return 0
+# when ADSP is applicable, 1 when a complete readable DT confirms it is not,
+# and 2 when the available evidence is incomplete or inconsistent.
+discover_adsp_channel() {
+    ads_dt_root=$(dt_runtime_root) || {
+        log_fail "Runtime device tree is unavailable; ADSP applicability is unresolved"
+        return 2
+    }
+    ads_root_compatible=$(dt_property_text "$ads_dt_root" compatible 2>/dev/null) || {
+        log_fail "Runtime device tree root is unreadable ($ads_dt_root); ADSP applicability is unresolved"
+        return 2
+    }
+    [ -n "$ads_root_compatible" ] || {
+        log_fail "Runtime device tree root has an empty compatible property; ADSP applicability is unresolved"
+        return 2
+    }
+
+    ads_inventory="$STATE_PREFIX.dt.compatible_files"
+    ads_scan_errors="$STATE_PREFIX.dt.scan_errors"
+    ads_channels="$STATE_PREFIX.dt.fastrpc_channels"
+    ads_helper_nodes="$STATE_PREFIX.dt.fastrpc_helper_nodes"
+    : >"$ads_channels"
+    : >"$ads_scan_errors"
+
+    if ! find "$ads_dt_root" -type f -name compatible -print \
+        >"$ads_inventory" 2>"$ads_scan_errors"; then
+        log_file_with_label DEVICE-TREE-SCAN "$ads_scan_errors" 40
+        log_fail "Could not scan the runtime device tree completely; ADSP applicability is unresolved"
+        return 2
+    fi
+    if [ -s "$ads_scan_errors" ] || [ ! -s "$ads_inventory" ]; then
+        [ ! -s "$ads_scan_errors" ] || log_file_with_label DEVICE-TREE-SCAN "$ads_scan_errors" 40
+        log_fail "Runtime device-tree compatible inventory is incomplete; ADSP applicability is unresolved"
+        return 2
+    fi
+    while IFS= read -r ads_compatible_file; do
+        if [ ! -r "$ads_compatible_file" ]; then
+            log_fail "Cannot read compatible property at ${ads_compatible_file%/compatible}; ADSP applicability is unresolved"
+            return 2
+        fi
+    done <"$ads_inventory"
+
+    # Ignore a possibly stale index inherited from another test. The shared
+    # helper then scans the current runtime tree and filters disabled nodes.
+    ads_saved_index_present=${DT_COMPATIBLE_INDEX+x}
+    ads_saved_index=${DT_COMPATIBLE_INDEX:-}
+    unset DT_COMPATIBLE_INDEX
+    dt_list_compatible_nodes 'fastrpc' fixed >"$ads_helper_nodes"
+    ads_helper_status=$?
+    if [ "$ads_saved_index_present" = x ]; then
+        DT_COMPATIBLE_INDEX="$ads_saved_index"
+    fi
+    if [ "$ads_helper_status" -gt 1 ]; then
+        log_fail "Shared DT FastRPC node discovery failed (status=$ads_helper_status); ADSP applicability is unresolved"
+        return 2
+    fi
+
+    ads_channel_count=0
+    ads_adsp_channel_count=0
+    while IFS= read -r ads_node; do
+        [ -n "$ads_node" ] || continue
+        ads_node_real=$(readlink -f "$ads_node" 2>/dev/null) || {
+            log_fail "Cannot resolve enabled FastRPC DT node $ads_node; ADSP applicability is unresolved"
+            return 2
+        }
+        case "$ads_node_real" in
+            "$ads_dt_root"/*)
+                ;;
+            *)
+                log_fail "Shared DT helper returned a FastRPC node outside the selected runtime tree: $ads_node_real"
+                return 2
+                ;;
+        esac
+        if ! grep -Fxq "$ads_node_real/compatible" "$ads_inventory"; then
+            log_fail "FastRPC node from shared helper is absent from the complete DT inventory: $ads_node_real"
+            return 2
+        fi
+        if ! dt_node_enabled "$ads_node_real"; then
+            log_fail "Shared DT helper returned a disabled FastRPC node: $ads_node_real"
+            return 2
+        fi
+        ads_compatible=$(dt_property_text "$ads_node_real" compatible 2>/dev/null) || {
+            log_fail "Cannot read compatible property at $ads_node_real; ADSP applicability is unresolved"
+            return 2
+        }
+        ads_label=$(dt_property_text "$ads_node_real" label 2>/dev/null) || ads_label=""
+        if [ -z "$ads_label" ]; then
+            log_info "[ADSP-DT] node=$ads_node_real compatible=$ads_compatible enabled=yes label=unreadable"
+            log_fail "Enabled FastRPC channel label is unreadable; ADSP applicability is unresolved"
+            return 2
+        fi
+
+        ads_channel_count=$((ads_channel_count + 1))
+        printf '%s|%s|%s|enabled\n' "$ads_node_real" "$ads_compatible" "$ads_label" >>"$ads_channels"
+        log_info "[ADSP-DT] node=$ads_node_real compatible=$ads_compatible enabled=yes label=$ads_label"
+        if [ "$ads_label" = adsp ]; then
+            ads_adsp_channel_count=$((ads_adsp_channel_count + 1))
+        fi
+    done <"$ads_helper_nodes"
+
+    if [ "$ads_helper_status" -eq 0 ] && [ "$ads_channel_count" -eq 0 ]; then
+        log_fail "Shared DT FastRPC discovery returned success without any nodes; ADSP applicability is unresolved"
+        return 2
+    fi
+    if [ "$ads_helper_status" -eq 1 ] && [ "$ads_channel_count" -gt 0 ]; then
+        log_fail "Shared DT FastRPC discovery returned no-match with nodes present; ADSP applicability is unresolved"
+        return 2
+    fi
+
+    log_info "[ADSP-DT] root=$ads_dt_root root_compatible=$ads_root_compatible enabled_fastrpc_channels=$ads_channel_count enabled_adsp_channels=$ads_adsp_channel_count"
+    ADSP_DT_CHANNELS="$ads_channels"
+    [ "$ads_adsp_channel_count" -gt 0 ]
+}
+
+capture_service_conditions() {
+    conditions_file="$STATE_PREFIX.unit.conditions.raw"
+    BOUNDED_TIMEOUT_EXPIRED=0
+    run_with_bounded_timeout 5 systemctl show --no-pager \
+        --property=Conditions --property=ConditionResult "$SERVICE_NAME" \
+        >"$conditions_file" 2>&1
+    conditions_status=$?
+    if [ "$conditions_status" -eq 0 ]; then
+        log_file_with_label SYSTEMD-UNIT-CONDITIONS "$conditions_file" 40
+    else
+        log_warn "Could not read $SERVICE_NAME systemd condition details (status=$conditions_status, timeout=${BOUNDED_TIMEOUT_EXPIRED:-0})"
+        [ ! -s "$conditions_file" ] || log_file_with_label SYSTEMD-UNIT-CONDITIONS "$conditions_file" 40
+    fi
+}
+
+capture_service_applicability_snapshot() {
+    capture_service_conditions
+    log_adsp_device_correlation
+
+    snapshot_file="$STATE_PREFIX.applicability_unit.raw"
+    BOUNDED_TIMEOUT_EXPIRED=0
+    run_with_bounded_timeout 5 systemctl show --all --no-pager \
+        --property=Id,LoadState,ActiveState,SubState,Result,Job "$SERVICE_NAME" \
+        >"$snapshot_file" 2>&1
+    snapshot_status=$?
+    log_info "[SYSTEMD-UNIT-DIAGNOSTIC] applicability snapshot rc=$snapshot_status timeout=${BOUNDED_TIMEOUT_EXPIRED:-0}"
+    [ ! -s "$snapshot_file" ] || log_file_with_label SYSTEMD-UNIT-STATE "$snapshot_file" 40
+}
+
+write_adsp_device_inventory() {
+    device_inventory_file="$STATE_PREFIX.adsp_devices"
+    ADSP_DEVICE_COUNT=0
+    : >"$device_inventory_file"
+    for adsp_device in /dev/fastrpc-adsp /dev/fastrpc-adsp-secure; do
+        if [ -e "$adsp_device" ]; then
+            ADSP_DEVICE_COUNT=$((ADSP_DEVICE_COUNT + 1))
+            adsp_device_target=$(readlink -f "$adsp_device" 2>/dev/null || true)
+            printf '%s|present|%s\n' "$adsp_device" "${adsp_device_target:-unknown}" >>"$device_inventory_file"
+        else
+            printf '%s|missing|unresolved\n' "$adsp_device" >>"$device_inventory_file"
+        fi
+    done
+}
+
+log_adsp_device_correlation() {
+    write_adsp_device_inventory
+    log_file_with_label ADSP-DEVICE-NODES "$STATE_PREFIX.adsp_devices" 20
+    for adsp_device in /dev/fastrpc-adsp /dev/fastrpc-adsp-secure; do
+        if grep -F "$adsp_device" "$STATE_PREFIX.unit.conditions.raw" >/dev/null 2>&1; then
+            adsp_condition_match=reported
+        else
+            adsp_condition_match=not-reported
+        fi
+        if [ -e "$adsp_device" ]; then
+            adsp_device_state=present
+        else
+            adsp_device_state=missing
+        fi
+        log_info "[ADSP-UNIT-CORRELATION] device=$adsp_device device_state=$adsp_device_state unit_condition_reference=$adsp_condition_match"
+    done
+}
+
+capture_service_failure_diagnostics() {
+    capture_service_conditions
+
+    status_file="$STATE_PREFIX.unit.status.raw"
+    BOUNDED_TIMEOUT_EXPIRED=0
+    run_with_bounded_timeout 5 systemctl --no-pager --full status "$SERVICE_NAME" \
+        >"$status_file" 2>&1
+    status_command_rc=$?
+    log_info "[SYSTEMD-UNIT-DIAGNOSTIC] status command rc=$status_command_rc timeout=${BOUNDED_TIMEOUT_EXPIRED:-0}"
+    [ ! -s "$status_file" ] || log_file_with_label SYSTEMD-UNIT-STATUS "$status_file" 60
+
+    journal_file="$STATE_PREFIX.unit.journal.raw"
+    if command -v journalctl >/dev/null 2>&1; then
+        BOUNDED_TIMEOUT_EXPIRED=0
+        run_with_bounded_timeout 5 journalctl --no-pager -b -u "$SERVICE_NAME" -n 50 \
+            >"$journal_file" 2>&1
+        journal_rc=$?
+        log_info "[SYSTEMD-UNIT-DIAGNOSTIC] journal command rc=$journal_rc timeout=${BOUNDED_TIMEOUT_EXPIRED:-0}"
+        [ ! -s "$journal_file" ] || log_file_with_label SYSTEMD-UNIT-JOURNAL "$journal_file" 60
+    else
+        log_warn "journalctl is unavailable; service journal diagnostics cannot be collected"
+    fi
+
+    kernel_file="$STATE_PREFIX.kernel.dsp.raw"
+    if command -v dmesg >/dev/null 2>&1; then
+        BOUNDED_TIMEOUT_EXPIRED=0
+        run_with_bounded_timeout 5 dmesg >"$kernel_file" 2>&1
+        kernel_rc=$?
+        if [ "$kernel_rc" -eq 0 ]; then
+            kernel_matches="$STATE_PREFIX.kernel.dsp.matches"
+            grep -Ei 'fastrpc|adsprpc|remoteproc.*adsp|adsp.*(firmware|probe)' \
+                "$kernel_file" >"$kernel_matches" || true
+            if [ -s "$kernel_matches" ]; then
+                log_file_with_label ADSP-KERNEL-DIAGNOSTIC "$kernel_matches" 60
+            else
+                log_info "[ADSP-KERNEL-DIAGNOSTIC] no matching FastRPC/ADSP/remoteproc messages in dmesg"
+            fi
+        else
+            log_warn "Could not collect dmesg diagnostics (status=$kernel_rc, timeout=${BOUNDED_TIMEOUT_EXPIRED:-0})"
+            [ ! -s "$kernel_file" ] || log_file_with_label ADSP-KERNEL-DIAGNOSTIC "$kernel_file" 40
+        fi
+    else
+        log_warn "dmesg is unavailable; kernel probe and firmware diagnostics cannot be collected"
+    fi
+
+    log_adsp_device_correlation
+}
+
+wait_for_adsp_service_ready() {
+    readiness_started=$(get_monotonic_seconds)
+    readiness_previous=""
+    while :; do
+        readiness_elapsed=$(( $(get_monotonic_seconds) - readiness_started ))
+        readiness_remaining=$((COMMAND_TIMEOUT - readiness_elapsed))
+        if [ "$readiness_remaining" -le 0 ]; then
+            log_fail "Timed out waiting ${COMMAND_TIMEOUT}s for ADSP device nodes and $SERVICE_NAME active/running with no pending job"
+            return 1
+        fi
+        if [ "$readiness_remaining" -lt 5 ]; then
+            readiness_query_timeout=$readiness_remaining
+        else
+            readiness_query_timeout=5
+        fi
+        write_adsp_device_inventory
+        if systemd_unit_read_properties "$STATE_PREFIX.readiness" "$readiness_query_timeout" \
+            "Id,ActiveState,SubState,Result,Job,LoadState" "$SERVICE_NAME"; then
+            readiness_state=$(cat "$STATE_PREFIX.readiness")
+            if [ "$readiness_state" != "$readiness_previous" ]; then
+                log_info "[ADSP-READINESS] state=$readiness_state devices=$ADSP_DEVICE_COUNT/2"
+                readiness_previous="$readiness_state"
+            fi
+            readiness_active=$(systemd_unit_property_value "$STATE_PREFIX.readiness.raw" ActiveState 2>/dev/null || true)
+            readiness_result=$(systemd_unit_property_value "$STATE_PREFIX.readiness.raw" Result 2>/dev/null || true)
+            if [ "$readiness_active" = failed ] ||
+               { [ -n "$readiness_result" ] && [ "$readiness_result" != success ]; }; then
+                log_fail "$SERVICE_NAME reported ActiveState=${readiness_active:-unknown}, Result=${readiness_result:-unknown} during readiness"
+                return 1
+            fi
+            if [ "$ADSP_DEVICE_COUNT" -gt 0 ] &&
+               systemd_unit_rows_match_state "$STATE_PREFIX.readiness" active running "$SERVICE_NAME"; then
+                log_file_with_label SYSTEMD-UNIT-STATE "$STATE_PREFIX.readiness.raw" 40
+                log_adsp_device_correlation
+                return 0
+            fi
+        else
+            log_warn "Could not query $SERVICE_NAME while waiting for ADSP readiness (status=${SYSTEMD_UNIT_QUERY_STATUS:-unknown}, timeout=${SYSTEMD_UNIT_QUERY_TIMED_OUT:-unknown})"
+        fi
+
+        readiness_elapsed=$(( $(get_monotonic_seconds) - readiness_started ))
+        if [ "$readiness_elapsed" -ge "$COMMAND_TIMEOUT" ]; then
+            log_fail "Timed out waiting ${COMMAND_TIMEOUT}s for ADSP device nodes and $SERVICE_NAME active/running with no pending job"
+            return 1
+        fi
+        sleep 1
+    done
+}
+
 cleanup_service_state() {
     if ! bounded_timeout_cancel; then
         log_fail "Cannot safely restore $SERVICE_NAME because its command did not stop"
@@ -100,21 +373,49 @@ fi
 log_info "Starting $TEST_NAME"
 log_info "Testing stop/start behavior for $SERVICE_NAME locally on the DUT"
 
+discover_adsp_channel
+adsp_applicability_status=$?
+case "$adsp_applicability_status" in
+    0)
+        ;;
+    1)
+        log_info "[ADSP-APPLICABILITY] ADSP is optional and no enabled ADSP FastRPC channel is described by the complete runtime DT"
+        log_file_with_label ADSP-DT-CHANNELS "$ADSP_DT_CHANNELS" 40
+        capture_service_applicability_snapshot
+        test_result_finish SKIP "No enabled ADSP FastRPC channel is described by the runtime device tree"
+        ;;
+    *)
+        log_file_with_label ADSP-DT-CHANNELS "$STATE_PREFIX.dt.fastrpc_channels" 40
+        test_result_record FAIL "Could not determine ADSP FastRPC applicability from complete runtime device-tree evidence"
+        test_result_finish FAIL
+        ;;
+esac
+
+log_info "[ADSP-APPLICABILITY] enabled ADSP FastRPC channel found; expected runtime endpoints=/dev/fastrpc-adsp,/dev/fastrpc-adsp-secure"
+capture_service_conditions
+log_adsp_device_correlation
+
 if ! read_service_unit "$STATE_PREFIX.initial" "$SERVICE_NAME"; then
     log_file_with_label SYSTEMD-UNIT-QUERY "$STATE_PREFIX.initial.raw" 40
+    capture_service_failure_diagnostics
     test_result_record FAIL "Could not query the initial state of $SERVICE_NAME (status=${SYSTEMD_UNIT_QUERY_STATUS:-unknown}, timeout=${SYSTEMD_UNIT_QUERY_TIMED_OUT:-unknown})"
     test_result_finish
 fi
+log_file_with_label SYSTEMD-UNIT-STATE "$STATE_PREFIX.initial.raw" 40
 
 INITIAL_LOAD_STATE=$(systemd_unit_property_value "$STATE_PREFIX.initial.raw" LoadState) || INITIAL_LOAD_STATE=""
 if [ "$INITIAL_LOAD_STATE" != "loaded" ]; then
+    log_file_with_label SYSTEMD-UNIT-STATE "$STATE_PREFIX.initial.raw" 40
+    capture_service_failure_diagnostics
     test_result_record FAIL "$SERVICE_NAME is not installed on the DUT (LoadState=${INITIAL_LOAD_STATE:-unknown})"
     test_result_finish
 fi
 
-if ! systemd_unit_rows_match_state "$STATE_PREFIX.initial" active running "$SERVICE_NAME"; then
+if ! wait_for_adsp_service_ready; then
     log_file_with_label SYSTEMD-UNIT-STATE "$STATE_PREFIX.initial.raw" 40
-    test_result_record FAIL "$SERVICE_NAME was not active/running with no pending job before the test"
+    [ ! -s "$STATE_PREFIX.readiness.raw" ] || log_file_with_label SYSTEMD-UNIT-STATE "$STATE_PREFIX.readiness.raw" 40
+    capture_service_failure_diagnostics
+    test_result_record FAIL "$SERVICE_NAME did not become active/running with no pending job and an ADSP FastRPC device within ${COMMAND_TIMEOUT}s"
     test_result_finish
 fi
 
