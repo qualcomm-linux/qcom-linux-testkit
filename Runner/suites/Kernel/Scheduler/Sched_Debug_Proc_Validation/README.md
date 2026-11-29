@@ -12,8 +12,6 @@ broken required interface on an applicable device is `FAIL`.
   for the shared evidence directory
 - POSIX `/bin/sh` (BusyBox-capable)
 - Read access to the sysfs/proc nodes named in `run.sh`; root is not required
-- Optional `/proc/config.gz` for Kconfig cross-checks; absence is `SKIP`,
-  not `FAIL`
 
 This is driver/sysfs coverage and can run on a ramdisk that exports the
 relevant nodes. It does not require Weston, audio services, or extra
