@@ -108,6 +108,9 @@ for cpu_id in $(get_online_cpus); do
         [ -d "$state" ] || continue
         sampled=$((sampled + 1))
         kernel_record_attribute "$cpu_name $(basename "$state") name" "$state/name"
+        if [ -e "$state/time" ]; then
+            kernel_record_attribute "$cpu_name $(basename "$state") time" "$state/time" unsigned
+        fi
         if [ -e "$state/disable" ]; then
             idle_disable="$(kernel_attribute_value "$state/disable")" || idle_disable=""
             if [ "$idle_disable" != "0" ] && [ "$idle_disable" != "1" ]; then
@@ -145,6 +148,9 @@ if [ -s "$idle_sample" ]; then
     done < "$idle_sample"
 else
     test_result_record "SKIP" "online CPUs expose no enabled cpuidle usage counters"
+    if [ "${TEST_RESULT_FAIL_COUNT:-0}" -eq 0 ]; then
+        test_result_finish "SKIP" "online CPUs expose no enabled cpuidle usage counters"
+    fi
 fi
 
 test_result_finish
