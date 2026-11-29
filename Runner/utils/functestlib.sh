@@ -1322,36 +1322,104 @@ detect_runner_root() {
 # ----------------------------
 # Additional Utility Functions
 # ----------------------------
-# Function is to check for network connectivity status
-check_network_status() {
-    echo "[INFO] Checking network connectivity..."
- 
-    # Prefer the egress/source IP chosen by the routing table (most accurate).
-    ip_addr=$(ip -4 route get 1.1.1.1 2>/dev/null \
-              | awk 'NR==1{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
- 
-    # Fallback: first global IPv4 on any UP interface (works even without a default route).
-    if [ -z "$ip_addr" ]; then
-        ip_addr=$(ip -o -4 addr show scope global up 2>/dev/null \
-                  | awk 'NR==1{split($4,a,"/"); print a[1]}')
-    fi
- 
-    if [ -n "$ip_addr" ]; then
-        echo "[PASS] Network is active. IP address: $ip_addr"
- 
-        # Quick reachability probe (single ICMP). BusyBox-compatible flags.
-        if ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
-            echo "[PASS] Internet is reachable."
-            return 0
-        else
-            echo "[WARN] Network active but no internet access."
-            return 2
-        fi
+# get_network_uplink_ipv4 [interface]
+# Print "interface IPv4" for a routed or connected physical/WiFi interface.
+# Use image-provided ifconfig and sysfs when ip is absent.
+# Return 1 when unavailable. Read-only, with no diagnostics on stdout.
+get_network_uplink_ipv4() (
+    net_uplink_selected="${1:-}"
+    net_uplink_route=""
+    if command -v ip >/dev/null 2>&1; then
+        net_uplink_addresses="$(ip -o -4 addr show scope global up 2>/dev/null | awk '
+            {
+                sub(/@.*/, "", $2)
+                split($4, address, "/")
+                print $2, address[1]
+            }
+        ')"
+        net_uplink_route="$(ip -4 route get "${NET_PROBE_ROUTE_IP:-1.1.1.1}" 2>/dev/null | awk '
+            NR == 1 {
+                for (field = 1; field < NF; field++) {
+                    if ($field == "dev") device = $(field + 1)
+                    if ($field == "src") source = $(field + 1)
+                }
+                if (device != "" && source != "") print device, source
+            }
+        ')"
+    elif command -v ifconfig >/dev/null 2>&1; then
+        net_uplink_addresses="$(
+            for net_uplink_node in /sys/class/net/*; do
+                [ -e "$net_uplink_node" ] || continue
+                net_uplink_name=${net_uplink_node##*/}
+                is_interface_up "$net_uplink_name" || continue
+                net_uplink_address=$(get_ip_address "$net_uplink_name")
+                [ -n "$net_uplink_address" ] || continue
+                printf '%s %s\n' "$net_uplink_name" "$net_uplink_address"
+            done
+        )"
     else
-        echo "[FAIL] No active network interface found."
         return 1
     fi
-}
+
+    # Prefer the route, then allow LAN-only access on real interfaces. An
+    # isolated Docker/virtual bridge address must not bypass WiFi recovery.
+    while read -r net_uplink_iface net_uplink_ip; do
+        [ -n "$net_uplink_iface" ] || continue
+        if [ -n "$net_uplink_selected" ] &&
+           [ "$net_uplink_iface" != "$net_uplink_selected" ]; then
+            continue
+        fi
+        case "$net_uplink_ip" in
+            ''|0.*|127.*|169.254.*)
+                continue
+                ;;
+        esac
+        if ! printf '%s\n' "$net_uplink_addresses" |
+            grep -Fxq -- "$net_uplink_iface $net_uplink_ip"; then
+            continue
+        fi
+        if [ -r "/sys/class/net/$net_uplink_iface/carrier" ] &&
+           [ "$(cat "/sys/class/net/$net_uplink_iface/carrier" 2>/dev/null)" != 1 ]; then
+            continue
+        fi
+        if [ "$net_uplink_iface $net_uplink_ip" != "$net_uplink_route" ] &&
+           [ ! -e "/sys/class/net/$net_uplink_iface/device" ] &&
+           [ ! -d "/sys/class/net/$net_uplink_iface/wireless" ] &&
+           [ ! -e "/sys/class/net/$net_uplink_iface/phy80211" ]; then
+            continue
+        fi
+        printf '%s %s\n' "$net_uplink_iface" "$net_uplink_ip"
+        return 0
+    done <<EOF
+$net_uplink_route
+$net_uplink_addresses
+EOF
+    return 1
+)
+
+# check_network_status [interface]
+# Log interface/address and probe status, returning 0 reachable, 2 unverified,
+# or 1 without a usable interface. Does not change network configuration.
+check_network_status() (
+    echo "[INFO] Checking network connectivity..."
+    if ! net_status_uplink="$(get_network_uplink_ipv4 "${1:-}")"; then
+        echo "[WARN] No connected uplink with a usable IPv4 address found"
+        return 1
+    fi
+    echo "[INFO] Network interface: ${net_status_uplink%% *}, IPv4: ${net_status_uplink#* }"
+    if check_network_status_rc "${net_status_uplink%% *}"; then
+        echo "[PASS] Network reachability probe passed"
+        return 0
+    else
+        net_status_rc=$?
+    fi
+    if [ "$net_status_rc" -eq 2 ]; then
+        echo "[WARN] Interface has IPv4, endpoint access still needs verification"
+    else
+        echo "[WARN] Network interface lost its usable IPv4 address or link"
+    fi
+    return "$net_status_rc"
+)
 
 # --- Make sure system time is sane (TLS needs a sane clock) ---
 ensure_reasonable_clock() {
@@ -3270,7 +3338,13 @@ get_ip_address() {
     if command -v ip >/dev/null 2>&1; then
         ip -4 -o addr show "$iface" | awk '{print $4}' | cut -d/ -f1 | head -n1
     elif command -v ifconfig >/dev/null 2>&1; then
-        ifconfig "$iface" 2>/dev/null | awk '/inet / {print $2}' | head -n1
+        ifconfig "$iface" 2>/dev/null | awk '
+            $1 == "inet" {
+                sub(/^addr:/, "", $2)
+                print $2
+                exit
+            }
+        '
     fi
 }
 
@@ -10938,43 +11012,24 @@ ensure_rootfs_min_size() {
     fi
     return 0
 }
-# ---- Connectivity probe (0 OK, 2 IP/no-internet, 1 no IP) ----
+# check_network_status_rc [interface]
+# Silent, read-only probe, returning 0 reachable, 2 IP/reachability unverified,
+# or 1 without a usable uplink. Bind the probe to the discovered interface.
 # Env overrides:
 #   NET_PROBE_ROUTE_IP=1.1.1.1
 #   NET_PING_HOST=8.8.8.8
-check_network_status_rc() {
-    net_probe_route_ip="${NET_PROBE_ROUTE_IP:-1.1.1.1}"
+check_network_status_rc() (
     net_ping_host="${NET_PING_HOST:-8.8.8.8}"
-
-    if command -v ip >/dev/null 2>&1; then
-        net_ip_addr="$(ip -4 route get "$net_probe_route_ip" 2>/dev/null \
-            | awk 'NR==1{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
-        if [ -z "$net_ip_addr" ]; then
-            net_ip_addr="$(ip -o -4 addr show scope global up 2>/dev/null \
-                | awk 'NR==1{split($4,a,"/"); print a[1]}')"
-        fi
-    else
-        net_ip_addr=""
-    fi
-
-    if [ -n "$net_ip_addr" ]; then
-        if command -v ping >/dev/null 2>&1; then
-            if ping -c 1 -W 2 "$net_ping_host" >/dev/null 2>&1 \
-               || ping -c 1 -w 2 "$net_ping_host" >/dev/null 2>&1; then
-                unset net_probe_route_ip net_ping_host net_ip_addr
-                return 0
-            fi
-            unset net_probe_route_ip net_ping_host net_ip_addr
-            return 2
-        else
-            unset net_probe_route_ip net_ping_host net_ip_addr
-            return 2
+    net_probe_uplink="$(get_network_uplink_ipv4 "${1:-}")" || return 1
+    net_probe_iface="${net_probe_uplink%% *}"
+    if command -v ping >/dev/null 2>&1; then
+        if ping -I "$net_probe_iface" -c 1 -W 2 "$net_ping_host" >/dev/null 2>&1 \
+           || ping -I "$net_probe_iface" -c 1 -w 2 "$net_ping_host" >/dev/null 2>&1; then
+            return 0
         fi
     fi
-
-    unset net_probe_route_ip net_ping_host net_ip_addr
-    return 1
-}
+    return 2
+)
 
 # ---- Interface snapshot (INFO log only) ----
 net_log_iface_snapshot() {
@@ -10988,6 +11043,10 @@ net_log_iface_snapshot() {
 
     if command -v ip >/dev/null 2>&1 && ip -o link show "$net_ifc" >/dev/null 2>&1; then
         if ip -o link show "$net_ifc" | awk -F'[<>]' '{print $2}' | grep -qw UP; then
+            net_admin="UP"
+        fi
+    elif command -v ifconfig >/dev/null 2>&1; then
+        if ifconfig "$net_ifc" 2>/dev/null | grep -qw UP; then
             net_admin="UP"
         fi
     fi
@@ -11076,7 +11135,8 @@ ensure_network_online() {
 
         net_log_iface_snapshot "$net_ifc"
 
-        check_network_status_rc; net_rc=$?
+        check_network_status_rc "$net_ifc"
+        net_rc=$?
         case "$net_rc" in
             0)
                 log_pass "[NET] ${net_ifc}: internet reachable"
@@ -11142,7 +11202,8 @@ ensure_network_online() {
                 fi
 
                 # If nmcli brought us up, do NOT fall back to wpa_supplicant
-                check_network_status_rc; net_rc=$?
+                check_network_status_rc "$net_wifi"
+                net_rc=$?
                 if [ "$net_rc" -eq 1 ]; then
                     log_info "[NET] ${net_wifi}: falling back to wpa_supplicant + DHCP"
                     if command -v wifi_connect_wpa_supplicant >/dev/null 2>&1; then
@@ -11166,7 +11227,8 @@ ensure_network_online() {
             fi
 
             net_log_iface_snapshot "$net_wifi"
-            check_network_status_rc; net_rc=$?
+            check_network_status_rc "$net_wifi"
+            net_rc=$?
             case "$net_rc" in
                 0)
                     log_pass "[NET] ${net_wifi}: internet reachable"
