@@ -9,8 +9,10 @@ This test is useful for verifying basic WiFi firmware and driver readiness befor
 ## What the test validates
 
 - Required command-line utilities are available.
-- WiFi firmware is found under `/lib/firmware`, including readable symlinks
-  and kernel-supported `.xz` or `.zst` compressed files.
+- A registered runtime PHY provides driver/firmware readiness evidence. Before
+  registration, a readable image firmware candidate is required, including
+  supported symlinks and `.xz` or `.zst` compressed files under `/lib/firmware`.
+  Registration alone does not identify the exact firmware file consumed.
 - Each WiFi family is discovered from bound runtime drivers or matching device
   aliases in the running kernel metadata, including DT-instantiated devices.
   Installed firmware directories alone never select a family.
@@ -31,7 +33,18 @@ The target should provide:
 - `cat`
 - `stat`
 - `awk`
-- `iw` when a captured driver country-rejection fallback needs validation
+- `iw` for detailed regulatory-domain/channel validation
+
+On Debian and Ubuntu, missing `iw` and `ip` use the shared package provider's
+`iw` and `iproute2` packages. CentOS/RHEL use `iw` and `iproute`.
+Yocto uses image-provided tools. Existing commands are reused. `TESTKIT_IMAGE_ONLY=1`,
+`CHECK_DEPS_RECOVER=0` and package-provider opt-outs disable installation.
+Installation failure warns and continues driver/PHY checks using sysfs and
+available tools. When available, `ifconfig` replaces missing `ip` for interface
+information. Registered
+`ath12k_pci`/`ath12k_wifi7_pci` radios can pass driver readiness with WARN when
+regulatory queries are unavailable. Other drivers still require regulatory
+evidence for a rejected global database. Captured driver faults remain FAIL.
 
 The script sources the common test environment through `init_env`, then uses helpers from:
 
@@ -95,12 +108,17 @@ Logs and scratch files remain under the invocation CWD.
 
 Depending on helper behavior and failure mode, WiFi probe/runtime log artifacts may be collected under the configured probe log directory.
 
+Boot health is captured before recovery or driver preparation. Driver messages,
+registered PHYs and discovered interfaces are printed to stdout and retained in
+`wifi_driver_events.log` and `runtime/sysfs.log`, including successful runs.
+The final result checks both retained boot faults and current kernel health.
+
 ## PASS criteria
 
 The test passes when:
 
 1. Required tools are available.
-2. WiFi firmware is detected.
+2. Runtime firmware evidence or a readable image firmware candidate is found.
 3. Family-specific preparation and module checks pass.
 4. Firmware load/use evidence is found.
 5. No WiFi probe/runtime failures are detected.
@@ -117,7 +135,7 @@ The test skips when:
 
 The test fails when:
 
-- A runtime WiFi family has no readable provisioned firmware asset.
+- A runtime WiFi family has neither a registered PHY nor a readable firmware candidate.
 - Family-specific runtime preparation fails.
 - Expected family modules are not visible.
 - Firmware load/use evidence is not found.
@@ -131,8 +149,13 @@ The test fails when:
 An unavailable global `regulatory.db` lookup is retained in
 `wifi_regulatory_warnings.log` and printed as `WIFI-REGULATORY`. cfg80211 can
 use its world regulatory domain, so this message alone does not stop driver
-and PHY validation. A malformed database, device firmware failure or captured
-driver crash remains a failure. A runtime PHY confirms driver readiness,
+and PHY validation. For a rejected global database, every discovered PHY must
+have a bound driver and valid interface MAC. The known self-managed ath12k PCI
+drivers above can use registered PHY/netdev readiness when regulatory queries
+are unavailable, with those diagnostics explicitly unverified. Other drivers
+require a self-managed domain with usable channels, or SKIP when that evidence
+is unavailable. Observed regulatory faults, firmware failures and captured
+driver crashes remain FAIL. A runtime PHY confirms driver readiness,
 it does not prove that the regulatory database loaded or that association works.
 The original messages remain in `dmesg_errors.log` and the general probe suite
 can report the image provisioning gap independently.
