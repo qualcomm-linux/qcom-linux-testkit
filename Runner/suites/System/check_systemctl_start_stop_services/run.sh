@@ -62,10 +62,53 @@ read_service_unit() {
         "Id,ActiveState,SubState,Result,Job,LoadState" "$@"
 }
 
+# Return success when a space-separated compatible list contains an exact
+# compatible token.
+dt_compatible_has_token() {
+    fct_compat="$1"
+    fct_token="$2"
+    case " $fct_compat " in
+        *" $fct_token "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Find the FastRPC channel node associated with a compute-cb node. On common
+# Qualcomm DTs, the domain label is on the parent fastrpc node, not on each
+# compute-cb child.
+find_fastrpc_channel_node() {
+    fcn_node="$1"
+    fcn_root="$2"
+
+    while [ "$fcn_node" != "$fcn_root" ] && [ "$fcn_node" != "/" ]; do
+        fcn_compatible=$(dt_property_text "$fcn_node" compatible 2>/dev/null || true)
+        fcn_name=${fcn_node##*/}
+        if [ "$fcn_name" = fastrpc ] ||
+           dt_compatible_has_token "$fcn_compatible" qcom,fastrpc; then
+            printf '%s\n' "$fcn_node"
+            return 0
+        fi
+        fcn_node=${fcn_node%/*}
+        [ -n "$fcn_node" ] || fcn_node="/"
+    done
+
+    return 1
+}
+
 # Confirm the runtime DT describes an enabled ADSP FastRPC channel. Return 0
 # when ADSP is applicable, 1 when a complete readable DT confirms it is not,
 # and 2 when the available evidence is incomplete or inconsistent.
 discover_adsp_channel() {
+    ADSP_DT_CHANNELS="$STATE_PREFIX.dt.fastrpc_channels"
+    ADSP_DT_NODES="$STATE_PREFIX.dt.fastrpc_nodes"
+    ads_inventory="$STATE_PREFIX.dt.compatible_files"
+    ads_scan_errors="$STATE_PREFIX.dt.scan_errors"
+    ads_helper_nodes="$STATE_PREFIX.dt.fastrpc_helper_nodes"
+    : >"$ADSP_DT_CHANNELS"
+    : >"$ADSP_DT_NODES"
+    : >"$STATE_PREFIX.dt.fastrpc_seen_channels"
+    : >"$ads_scan_errors"
+
     ads_dt_root=$(dt_runtime_root) || {
         log_fail "Runtime device tree is unavailable; ADSP applicability is unresolved"
         return 2
@@ -78,13 +121,6 @@ discover_adsp_channel() {
         log_fail "Runtime device tree root has an empty compatible property; ADSP applicability is unresolved"
         return 2
     }
-
-    ads_inventory="$STATE_PREFIX.dt.compatible_files"
-    ads_scan_errors="$STATE_PREFIX.dt.scan_errors"
-    ads_channels="$STATE_PREFIX.dt.fastrpc_channels"
-    ads_helper_nodes="$STATE_PREFIX.dt.fastrpc_helper_nodes"
-    : >"$ads_channels"
-    : >"$ads_scan_errors"
 
     if ! find "$ads_dt_root" -type f -name compatible -print \
         >"$ads_inventory" 2>"$ads_scan_errors"; then
@@ -147,16 +183,58 @@ discover_adsp_channel() {
             log_fail "Cannot read compatible property at $ads_node_real; ADSP applicability is unresolved"
             return 2
         }
-        ads_label=$(dt_property_text "$ads_node_real" label 2>/dev/null) || ads_label=""
+
+        ads_channel_node=$(find_fastrpc_channel_node "$ads_node_real" "$ads_dt_root") || {
+            printf 'candidate=%s|compatible=%s|channel=unresolved|domain=unresolved\n' \
+                "$ads_node_real" "$ads_compatible" >>"$ADSP_DT_NODES"
+            log_info "[ADSP-DT] candidate=$ads_node_real compatible=$ads_compatible channel=unresolved"
+            log_fail "Could not associate enabled FastRPC node $ads_node_real with a channel node; ADSP applicability is unresolved"
+            return 2
+        }
+        ads_channel_node=$(readlink -f "$ads_channel_node" 2>/dev/null) || {
+            log_fail "Cannot resolve FastRPC channel node for $ads_node_real; ADSP applicability is unresolved"
+            return 2
+        }
+        case "$ads_channel_node" in
+            "$ads_dt_root"/*)
+                ;;
+            *)
+                log_fail "FastRPC channel node is outside the selected runtime tree: $ads_channel_node"
+                return 2
+                ;;
+        esac
+        if ! dt_node_enabled "$ads_channel_node"; then
+            log_fail "FastRPC channel node is disabled or unreadable: $ads_channel_node"
+            return 2
+        fi
+
+        if grep -Fxq "$ads_channel_node" "$STATE_PREFIX.dt.fastrpc_seen_channels" 2>/dev/null; then
+            ads_seen_label=$(awk -F '|' -v node="$ads_channel_node" '$1 == node { print $3; exit }' "$ADSP_DT_CHANNELS")
+            printf 'candidate=%s|compatible=%s|channel=%s|domain=%s\n' \
+                "$ads_node_real" "$ads_compatible" "$ads_channel_node" "$ads_seen_label" >>"$ADSP_DT_NODES"
+            continue
+        fi
+
+        ads_channel_compatible=$(dt_property_text "$ads_channel_node" compatible 2>/dev/null || true)
+        ads_label=$(dt_property_text "$ads_channel_node" label 2>/dev/null) || ads_label=""
         if [ -z "$ads_label" ]; then
-            log_info "[ADSP-DT] node=$ads_node_real compatible=$ads_compatible enabled=yes label=unreadable"
-            log_fail "Enabled FastRPC channel label is unreadable; ADSP applicability is unresolved"
+            printf '%s|%s|unresolved|enabled\n' \
+                "$ads_channel_node" "${ads_channel_compatible:-unreadable}" >>"$ADSP_DT_CHANNELS"
+            printf '%s\n' "$ads_channel_node" >>"$STATE_PREFIX.dt.fastrpc_seen_channels"
+            printf 'candidate=%s|compatible=%s|channel=%s|domain=unresolved\n' \
+                "$ads_node_real" "$ads_compatible" "$ads_channel_node" >>"$ADSP_DT_NODES"
+            log_info "[ADSP-DT] candidate=$ads_node_real compatible=$ads_compatible channel=$ads_channel_node channel_compatible=${ads_channel_compatible:-unreadable} enabled=yes label=unreadable"
+            log_fail "FastRPC channel label is unreadable at $ads_channel_node; ADSP applicability is unresolved"
             return 2
         fi
 
         ads_channel_count=$((ads_channel_count + 1))
-        printf '%s|%s|%s|enabled\n' "$ads_node_real" "$ads_compatible" "$ads_label" >>"$ads_channels"
-        log_info "[ADSP-DT] node=$ads_node_real compatible=$ads_compatible enabled=yes label=$ads_label"
+        printf '%s|%s|%s|enabled\n' \
+            "$ads_channel_node" "${ads_channel_compatible:-unreadable}" "$ads_label" >>"$ADSP_DT_CHANNELS"
+        printf '%s\n' "$ads_channel_node" >>"$STATE_PREFIX.dt.fastrpc_seen_channels"
+        printf 'candidate=%s|compatible=%s|channel=%s|domain=%s\n' \
+            "$ads_node_real" "$ads_compatible" "$ads_channel_node" "$ads_label" >>"$ADSP_DT_NODES"
+        log_info "[ADSP-DT] candidate=$ads_node_real compatible=$ads_compatible channel=$ads_channel_node channel_compatible=${ads_channel_compatible:-unreadable} enabled=yes label=$ads_label"
         if [ "$ads_label" = adsp ]; then
             ads_adsp_channel_count=$((ads_adsp_channel_count + 1))
         fi
@@ -172,7 +250,6 @@ discover_adsp_channel() {
     fi
 
     log_info "[ADSP-DT] root=$ads_dt_root root_compatible=$ads_root_compatible enabled_fastrpc_channels=$ads_channel_count enabled_adsp_channels=$ads_adsp_channel_count"
-    ADSP_DT_CHANNELS="$ads_channels"
     [ "$ads_adsp_channel_count" -gt 0 ]
 }
 
@@ -210,10 +287,12 @@ write_adsp_device_inventory() {
     ADSP_DEVICE_COUNT=0
     : >"$device_inventory_file"
     for adsp_device in /dev/fastrpc-adsp /dev/fastrpc-adsp-secure; do
-        if [ -e "$adsp_device" ]; then
+        if [ -c "$adsp_device" ]; then
             ADSP_DEVICE_COUNT=$((ADSP_DEVICE_COUNT + 1))
             adsp_device_target=$(readlink -f "$adsp_device" 2>/dev/null || true)
-            printf '%s|present|%s\n' "$adsp_device" "${adsp_device_target:-unknown}" >>"$device_inventory_file"
+            printf '%s|present-character-device|%s\n' "$adsp_device" "${adsp_device_target:-unknown}" >>"$device_inventory_file"
+        elif [ -e "$adsp_device" ]; then
+            printf '%s|present-not-character-device|unresolved\n' "$adsp_device" >>"$device_inventory_file"
         else
             printf '%s|missing|unresolved\n' "$adsp_device" >>"$device_inventory_file"
         fi
@@ -223,14 +302,42 @@ write_adsp_device_inventory() {
 log_adsp_device_correlation() {
     write_adsp_device_inventory
     log_file_with_label ADSP-DEVICE-NODES "$STATE_PREFIX.adsp_devices" 20
+
+    if [ -s "${ADSP_DT_CHANNELS:-}" ]; then
+        while IFS='|' read -r channel_path channel_compatible channel_label channel_enabled; do
+            [ -n "$channel_path" ] || continue
+            if [ "$channel_label" = unresolved ]; then
+                log_info "[FASTRPC-UNIT-CORRELATION] channel=$channel_path domain=unresolved expected_devices=unresolved; see ADSP device inventory and systemd conditions"
+                continue
+            fi
+            for channel_device in "/dev/fastrpc-${channel_label}" "/dev/fastrpc-${channel_label}-secure"; do
+                if [ -c "$channel_device" ]; then
+                    channel_device_state=present-character-device
+                elif [ -e "$channel_device" ]; then
+                    channel_device_state=present-not-character-device
+                else
+                    channel_device_state=missing
+                fi
+                if grep -F "$channel_device" "$STATE_PREFIX.unit.conditions.raw" >/dev/null 2>&1; then
+                    channel_condition_match=referenced
+                else
+                    channel_condition_match=not-referenced
+                fi
+                log_info "[FASTRPC-UNIT-CORRELATION] channel=$channel_path domain=$channel_label device=$channel_device device_state=$channel_device_state unit_condition_reference=$channel_condition_match"
+            done
+        done <"$ADSP_DT_CHANNELS"
+    fi
+
     for adsp_device in /dev/fastrpc-adsp /dev/fastrpc-adsp-secure; do
         if grep -F "$adsp_device" "$STATE_PREFIX.unit.conditions.raw" >/dev/null 2>&1; then
             adsp_condition_match=reported
         else
             adsp_condition_match=not-reported
         fi
-        if [ -e "$adsp_device" ]; then
-            adsp_device_state=present
+        if [ -c "$adsp_device" ]; then
+            adsp_device_state=present-character-device
+        elif [ -e "$adsp_device" ]; then
+            adsp_device_state=present-not-character-device
         else
             adsp_device_state=missing
         fi
@@ -238,8 +345,8 @@ log_adsp_device_correlation() {
     done
 }
 
-capture_service_failure_diagnostics() {
-    capture_service_conditions
+capture_service_diagnostics() {
+    capture_service_applicability_snapshot
 
     status_file="$STATE_PREFIX.unit.status.raw"
     BOUNDED_TIMEOUT_EXPIRED=0
@@ -283,7 +390,6 @@ capture_service_failure_diagnostics() {
         log_warn "dmesg is unavailable; kernel probe and firmware diagnostics cannot be collected"
     fi
 
-    log_adsp_device_correlation
 }
 
 wait_for_adsp_service_ready() {
@@ -381,11 +487,14 @@ case "$adsp_applicability_status" in
     1)
         log_info "[ADSP-APPLICABILITY] ADSP is optional and no enabled ADSP FastRPC channel is described by the complete runtime DT"
         log_file_with_label ADSP-DT-CHANNELS "$ADSP_DT_CHANNELS" 40
-        capture_service_applicability_snapshot
+        log_file_with_label FASTRPC-DT-NODES "$ADSP_DT_NODES" 60
+        capture_service_diagnostics
         test_result_finish SKIP "No enabled ADSP FastRPC channel is described by the runtime device tree"
         ;;
     *)
         log_file_with_label ADSP-DT-CHANNELS "$STATE_PREFIX.dt.fastrpc_channels" 40
+        log_file_with_label FASTRPC-DT-NODES "$STATE_PREFIX.dt.fastrpc_nodes" 60
+        capture_service_diagnostics
         test_result_record FAIL "Could not determine ADSP FastRPC applicability from complete runtime device-tree evidence"
         test_result_finish FAIL
         ;;
@@ -397,7 +506,7 @@ log_adsp_device_correlation
 
 if ! read_service_unit "$STATE_PREFIX.initial" "$SERVICE_NAME"; then
     log_file_with_label SYSTEMD-UNIT-QUERY "$STATE_PREFIX.initial.raw" 40
-    capture_service_failure_diagnostics
+    capture_service_diagnostics
     test_result_record FAIL "Could not query the initial state of $SERVICE_NAME (status=${SYSTEMD_UNIT_QUERY_STATUS:-unknown}, timeout=${SYSTEMD_UNIT_QUERY_TIMED_OUT:-unknown})"
     test_result_finish
 fi
@@ -406,7 +515,7 @@ log_file_with_label SYSTEMD-UNIT-STATE "$STATE_PREFIX.initial.raw" 40
 INITIAL_LOAD_STATE=$(systemd_unit_property_value "$STATE_PREFIX.initial.raw" LoadState) || INITIAL_LOAD_STATE=""
 if [ "$INITIAL_LOAD_STATE" != "loaded" ]; then
     log_file_with_label SYSTEMD-UNIT-STATE "$STATE_PREFIX.initial.raw" 40
-    capture_service_failure_diagnostics
+    capture_service_diagnostics
     test_result_record FAIL "$SERVICE_NAME is not installed on the DUT (LoadState=${INITIAL_LOAD_STATE:-unknown})"
     test_result_finish
 fi
@@ -414,7 +523,7 @@ fi
 if ! wait_for_adsp_service_ready; then
     log_file_with_label SYSTEMD-UNIT-STATE "$STATE_PREFIX.initial.raw" 40
     [ ! -s "$STATE_PREFIX.readiness.raw" ] || log_file_with_label SYSTEMD-UNIT-STATE "$STATE_PREFIX.readiness.raw" 40
-    capture_service_failure_diagnostics
+    capture_service_diagnostics
     test_result_record FAIL "$SERVICE_NAME did not become active/running with no pending job and an ADSP FastRPC device within ${COMMAND_TIMEOUT}s"
     test_result_finish
 fi
