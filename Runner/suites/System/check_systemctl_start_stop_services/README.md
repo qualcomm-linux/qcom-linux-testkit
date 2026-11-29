@@ -7,9 +7,10 @@ locally on a systemd-based Linux device and does not use `adb`.
 
 The test first checks runtime device-tree applicability. It runs the
 stop/start assertions only when a complete, readable runtime DT contains an
-enabled FastRPC channel labelled `adsp`. It correlates that channel with the
-`/dev/fastrpc-adsp` and `/dev/fastrpc-adsp-secure` endpoints and the unit's
-systemd conditions. It waits up to 30 seconds for an endpoint and
+enabled FastRPC channel labelled `adsp`. The domain label is read from the
+channel node, which may be the parent of a `compute-cb` node. It correlates
+each discovered domain with its `/dev/fastrpc-*` endpoints and the unit's
+systemd conditions. It waits up to 30 seconds for an ADSP endpoint and
 `adsprpcd.service` to become ready, then stops the service and checks for
 `inactive/dead`, starts it, and checks that it returns to `active/running`.
 When readable DT confirms ADSP is not enabled, the optional ADSP test reports
