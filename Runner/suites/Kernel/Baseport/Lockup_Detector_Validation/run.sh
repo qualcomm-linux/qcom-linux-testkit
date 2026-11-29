@@ -86,9 +86,25 @@ if [ ! -e "$wd" ]; then
     test_result_finish "SKIP"
 fi
 
-kernel_record_attribute "lockup detector enable" "$wd" 1
+wd_val="$(kernel_attribute_value "$wd")"
+wd_rc=$?
+if [ "$wd_rc" -ne 0 ] || ! is_unsigned_number "$wd_val"; then
+    test_result_record "FAIL" "/proc/sys/kernel/watchdog is not an unsigned enable value ('${wd_val:-unreadable}')"
+    test_result_finish "FAIL"
+fi
+if [ "$wd_val" -eq 0 ]; then
+    test_result_record "FAIL" "/proc/sys/kernel/watchdog is 0, so the lockup detector is disabled"
+    test_result_finish "FAIL"
+fi
+test_result_record "PASS" "/proc/sys/kernel/watchdog is active ($wd_val)"
 if [ -e /proc/sys/kernel/watchdog_thresh ]; then
     kernel_record_attribute "watchdog_thresh" "/proc/sys/kernel/watchdog_thresh" 1
+    # A zero threshold stops the soft-lockup timers even when watchdog reads 1.
+    thresh_val="$(kernel_attribute_value /proc/sys/kernel/watchdog_thresh)"
+    if is_unsigned_number "$thresh_val" && [ "$thresh_val" -eq 0 ]; then
+        test_result_record "FAIL" "watchdog_thresh is 0, so the lockup detector is not running"
+        test_result_finish "FAIL"
+    fi
 fi
 if [ -e /proc/sys/kernel/nmi_watchdog ]; then
     kernel_record_attribute "nmi_watchdog" "/proc/sys/kernel/nmi_watchdog" 1
@@ -112,9 +128,13 @@ else
     test_result_record "SKIP" "lockup-detector Kconfig not visible"
 fi
 
-kernel_log_has_pattern "BUG: soft lockup|Watchdog detected hard LOCKUP|blocked for more than"
+splat_re="BUG: soft lockup|Watchdog detected hard LOCKUP|blocked for more than"
+kernel_log_has_pattern "$splat_re"
 k_log_rc=$?
 if [ "$k_log_rc" -eq 0 ]; then
+    splat_file="$KERNEL_EVIDENCE_DIR/kernel/lockup_matches.log"
+    grep -Ei "$splat_re" "$KERNEL_DMESG_SNAPSHOT" >"$splat_file" 2>/dev/null
+    log_file_with_label "lockup-match" "$splat_file"
     test_result_record "FAIL" "kernel log contains a lockup/hung-task splat"
 elif [ "$k_log_rc" -eq 2 ]; then
     test_result_record "SKIP" "kernel log unavailable; check unverified"
