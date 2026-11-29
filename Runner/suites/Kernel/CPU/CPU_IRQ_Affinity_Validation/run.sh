@@ -70,7 +70,7 @@ log_info "----------------------------------------------------------------------
 log_info "-------------------Starting $TESTNAME Testcase----------------------------"
 log_info "=== Test Initialization ==="
 
-deps_list="cat grep sed awk tr mkdir mktemp date"
+deps_list="cat grep sed awk tr basename mkdir mktemp date"
 if ! CHECK_DEPS_NO_EXIT=1 check_dependencies "$deps_list"; then
     test_result_finish SKIP "Image-provided utilities unavailable: $deps_list"
 fi
