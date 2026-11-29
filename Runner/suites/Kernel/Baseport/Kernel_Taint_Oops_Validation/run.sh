@@ -95,6 +95,9 @@ fi
 
 if [ "${DMESG_ACCESS_STATUS:-unavailable}" != available ] || [ ! -r "${KERNEL_DMESG_SNAPSHOT:-}" ]; then
     test_result_record "SKIP" "kernel log unavailable; Oops check unverified"
+    if [ "${TEST_RESULT_FAIL_COUNT:-0}" -eq 0 ]; then
+        test_result_finish "SKIP" "kernel log unavailable; Oops check unverified"
+    fi
 else
     k_faults="$(kernel_log_filter_faults "$KERNEL_DMESG_SNAPSHOT" 'Oops:|Internal error:|kernel BUG at|Unable to handle|BUG:')" || k_faults=""
     if [ -n "$k_faults" ]; then

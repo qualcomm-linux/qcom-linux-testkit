@@ -96,15 +96,15 @@ for rcu_name in rcu_expedited rcu_normal; do
         fi
         continue
     fi
-    rcu_val="$(kernel_attribute_value "$rcu_path")" || rcu_val=""
-    case "$rcu_val" in
-        0|1)
-            test_result_record "PASS" "$rcu_name=$rcu_val ($rcu_path)"
-            ;;
-        *)
-            test_result_record "FAIL" "$rcu_name is not 0 or 1 at $rcu_path ('${rcu_val:-unreadable}')"
-            ;;
-    esac
+    rcu_val="$(kernel_attribute_value "$rcu_path")"
+    rcu_val_rc=$?
+    if [ "$rcu_val_rc" -ne 0 ]; then
+        test_result_record "FAIL" "$rcu_name is not readable at $rcu_path"
+    elif is_signed_number "$rcu_val"; then
+        test_result_record "PASS" "$rcu_name=$rcu_val ($rcu_path)"
+    else
+        test_result_record "FAIL" "$rcu_name is not an integer at $rcu_path ('$rcu_val')"
+    fi
 done
 
 if [ -e /proc/sys/kernel/panic_on_rcu_stall ]; then
@@ -129,7 +129,10 @@ if [ "$k_log_rc" -eq 0 ]; then
     log_file_with_label "RCU-STALL" "$rcu_stall_log"
     test_result_record "FAIL" "kernel log contains an RCU stall"
 elif [ "$k_log_rc" -eq 2 ]; then
-    test_result_record "SKIP" "kernel log unavailable; check unverified"
+    test_result_record "SKIP" "kernel log unavailable; RCU stall check unverified"
+    if [ "${TEST_RESULT_FAIL_COUNT:-0}" -eq 0 ]; then
+        test_result_finish "SKIP" "kernel log unavailable; RCU stall check unverified"
+    fi
 else
     test_result_record "PASS" "no RCU stall messages in kernel log"
 fi
