@@ -713,6 +713,8 @@ def validate_jobs(api, folder, manifest):
             raise ValueError("Prepared job changed after its manifest was written")
         errors = [definition_errors[item["path"]] for item in entry["definitions"]
                   if item["path"] in definition_errors]
+        if entry.get("preparation_error"):
+            errors.append(entry["preparation_error"])
         error = definition_validation_error(api, "/api/v0.2/jobs/validate/", {
             "definition": definition, "strict": True,
         }, "Job valid.")

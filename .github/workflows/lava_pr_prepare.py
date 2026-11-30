@@ -8,6 +8,8 @@ from copy import deepcopy
 from functools import partial
 from fnmatch import fnmatchcase
 import base64
+import gzip
+import hashlib
 import io
 import json
 import os
@@ -17,9 +19,11 @@ import shlex
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 from urllib.parse import quote, urljoin, urlsplit
 import zipfile
+import zlib
 from xml.etree import ElementTree
 
 import requests
@@ -84,8 +88,8 @@ def snapshot(folder, pr, requested):
     return destination, sha, base, changed, repository
 
 
-def check_download(url, access=None):
-    """Check artifact access before allocating hardware, without retaining secrets."""
+def check_download(url, access=None, download_path=None):
+    """Probe access, or download bounded media for hashing, without retaining secrets."""
     parsed = urlsplit(url)
     public = (parsed.hostname == "github.com" and
               parsed.path.startswith(f"/{REPOSITORY}/releases/download/"))
@@ -108,13 +112,15 @@ def check_download(url, access=None):
                 char in access["qli_token"] for char in "\r\n"):
             raise ValueError("QLI artifact authentication is unavailable")
         headers["QLIAuthorization"] = access["qli_token"]
+    if download_path is not None:
+        headers["Accept-Encoding"] = "identity"
     origin = parsed.hostname
     # The QLI gateway exposes both the object URL and its /download/ route.
     object_path = parsed.path[9:] if parsed.path.startswith("/download/") else parsed.path
     bucket, separator, object_key = object_path.lstrip("/").partition("/")
     cdn_host = None
     visited = set()
-    deadline = time.monotonic() + 120
+    deadline = time.monotonic() + (600 if download_path is not None else 120)
     for redirect in range(5):
         if url in visited:
             raise ValueError(f"Artifact redirect loop: {parsed.path}")
@@ -170,7 +176,7 @@ def check_download(url, access=None):
                         if destination.hostname != origin:
                             # The redirected URL carries any required signature.
                             # Never forward QLI credentials outside its gateway.
-                            headers = {}
+                            headers = {"Accept-Encoding": "identity"} if download_path is not None else {}
                     # Once credentials are removed, a later redirect cannot add them back.
                     print(f"Artifact redirect HTTP {response.status_code}: {urlsplit(url).hostname} -> {destination.hostname}")
                     url = destination_url
@@ -181,6 +187,22 @@ def check_download(url, access=None):
                     raise ValueError(f"Required artifact unavailable: {parsed.path}, HTTP {response.status_code}")
                 if "text/html" in response.headers.get("Content-Type", "").lower():
                     raise ValueError(f"Artifact service returned an HTML page: {parsed.path}")
+                if download_path is not None:
+                    if response.status_code != 200 or response.headers.get("Content-Encoding", "identity") != "identity":
+                        raise ValueError(f"Media download requires a complete, unencoded response: {parsed.path}")
+                    checksum = hashlib.sha256()
+                    size = 0
+                    with open(download_path, "wb") as output:
+                        for chunk in response.iter_content(chunk_size=1024 * 1024):
+                            size += len(chunk)
+                            if size > 4 * 1024 ** 3 or time.monotonic() > deadline:
+                                raise ValueError(f"Media download exceeds the 4 GiB or 10 minute limit: {parsed.path}")
+                            output.write(chunk)
+                            checksum.update(chunk)
+                    length = response.headers.get("Content-Length")
+                    if not size or (length is not None and size != int(length)):
+                        raise ValueError(f"Empty or incomplete media download: {parsed.path}")
+                    return dict(sha256sum=checksum.hexdigest(), bytes=size)
                 if not next(response.iter_content(chunk_size=1), b""):
                     raise ValueError(f"Artifact service returned an empty file: {parsed.path}")
                 print(f"Artifact access verified: {parsed.path}")
@@ -188,6 +210,153 @@ def check_download(url, access=None):
         except requests.RequestException:
             raise RuntimeError(f"Artifact access check failed for {parsed.path}, connection or TLS error") from None
     raise ValueError(f"Too many redirects checking artifact: {parsed.path}")
+
+
+def media_asset(name, urls, saved, cache, access, dispatcher_access):
+    """Inspect each required bundle once, pin its content and retain only metadata."""
+    if name not in cache:
+        try:
+            pinned = (saved or {}).get(name)
+            url = pinned["url"] if pinned else urls[name]
+            if dispatcher_access is not access and dispatcher_access.get("qli_token") != access.get("qli_token"):
+                check_download(url, dispatcher_access)
+            with tempfile.TemporaryDirectory(prefix="testkit-media-") as temporary:
+                archive_path = Path(temporary) / "media.tar.gz"
+                metadata = check_download(url, access, download_path=archive_path)
+                expanded = 0
+                files = 0
+                wav_parents = set()
+                video_apps = []
+                deadline = time.monotonic() + 120
+                with gzip.open(archive_path, "rb") as payload:
+                    with tarfile.open(fileobj=payload, mode="r|") as archive:
+                        for count, member in enumerate(archive, start=1):
+                            path = PurePosixPath(member.name)
+                            if (path.is_absolute() or ".." in path.parts or "\\" in member.name or
+                                    not (member.isfile() or member.isdir()) or member.mode & 0o7000 or member.issparse()):
+                                raise ValueError(f"Unsafe entry in {name} media archive")
+                            expanded += member.size
+                            if count > 100000 or expanded > 16 * 1024 ** 3 or time.monotonic() > deadline:
+                                raise ValueError(f"{name} archive exceeds inspection limits (100000 entries, 16 GiB, 2 minutes)")
+                            if member.isfile() and member.size:
+                                files += 1
+                                if path.suffix.lower() == ".wav":
+                                    wav_parents.add(path.parent.as_posix())
+                                if name == "test_binaries" and path.name == "iris_v4l2_test":
+                                    # Inspect ELF metadata, never execute a downloaded
+                                    # tool on the controller. All selected boards are ARM64.
+                                    header = archive.extractfile(member).read(64)
+                                    if (len(header) == 64 and header[:7] == b"\x7fELF\x02\x01\x01" and
+                                            header[16:18] in {b"\x02\x00", b"\x03\x00"} and
+                                            header[18:20] == b"\xb7\x00"):
+                                        video_apps.append(path.as_posix())
+                    # Read the gzip trailer too, otherwise a damaged CRC can go
+                    # unnoticed when tar stops at its earlier end-of-archive marker.
+                    while payload.read(1024 * 1024):
+                        if payload.tell() > 16 * 1024 ** 3 or time.monotonic() > deadline:
+                            raise ValueError(f"{name} archive exceeds inspection size or time limits")
+                if not files:
+                    raise ValueError(f"{name} media archive contains no nonempty files")
+                metadata.update(url=url, expanded_bytes=expanded)
+                if name == "audio":
+                    # AudioPlayback discovers WAVs only in the selected directory.
+                    if len(wav_parents) != 1:
+                        raise ValueError("Audio archive must contain one directory of WAV clips")
+                    directory = wav_parents.pop()
+                    if not re.fullmatch(r"[A-Za-z0-9_./-]+", directory):
+                        raise ValueError("Audio archive directory is not a portable shell path")
+                    metadata["directory"] = str(PurePosixPath("/home/testkit-media/audio") / directory)
+                elif name == "test_binaries":
+                    if len(video_apps) != 1 or not re.fullmatch(r"[A-Za-z0-9_./-]+", video_apps[0]):
+                        raise ValueError("Test_binaries archive must contain one ARM64 iris_v4l2_test at an unambiguous path")
+                    metadata["directory"] = str(PurePosixPath("/home/testkit-media/tools") / PurePosixPath(video_apps[0]).parent)
+                if pinned and metadata != pinned:
+                    raise ValueError(f"{name} media changed since the original attempt, start a new workflow run")
+                print(f"Media verified: {name}, {metadata['bytes']} bytes, SHA256 {metadata['sha256sum']}")
+                cache[name] = metadata
+        except (ValueError, RuntimeError, OSError, tarfile.TarError, EOFError, zlib.error) as error:
+            # Avoid retrying a bad bundle for every board or image variant.
+            cache[name] = str(error)
+    if isinstance(cache[name], str):
+        raise ValueError(cache[name])
+    return cache[name]
+
+
+def stage_media(job, documents, resolve, token_name):
+    """Attach media to the flashed filesystem and wire selected YAML consumers."""
+    required = []
+    for definition in entries(job):
+        suite = PurePosixPath(definition["path"]).parent.as_posix()
+        params = effective_params(definition, documents)
+        name, parameter = "", ""
+        if suite == "Runner/suites/Multimedia/Audio/AudioPlayback":
+            if params.get("AUDIO_CLIPS_BASE_DIR", "").rstrip("/") in {"", "/home/AudioClips"}:
+                name, parameter = "audio", "AUDIO_CLIPS_BASE_DIR"
+        elif suite == "Runner/suites/Multimedia/GSTreamer/Audio/Audio_Playback":
+            if not any(params.get(key) for key in ("AUDIO_CLIP", "AUDIO_ASSETS", "AUDIO_ASSETS_URL", "AUDIO_CLIPS_DIR")):
+                name, parameter = "audio", "AUDIO_CLIPS_DIR"
+        elif suite == "Runner/suites/Multimedia/GSTreamer/Video/Video_Encode_Decode":
+            # Basic H.264/H.265 decode consumes the preceding encode output.
+            # Only VP9 and the dedicated input-clip tests use this bundle.
+            test_type = params.get("VIDEO_TEST_TYPE", "basic")
+            needs_clips = test_type in {"all", "drc", "concurrency"} or (
+                test_type == "basic" and params.get("VIDEO_TEST_MODE") != "encode" and
+                "vp9" in re.split(r"[,\s]+", params.get("VIDEO_CODECS", "h264,h265,vp9")))
+            if not params.get("VIDEO_CLIP_PATH") and not params.get("VIDEO_CLIP_URL") and needs_clips:
+                name, parameter = "video", "VIDEO_CLIP_PATH"
+        elif suite == "Runner/suites/Multimedia/Video/Video_V4L2_Runner":
+            if (params.get("APP_PATH", "") in {"", "/usr/bin/iris_v4l2_test"} and
+                    not params.get("APP_FALLBACK_DIR")):
+                required.append((definition, "test_binaries", "APP_FALLBACK_DIR"))
+            if not params.get("CLIPS_TAR"):
+                name, parameter = "video", "CLIPS_TAR"
+        if not name:
+            continue
+        required.append((definition, name, parameter))
+    for definition, name, parameter in required:
+        document = documents[definition["path"]]
+        if parameter not in (document.get("params") or {}) or not any(
+                re.search(r"\$\{?" + parameter + r"\b", step) for step in document["run"]["steps"]):
+            raise ValueError(f"{definition['path']} does not consume {parameter}. Rebase the PR onto the media YAML update.")
+    if not required:
+        return
+    # QDL edits rootfs_image within qcomflash. Legacy fastboot edits the rootfs
+    # before flashing. Do not attach media to boot/ramdisk or a download tarball.
+    images = []
+    for action in job["actions"]:
+        deploy = action.get("deploy", {})
+        if deploy.get("to") == "qdl" and deploy.get("rootfs_image") and "qcomflash" in deploy:
+            deploy["qcomflash"].setdefault("format", "ext4")
+            images.append(deploy["qcomflash"])
+        elif deploy.get("to") == "fastboot" and "rootfs" in deploy.get("images", {}):
+            if "format" not in deploy["images"]["rootfs"] or "sparse" not in deploy["images"]["rootfs"]:
+                raise ValueError("Fastboot media staging requires explicit rootfs format and sparse settings in the template")
+            images.append(deploy["images"]["rootfs"])
+    if len(images) != 1:
+        raise ValueError("Media staging requires one QDL or fastboot rootfs deployment")
+    bundles = {name: resolve(name) for name in sorted({name for definition, name, parameter in required})}
+    image = images[0]
+    overlays = image.setdefault("overlays", {})
+    if image.pop("apply-overlay", False):
+        overlays["lava"] = True
+    for name, bundle in bundles.items():
+        key = f"testkit-{name}"
+        if key in overlays:
+            raise ValueError(f"Template already declares the {key} overlay")
+        overlay = dict(url=bundle["url"], sha256sum=bundle["sha256sum"])
+        if urlsplit(bundle["url"]).hostname == "qli-prod-artifacts.qualcomm.com":
+            overlay["headers"] = {"QLIAuthorization": token_name}
+        if name == "audio":
+            overlay.update(format="tar", compression="gz", path="/home/testkit-media/audio")
+        elif name == "test_binaries":
+            overlay.update(format="tar", compression="gz", path="/home/testkit-media/tools")
+        else:
+            overlay.update(format="file", path="/home/testkit-media/video_clips_iris.tar.gz")
+        overlays[key] = overlay
+    for definition, name, parameter in required:
+        destination = bundles[name].get("directory", "/home/testkit-media/video_clips_iris.tar.gz")
+        definition.setdefault("params", {})[parameter] = destination
+        print(f"Media staged: {definition['name']} uses {parameter}={destination}")
 
 
 def select_targets(gh, config, distro, requested):
@@ -1153,13 +1322,15 @@ def prepare(folder):
                          "not automatic shared-library consumers. Provide test_names or selections, "
                          "or enable include_meta_qcom.")
     access = {}
-    if previous and not all(previous.get(key) for key in ("audio_url", "audio_sha256")):
+    legacy_media = bool(previous) and "media_assets" not in previous
+    if legacy_media and not all(previous.get(key) for key in ("audio_url", "audio_sha256")):
         raise ValueError("The earlier request did not pin its audio asset, use a new manual validation run")
-    audio_url = previous["audio_url"] if previous else config["audio_url"]
-    audio_sha256 = previous["audio_sha256"] if previous else config["audio_sha256"]
-    if not re.fullmatch(r"[0-9a-f]{64}", audio_sha256):
-        raise ValueError("Configure the published AudioClips SHA256")
-    check_download(audio_url, access)
+    audio_url = previous["audio_url"] if previous else config["media_urls"]["audio"]
+    audio_sha256 = previous.get("audio_sha256", "") if previous else ""
+    if legacy_media:
+        if not re.fullmatch(r"[0-9a-f]{64}", audio_sha256):
+            raise ValueError("Configure the published AudioClips SHA256")
+        check_download(audio_url, access)
     if previous:
         build = previous["build"]
     elif native:
@@ -1184,7 +1355,7 @@ def prepare(folder):
         record = lava().get(f"/api/v0.2/remote-artifact-tokens/{token_name}/")
         dispatcher_access = {"qli_token": record.get("token")}
         if dispatcher_access["qli_token"] != access.get("qli_token"):
-            for url in [audio_url, *image_urls]:
+            for url in [*([audio_url] if legacy_media else []), *image_urls]:
                 if urlsplit(url).hostname == "qli-prod-artifacts.qualcomm.com":
                     check_download(url, dispatcher_access)
     source_url = f"https://github.com/{repository}/archive/{sha}.tar.gz"
@@ -1203,6 +1374,13 @@ def prepare(folder):
                     unavailable_targets=list(target_matrix.get("unavailable", [])),
                     submit_requested=os.environ.get("SUBMIT_REQUEST", "false").lower() == "true",
                     request_minutes=config["request_minutes"])
+    media_cache = {}
+    if not legacy_media:
+        manifest["media_assets"] = deepcopy(previous["media_assets"]) if previous else {}
+        manifest["media_urls"] = deepcopy(previous["media_urls"]) if previous else config["media_urls"]
+    resolve_media = partial(media_asset, urls=manifest.get("media_urls", config["media_urls"]),
+                            saved=previous.get("media_assets") if previous else None,
+                            cache=media_cache, access=access, dispatcher_access=dispatcher_access)
     (folder / "jobs").mkdir()
     baseline_job_count = 0
     verified_native_urls = set()
@@ -1283,10 +1461,17 @@ def prepare(folder):
             if job["device_type"] != expected_device:
                 raise ValueError(f"{target}: Foundries device type differs from the pinned template")
             job["timeouts"]["queue"] = {"minutes": config["queue_minutes"]}
+            preparation_error = ""
+            if not legacy_media:
+                try:
+                    stage_media(job, documents, resolve_media, token_name)
+                except ValueError as error:
+                    preparation_error = f"Media setup for {target}/{variant}/{group}: {error}"
+                    print(preparation_error)
             # Retain native meta-qcom deployment, flashing stages and device setup.
             for action in job["actions"]:
                 deploy = action.get("deploy", {})
-                if "audio" in deploy.get("images", {}):
+                if legacy_media and "audio" in deploy.get("images", {}):
                     audio = deploy["images"]["audio"]
                     audio["sha256sum"] = audio_sha256
                     if urlsplit(audio_url).hostname == "qli-prod-artifacts.qualcomm.com":
@@ -1330,6 +1515,10 @@ def prepare(folder):
                                          run_id=run_id, run_attempt=attempt,
                                          device_type=job["device_type"], definition_hash=digest(job),
                                           definitions=result_definitions))
+            if preparation_error:
+                manifest["jobs"][-1]["preparation_error"] = preparation_error
+    if not legacy_media:
+        manifest["media_assets"].update({name: data for name, data in media_cache.items() if isinstance(data, dict)})
     job_limit = baseline_job_count + config["max_additional_jobs"]
     manifest["job_limit"] = job_limit
     save_json(folder / "manifest.json", manifest)
