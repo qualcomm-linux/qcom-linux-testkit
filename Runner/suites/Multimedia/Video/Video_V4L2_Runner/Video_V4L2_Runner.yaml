@@ -15,10 +15,15 @@ metadata:
 params:
   # path to iris_v4l2_test binary
   APP_PATH: "/usr/bin/iris_v4l2_test"
+  # Optional directory of a staged iris_v4l2_test, installed tools take precedence.
+  APP_FALLBACK_DIR: null
   # specific config can be selected. Available: base_h264Decoder.json,
   # base_h264Encoder.json, base_h265Decoder.json, base_h265Encoder.json,
   # base_vp9Decoder.json, overlay_*.json. Default is to use all of them.
   CONFIG_PATH: "./"
+  # Optional local media archive and extraction directory, use runner defaults when unset.
+  CLIPS_TAR: null
+  CLIPS_DEST: null
   # platform is autodetected by the test script (lemans|monaco|kodiak|shikra)
   PLATFORM: ""
   # stack selection: auto|upstream|downstream|base|overlay|both
@@ -40,5 +45,11 @@ run:
   steps:
     - REPO_PATH=$PWD
     - cd Runner/suites/Multimedia/Video/Video_V4L2_Runner/
-    - VIDEO_POLICY_SCOPE="${VIDEO_POLICY_SCOPE}" VIDEO_VERIFY="${VIDEO_VERIFY}" VIDEO_MIN_PSNR="${VIDEO_MIN_PSNR}" ./run.sh --app "${APP_PATH}" --config "${CONFIG_PATH}" --platform "${PLATFORM}" --stack "${VIDEO_STACK}" --loglevel "${LOGLEVEL}" --retry-on-fail "${RETRY_ON_FAIL}" --post-test-sleep "${POST_TEST_SLEEP}" || true
+    - |
+      if [ -n "${APP_FALLBACK_DIR}" ]; then
+          test -f "${APP_FALLBACK_DIR}/iris_v4l2_test" || exit 1
+          chmod u+x "${APP_FALLBACK_DIR}/iris_v4l2_test" || exit 1
+          export PATH="${PATH}:/data/vendor/iris_test_app:${APP_FALLBACK_DIR}"
+      fi
+    - VIDEO_POLICY_SCOPE="${VIDEO_POLICY_SCOPE}" VIDEO_VERIFY="${VIDEO_VERIFY}" VIDEO_MIN_PSNR="${VIDEO_MIN_PSNR}" ./run.sh --app "${APP_PATH}" --config "${CONFIG_PATH}" ${CLIPS_TAR:+--clips-tar "${CLIPS_TAR}"} ${CLIPS_DEST:+--clips-dest "${CLIPS_DEST}"} --platform "${PLATFORM}" --stack "${VIDEO_STACK}" --loglevel "${LOGLEVEL}" --retry-on-fail "${RETRY_ON_FAIL}" --post-test-sleep "${POST_TEST_SLEEP}" || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh Video_V4L2_Runner.res || true
