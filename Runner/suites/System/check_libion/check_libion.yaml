@@ -1,15 +1,16 @@
 metadata:
   name: check_libion
   format: "Lava-Test Test Definition 1.0"
-  description: "Verify that no libion-related paths are present in userspace"
+  description: "Verify installed libdmabufheap packages do not declare a libion runtime dependency"
   maintainer:
     - "Qualcomm Linux Testkit"
 
-params: {}
+params:
+  LIBDMABUFHEAP_REQUIRED: "no"
 
 run:
   steps:
     - REPO_PATH=$PWD
     - cd Runner/suites/System/check_libion
-    - ./run.sh || true
+    - LIBDMABUFHEAP_REQUIRED="${LIBDMABUFHEAP_REQUIRED}" ./run.sh || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh check_libion.res
