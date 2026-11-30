@@ -26,8 +26,8 @@
   },
   "artifact_prefix": "https://qli-prod-artifacts.qualcomm.com/qcom-prd-gh-artifacts/qualcomm-linux/meta-qcom/",
   "media_urls": {
-    "audio": "https://qli-prod-artifacts.qualcomm.com/qli-prd-kernel-gh-artifacts/test/AudioClips.tar.gz",
-    "video": "https://qli-prod-artifacts.qualcomm.com/qli-prd-kernel-gh-artifacts/test/video_clips_iris.tar.gz",
+    "audio": "https://qli-prod-artifacts.qualcomm.com/qli-prd-kernel-gh-artifacts/test/test-media-assets/AudioClips.tar.gz",
+    "video": "https://qli-prod-artifacts.qualcomm.com/qli-prd-kernel-gh-artifacts/test/test-media-assets/video_clips_iris.tar.gz",
     "test_binaries": "https://qli-prod-artifacts.qualcomm.com/qli-prd-kernel-gh-artifacts/test/Test_binaries.tar.gz"
   },
   "postprocess_image": "ghcr.io/mwasilew/docker-mkbootimage:master",

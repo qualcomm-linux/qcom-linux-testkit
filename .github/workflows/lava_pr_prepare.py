@@ -326,7 +326,6 @@ def stage_media(job, documents, resolve, token_name):
     for action in job["actions"]:
         deploy = action.get("deploy", {})
         if deploy.get("to") == "qdl" and deploy.get("rootfs_image") and "qcomflash" in deploy:
-            deploy["qcomflash"].setdefault("format", "ext4")
             images.append(deploy["qcomflash"])
         elif deploy.get("to") == "fastboot" and "rootfs" in deploy.get("images", {}):
             if "format" not in deploy["images"]["rootfs"] or "sparse" not in deploy["images"]["rootfs"]:
@@ -335,7 +334,10 @@ def stage_media(job, documents, resolve, token_name):
     if len(images) != 1:
         raise ValueError("Media staging requires one QDL or fastboot rootfs deployment")
     bundles = {name: resolve(name) for name in sorted({name for definition, name, parameter in required})}
-    image = images[0]
+    # Commit only a complete overlay configuration, failed preparation must leave
+    # the original deployment valid and retain its existing overlays and params.
+    image = deepcopy(images[0])
+    image.setdefault("format", "ext4")
     overlays = image.setdefault("overlays", {})
     if image.pop("apply-overlay", False):
         overlays["lava"] = True
@@ -353,6 +355,8 @@ def stage_media(job, documents, resolve, token_name):
         else:
             overlay.update(format="file", path="/home/testkit-media/video_clips_iris.tar.gz")
         overlays[key] = overlay
+    images[0].clear()
+    images[0].update(image)
     for definition, name, parameter in required:
         destination = bundles[name].get("directory", "/home/testkit-media/video_clips_iris.tar.gz")
         definition.setdefault("params", {})[parameter] = destination
