@@ -307,7 +307,7 @@ log_adsp_device_correlation() {
         while IFS='|' read -r channel_path channel_compatible channel_label channel_enabled; do
             [ -n "$channel_path" ] || continue
             if [ "$channel_label" = unresolved ]; then
-                log_info "[FASTRPC-UNIT-CORRELATION] channel=$channel_path domain=unresolved expected_devices=unresolved; see ADSP device inventory and systemd conditions"
+                log_info "[FASTRPC-UNIT-CORRELATION] channel=$channel_path compatible=${channel_compatible:-unreadable} enabled=${channel_enabled:-unknown} domain=unresolved expected_devices=unresolved; see ADSP device inventory and systemd conditions"
                 continue
             fi
             for channel_device in "/dev/fastrpc-${channel_label}" "/dev/fastrpc-${channel_label}-secure"; do
@@ -323,7 +323,7 @@ log_adsp_device_correlation() {
                 else
                     channel_condition_match=not-referenced
                 fi
-                log_info "[FASTRPC-UNIT-CORRELATION] channel=$channel_path domain=$channel_label device=$channel_device device_state=$channel_device_state unit_condition_reference=$channel_condition_match"
+                log_info "[FASTRPC-UNIT-CORRELATION] channel=$channel_path compatible=${channel_compatible:-unreadable} enabled=${channel_enabled:-unknown} domain=$channel_label device=$channel_device device_state=$channel_device_state unit_condition_reference=$channel_condition_match"
             done
         done <"$ADSP_DT_CHANNELS"
     fi
@@ -368,26 +368,23 @@ capture_service_diagnostics() {
         log_warn "journalctl is unavailable; service journal diagnostics cannot be collected"
     fi
 
-    kernel_file="$STATE_PREFIX.kernel.dsp.raw"
-    if command -v dmesg >/dev/null 2>&1; then
-        BOUNDED_TIMEOUT_EXPIRED=0
-        run_with_bounded_timeout 5 dmesg >"$kernel_file" 2>&1
-        kernel_rc=$?
-        if [ "$kernel_rc" -eq 0 ]; then
-            kernel_matches="$STATE_PREFIX.kernel.dsp.matches"
-            grep -Ei 'fastrpc|adsprpc|remoteproc.*adsp|adsp.*(firmware|probe)' \
-                "$kernel_file" >"$kernel_matches" || true
-            if [ -s "$kernel_matches" ]; then
-                log_file_with_label ADSP-KERNEL-DIAGNOSTIC "$kernel_matches" 60
-            else
-                log_info "[ADSP-KERNEL-DIAGNOSTIC] no matching FastRPC/ADSP/remoteproc messages in dmesg"
-            fi
+    kernel_output_dir="$SCRIPT_DIR"
+    kernel_module_regex='fastrpc|adsprpc|remoteproc.*adsp|adsp.*(firmware|probe)'
+    scan_dmesg_errors "$kernel_output_dir" "$kernel_module_regex" '' || true
+
+    kernel_snapshot="$kernel_output_dir/dmesg_snapshot.log"
+    kernel_matches="$STATE_PREFIX.kernel.dsp.matches"
+    if [ "${DMESG_ACCESS_STATUS:-unavailable}" = available ]; then
+        grep -Ei "$kernel_module_regex" "$kernel_snapshot" >"$kernel_matches" || true
+        if [ -s "$kernel_matches" ]; then
+            log_file_with_label ADSP-KERNEL-DIAGNOSTIC "$kernel_matches" 60
         else
-            log_warn "Could not collect dmesg diagnostics (status=$kernel_rc, timeout=${BOUNDED_TIMEOUT_EXPIRED:-0})"
-            [ ! -s "$kernel_file" ] || log_file_with_label ADSP-KERNEL-DIAGNOSTIC "$kernel_file" 40
+            log_info "[ADSP-KERNEL-DIAGNOSTIC] no matching FastRPC/ADSP/remoteproc messages in retained kernel snapshot"
         fi
     else
-        log_warn "dmesg is unavailable; kernel probe and firmware diagnostics cannot be collected"
+        log_warn "Could not collect ADSP kernel diagnostics (status=${DMESG_ACCESS_STATUS:-unknown}, provider=${DMESG_ACCESS_PROVIDER:-unknown}, rc=${DMESG_ACCESS_RC:-unknown})"
+        kernel_access_log="${DMESG_ACCESS_LOG:-$kernel_output_dir/dmesg_access.log}"
+        [ ! -s "$kernel_access_log" ] || log_file_with_label DMESG-ACCESS "$kernel_access_log" 20
     fi
 
 }
