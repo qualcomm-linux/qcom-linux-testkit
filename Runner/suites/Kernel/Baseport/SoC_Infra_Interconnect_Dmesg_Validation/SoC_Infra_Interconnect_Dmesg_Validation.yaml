@@ -1,0 +1,15 @@
+metadata:
+  name: soc-infra-interconnect-dmesg-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate that the kernel log has no critical interconnect, RPMh or cpufreq error messages"
+  os:
+    - linux
+  scope:
+    - functional
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/SoC_Infra_Interconnect_Dmesg_Validation
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh SoC_Infra_Interconnect_Dmesg_Validation.res --strict --expected-testcase-id SoC_Infra_Interconnect_Dmesg_Validation

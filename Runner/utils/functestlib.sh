@@ -3838,6 +3838,38 @@ run_with_timeout_log() {
     run_with_timeout "$rwtl_timeout" "$@" > "$rwtl_log_file" 2>&1
 }
 
+# Purpose: Neutralize LAVA protocol tokens in text that is only displayed.
+# LAVA reads the console for signals such as <LAVA_SIGNAL_TESTCASE ...>. A
+# result published earlier through the kernel log (the KMSG transport of
+# send-to-lava.sh) comes back in dmesg, so replaying such a line as it is would
+# make LAVA record another testcase. Every "LAVA_" becomes "LAVA[escaped]_",
+# which no LAVA pattern matches and which stays readable.
+# Arguments:
+#   $1 - Text to display.
+# Output:
+#   Sets LAVA_ESCAPED_TEXT, with no output and no subprocess, so a long replay
+#   costs nothing extra. Use it for displayed copies only. The raw artifact
+#   files must stay unchanged.
+# Returns:
+#   0 always.
+lava_escape_text() {
+    lets_rest="$1"
+    LAVA_ESCAPED_TEXT=""
+    while :; do
+        case "$lets_rest" in
+            *LAVA_*)
+                ;;
+            *)
+                break
+                ;;
+        esac
+        LAVA_ESCAPED_TEXT="${LAVA_ESCAPED_TEXT}${lets_rest%%LAVA_*}LAVA[escaped]_"
+        lets_rest="${lets_rest#*LAVA_}"
+    done
+    LAVA_ESCAPED_TEXT="${LAVA_ESCAPED_TEXT}${lets_rest}"
+    return 0
+}
+
 # Purpose: Replay a bounded number of lines from a file through the common
 # information logger.
 # Arguments:
@@ -3846,7 +3878,8 @@ run_with_timeout_log() {
 #   $3 - Optional maximum lines. Empty or zero preserves the historical full
 #        replay behavior.
 # Output:
-#   Sends each readable input line through log_info().
+#   Sends each readable input line through log_info(), with LAVA protocol
+#   tokens neutralized by lava_escape_text(). The file itself is not changed.
 # Returns:
 #   0 after replaying the file. An unreadable file is treated as empty.
 log_file_with_label() {
@@ -3875,7 +3908,8 @@ log_file_with_label() {
            [ "$lfwl_emitted" -ge "$lfwl_max_lines" ]; then
             break
         fi
-        log_info "[$lfwl_label] $lfwl_line"
+        lava_escape_text "$lfwl_line"
+        log_info "[$lfwl_label] $LAVA_ESCAPED_TEXT"
         lfwl_emitted=$((lfwl_emitted + 1))
     done < "$lfwl_file"
 
