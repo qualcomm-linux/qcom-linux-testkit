@@ -301,8 +301,10 @@ else
     fi
     if [ "$IGT_KLOG_NEW_FAULTS" -gt 0 ]; then
         KLOG_FAULT=1
-        log_fail "New GPU kernel fault blocks during $TESTNAME, count=$IGT_KLOG_NEW_FAULTS (capped at 40 lines), $KLOG_DIR/dmesg_faults.log"
-        igt_log_file_lines fail "[fault]" "$KLOG_DIR/dmesg_faults.log" 40
+        log_fail "New GPU kernel fault blocks during $TESTNAME, count=$IGT_KLOG_NEW_FAULTS, full blocks in $KLOG_DIR/dmesg_faults.log"
+        igt_log_fault_headers "$KLOG_DIR/dmesg_faults.log"
+        log_info "First 40 lines of the fault blocks, the rest is in $KLOG_DIR/dmesg_faults.log"
+        igt_log_file_lines info "[fault]" "$KLOG_DIR/dmesg_faults.log" 40
     fi
 fi
 
