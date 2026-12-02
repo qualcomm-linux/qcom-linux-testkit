@@ -1,0 +1,17 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: pmu-hardware-cache-events
+    description: "Validate PMU hardware cache events with perf (L1D, L1I, LLC, dTLB, iTLB, branch) and miss/access consistency."
+    maintainer:
+        - vnarapar@qti.qualcomm.com
+    os:
+        - linux
+    scope:
+        - functional
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Baseport/PMU_Hardware_Cache_Events
+        - ./run.sh || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh PMU_Hardware_Cache_Events.res
