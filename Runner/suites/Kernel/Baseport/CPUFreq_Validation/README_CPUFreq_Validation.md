@@ -20,7 +20,11 @@ silently ignored.
 Without discrete userspace control, it exercises advertised alternative governors
 and reports governor-control coverage only. It does not claim a frequency
 transition from an inventory check. No exercisable policies or controls is SKIP,
-never an all-skipped PASS. Root or equivalent sysfs write access is required.
+never an all-skipped PASS. However, no registered policy at all while a
+devicetree CPU node declares DVFS (operating-points-v2, operating-points,
+qcom,freq-domain, performance-domains or a "perf" power domain) is FAIL: the
+CPUFreq driver is missing from the kernel or failed to probe. Root or
+equivalent sysfs write access is required.
 
 This suite validates policy controls. Use Freq_Scaling for pinned workload coverage.
 

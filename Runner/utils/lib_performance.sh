@@ -5724,6 +5724,38 @@ cpufreq_policy_cpu() (
     exit 4
 )
 
+# cpufreq_dt_expected_cpu
+# Print the first devicetree CPU node declaring DVFS and the property found:
+# an OPP table, a Qualcomm frequency domain, a performance domain or a "perf"
+# power domain (e.g. SCMI performance domains). Such a CPU should have a
+# CPUFreq policy. Read-only. Return 0 when found, 1 otherwise, including on
+# non-devicetree systems.
+cpufreq_dt_expected_cpu() {
+    cdec_root=""
+    for cdec_candidate in /proc/device-tree /sys/firmware/devicetree/base; do
+        if [ -d "$cdec_candidate/cpus" ]; then
+            cdec_root="$cdec_candidate"
+            break
+        fi
+    done
+    [ -n "$cdec_root" ] || return 1
+    for cdec_node in "$cdec_root"/cpus/cpu@*; do
+        [ -d "$cdec_node" ] || continue
+        for cdec_prop in operating-points-v2 operating-points qcom,freq-domain performance-domains; do
+            if [ -e "$cdec_node/$cdec_prop" ]; then
+                printf '%s %s\n' "${cdec_node##*/}" "$cdec_prop"
+                return 0
+            fi
+        done
+        if [ -r "$cdec_node/power-domain-names" ] &&
+           tr '\0' '\n' <"$cdec_node/power-domain-names" | grep -qx perf; then
+            printf '%s %s\n' "${cdec_node##*/}" "power-domain-names perf"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # cpufreq_write <attribute-path> <value>
 # Write and verify a control. No stdout, return 1 on rejection/readback mismatch.
 cpufreq_write() {
