@@ -1,0 +1,21 @@
+metadata:
+  name: lmcu-remoteproc
+  format: "Lava-Test Test Definition 1.0"
+  description: "Test LMCU (lpaicp) basic features"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  BOOT_TO: 10 # passive boot-readiness deadline per instance (s)
+  STOP_TO: 10  # remoteproc stop timeout (s)
+  START_TO: 10 # remoteproc start timeout (s)
+  POLL_I: 1 # state poll interval (s)
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/lmcu_remoteproc
+    - ./run.sh --boot-to "$BOOT_TO" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh lmcu_remoteproc.res
