@@ -331,9 +331,9 @@ outer watchdog. Final WAV validation and base ALSA/PulseAudio invocation policie
 are retained.
 
 - Supports **PipeWire**, **PulseAudio**, and direct **ALSA** backends
-- **10-config test coverage**: Comprehensive validation across diverse audio formats (sample rates: 8KHz-96KHz, channels: 1ch-6ch)
+- **20-config table**: record_config1-20 (sample rates: 8KHz-384KHz, channels: 1ch-2ch, formats: S16_LE and S32_LE); a run without `--config-name` records configs 1-10
 - **Flexible config selection**: 
-  - Use generic config names (record_config1-record_config10) for easy selection
+  - Use generic config names (record_config1-record_config20) for easy selection
   - Use descriptive names (e.g., record_48KHz_2ch) for specific formats
   - Auto-discovery mode tests all available configs
 - **Config filtering**: Filter tests by sample rate or channel configuration
@@ -354,27 +354,52 @@ are retained.
 
 ## Audio Record Configurations
 
-The test suite includes 10 diverse audio record configurations covering various sample rates and channel configurations:
+`record_configN` selects one entry of the table below, and its descriptive
+name selects the same entry. A run without `--config-name` and without
+`--config-filter` records record_config1-record_config10, and `--config-filter`
+matches only those ten. Select record_config11-record_config20 with
+`--config-name`. The descriptive names `record_48KHz_6ch` and `record_96KHz_6ch`
+are also accepted and record 6 channels. The Format column names the ALSA
+sample format. With PipeWire, S16_LE is `s16`, the `pw-record` default, so
+those configs pass no `--format`. record_config20 records S32_LE: with
+`arecord -f S32_LE` on the ALSA backend and with `pw-record --format=s32` on
+PipeWire; with PulseAudio it reports SKIP. With ALSA and PipeWire, WAV
+validation also requires the bits per sample of the recorded format (16 for
+S16_LE, 32 for S32_LE; `bits-per-sample-mismatch` otherwise). The S16_LE
+capture fallback runs only for S16_LE configs, so record_config20 reports FAIL
+when neither `hw:` nor `plughw:` records S32_LE. There is no S24_LE
+configuration: arecord 1.2.16 writes the S24_LE WAV header with 32 bits per
+sample but a block align of 3 bytes per sample, while the data holds 4 bytes
+per sample, and the Python WAV validator (`audio_wav_validate.py`) rejects
+such a file (`invalid-bits-per-sample`).
 
-```  
-| Config   | Config Name      | Sample Rate | Channels |
-|----------|------------------|-------------|----------|
-| Config01 | record_config1   | 8 KHz       | 1ch      |
-| Config02 | record_config2   | 16 KHz      | 1ch      |
-| Config03 | record_config3   | 16 KHz      | 2ch      |
-| Config04 | record_config4   | 24 KHz      | 1ch      |
-| Config05 | record_config5   | 32 KHz      | 2ch      |
-| Config06 | record_config6   | 44.1 KHz    | 2ch      |
-| Config07 | record_config7   | 48 KHz      | 2ch      |
-| Config08 | record_config8   | 48 KHz      | 6ch      |
-| Config09 | record_config9   | 96 KHz      | 2ch      |
-| Config10 | record_config10  | 96 KHz      | 6ch      |
-```   
+| Config   | Config Name      | Descriptive Name        | Sample Rate | Channels | Format |
+|----------|------------------|-------------------------|-------------|----------|--------|
+| Config01 | record_config1   | record_8KHz_1ch         | 8 KHz       | 1ch      | S16_LE |
+| Config02 | record_config2   | record_16KHz_1ch        | 16 KHz      | 1ch      | S16_LE |
+| Config03 | record_config3   | record_16KHz_2ch        | 16 KHz      | 2ch      | S16_LE |
+| Config04 | record_config4   | record_24KHz_1ch        | 24 KHz      | 1ch      | S16_LE |
+| Config05 | record_config5   | record_32KHz_2ch        | 32 KHz      | 2ch      | S16_LE |
+| Config06 | record_config6   | record_44.1KHz_2ch      | 44.1 KHz    | 2ch      | S16_LE |
+| Config07 | record_config7   | record_48KHz_2ch        | 48 KHz      | 2ch      | S16_LE |
+| Config08 | record_config8   | record_48KHz_1ch        | 48 KHz      | 1ch      | S16_LE |
+| Config09 | record_config9   | record_96KHz_2ch        | 96 KHz      | 2ch      | S16_LE |
+| Config10 | record_config10  | record_96KHz_1ch        | 96 KHz      | 1ch      | S16_LE |
+| Config11 | record_config11  | record_22.05KHz_2ch     | 22.05 KHz   | 2ch      | S16_LE |
+| Config12 | record_config12  | record_32KHz_1ch        | 32 KHz      | 1ch      | S16_LE |
+| Config13 | record_config13  | record_44.1KHz_1ch      | 44.1 KHz    | 1ch      | S16_LE |
+| Config14 | record_config14  | record_88.2KHz_2ch      | 88.2 KHz    | 2ch      | S16_LE |
+| Config15 | record_config15  | record_176.4KHz_2ch     | 176.4 KHz   | 2ch      | S16_LE |
+| Config16 | record_config16  | record_192KHz_2ch       | 192 KHz     | 2ch      | S16_LE |
+| Config17 | record_config17  | record_352.8KHz_1ch     | 352.8 KHz   | 1ch      | S16_LE |
+| Config18 | record_config18  | record_384KHz_1ch       | 384 KHz     | 1ch      | S16_LE |
+| Config19 | record_config19  | record_384KHz_2ch       | 384 KHz     | 2ch      | S16_LE |
+| Config20 | record_config20  | record_48KHz_2ch_S32_LE | 48 KHz      | 2ch      | S32_LE |
 
 **Coverage Summary:**
-- Sample Rates: 8 KHz, 16 KHz, 24 KHz, 32 KHz, 44.1 KHz, 48 KHz, 96 KHz
-- Channel Configurations: 1ch (Mono), 2ch (Stereo), 6ch (5.1 Surround)
-- Total Configurations: 10 unique audio format combinations
+- record_config1-record_config10: 8, 16, 24, 32, 44.1, 48 and 96 KHz; 1ch (Mono) and 2ch (Stereo)
+- record_config11-record_config19 add 22.05, 88.2, 176.4, 192, 352.8 and 384 KHz
+- record_config20: 48 KHz 2ch in S32_LE (ALSA and PipeWire backends)
 
 ## Prerequisites
 
@@ -510,7 +535,7 @@ cd Runner/suites/Multimedia/Audio/AudioRecord
 # Test all 10 configs (auto-discovery mode)
 ./run.sh
 
-# Test specific configs using config naming (record_config1 to record_config10)
+# Test specific configs using config naming (record_config1 to record_config20)
 ./run.sh --config-name "record_config1"
 ./run.sh --config-name "record_config1 record_config2 record_config3"
 
@@ -526,7 +551,6 @@ cd Runner/suites/Multimedia/Audio/AudioRecord
 # Filter configs by channel configuration
 ./run.sh --config-filter "1ch"
 ./run.sh --config-filter "2ch"
-./run.sh --config-filter "6ch"
 
 # Combine filters (tests configs matching any pattern)
 ./run.sh --config-filter "48KHz 2ch"
@@ -586,7 +610,7 @@ CLI Options:
 Option	                      Description
 --backend	                  Select backend: pipewire, pulseaudio, or alsa
 --source	                  Recording source: auto, mic, microphone, headset-mic, or null
---config-name <names>         Test specific configs using record_config1-record_config10 or descriptive names (space-separated)
+--config-name <names>         Test specific configs using record_config1-record_config20 or descriptive names (space-separated)
 --config-filter <patterns>    Filter configs by sample rate or channels (space-separated patterns)
 --record-seconds <duration>   Number of seconds to record (e.g., 5s, 10s)
 --durations	                  Recording durations: short, medium, long (legacy mode only)
@@ -748,14 +772,14 @@ sh-5.3# ./run.sh --config-name "record_config1 record_config2"
 **Example 3: Filtering configs by sample rate**
 ```
 sh-5.3# ./run.sh --config-filter "48KHz"
-[INFO] 2026-01-02 11:52:22 - Using config discovery mode
-[INFO] 2026-01-02 11:52:22 - Discovered 2 configs to test
-[INFO] 2026-01-02 11:52:22 - [record_48KHz_2ch] Using config: record_config7 (rate=48000Hz channels=2)
-[PASS] 2026-01-02 11:52:53 - [record_48KHz_2ch] loop 1 OK (rc=0, 31s, bytes=5791788)
-[INFO] 2026-01-02 11:52:53 - [record_48KHz_6ch] Using config: record_config8 (rate=48000Hz channels=6)
-[PASS] 2026-01-02 11:53:23 - [record_48KHz_6ch] loop 1 OK (rc=0, 30s, bytes=17240144)
-[INFO] 2026-01-02 11:53:23 - Summary: total=2 pass=2 fail=0 skip=0
-[PASS] 2026-01-02 11:53:23 - AudioRecord PASS
+[INFO] 2026-12-02 09:43:01 - Using config discovery mode
+[INFO] 2026-12-02 09:43:01 - Discovered 2 configs to test
+[INFO] 2026-12-02 09:43:01 - [record_48KHz_2ch] Using config: record_config7 (rate=48000Hz channels=2)
+[PASS] 2026-12-02 09:43:54 - [record_48KHz_2ch] loop 1 OK (rc=0, 46s, bytes=5922860, WAV payload validated)
+[INFO] 2026-12-02 09:43:54 - [record_48KHz_1ch] Using config: record_config8 (rate=48000Hz channels=1)
+[PASS] 2026-12-02 09:44:45 - [record_48KHz_1ch] loop 1 OK (rc=0, 46s, bytes=2965548, WAV payload validated)
+[INFO] 2026-12-02 09:44:47 - Summary: total=2 pass=2 fail=0 skip=0
+[PASS] 2026-12-02 09:44:47 - AudioRecord PASS
 ```
 
 **Example 4: Filtering configs by channel configuration**
@@ -780,8 +804,10 @@ sh-5.3# ./run.sh --config-filter "2ch"
 **Example 5: Invalid config name (shows helpful error)**
 ```
 sh-5.3# ./run.sh --config-name "record_config99"
-[INFO] 2026-01-02 11:59:34 - Using config discovery mode
-[SKIP] 2026-01-02 11:59:34 - AudioRecord SKIP - [ERROR] 2026-01-02 11:59:34 - Available range: record_config1 to record_config10
+[INFO] 2026-12-04 16:53:25 - Using config discovery mode
+[ERROR] 2026-12-04 16:53:25 - Invalid record config name: record_config99
+[ERROR] 2026-12-04 16:53:25 - Available configs: record_config1-record_config20, record_8KHz_1ch, record_16KHz_1ch, record_16KHz_2ch, record_22.05KHz_2ch, record_24KHz_1ch, record_32KHz_1ch, record_32KHz_2ch, record_44.1KHz_1ch, record_44.1KHz_2ch, record_48KHz_1ch, record_48KHz_2ch, record_48KHz_6ch, record_88.2KHz_2ch, record_96KHz_1ch, record_96KHz_2ch, record_96KHz_6ch, record_176.4KHz_2ch, record_192KHz_2ch, record_352.8KHz_1ch, record_384KHz_1ch, record_384KHz_2ch, record_48KHz_2ch_S32_LE
+[SKIP] 2026-12-04 16:53:25 - AudioRecord SKIP - Invalid config name(s) provided
 ```
 
 **Example 6: CI/LAVA workflow with unique result files**
@@ -839,31 +865,31 @@ AudioRecord_Config07 PASS
 **Example 8: Testing all 10 configs with short duration**
 ```
 sh-5.3# ./run.sh --record-seconds 3s
-[INFO] 2026-01-02 12:05:26 - Auto-detected config discovery mode (testing all 10 record configs)
-[INFO] 2026-01-02 12:05:26 - Using config discovery mode
-[INFO] 2026-01-02 12:05:26 - Discovered 10 configs to test
-[INFO] 2026-01-02 12:05:26 - [record_8KHz_1ch] Using config: record_config1 (rate=8000Hz channels=1)
-[PASS] 2026-01-02 12:05:30 - [record_8KHz_1ch] loop 1 OK (rc=0, 3s, bytes=49822)
-[INFO] 2026-01-02 12:05:30 - [record_16KHz_1ch] Using config: record_config2 (rate=16000Hz channels=1)
-[PASS] 2026-01-02 12:05:33 - [record_16KHz_1ch] loop 1 OK (rc=0, 3s, bytes=96242)
-[INFO] 2026-01-02 12:05:33 - [record_16KHz_2ch] Using config: record_config3 (rate=16000Hz channels=2)
-[PASS] 2026-01-02 12:05:36 - [record_16KHz_2ch] loop 1 OK (rc=0, 3s, bytes=186980)
-[INFO] 2026-01-02 12:05:36 - [record_24KHz_1ch] Using config: record_config4 (rate=24000Hz channels=1)
-[PASS] 2026-01-02 12:05:39 - [record_24KHz_1ch] loop 1 OK (rc=0, 3s, bytes=142322)
-[INFO] 2026-01-02 12:05:39 - [record_32KHz_2ch] Using config: record_config5 (rate=32000Hz channels=2)
-[PASS] 2026-01-02 12:05:42 - [record_32KHz_2ch] loop 1 OK (rc=0, 3s, bytes=376764)
-[INFO] 2026-01-02 12:05:42 - [record_44.1KHz_2ch] Using config: record_config6 (rate=44100Hz channels=2)
-[PASS] 2026-01-02 12:05:46 - [record_44.1KHz_2ch] loop 1 OK (rc=0, 4s, bytes=523016)
-[INFO] 2026-01-02 12:05:46 - [record_48KHz_2ch] Using config: record_config7 (rate=48000Hz channels=2)
-[PASS] 2026-01-02 12:05:49 - [record_48KHz_2ch] loop 1 OK (rc=0, 3s, bytes=565292)
-[INFO] 2026-01-02 12:05:49 - [record_48KHz_6ch] Using config: record_config8 (rate=48000Hz channels=6)
-[PASS] 2026-01-02 12:05:52 - [record_48KHz_6ch] loop 1 OK (rc=0, 3s, bytes=1695824)
-[INFO] 2026-01-02 12:05:52 - [record_96KHz_2ch] Using config: record_config9 (rate=96000Hz channels=2)
-[PASS] 2026-01-02 12:05:55 - [record_96KHz_2ch] loop 1 OK (rc=0, 3s, bytes=1138484)
-[INFO] 2026-01-02 12:05:55 - [record_96KHz_6ch] Using config: record_config10 (rate=96000Hz channels=6)
-[PASS] 2026-01-02 12:05:59 - [record_96KHz_6ch] loop 1 OK (rc=0, 3s, bytes=3415400)
-[INFO] 2026-01-02 12:05:59 - Summary: total=10 pass=10 fail=0 skip=0
-[PASS] 2026-01-02 12:05:59 - AudioRecord PASS
+[INFO] 2026-12-02 09:44:49 - Auto-detected config discovery mode (testing all 10 record configs)
+[INFO] 2026-12-02 09:44:56 - Using config discovery mode
+[INFO] 2026-12-02 09:44:56 - Discovered 10 configs to test
+[INFO] 2026-12-02 09:44:56 - [record_8KHz_1ch] Using config: record_config1 (rate=8000Hz channels=1)
+[PASS] 2026-12-02 09:45:16 - [record_8KHz_1ch] loop 1 OK (rc=0, 18s, bytes=63818, WAV payload validated)
+[INFO] 2026-12-02 09:45:16 - [record_16KHz_1ch] Using config: record_config2 (rate=16000Hz channels=1)
+[PASS] 2026-12-02 09:45:37 - [record_16KHz_1ch] loop 1 OK (rc=0, 18s, bytes=128330, WAV payload validated)
+[INFO] 2026-12-02 09:45:37 - [record_16KHz_2ch] Using config: record_config3 (rate=16000Hz channels=2)
+[PASS] 2026-12-02 09:45:57 - [record_16KHz_2ch] loop 1 OK (rc=0, 17s, bytes=193812, WAV payload validated)
+[INFO] 2026-12-02 09:45:57 - [record_24KHz_1ch] Using config: record_config4 (rate=24000Hz channels=1)
+[PASS] 2026-12-02 09:46:18 - [record_24KHz_1ch] loop 1 OK (rc=0, 19s, bytes=192502, WAV payload validated)
+[INFO] 2026-12-02 09:46:18 - [record_32KHz_2ch] Using config: record_config5 (rate=32000Hz channels=2)
+[PASS] 2026-12-02 09:46:39 - [record_32KHz_2ch] loop 1 OK (rc=0, 18s, bytes=387684, WAV payload validated)
+[INFO] 2026-12-02 09:46:39 - [record_44.1KHz_2ch] Using config: record_config6 (rate=44100Hz channels=2)
+[PASS] 2026-12-02 09:47:00 - [record_44.1KHz_2ch] loop 1 OK (rc=0, 19s, bytes=707412, WAV payload validated)
+[INFO] 2026-12-02 09:47:00 - [record_48KHz_2ch] Using config: record_config7 (rate=48000Hz channels=2)
+[PASS] 2026-12-02 09:47:21 - [record_48KHz_2ch] loop 1 OK (rc=0, 18s, bytes=581676, WAV payload validated)
+[INFO] 2026-12-02 09:47:21 - [record_48KHz_1ch] Using config: record_config8 (rate=48000Hz channels=1)
+[PASS] 2026-12-02 09:47:42 - [record_48KHz_1ch] loop 1 OK (rc=0, 19s, bytes=385068, WAV payload validated)
+[INFO] 2026-12-02 09:47:42 - [record_96KHz_2ch] Using config: record_config9 (rate=96000Hz channels=2)
+[PASS] 2026-12-02 09:48:03 - [record_96KHz_2ch] loop 1 OK (rc=0, 18s, bytes=1163092, WAV payload validated)
+[INFO] 2026-12-02 09:48:03 - [record_96KHz_1ch] Using config: record_config10 (rate=96000Hz channels=1)
+[PASS] 2026-12-02 09:48:25 - [record_96KHz_1ch] loop 1 OK (rc=0, 19s, bytes=769984, WAV payload validated)
+[INFO] 2026-12-02 09:48:28 - Summary: total=10 pass=10 fail=0 skip=0
+[PASS] 2026-12-02 09:48:28 - AudioRecord PASS
 ```
 
 Results:

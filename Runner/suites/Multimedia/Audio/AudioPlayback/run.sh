@@ -177,7 +177,7 @@ Usage: $0 [options]
   --formats "wav" # Legacy matrix mode only
   --durations "short|short medium" # Legacy matrix mode only (not recommended for new tests)
   --clip-name "play_48KHz_16b_2ch" # Test specific clip(s) by name (space-separated)
-                                     # Also supports playback_config1, playback_config2, ..., playback_config10
+                                     # Also supports playback_config1, playback_config2, ..., playback_config30
   --clip-filter "48KHz" # Filter clips by pattern
   --res-suffix SUFFIX # Suffix for unique result file (e.g., "Config1")
                                      # Generates AudioPlayback_SUFFIX.res instead of AudioPlayback.res

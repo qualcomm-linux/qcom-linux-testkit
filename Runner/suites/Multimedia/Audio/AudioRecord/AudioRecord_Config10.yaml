@@ -1,7 +1,7 @@
 metadata:
   name: audio-record-config10
   format: "Lava-Test Test Definition 1.0"
-  description: "Audio recording validation for Config10: 96KHz, 6ch"
+  description: "Audio recording validation for Config10: 96KHz, 1ch"
   os:
     - linux
   scope:
@@ -10,7 +10,7 @@ metadata:
 params:
   AUDIO_BACKEND: ""  # Selects backend: pipewire, pulseaudio, or alsa, default: auto-detect
   SOURCE_CHOICE: "mic"  # Recording source: mic or null, default: mic
-  CONFIG_NAMES: "record_config10"  # Test specific configs (Config10: 96KHz, 6ch)
+  CONFIG_NAMES: "record_config10"  # Test specific configs (Config10: 96KHz, 1ch)
   CONFIG_FILTER: ""  # Filter configs by pattern (e.g., "48KHz" or "2ch"), default: unset
   DURATIONS: ""  # Recording durations: short, medium, long (legacy mode only, not used in config discovery mode), default: unset
   RECORD_SECONDS: "5s"  # Recording duration with unit suffix (e.g., "5s", "10s", "30s"), default: 5s

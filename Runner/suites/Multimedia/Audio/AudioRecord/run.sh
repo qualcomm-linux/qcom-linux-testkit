@@ -161,7 +161,7 @@ Usage: $0 [options]
                          otherwise use the native/base stack.
                          Ubuntu reports SKIP because AudioReach is not enabled.
   --config-name "record_config1" # Test specific config(s) by name (space-separated)
-                                 # Also supports record_config1, record_config2, ..., record_config10
+                                 # Also supports record_config1, record_config2, ..., record_config20
                                  # Explicit mono DMIC case: record_48KHz_1ch
   --config-filter "48KHz" # Filter configs by pattern
   --res-suffix SUFFIX # Suffix for unique result file (e.g., "Config1")
@@ -1272,6 +1272,15 @@ audio_record_validate_final_output() {
     return 1
   fi
 
+  # The WAV bits per sample must match the format of the final ALSA or
+  # PipeWire attempt; other backends and matrix mode leave it unchecked.
+  validation_bits=0
+  case "$AUDIO_BACKEND" in
+    alsa|pipewire)
+      validation_bits="$(audio_record_format_bits "${validation_format:-}")" || validation_bits=0
+      ;;
+  esac
+
   if audio_validate_recording_result \
       "$record_out" \
       "$SRC_CHOICE" \
@@ -1280,7 +1289,9 @@ audio_record_validate_final_output() {
       "$validation_expected_duration" \
       "$rc" \
       "$effective_timeout" \
-      "$logf"; then
+      "$logf" \
+      record \
+      "$validation_bits"; then
     recording_valid=1
 
     case "$rc" in
@@ -1350,6 +1361,21 @@ if [ "$USE_CONFIG_DISCOVERY" = "true" ]; then
 
     rate="$(printf '%s' "$params" | awk '{print $1}')"
     channels="$(printf '%s' "$params" | awk '{print $2}')"
+    rec_format="$(printf '%s' "$params" | awk '{print $3}')"
+    if [ -z "$rec_format" ]; then
+      rec_format=S16_LE
+    fi
+    # S16_LE is the pw-record default (s16), so only another format passes --format.
+    pw_format=""
+    if [ "$rec_format" != S16_LE ] && [ "$AUDIO_BACKEND" = "pipewire" ]; then
+      pw_format="$(audio_record_pipewire_format "$rec_format")" || pw_format=""
+    fi
+    if [ "$rec_format" != S16_LE ] && [ "$AUDIO_BACKEND" != "alsa" ] && [ -z "$pw_format" ]; then
+      log_warn "Skipping $config: $rec_format capture needs the ALSA or PipeWire backend (backend=$AUDIO_BACKEND)"
+      echo "$case_name SKIP ($rec_format needs the ALSA or PipeWire backend)" >> "$LOGDIR/summary.txt"
+      skip=$((skip + 1))
+      continue
+    fi
 
     total=$((total + 1))
     case_log="$LOGDIR/${case_name}.log"
@@ -1398,19 +1424,20 @@ if [ "$USE_CONFIG_DISCOVERY" = "true" ]; then
       start_wall="$(date +%s 2>/dev/null || echo 0)"
       validation_rate="$rate"
       validation_channels="$channels"
+      validation_format="$rec_format"
 
       if [ "$AUDIO_BACKEND" = "pipewire" ]; then
         audio_record_pipewire_capture "$TIMEOUT" "$SRC_CHOICE" "$record_user_out" "$logf" \
-          "$rate" "$channels" "$secs" "$AUDIO_RECORD_START_GRACE" "" validate-wav
+          "$rate" "$channels" "$secs" "$AUDIO_RECORD_START_GRACE" "" validate-wav "$pw_format"
         rc=$?
         bytes="$(audio_record_capture_size)"
       else
         if [ "$AUDIO_BACKEND" = "alsa" ]; then
           secs_int="$(audio_parse_secs "$secs" 2>/dev/null || echo 0)"
           [ -z "$secs_int" ] && secs_int=0
-          log_info "[$case_name] exec: arecord -D \"$SRC_ID\" -f S16_LE -r $rate -c $channels -d $secs_int \"$record_user_out\""
+          log_info "[$case_name] exec: arecord -D \"$SRC_ID\" -f $rec_format -r $rate -c $channels -d $secs_int \"$record_user_out\""
           audio_run_with_timeout_as_test_user "$effective_timeout" \
-            arecord -D "$SRC_ID" -f S16_LE -r "$rate" -c "$channels" -d "$secs_int" "$record_user_out" >> "$logf" 2>&1
+            arecord -D "$SRC_ID" -f "$rec_format" -r "$rate" -c "$channels" -d "$secs_int" "$record_user_out" >> "$logf" 2>&1
           rc=$?
           bytes="$(audio_record_capture_size)"
 
@@ -1431,9 +1458,9 @@ if [ "$USE_CONFIG_DISCOVERY" = "true" ]; then
             fi
 
             audio_record_reset_capture_output
-            log_info "[$case_name] retry: arecord -D \"$alt_dev\" -f S16_LE -r $rate -c $channels -d $secs_int \"$record_user_out\""
+            log_info "[$case_name] retry: arecord -D \"$alt_dev\" -f $rec_format -r $rate -c $channels -d $secs_int \"$record_user_out\""
             audio_run_with_timeout_as_test_user "$effective_timeout" \
-              arecord -D "$alt_dev" -f S16_LE -r "$rate" -c "$channels" -d "$secs_int" "$record_user_out" >> "$logf" 2>&1
+              arecord -D "$alt_dev" -f "$rec_format" -r "$rate" -c "$channels" -d "$secs_int" "$record_user_out" >> "$logf" 2>&1
             rc=$?
             bytes="$(audio_record_capture_size)"
 
@@ -1446,7 +1473,9 @@ if [ "$USE_CONFIG_DISCOVERY" = "true" ]; then
               fi
             fi
 
-            if [ "$retry_fallback" -eq 1 ]; then
+            # The fallback records S16_LE by default, so it runs only for S16_LE
+            # configs; another format fails when hw: and plughw: refuse it.
+            if [ "$retry_fallback" -eq 1 ] && [ "$rec_format" = S16_LE ]; then
               for combo in \
                 "${AUDIO_ALSA_CAPTURE_FORMAT:-S16_LE} ${AUDIO_ALSA_CAPTURE_RATE:-48000} ${AUDIO_ALSA_CAPTURE_CHANNELS:-2}" \
                 "S16_LE 48000 2" \
@@ -1466,6 +1495,7 @@ if [ "$USE_CONFIG_DISCOVERY" = "true" ]; then
                 bytes="$(audio_record_capture_size)"
                 validation_rate="$fallback_rate"
                 validation_channels="$fallback_ch"
+                validation_format="$fmt"
                 if [ "$rc" -eq 0 ] && [ "${bytes:-0}" -gt 1024 ] 2>/dev/null; then
                   break
                 fi
@@ -1654,6 +1684,7 @@ else
       start_wall="$(date +%s 2>/dev/null || echo 0)"
       validation_rate=0
       validation_channels=0
+      validation_format=""
 
       if [ "$AUDIO_BACKEND" = "pipewire" ]; then
         audio_record_pipewire_capture "$TIMEOUT" "$SRC_CHOICE" "$record_user_out" "$logf" \
