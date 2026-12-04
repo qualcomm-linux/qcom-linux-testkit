@@ -6271,8 +6271,10 @@ audio_probe_log_begin() {
 
 # audio_probe_log_finish <log-file> <label> <first-line> <status> <start-seconds>
 # Replay only this attempt's diagnostics to stderr and retain its status and
-# preparation-plus-probe elapsed time in the artifact. Always return success,
-# callers preserve and return the original probe status explicitly.
+# preparation-plus-probe elapsed time in the artifact. The replay writes &, <
+# and > as &amp;, &lt; and &gt; (as audio_console_escape does); the artifact
+# keeps the raw text. Always return success, callers preserve and return the
+# original probe status explicitly.
 audio_probe_log_finish() {
   aplf_file="$1"
   aplf_label="$2"
@@ -6285,7 +6287,8 @@ audio_probe_log_finish() {
     aplf_elapsed=0
   fi
   if [ "$aplf_file" != /dev/stderr ]; then
-    sed -n "${aplf_first},\$p" "$aplf_file" >&2
+    sed -n "${aplf_first},\$p" "$aplf_file" |
+      LC_ALL=C sed 's/&/\&amp;/g;s/</\&lt;/g;s/>/\&gt;/g' >&2
   fi
   aplf_message="[$aplf_label] Preparation and probe finished: rc=$aplf_rc elapsed_s=$aplf_elapsed. This is not the full media test duration."
   printf '%s\n' "$aplf_message" >&2
@@ -6663,6 +6666,155 @@ audio_alsa_find_ucm_capture_route() {
 
   IFS=$aafuc_old_ifs
   return 1
+}
+
+# audio_log_size <file>
+# Print the size of <file> in bytes (file_size_bytes), or 0 when it is missing
+# or unreadable. Always returns 0.
+audio_log_size() {
+  als_size="$(file_size_bytes "$1" 2>/dev/null | tr -d '[:space:]')"
+  case "$als_size" in
+    ''|*[!0-9]*)
+      als_size=0
+      ;;
+  esac
+  printf '%s\n' "$als_size"
+}
+
+# audio_console_escape <text>
+# Print <text> with &, < and > written as &amp;, &lt; and &gt;, for a log line
+# that shows native tool text: LAVA reads a protocol message such as
+# <LAVA_SIGNAL_TESTCASE ...> anywhere in a console line. Always returns 0.
+audio_console_escape() {
+  printf '%s\n' "$1" | LC_ALL=C sed 's/&/\&amp;/g;s/</\&lt;/g;s/>/\&gt;/g'
+  return 0
+}
+
+# audio_alsa_output_scan <log> <start> <end> [<literal>...]
+# Print the first line in bytes <start> up to <end> of <log> (to the end of
+# the log when <end> is empty) that contains ERROR, FAIL, NO SUCH or COMMAND
+# NOT FOUND, or UNDERRUN, OVERRUN, ATTEMPTING RECOVER or TRYING RESUME (the
+# XRUN and suspend messages after which aplay and arecord recover and exit 0),
+# in any letter case once every <literal> (a clip or capture path that the
+# tool echoes) is removed from it. The words are the untranslated messages:
+# the callers run aplay and arecord with LC_ALL=C, and the scan compares bytes
+# in the C locale. The line is printed through audio_console_escape; the log
+# is only read. Returns 1 when such a line exists and 0 otherwise, also for a
+# missing log.
+audio_alsa_output_scan() {
+  aaos_log="$1"
+  aaos_offset="$2"
+  aaos_end="$3"
+  aaos_literals=""
+  shift 3
+  case "$aaos_offset" in
+    ''|*[!0-9]*)
+      aaos_offset=0
+      ;;
+  esac
+  case "$aaos_end" in
+    *[!0-9]*)
+      aaos_end=""
+      ;;
+  esac
+  for aaos_literal in "$@"; do
+    aaos_literals="$aaos_literals$aaos_literal
+"
+  done
+  if [ ! -r "$aaos_log" ]; then
+    return 0
+  fi
+  aaos_line="$(
+    if [ -n "$aaos_end" ] && [ "$aaos_end" -ge "$aaos_offset" ]; then
+      dd if="$aaos_log" bs=1 skip="$aaos_offset" count="$((aaos_end - aaos_offset))" 2>/dev/null
+    else
+      tail -c "+$((aaos_offset + 1))" "$aaos_log" 2>/dev/null
+    fi |
+      AAOS_LITERALS="$aaos_literals" LC_ALL=C awk '
+        BEGIN {
+          n = split(ENVIRON["AAOS_LITERALS"], lit, "\n")
+        }
+        {
+          line = $0
+          for (i = 1; i <= n; i++) {
+            if (lit[i] == "") {
+              continue
+            }
+            while ((p = index(line, lit[i])) > 0) {
+              line = substr(line, 1, p - 1) substr(line, p + length(lit[i]))
+            }
+          }
+          if (toupper(line) ~ /ERROR|FAIL|NO SUCH|COMMAND NOT FOUND|UNDERRUN|OVERRUN|ATTEMPTING RECOVER|TRYING RESUME/) {
+            print line
+            exit
+          }
+        }'
+  )"
+  if [ -n "$aaos_line" ]; then
+    audio_console_escape "$aaos_line"
+    return 1
+  fi
+  return 0
+}
+
+# audio_log_headset_state <playback|record> <ucm-card> <ucm-device>
+# Log the headset state of the headphones or headset-mic route that the runner
+# resolved (its UCM card and HiFi device) from the jack control that the device
+# declares (JackControl): connected, not-connected, or unknown when the route,
+# the declaration or a readable control value is missing; the control name is
+# printed through audio_console_escape. Read-only; the state never changes a
+# verdict. Always returns 0.
+audio_log_headset_state() {
+  alhs_scope="$1"
+  alhs_card="${2:-}"
+  alhs_device="${3:-}"
+  alhs_state=unknown
+  alhs_source=no-ucm-jack-control
+  case "$alhs_scope" in
+    playback|record)
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+  alhs_jack=""
+  case "$alhs_card$alhs_device" in
+    *\"*)
+      alhs_card=""
+      ;;
+  esac
+  if [ -n "$alhs_card" ] && [ -n "$alhs_device" ]; then
+    alhs_jack="$(
+      audio_alsa_ucm_batch "$(printf 'open "%s"\ngetval "=JackControl/%s/HiFi"\n' "$alhs_card" "$alhs_device")" 2>/dev/null |
+        sed -n '/[^[:space:]]/ {
+          s/^[[:space:]]*//
+          s/[[:space:]]*$//
+          p
+          q
+        }'
+    )"
+  else
+    alhs_source=no-ucm-headset-route
+  fi
+  if [ -n "$alhs_jack" ]; then
+    alhs_source=jack-control-unreadable
+    alhs_value="$(
+      audio_exec_with_timeout 5s env LC_ALL=C amixer -D "$alhs_card" cget "iface=CARD,name=$alhs_jack" 2>/dev/null |
+        sed -n 's/^[[:space:]]*: values=//p'
+    )"
+    case "$alhs_value" in
+      on)
+        alhs_state=connected
+        alhs_source=ucm-jack-control
+        ;;
+      off)
+        alhs_state=not-connected
+        alhs_source=ucm-jack-control
+        ;;
+    esac
+  fi
+  log_info "AUDIO_HEADSET_STATE scope=$alhs_scope policy=diagnostic state=$alhs_state source=$alhs_source control='$(audio_console_escape "$alhs_jack")'"
+  return 0
 }
 
 # Enable the selected UCM route when available, then retain legacy mixer
@@ -10864,6 +11016,8 @@ audio_record_attempt_summary() (
 )
 
 # Preserve bounded failure context beside the recorder log and replay to stdout.
+# The replay writes &, < and > as &amp;, &lt; and &gt; (log_file_with_label
+# escape mode); the files keep the raw text.
 # Arguments: recorder log, backend, selected source, optional WAV path.
 # Existing callers default to record_out. No backend state changes.
 # Return 0, diagnostic command failures are retained but do not change verdicts.
@@ -10887,19 +11041,19 @@ audio_record_failure_diagnostics() {
       fi
     fi
   } >"$arfd_out" 2>&1
-  log_file_with_label AUDIO-RECORD-FAILURE "$arfd_out" 240
+  log_file_with_label AUDIO-RECORD-FAILURE "$arfd_out" 240 escape
   if [ "$arfd_backend" = "pipewire" ]; then
-    log_file_with_label AUDIO-RECORD-SERVER-BEFORE "$arfd_log.server-before" 180
-    log_file_with_label AUDIO-RECORD-SERVER-AFTER "$arfd_log.server-after" 240
+    log_file_with_label AUDIO-RECORD-SERVER-BEFORE "$arfd_log.server-before" 180 escape
+    log_file_with_label AUDIO-RECORD-SERVER-AFTER "$arfd_log.server-after" 240 escape
   fi
   if [ "$arfd_backend" = "pipewire" ] && [ -f "${arfd_wav}.links" ]; then
-    log_file_with_label AUDIO-RECORD-LIVE-LINKS "${arfd_wav}.links" 160
+    log_file_with_label AUDIO-RECORD-LIVE-LINKS "${arfd_wav}.links" 160 escape
   fi
   if [ "$arfd_backend" = "pipewire" ] && [ -f "${arfd_wav}.source-format" ]; then
-    log_file_with_label AUDIO-RECORD-LIVE-SOURCE-FORMAT "${arfd_wav}.source-format" 120
+    log_file_with_label AUDIO-RECORD-LIVE-SOURCE-FORMAT "${arfd_wav}.source-format" 120 escape
   fi
   if [ "$arfd_backend" = "pipewire" ] && [ -f "${arfd_wav}.graph" ]; then
-    log_file_with_label AUDIO-RECORD-LIVE-GRAPH "${arfd_wav}.graph" 240
+    log_file_with_label AUDIO-RECORD-LIVE-GRAPH "${arfd_wav}.graph" 240 escape
   fi
   return 0
 }
