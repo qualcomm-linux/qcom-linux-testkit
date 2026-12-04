@@ -401,6 +401,80 @@ such a file (`invalid-bits-per-sample`).
 - record_config11-record_config19 add 22.05, 88.2, 176.4, 192, 352.8 and 384 KHz
 - record_config20: 48 KHz 2ch in S32_LE (ALSA and PipeWire backends)
 
+## ALSA test definitions
+
+This folder holds one LAVA definition per ALSA record test, named
+`AudioRecord_ALSA_<microphone>_<rate>kHz_<bits>bit_<channels>ch.yaml`: the
+microphone is `Mic` (the handset microphone, `SOURCE_CHOICE` `mic`) or
+`HeadsetMic` (the headset microphone, `headset-mic`), and the bits are those
+of the sample format (16 for S16_LE, 32 for S32_LE). Each one records 10
+seconds in the format of its config with one `--config-name record_configN`.
+Its params `AUDIO_BACKEND` (`alsa`) and `SOURCE_CHOICE` are passed as
+`--backend` and `--source`. `RES_SUFFIX` and `LAVA_TESTCASE_ID` repeat the
+file name, so the result file `AudioRecord_<RES_SUFFIX>.res` and the LAVA
+test case carry the name of the definition.
+
+| Definition | Config | Sample Rate | Channels | Format | Source |
+|------------|--------|-------------|----------|--------|--------|
+| `AudioRecord_ALSA_Mic_8kHz_16bit_1ch.yaml` | record_config1 | 8 KHz | 1ch | S16_LE | mic |
+| `AudioRecord_ALSA_Mic_16kHz_16bit_1ch.yaml` | record_config2 | 16 KHz | 1ch | S16_LE | mic |
+| `AudioRecord_ALSA_Mic_32kHz_16bit_2ch.yaml` | record_config5 | 32 KHz | 2ch | S16_LE | mic |
+| `AudioRecord_ALSA_Mic_44.1kHz_16bit_1ch.yaml` | record_config13 | 44.1 KHz | 1ch | S16_LE | mic |
+| `AudioRecord_ALSA_Mic_48kHz_16bit_2ch.yaml` | record_config7 | 48 KHz | 2ch | S16_LE | mic |
+| `AudioRecord_ALSA_Mic_48kHz_32bit_2ch.yaml` | record_config20 | 48 KHz | 2ch | S32_LE | mic |
+| `AudioRecord_ALSA_Mic_96kHz_16bit_2ch.yaml` | record_config9 | 96 KHz | 2ch | S16_LE | mic |
+| `AudioRecord_ALSA_Mic_192kHz_16bit_2ch.yaml` | record_config16 | 192 KHz | 2ch | S16_LE | mic |
+| `AudioRecord_ALSA_Mic_352.8kHz_16bit_1ch.yaml` | record_config17 | 352.8 KHz | 1ch | S16_LE | mic |
+| `AudioRecord_ALSA_Mic_384kHz_16bit_2ch.yaml` | record_config19 | 384 KHz | 2ch | S16_LE | mic |
+| `AudioRecord_ALSA_HeadsetMic_16kHz_16bit_2ch.yaml` | record_config3 | 16 KHz | 2ch | S16_LE | headset-mic |
+| `AudioRecord_ALSA_HeadsetMic_22.05kHz_16bit_2ch.yaml` | record_config11 | 22.05 KHz | 2ch | S16_LE | headset-mic |
+| `AudioRecord_ALSA_HeadsetMic_24kHz_16bit_1ch.yaml` | record_config4 | 24 KHz | 1ch | S16_LE | headset-mic |
+| `AudioRecord_ALSA_HeadsetMic_32kHz_16bit_1ch.yaml` | record_config12 | 32 KHz | 1ch | S16_LE | headset-mic |
+| `AudioRecord_ALSA_HeadsetMic_44.1kHz_16bit_2ch.yaml` | record_config6 | 44.1 KHz | 2ch | S16_LE | headset-mic |
+| `AudioRecord_ALSA_HeadsetMic_48kHz_32bit_2ch.yaml` | record_config20 | 48 KHz | 2ch | S32_LE | headset-mic |
+| `AudioRecord_ALSA_HeadsetMic_88.2kHz_16bit_2ch.yaml` | record_config14 | 88.2 KHz | 2ch | S16_LE | headset-mic |
+| `AudioRecord_ALSA_HeadsetMic_96kHz_16bit_1ch.yaml` | record_config10 | 96 KHz | 1ch | S16_LE | headset-mic |
+| `AudioRecord_ALSA_HeadsetMic_176.4kHz_16bit_2ch.yaml` | record_config15 | 176.4 KHz | 2ch | S16_LE | headset-mic |
+| `AudioRecord_ALSA_HeadsetMic_384kHz_16bit_1ch.yaml` | record_config18 | 384 KHz | 1ch | S16_LE | headset-mic |
+
+With the ALSA backend requested (`--backend alsa`, as in these definitions,
+or `AUDIO_BACKEND=alsa`), a first `hw:` attempt that exits 0 but records a
+different rate or channel count (the nearest the hardware supports) is
+retried through `plughw:`, which converts to the request. Config mode also
+adds two checks to every loop that the WAV validation passed:
+
+- Capture format: a capture fallback that recorded a format, rate or channel
+  count other than requested reports FAIL.
+- Recorder output: error or XRUN text printed by the final `arecord` attempt
+  reports FAIL: `ERROR`, `FAIL`, `NO SUCH`, `COMMAND NOT FOUND`, and the
+  messages after which `arecord` recovers and exits 0 (`UNDERRUN`, `OVERRUN`,
+  `ATTEMPTING RECOVER`, `TRYING RESUME`), any letter case. The capture path is
+  removed before the scan. `arecord` runs with `LC_ALL=C`, so these messages
+  are the untranslated ones. The FAIL line shows the matched text with `&`,
+  `<` and `>` written as `&amp;`, `&lt;` and `&gt;`, so that LAVA cannot
+  mistake it for a test result or another LAVA message; the loop log keeps
+  the text as `arecord` printed it.
+
+Both checks log `AUDIO_VALIDATION scope=record policy=alsa-explicit
+check=capture-format|recorder-output status=PASS|FAIL`; a failed check also
+logs its reason. With `--source headset-mic`, once the headset-mic route is
+found, a run also logs `AUDIO_HEADSET_STATE` with `connected`, `not-connected`
+or `unknown`, read from the jack control that the UCM device declares; the
+state never changes the result.
+
+| Dependency | Result when it is missing |
+|------------|---------------------------|
+| Base image (no `audioreach` kernel module loaded) | FAIL: the AudioReach runtime requires the PipeWire backend |
+| Headset microphone: a UCM HiFi capture device for the headset-mic route | FAIL: the explicit source cannot be discovered and opened |
+| Microphone: a UCM HiFi capture device, else a capture device in the ALSA inventory | FAIL when neither is found |
+| `alsaucm` | Headset-mic definitions FAIL (no UCM route); mic definitions use the ALSA inventory |
+| `arecord` | FAIL |
+| Capture in the config format (S16_LE or S32_LE) at the requested rate and channel count, directly or through the `plughw:` retry | FAIL (capture format check or WAV validation) |
+| Headset plugged in (headset-mic definitions) | The test runs. A codec that then delivers only zero samples fails the WAV validation (`all-zero-audio-payload`; the shell fallback reports `pcm-signal-validation-failed`) |
+| `amixer` (headset-mic definitions) | Headset state `unknown`; no effect on the result |
+| Free space for one capture (largest 15 MB: 384 KHz, 2ch, 10 seconds) | FAIL: the capture cannot be written |
+| A device tree that matches `EXPECTED_DT_COMPATIBLE`, when that parameter is set | FAIL: DT/FIT preflight |
+
 ## Prerequisites
 
 Ensure the following components are present in the target Yocto build:
@@ -494,6 +568,7 @@ Runner/
                 ├── run.sh         
                 ├── Read_me.md
                 ├── AudioRecord.yaml
+                ├── AudioRecord_ALSA_*.yaml
                 ├── AudioRecord_Config01.yaml
                 ├── AudioRecord_Config02.yaml
                 ├── ...

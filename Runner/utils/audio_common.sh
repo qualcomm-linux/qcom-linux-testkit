@@ -6665,6 +6665,155 @@ audio_alsa_find_ucm_capture_route() {
   return 1
 }
 
+# audio_log_size <file>
+# Print the size of <file> in bytes (file_size_bytes), or 0 when it is missing
+# or unreadable. Always returns 0.
+audio_log_size() {
+  als_size="$(file_size_bytes "$1" 2>/dev/null | tr -d '[:space:]')"
+  case "$als_size" in
+    ''|*[!0-9]*)
+      als_size=0
+      ;;
+  esac
+  printf '%s\n' "$als_size"
+}
+
+# audio_console_escape <text>
+# Print <text> with &, < and > written as &amp;, &lt; and &gt;, for a log line
+# that shows native tool text: LAVA reads a protocol message such as
+# <LAVA_SIGNAL_TESTCASE ...> anywhere in a console line. Always returns 0.
+audio_console_escape() {
+  printf '%s\n' "$1" | LC_ALL=C sed 's/&/\&amp;/g;s/</\&lt;/g;s/>/\&gt;/g'
+  return 0
+}
+
+# audio_alsa_output_scan <log> <start> <end> [<literal>...]
+# Print the first line in bytes <start> up to <end> of <log> (to the end of
+# the log when <end> is empty) that contains ERROR, FAIL, NO SUCH or COMMAND
+# NOT FOUND, or UNDERRUN, OVERRUN, ATTEMPTING RECOVER or TRYING RESUME (the
+# XRUN and suspend messages after which aplay and arecord recover and exit 0),
+# in any letter case once every <literal> (a clip or capture path that the
+# tool echoes) is removed from it. The words are the untranslated messages:
+# the callers run aplay and arecord with LC_ALL=C, and the scan compares bytes
+# in the C locale. The line is printed through audio_console_escape; the log
+# is only read. Returns 1 when such a line exists and 0 otherwise, also for a
+# missing log.
+audio_alsa_output_scan() {
+  aaos_log="$1"
+  aaos_offset="$2"
+  aaos_end="$3"
+  aaos_literals=""
+  shift 3
+  case "$aaos_offset" in
+    ''|*[!0-9]*)
+      aaos_offset=0
+      ;;
+  esac
+  case "$aaos_end" in
+    *[!0-9]*)
+      aaos_end=""
+      ;;
+  esac
+  for aaos_literal in "$@"; do
+    aaos_literals="$aaos_literals$aaos_literal
+"
+  done
+  if [ ! -r "$aaos_log" ]; then
+    return 0
+  fi
+  aaos_line="$(
+    if [ -n "$aaos_end" ] && [ "$aaos_end" -ge "$aaos_offset" ]; then
+      dd if="$aaos_log" bs=1 skip="$aaos_offset" count="$((aaos_end - aaos_offset))" 2>/dev/null
+    else
+      tail -c "+$((aaos_offset + 1))" "$aaos_log" 2>/dev/null
+    fi |
+      AAOS_LITERALS="$aaos_literals" LC_ALL=C awk '
+        BEGIN {
+          n = split(ENVIRON["AAOS_LITERALS"], lit, "\n")
+        }
+        {
+          line = $0
+          for (i = 1; i <= n; i++) {
+            if (lit[i] == "") {
+              continue
+            }
+            while ((p = index(line, lit[i])) > 0) {
+              line = substr(line, 1, p - 1) substr(line, p + length(lit[i]))
+            }
+          }
+          if (toupper(line) ~ /ERROR|FAIL|NO SUCH|COMMAND NOT FOUND|UNDERRUN|OVERRUN|ATTEMPTING RECOVER|TRYING RESUME/) {
+            print line
+            exit
+          }
+        }'
+  )"
+  if [ -n "$aaos_line" ]; then
+    audio_console_escape "$aaos_line"
+    return 1
+  fi
+  return 0
+}
+
+# audio_log_headset_state <playback|record> <ucm-card> <ucm-device>
+# Log the headset state of the headphones or headset-mic route that the runner
+# resolved (its UCM card and HiFi device) from the jack control that the device
+# declares (JackControl): connected, not-connected, or unknown when the route,
+# the declaration or a readable control value is missing; the control name is
+# printed through audio_console_escape. Read-only; the state never changes a
+# verdict. Always returns 0.
+audio_log_headset_state() {
+  alhs_scope="$1"
+  alhs_card="${2:-}"
+  alhs_device="${3:-}"
+  alhs_state=unknown
+  alhs_source=no-ucm-jack-control
+  case "$alhs_scope" in
+    playback|record)
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+  alhs_jack=""
+  case "$alhs_card$alhs_device" in
+    *\"*)
+      alhs_card=""
+      ;;
+  esac
+  if [ -n "$alhs_card" ] && [ -n "$alhs_device" ]; then
+    alhs_jack="$(
+      audio_alsa_ucm_batch "$(printf 'open "%s"\ngetval "=JackControl/%s/HiFi"\n' "$alhs_card" "$alhs_device")" 2>/dev/null |
+        sed -n '/[^[:space:]]/ {
+          s/^[[:space:]]*//
+          s/[[:space:]]*$//
+          p
+          q
+        }'
+    )"
+  else
+    alhs_source=no-ucm-headset-route
+  fi
+  if [ -n "$alhs_jack" ]; then
+    alhs_source=jack-control-unreadable
+    alhs_value="$(
+      audio_exec_with_timeout 5s env LC_ALL=C amixer -D "$alhs_card" cget "iface=CARD,name=$alhs_jack" 2>/dev/null |
+        sed -n 's/^[[:space:]]*: values=//p'
+    )"
+    case "$alhs_value" in
+      on)
+        alhs_state=connected
+        alhs_source=ucm-jack-control
+        ;;
+      off)
+        alhs_state=not-connected
+        alhs_source=ucm-jack-control
+        ;;
+    esac
+  fi
+  log_info "AUDIO_HEADSET_STATE scope=$alhs_scope policy=diagnostic state=$alhs_state source=$alhs_source control='$(audio_console_escape "$alhs_jack")'"
+  return 0
+}
+
 # Enable the selected UCM route when available, then retain legacy mixer
 # preparation only for images without a usable built-in microphone UCM route.
 # Args: card, optional UCM card/device, optional selected PCM for mixer matching.
