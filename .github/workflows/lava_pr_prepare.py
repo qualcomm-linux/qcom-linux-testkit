@@ -88,6 +88,10 @@ def snapshot(folder, pr, requested):
     return destination, sha, base, changed, repository
 
 
+class ArtifactUnavailable(ValueError):
+    """A published object is missing, not an authentication or service failure."""
+
+
 def check_download(url, access=None, download_path=None):
     """Probe access, or download bounded media for hashing, without retaining secrets."""
     parsed = urlsplit(url)
@@ -184,6 +188,8 @@ def check_download(url, access=None, download_path=None):
                 if response.status_code not in (200, 206):
                     if response.status_code in (401, 403):
                         raise RuntimeError(f"Artifact access denied: {parsed.path}, HTTP {response.status_code}")
+                    if response.status_code in (404, 410):
+                        raise ArtifactUnavailable(f"Required artifact unavailable: {parsed.path}, HTTP {response.status_code}")
                     raise ValueError(f"Required artifact unavailable: {parsed.path}, HTTP {response.status_code}")
                 if "text/html" in response.headers.get("Content-Type", "").lower():
                     raise ValueError(f"Artifact service returned an HTML page: {parsed.path}")
@@ -703,7 +709,8 @@ def validate_target_templates(plans, targets, config):
         raise ValueError("Pre-merge targets cannot be silently omitted. " + ", ".join(gaps))
 
 
-def select_build(gh, config, targets, distro, override, image_name, access=None):
+def select_build(gh, config, targets, distro, override, image_name):
+    """Pin the producer attempt, leaving image access checks to each target/variant."""
     repository = config["artifact_repository"]
     endpoint = f"/repos/{repository}/actions"
     if override:
@@ -722,27 +729,33 @@ def select_build(gh, config, targets, distro, override, image_name, access=None)
             continue
         if override and "-" in override.strip():
             # GitHub build-URL artifacts may be overwritten by a later attempt.
-            # Validate this exact published prefix instead of following that pointer.
+            # Use this exact published prefix instead of following that pointer.
             prefix = f"{config['artifact_prefix']}{run['id']}-{run['run_attempt']}/"
             urls = {target: prefix + f"{distro}/{target}/{image_name}-{target}.rootfs.qcomflash.tar.gz"
                     for target in targets}
-            for url in urls.values():
-                check_download(url, access)
             return dict(id=run["id"], attempt=run["run_attempt"], url=run["html_url"],
                         sha=run["head_sha"], prefix=prefix, images=urls)
         artifacts = list(gh.pages(f"{endpoint}/runs/{run['id']}/artifacts", "artifacts", per_page=100))
         names = {artifact["name"]: artifact for artifact in artifacts if not artifact["expired"]}
         prefixes = set()
         urls = {}
+        unavailable = {}
         try:
             for target in targets:
                 name = f"build-url_{target}_{distro}"
                 if name not in names:
-                    raise ValueError(f"Missing {name}")
+                    unavailable[target] = f"Missing or expired build URL artifact {name} in producer run {run['id']}"
+                    continue
                 artifact = names[name]
                 if artifact["size_in_bytes"] > 1024 * 1024:
                     raise ValueError("Oversized build URL artifact")
-                response = gh.request("GET", f"{endpoint}/artifacts/{artifact['id']}/zip")
+                try:
+                    response = gh.request("GET", f"{endpoint}/artifacts/{artifact['id']}/zip")
+                except APIError as error:
+                    if error.status not in {404, 410}:
+                        raise
+                    unavailable[target] = f"Build URL artifact {name} is unavailable, HTTP {error.status}"
+                    continue
                 with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
                     if name not in archive.namelist() or archive.getinfo(name).file_size > 4096:
                         raise ValueError(f"Invalid build URL artifact: {name}")
@@ -752,17 +765,17 @@ def select_build(gh, config, targets, distro, override, image_name, access=None)
                     raise ValueError("Build manifest does not belong to the selected producer run")
                 prefixes.add(prefix)
                 urls[target] = prefix + f"{distro}/{target}/{image_name}-{target}.rootfs.qcomflash.tar.gz"
+            if not prefixes:
+                raise ValueError("No selected target has a published build URL artifact")
             if len(prefixes) != 1:
                 raise ValueError("Targets refer to different producer attempts")
         except (ValueError, zipfile.BadZipFile) as error:
             reasons.append(f"{run['id']}: {error}")
             continue
-        # Missing published images are an error, not a silent downgrade to an older build.
-        for url in urls.values():
-            check_download(url, access)
+        # Do not downgrade the other machines when one image is unavailable.
         return dict(id=run["id"], url=run["html_url"], sha=run["head_sha"],
-                    prefix=prefixes.pop(), images=urls)
-    raise ValueError("No recent successful published build covers all targets, supply an explicit run ID. " +
+                    prefix=prefixes.pop(), images=urls, unavailable_images=unavailable)
+    raise ValueError("No recent successful published build covers the selected targets, supply an explicit run ID. " +
                      ", ".join(reasons[:6]))
 
 
@@ -1340,7 +1353,7 @@ def prepare(folder):
     elif native:
         build = dict(target_matrix["native_build"], images={})
     else:
-        build = select_build(producer, config, targets, distro, os.environ.get("NIGHTLY_RUN_ID", ""), image_name, access)
+        build = select_build(producer, config, targets, distro, os.environ.get("NIGHTLY_RUN_ID", ""), image_name)
         if image_type == "both":
             # Both images must come from the same successful producer attempt.
             build["overlay_images"] = {target: build["prefix"] +
@@ -1349,19 +1362,15 @@ def prepare(folder):
     overlay_images = build.get("overlay_images", {}) if image_type == "both" else {}
     if image_type == "both" and set(overlay_images) != set(targets):
         raise ValueError("Saved request does not contain both images for every selected target")
-    for url in [*(build["images"].values() if previous and not native else []), *overlay_images.values()]:
-        check_download(url, access)
-    image_urls = [] if native else [*build["images"].values(), *overlay_images.values()]
     dispatcher_access = access
     if os.environ.get("QLI_S3_TOKEN") or os.environ.get("QLI_ARTIFACT_TOKEN"):
         # GitHub and the dispatcher can use different registered credentials.
         # A successful controller probe alone cannot prove LAVA can fetch images.
         record = lava().get(f"/api/v0.2/remote-artifact-tokens/{token_name}/")
         dispatcher_access = {"qli_token": record.get("token")}
-        if dispatcher_access["qli_token"] != access.get("qli_token"):
-            for url in [*([audio_url] if legacy_media else []), *image_urls]:
-                if urlsplit(url).hostname == "qli-prod-artifacts.qualcomm.com":
-                    check_download(url, dispatcher_access)
+        if (legacy_media and dispatcher_access["qli_token"] != access.get("qli_token") and
+                urlsplit(audio_url).hostname == "qli-prod-artifacts.qualcomm.com"):
+            check_download(audio_url, dispatcher_access)
     source_url = f"https://github.com/{repository}/archive/{sha}.tar.gz"
     manifest = dict(pr=number, sha=sha, merge_base=base, repository=repository,
                     distro=distro, image_type=image_type, build=build, run_id=run_id,
@@ -1387,8 +1396,13 @@ def prepare(folder):
                             cache=media_cache, access=access, dispatcher_access=dispatcher_access)
     (folder / "jobs").mkdir()
     baseline_job_count = 0
-    verified_native_urls = set()
+    verified_image_urls = set()
     for target, variant in ((target, variant) for target in targets for variant in variants):
+        if build.get("unavailable_images", {}).get(target):
+            reason = f"{target} ({variant}): {build['unavailable_images'][target]}"
+            print(f"SKIP {reason}", flush=True)
+            manifest["unavailable_targets"].append(reason)
+            continue
         image_name = variants[variant]
         rootfs_url = "" if native else (overlay_images if image_type == "both" and variant == "overlay" else build["images"])[target]
         variant_fields = {"image_variant": variant} if image_type == "both" else {}
@@ -1413,19 +1427,29 @@ def prepare(folder):
                 url = context["ROOTFS_URL"]
                 if previous and build["images"].get(target, url) != url:
                     raise ValueError("Native deployment no longer matches the immutable image request")
-                if url not in verified_native_urls:
-                    check_download(url, access)
-                    if dispatcher_access is not access and dispatcher_access.get("qli_token") != access.get("qli_token"):
-                        check_download(url, dispatcher_access)
-                    verified_native_urls.add(url)
             except (ValueError, TemplateError) as failure:
                 reason = f"{target}: {failure}"
                 print(reason)
                 manifest["unavailable_targets"].append(reason)
                 continue
-            build["images"][target] = url
         else:
             jobs, excluded = render_baseline(plans, target, context, config)
+        url = context["ROOTFS_URL"]
+        try:
+            if url not in verified_image_urls:
+                check_download(url, access)
+                if dispatcher_access is not access and dispatcher_access.get("qli_token") != access.get("qli_token"):
+                    check_download(url, dispatcher_access)
+                verified_image_urls.add(url)
+        except ValueError as failure:
+            if not native and not isinstance(failure, ArtifactUnavailable):
+                raise
+            reason = f"{target} ({variant}): {failure}"
+            print(f"SKIP {reason}", flush=True)
+            manifest["unavailable_targets"].append(reason)
+            continue
+        if native:
+            build["images"][target] = url
         if include_meta_qcom:
             baseline_job_count += len(jobs)
         manifest["exclusions"].extend(f"{variant}: {item}" if image_type == "both" else item for item in excluded)
