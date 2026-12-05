@@ -8504,6 +8504,7 @@ systemd_service_show() {
     SYSTEMD_SERVICE_ACTIVE_STATE=""
     SYSTEMD_SERVICE_SUB_STATE=""
     SYSTEMD_SERVICE_CONDITION_RESULT=""
+    SYSTEMD_SERVICE_CONDITION_TIMESTAMP_MONOTONIC=""
     SYSTEMD_SERVICE_CONDITIONS=""
     SYSTEMD_SERVICE_FRAGMENT_PATH=""
 
@@ -8527,6 +8528,7 @@ systemd_service_show() {
     SYSTEMD_SERVICE_ACTIVE_STATE=$(sed -n 's/^ActiveState=//p' "$sss_output" | head -n 1)
     SYSTEMD_SERVICE_SUB_STATE=$(sed -n 's/^SubState=//p' "$sss_output" | head -n 1)
     SYSTEMD_SERVICE_CONDITION_RESULT=$(sed -n 's/^ConditionResult=//p' "$sss_output" | head -n 1)
+    SYSTEMD_SERVICE_CONDITION_TIMESTAMP_MONOTONIC=$(sed -n 's/^ConditionTimestampMonotonic=//p' "$sss_output" | head -n 1)
     SYSTEMD_SERVICE_CONDITIONS=$(sed -n 's/^Conditions=//p' "$sss_output" | head -n 1)
     SYSTEMD_SERVICE_FRAGMENT_PATH=$(sed -n 's/^FragmentPath=//p' "$sss_output" | head -n 1)
     return "$SYSTEMD_SERVICE_SHOW_STATUS"

@@ -46,7 +46,8 @@ fi
 log_info "Checking the installed $SERVICE_NAME unit state"
 systemd_service_show "$SERVICE_NAME" "$STATUS_LOG" 5 \
     --property=LoadState --property=ActiveState --property=SubState \
-    --property=ConditionResult --property=Conditions --property=FragmentPath
+    --property=ConditionResult --property=ConditionTimestampMonotonic \
+    --property=Conditions --property=FragmentPath
 SYSTEMCTL_STATUS=$SYSTEMD_SERVICE_SHOW_STATUS
 SYSTEMCTL_TIMED_OUT=$SYSTEMD_SERVICE_SHOW_TIMED_OUT
 
@@ -78,7 +79,14 @@ if [ "$SYSTEMD_SERVICE_ACTIVE_STATE" = active ] &&
     test_result_finish
 fi
 
+SYSTEMD_CONDITION_EVALUATED=0
+case "$SYSTEMD_SERVICE_CONDITION_TIMESTAMP_MONOTONIC" in
+    ''|*[!0-9]*) ;;
+    *[1-9]*) SYSTEMD_CONDITION_EVALUATED=1 ;;
+esac
+
 if [ "$SYSTEMD_SERVICE_CONDITION_RESULT" = no ] &&
+   [ "$SYSTEMD_CONDITION_EVALUATED" -eq 1 ] &&
    [ "$SYSTEMD_SERVICE_ACTIVE_STATE" = inactive ] &&
    [ "$SYSTEMD_SERVICE_SUB_STATE" = dead ]; then
     case "$SYSTEMD_SERVICE_CONDITIONS" in
