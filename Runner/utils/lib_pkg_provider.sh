@@ -901,7 +901,7 @@ pkg_network_status() {
         fi
 
         if [ "$net_rc" -eq 2 ]; then
-            pkg_log_warn "Network has IP but internet probe failed; internal mirrors may still work"
+            pkg_log_warn "Uplink has IPv4 but the probe was inconclusive, configured repositories will verify access"
             return 0
         fi
 
@@ -954,7 +954,7 @@ pkg_ensure_network_ready() {
     fi
 
     if pkg_network_status; then
-        pkg_log_pass "Network is ready for package operations"
+        pkg_log_info "Network interface available, checking configured repositories during package operations"
         return 0
     fi
 
@@ -978,7 +978,7 @@ pkg_ensure_network_ready() {
         sleep "$net_retry_sleep"
 
         if pkg_network_status; then
-            pkg_log_pass "Network recovered successfully"
+            pkg_log_info "Network interface recovered, checking configured repositories during package operations"
             return 0
         fi
 

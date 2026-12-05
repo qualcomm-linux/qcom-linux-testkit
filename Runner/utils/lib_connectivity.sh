@@ -304,16 +304,22 @@ infer_wifi_driver_cfgs() {
     done
 }
 
-# wifi_filter_regulatory_warnings <captured-log> <warning-file>
+# wifi_filter_regulatory_warnings <captured-log> <warning-file> [rejection-file]
 # Print remaining lines and retain only optional global database lookup warnings.
+# An explicit rejection file defers the exact global DB rejection for runtime
+# validation. Two-argument callers retain that rejection as an error.
 # No kernel read or readiness claim occurs. Callers must validate their runtime.
 # Return 0 on successful classification, 2 on unavailable input/output.
 wifi_filter_regulatory_warnings() (
     wfrw_input="$1"
     wfrw_warnings="$2"
+    wfrw_rejections="${3:-}"
     [ -r "$wfrw_input" ] || return 2
     : >"$wfrw_warnings" || return 2
-    awk -v warnings="$wfrw_warnings" '
+    if [ -n "$wfrw_rejections" ]; then
+        : >"$wfrw_rejections" || return 2
+    fi
+    awk -v warnings="$wfrw_warnings" -v rejections="$wfrw_rejections" '
         {
             text=$0
             sub(/^[[:space:]]*/, "", text)
@@ -323,6 +329,8 @@ wifi_filter_regulatory_warnings() (
             if (text ~ /^cfg80211: failed to load regulatory[.]db[[:space:]]*$/ ||
                 text ~ /^[^:]*regulatory: Direct firmware load for regulatory[.]db failed with error -2[[:space:]]*$/) {
                 print $0 >> warnings
+            } else if (rejections != "" && text ~ /^cfg80211: loaded regulatory[.]db is malformed or signature is missing\/invalid[[:space:]]*$/) {
+                print $0 >> rejections
             } else {
                 print
             }
@@ -330,17 +338,22 @@ wifi_filter_regulatory_warnings() (
     ' "$wfrw_input" || return 2
 )
 
-# wifi_fallback_runtime_ready <driver> <controller> <mac|regulatory> <output-directory>
+# wifi_fallback_runtime_ready <driver> <controller> <mac|regulatory|regdb> <output-directory> [phy]
 # Validate the exact warning owner through bound PHY/netdev state. No mutation.
 # Print readiness diagnostics. Return 0 when usable, 1 when broken, 2 when the
-# image lacks required evidence tools. Retain bounded iw output in the directory.
+# image lacks required evidence tools or a regdb query is unavailable. Retain
+# bounded iw output in the directory. The optional PHY selects one exact radio.
 wifi_fallback_runtime_ready() (
     wfr_driver="$1"
     wfr_controller="$2"
     wfr_kind="$3"
     wfr_out="$4"
+    wfr_selected_phy="${5:-}"
     for wfr_phy in /sys/class/ieee80211/*; do
         [ -d "$wfr_phy" ] || continue
+        if [ -n "$wfr_selected_phy" ] && [ "${wfr_phy##*/}" != "$wfr_selected_phy" ]; then
+            continue
+        fi
         wfr_device=$(readlink -f "$wfr_phy/device") || continue
         [ "${wfr_device##*/}" = "$wfr_controller" ] || continue
         wfr_bound=$(readlink -f "$wfr_device/driver") || continue
@@ -368,33 +381,78 @@ wifi_fallback_runtime_ready() (
             return 1
         fi
         log_info "WiFi fallback owner=$wfr_controller driver=$wfr_driver phy=${wfr_phy##*/} interface=$wfr_netdev effective_mac=$wfr_mac"
-        [ "$wfr_kind" = regulatory ] || return 0
+        [ "$wfr_kind" = regulatory ] || [ "$wfr_kind" = regdb ] || return 0
         if ! command -v iw >/dev/null 2>&1; then
-            log_warn "Regulatory fallback health is unverified, image-provided iw is required"
+            log_warn "Regulatory fallback health is unverified for $wfr_netdev, provide iw to query its domain and channels"
             return 2
         fi
         wfr_name=${wfr_phy##*/}
-        run_with_timeout_log 5 "$wfr_out/$wfr_name-info.log" iw phy "$wfr_name" info || return 1
-        run_with_timeout_log 5 "$wfr_out/$wfr_name-reg.log" iw reg get || return 1
-        # A retained domain must have rules and the selected PHY must expose
-        # usable channels. NO-IR/passive channels are valid, disabled ones are not.
-        awk '/\*.*MHz.*\[[0-9]+\]/ && !/disabled/ { usable=1 }
-             END { exit !usable }' "$wfr_out/$wfr_name-info.log" || return 1
-        awk -v selected="${wfr_name#phy}" '
+        for wfr_query in info reg; do
+            case "$wfr_query" in
+                info)
+                    set -- iw phy "$wfr_name" info
+                    ;;
+                reg)
+                    set -- iw reg get
+                    ;;
+            esac
+            run_with_timeout_log 5 "$wfr_out/$wfr_name-$wfr_query.log" "$@"
+            wfr_status=$?
+            log_file_with_label "WIFI-$wfr_query" "$wfr_out/$wfr_name-$wfr_query.log"
+            if [ "$wfr_status" -ne 0 ]; then
+                if [ ! -d "$wfr_phy" ] ||
+                   [ "$(readlink -f "$wfr_phy/device/driver" 2>/dev/null)" != "$wfr_bound" ]; then
+                    log_fail "WiFi phy=$wfr_name lost its driver binding during regulatory validation"
+                    return 1
+                fi
+                log_warn "Cannot query $wfr_name $wfr_query, exit_status=$wfr_status, regulatory readiness is unverified"
+                if [ "$wfr_kind" = regdb ]; then
+                    return 2
+                fi
+                return 1
+            fi
+            # A successful channel query can establish a real failure even if
+            # the subsequent domain query is unavailable.
+            if [ "$wfr_query" = info ] &&
+               ! awk '/\*.*MHz.*\[[0-9]+\]/ && !/disabled/ { usable=1 }
+                    END { exit !usable }' "$wfr_out/$wfr_name-info.log"; then
+                log_fail "WiFi fallback phy=$wfr_name has no usable channels"
+                return 1
+            fi
+        done
+        # A retained domain must have rules for the selected PHY. The channel
+        # query above accepts NO-IR/passive channels, but not disabled channels.
+        wfr_index=$(cat "$wfr_phy/index" 2>/dev/null || printf '%s' "${wfr_name#phy}")
+        case "$wfr_index" in
+            ''|*[!0-9]*)
+                log_warn "Cannot identify the regulatory index for phy=$wfr_name"
+                return 2
+                ;;
+        esac
+        if ! awk -v selected="$wfr_index" -v kind="$wfr_kind" '
             /^global/ { section="global" }
             /^phy#/ {
                 id=$1
                 sub(/^phy#/, "", id)
                 section=id
                 if (id == selected) found=1
+                if (id == selected && /\(self-managed\)/) self_managed=1
             }
             /^[[:space:]]*country ([A-Z][A-Z]|00):/ { country[section]=1 }
             /^[[:space:]]*\([0-9]+.* - [0-9]+/ { rules[section]=1 }
             END {
                 key=found ? selected : "global"
+                if (kind == "regdb" && !(found && self_managed)) exit 1
                 exit !(country[key] && rules[key])
             }
-        ' "$wfr_out/$wfr_name-reg.log" || return 1
+        ' "$wfr_out/$wfr_name-reg.log"; then
+            if [ "$wfr_kind" = regdb ]; then
+                log_fail "WiFi fallback phy=$wfr_name lacks a self-managed domain with valid rules"
+            else
+                log_fail "WiFi fallback phy=$wfr_name has no usable regulatory domain rules"
+            fi
+            return 1
+        fi
         log_info "WiFi regulatory fallback owner=$wfr_controller retains a domain with usable channels, no country change was requested by this test"
         return 0
     done
@@ -402,7 +460,80 @@ wifi_fallback_runtime_ready() (
     return 1
 )
 
-# wifi_classify_probe_failures <captured-directory> [initial|final]
+# wifi_regulatory_database_ready <output-directory> [regulatory|driver]
+# Check every PHY against its own self-managed domain and channels by default.
+# Driver scope accepts registered ath12k readiness when queries are unavailable,
+# without claiming domain/channel validation. Known faults still fail.
+# Replay diagnostics without changing the radio or reading the kernel log.
+# Return 0 for verified readiness, 1 for broken state, 2 for unavailable evidence.
+wifi_regulatory_database_ready() (
+    wrdr_out="$1"
+    wrdr_scope="${2:-regulatory}"
+    case "$wrdr_scope" in
+        regulatory|driver)
+            ;;
+        *)
+            return 2
+            ;;
+    esac
+    wrdr_count=0
+    wrdr_failed=0
+    wrdr_unverified=0
+    for wrdr_phy in /sys/class/ieee80211/*; do
+        [ -d "$wrdr_phy" ] || continue
+        wrdr_count=$((wrdr_count + 1))
+        wrdr_device=$(readlink -f "$wrdr_phy/device") || wrdr_device=""
+        wrdr_driver=$(readlink -f "$wrdr_phy/device/driver") || wrdr_driver=""
+        if [ -z "$wrdr_device" ] || [ ! -d "$wrdr_driver" ]; then
+            log_fail "WiFi phy=${wrdr_phy##*/} has no bound driver for regulatory validation"
+            wrdr_failed=1
+            continue
+        fi
+        wifi_fallback_runtime_ready "${wrdr_driver##*/}" "${wrdr_device##*/}" \
+            regdb "$wrdr_out" "${wrdr_phy##*/}"
+        wrdr_status=$?
+        case "$wrdr_status" in
+            0)
+                ;;
+            2)
+                case "$wrdr_scope:${wrdr_driver##*/}" in
+                    driver:ath12k_pci|driver:ath12k_wifi7_pci)
+                        # ath12k initializes a self-managed domain and
+                        # unregisters its hardware on initial regd failure.
+                        # Recheck this exact PHY/netdev after an unavailable
+                        # query so a disappearing device cannot pass.
+                        if wifi_fallback_runtime_ready "${wrdr_driver##*/}" \
+                            "${wrdr_device##*/}" mac "$wrdr_out" "${wrdr_phy##*/}"; then
+                            log_warn "WiFi phy=${wrdr_phy##*/} has registered self-managed ath12k driver readiness, detailed regulatory validation is unavailable"
+                        else
+                            wrdr_failed=1
+                        fi
+                        ;;
+                    *)
+                        wrdr_unverified=1
+                        ;;
+                esac
+                ;;
+            *)
+                wrdr_failed=1
+                ;;
+        esac
+    done
+    if [ "$wrdr_count" -eq 0 ]; then
+        log_fail "Rejected global regulatory database has no bound wireless PHY to validate"
+        return 1
+    fi
+    [ "$wrdr_failed" -eq 0 ] || return 1
+    [ "$wrdr_unverified" -eq 0 ] || return 2
+    if [ "$wrdr_scope" = driver ]; then
+        log_warn "Global regulatory database rejected, driver readiness is verified for all $wrdr_count PHYs, retaining the image warning"
+    else
+        log_warn "Global regulatory database rejected, all $wrdr_count PHYs have usable self-managed rules, retaining the image warning"
+    fi
+    return 0
+)
+
+# wifi_classify_probe_failures <captured-directory> [initial|final] [regulatory|driver]
 # Classify retained scanner candidates without a new kernel read. Initial checks
 # defer only documented fallbacks, final checks require matching runtime proof.
 # Print diagnostics and retain candidates/readiness/failures. Return 0 for faults,
@@ -410,6 +541,14 @@ wifi_fallback_runtime_ready() (
 wifi_classify_probe_failures() (
     wcp_dir="$1"
     wcp_phase="${2:-final}"
+    wcp_scope="${3:-regulatory}"
+    case "$wcp_scope" in
+        regulatory|driver)
+            ;;
+        *)
+            return 2
+            ;;
+    esac
     case "$wcp_phase" in
         initial|final)
             ;;
@@ -419,7 +558,8 @@ wifi_classify_probe_failures() (
     esac
     [ -s "$wcp_dir/dmesg_snapshot.log" ] && [ -r "$wcp_dir/dmesg_errors.log" ] || return 2
     wifi_filter_regulatory_warnings "$wcp_dir/dmesg_errors.log" \
-        "$wcp_dir/wifi_regulatory_warnings.log" >"$wcp_dir/wifi_candidates.log" || return 2
+        "$wcp_dir/wifi_regulatory_warnings.log" "$wcp_dir/wifi_regulatory_rejections.log" \
+        >"$wcp_dir/wifi_candidates.log" || return 2
     : >"$wcp_dir/wifi_fallbacks.log" || return 2
     : >"$wcp_dir/wifi_fallback_owners.log" || return 2
     awk -v warnings="$wcp_dir/wifi_fallbacks.log" \
@@ -465,6 +605,25 @@ wifi_classify_probe_failures() (
         log_file_with_label WIFI-REGULATORY "$wcp_dir/wifi_regulatory_warnings.log"
     fi
     wcp_unverified=0
+    if [ -s "$wcp_dir/wifi_regulatory_rejections.log" ]; then
+        log_warn "Global regulatory database was rejected, checking whether each radio uses independent rules"
+        log_file_with_label WIFI-REGULATORY "$wcp_dir/wifi_regulatory_rejections.log"
+        if [ "$wcp_phase" = final ]; then
+            wifi_regulatory_database_ready "$wcp_dir" "$wcp_scope" >"$wcp_dir/wifi_regulatory_readiness.log" 2>&1
+            wcp_status=$?
+            log_file_with_label WIFI-REGULATORY-READINESS "$wcp_dir/wifi_regulatory_readiness.log"
+            case "$wcp_status" in
+                0)
+                    ;;
+                2)
+                    wcp_unverified=1
+                    ;;
+                *)
+                    cat "$wcp_dir/wifi_regulatory_rejections.log" >>"$wcp_dir/wifi_probe_failures.log" || return 2
+                    ;;
+            esac
+        fi
+    fi
     sort -u "$wcp_dir/wifi_fallback_owners.log" >"$wcp_dir/wifi_fallback_owners.list" || return 2
     while IFS='|' read -r wcp_driver wcp_owner wcp_kind; do
         if [ "$wcp_phase" = initial ]; then
@@ -492,6 +651,7 @@ wifi_classify_probe_failures() (
         log_file_with_label WIFI-FALLBACK "$wcp_dir/wifi_fallbacks.log"
     fi
     if [ -s "$wcp_dir/wifi_probe_failures.log" ]; then
+        log_info "WiFi probe/runtime findings phase=$wcp_phase, full findings follow and are saved in $wcp_dir/wifi_probe_failures.log"
         log_file_with_label WIFI-ERROR "$wcp_dir/wifi_probe_failures.log"
         return 0
     fi
@@ -499,8 +659,9 @@ wifi_classify_probe_failures() (
     return 1
 )
 
-# wifi_has_probe_failures <output-directory> [tag] [initial|final]
+# wifi_has_probe_failures <output-directory> [tag] [initial|final] [regulatory|driver]
 # Capture WiFi kernel health and classify through the shared runtime contract.
+# Replay driver information, warnings and errors from the same snapshot.
 # Return 0 for faults, 1 for no confirmed faults, 2 for unavailable evidence.
 wifi_has_probe_failures() {
     wpf_out="${1:-$PWD/wifi_dmesg}"
@@ -514,16 +675,46 @@ wifi_has_probe_failures() {
         log_warn "[$wpf_tag] Kernel health unverified, inspect $wpf_out/dmesg_access.log"
         return 2
     fi
-    wifi_classify_probe_failures "$wpf_out" "${3:-final}"
+    # A successful probe need not print a success message. Keep driver events
+    # as diagnostics, callers must still require bound runtime PHY evidence.
+    awk -v drivers="$wpf_include" '
+        {
+            text=tolower($0)
+            sub(/^[[:space:]]*/, "", text)
+            while (text ~ /^\[[^]]*\]/) sub(/^\[[^]]*\][[:space:]]*/, "", text)
+            if (text ~ "^(" drivers ")([[:space:]][^:]*)?:") print
+        }
+    ' "$wpf_out/dmesg_snapshot.log" >"$wpf_out/wifi_driver_events.log" || return 2
+    if [ -s "$wpf_out/wifi_driver_events.log" ]; then
+        log_info "WiFi driver events phase=${3:-final}, saved in $wpf_out/wifi_driver_events.log"
+        log_file_with_label WIFI-DRIVER "$wpf_out/wifi_driver_events.log"
+    else
+        log_info "No WiFi driver messages retained in this snapshot, runtime registration must establish readiness"
+    fi
+    wifi_classify_probe_failures "$wpf_out" "${3:-final}" "${4:-regulatory}"
+    wpf_status=$?
+    case "$wpf_status" in
+        0)
+            log_fail "[WIFI-PROBE] phase=${3:-final} status=fault, captured errors remain failures even after recovery"
+            ;;
+        1)
+            log_info "[WIFI-PROBE] phase=${3:-final} status=no-confirmed-faults, runtime readiness is checked separately"
+            ;;
+        2)
+            log_warn "[WIFI-PROBE] phase=${3:-final} status=unverified, required health evidence is unavailable"
+            ;;
+    esac
+    return "$wpf_status"
 }
 
 # wifi_dump_runtime_info [output-directory]
-# Print bounded iw/ip and sysfs diagnostics, retaining full command output in CWD.
+# Print full captured iw/ip and sysfs diagnostics, using ifconfig if ip is absent.
+# Retain command output in the selected directory.
 # No radio changes or kernel reads occur. Return 1 only for artifact setup failure.
 wifi_dump_runtime_info() {
     wdr_out="${1:-$PWD/wifi_runtime}"
     mkdir -p "$wdr_out" || return 1
-    for wdr_label in iw-dev iw-phy iw-reg ip-link; do
+    for wdr_label in iw-dev iw-phy iw-reg ip-link ifconfig; do
         case "$wdr_label" in
             iw-dev)
                 set -- iw dev
@@ -537,19 +728,31 @@ wifi_dump_runtime_info() {
             ip-link)
                 set -- ip -details link show
                 ;;
+            ifconfig)
+                if command -v ip >/dev/null 2>&1 ||
+                   ! command -v ifconfig >/dev/null 2>&1; then
+                    continue
+                fi
+                set -- ifconfig -a
+                ;;
         esac
         if command -v "$1" >/dev/null 2>&1; then
             run_with_timeout_log 5 "$wdr_out/$wdr_label.log" "$@"
             wdr_status=$?
             log_info "WiFi diagnostic=$wdr_label exit_status=$wdr_status artifact=$wdr_out/$wdr_label.log"
-            log_file_with_label "$wdr_label" "$wdr_out/$wdr_label.log" 80
+            log_file_with_label "$wdr_label" "$wdr_out/$wdr_label.log"
         else
-            log_warn "WiFi diagnostic=$wdr_label unavailable, image has no $1"
+            wdr_message="WiFi diagnostic=$wdr_label unavailable, image has no $1"
+            printf '%s\n' "$wdr_message" >"$wdr_out/$wdr_label.log" || return 1
+            log_warn "$wdr_message"
         fi
     done
     : >"$wdr_out/sysfs.log" || return 1
+    wdr_phy_count=0
+    wdr_net_count=0
     for wdr_phy_path in /sys/class/ieee80211/*; do
         [ -d "$wdr_phy_path" ] || continue
+        wdr_phy_count=$((wdr_phy_count + 1))
         wdr_phy_device=$(readlink -f "$wdr_phy_path/device" 2>/dev/null || true)
         wdr_phy_driver=$(readlink -f "$wdr_phy_path/device/driver" 2>/dev/null || true)
         printf 'phy=%s driver=%s device=%s\n' "${wdr_phy_path##*/}" \
@@ -569,6 +772,7 @@ wifi_dump_runtime_info() {
     for n in /sys/class/net/*; do
         [ -e "$n" ] || continue
         [ -e "$n/phy80211" ] || [ -d "$n/wireless" ] || continue
+        wdr_net_count=$((wdr_net_count + 1))
         i="${n##*/}"
         marker="$i:"
         for wdr_property in address addr_assign_type flags operstate; do
@@ -588,7 +792,8 @@ wifi_dump_runtime_info() {
             "$(cat "$wdr_radio/name" 2>/dev/null)" "$(cat "$wdr_radio/soft" 2>/dev/null)" \
             "$(cat "$wdr_radio/hard" 2>/dev/null)" >>"$wdr_out/sysfs.log"
     done
-    log_file_with_label WIFI-SYSFS "$wdr_out/sysfs.log" 80
+    printf 'registered_phys=%s wireless_interfaces=%s\n' "$wdr_phy_count" "$wdr_net_count" >>"$wdr_out/sysfs.log"
+    log_file_with_label WIFI-SYSFS "$wdr_out/sysfs.log"
     return 0
 }
 
@@ -710,7 +915,9 @@ wifi_family_has_phy() (
     for wifi_phy in /sys/class/ieee80211/*; do
         [ -d "$wifi_phy" ] || continue
         if [ "$(wifi_bound_family "$wifi_phy/device")" = "$1" ]; then
-            log_info "WiFi family $1 has runtime PHY ${wifi_phy##*/}" >&2
+            wifi_phy_device=$(readlink -f "$wifi_phy/device") || continue
+            wifi_phy_driver=$(readlink -f "$wifi_phy/device/driver") || continue
+            log_info "[WIFI-REGISTRATION] family=$1 driver=${wifi_phy_driver##*/} device=$wifi_phy_device phy=${wifi_phy##*/} status=bound-phy" >&2
             return 0
         fi
     done
