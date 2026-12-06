@@ -26,12 +26,20 @@ on:
         description: Full PR commit SHA, empty resolves current PR head. Reruns retain the original SHA.
         type: string
       distro:
-        description: Image distro. meta-qcom-main and meta-qcom-lts-6.18 use Yocto builds from master.
+        description: Image distro or exact Yocto build profile from master. Unpublished profiles/boards are reported without substitution.
         default: meta-qcom-main
         type: choice
         options:
           - meta-qcom-main
           - meta-qcom-lts-6.18
+          - performance
+          - performance_linux-qcom-rt-6.18
+          - qcom-distro-catchall
+          - qcom-distro-catchall_linux-qcom-rt-6.18
+          - qcom-distro_linux-qcom-next-rt
+          - qcom-distro_linux-qcom-next
+          - qcom-distro_linux-qcom-rt-6.18
+          - qcom-distro_u-boot-qcom
           - debian
           - ubuntu
           - centos

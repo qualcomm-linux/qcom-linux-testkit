@@ -29,8 +29,24 @@ import requests
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
-IMAGE_DISTROS = {"meta-qcom-main": "qcom-distro", "meta-qcom-lts-6.18": "qcom-distro_linux-qcom-6.18",
-                 "qcom-distro": "qcom-distro", "qcom-distro_linux-qcom-6.18": "qcom-distro_linux-qcom-6.18"}
+# Image publication profiles do not each have their own pre-merge test job.
+# Reuse its target list and plan pin, never its image directory or filenames.
+PREMERGE_PROFILES = {
+    "qcom-distro": "qcom-distro",
+    "qcom-distro_linux-qcom-6.18": "qcom-distro_linux-qcom-6.18",
+    "performance": "qcom-distro",
+    "performance_linux-qcom-rt-6.18": "qcom-distro_linux-qcom-6.18",
+    "qcom-distro-catchall": "qcom-distro",
+    "qcom-distro-catchall_linux-qcom-rt-6.18": "qcom-distro_linux-qcom-6.18",
+    "qcom-distro_linux-qcom-next-rt": "qcom-distro",
+    "qcom-distro_linux-qcom-next": "qcom-distro",
+    "qcom-distro_linux-qcom-rt-6.18": "qcom-distro_linux-qcom-6.18",
+    "qcom-distro_u-boot-qcom": "qcom-distro",
+}
+IMAGE_DISTROS = {profile: profile for profile in PREMERGE_PROFILES} | {
+    "meta-qcom-main": "qcom-distro",
+    "meta-qcom-lts-6.18": "qcom-distro_linux-qcom-6.18",
+}
 # Reuse the trusted repository's inventory parser, independent of the launch directory.
 sys.path.insert(1, str(ROOT / "scripts"))
 
@@ -370,6 +386,7 @@ def stage_media(job, documents, resolve, token_name):
 
 def select_targets(gh, config, distro, requested):
     """Resolve machines or configured device types against the selected pre-merge list."""
+    premerge_profile = PREMERGE_PROFILES[distro]
     repository = config["artifact_repository"]
     revision = gh.get(f"/repos/{repository}/commits/{config['target_ref']}")["sha"]
     response = gh.get(f"/repos/{repository}/contents/{config['target_workflow']}", ref=revision)
@@ -378,10 +395,11 @@ def select_targets(gh, config, distro, requested):
     for name, job in document["jobs"].items():
         settings = job.get("with", {})
         profile = settings.get("distro_name", "") + settings.get("distro_suffix", "")
-        if profile == distro and settings.get("devices_premerge"):
+        if profile == premerge_profile and settings.get("devices_premerge"):
             matches.append((name, settings))
     if len(matches) != 1:
-        raise ValueError(f"Expected one enabled meta-qcom pre-merge profile for {distro}")
+        raise ValueError(f"Expected one enabled meta-qcom pre-merge profile for {premerge_profile} "
+                         f"(image profile {distro})")
     name, settings = matches[0]
     targets = [target.strip() for target in settings["devices_premerge"].split(",")]
     if (len(targets) != len(set(targets)) or
@@ -434,7 +452,9 @@ def select_targets(gh, config, distro, requested):
     plans_revision = gh.get("/repos/qualcomm-linux/lava-test-plans/commits/" + quote(plans_ref, safe=""))["sha"]
     if not re.fullmatch(r"[0-9a-f]{40}", plans_revision):
         raise ValueError("meta-qcom lava-test-plans reference did not resolve to a commit")
+    print(f"Image profile {distro} uses {premerge_profile} pre-merge targets and plans")
     return dict(repository=repository, revision=revision, workflow=config["target_workflow"],
+                image_profile=distro, premerge_profile=premerge_profile,
                 plans_ref=plans_ref, plans_revision=plans_revision,
                 job=name, kernel=settings.get("kernel"), targets=targets, selected=selected,
                 excluded=excluded)
@@ -680,7 +700,8 @@ def resolve_plans(folder):
         elif distro_choice in IMAGE_DISTROS:
             target_matrix = select_targets(producer, config, IMAGE_DISTROS[distro_choice], os.environ.get("TARGETS", "meta-qcom"))
         else:
-            raise ValueError("Choose meta-qcom-main, meta-qcom-lts-6.18, debian, ubuntu or centos")
+            raise ValueError("Choose an image distro/profile from: " +
+                             ", ".join(list(IMAGE_DISTROS) + list(config.get("native_images", {}))))
     revision = target_matrix["plans_revision"]
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("Invalid saved lava-test-plans commit")
@@ -1267,7 +1288,8 @@ def prepare(folder):
     distro_choice = os.environ.get("IMAGE_DISTRO", "meta-qcom-main")
     native = distro_choice in config.get("native_images", {})
     if distro_choice not in IMAGE_DISTROS and not native:
-        raise ValueError("Choose meta-qcom-main, meta-qcom-lts-6.18, debian, ubuntu or centos")
+        raise ValueError("Choose an image distro/profile from: " +
+                         ", ".join(list(IMAGE_DISTROS) + list(config.get("native_images", {}))))
     distro = distro_choice if native else IMAGE_DISTROS[distro_choice]
     producer = API(GITHUB, os.environ.get("META_QCOM_READ_TOKEN") or os.environ.get("GH_TOKEN", ""))
     target_matrix = json.loads((folder / "target-matrix.json").read_text(encoding="utf-8"))
