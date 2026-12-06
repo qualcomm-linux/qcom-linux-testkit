@@ -37,6 +37,8 @@ fi
 . "$TOOLS/functestlib.sh"
 # shellcheck disable=SC1091
 . "$TOOLS/lib_connectivity.sh"
+# shellcheck disable=SC1091
+. "$TOOLS/lib_pkg_provider.sh"
 
 TESTNAME="WiFi_Firmware_Driver"
 RES_FILE="$SCRIPT_DIR/$TESTNAME.res"
@@ -81,6 +83,7 @@ parse_args() {
 if ! parse_args "$@"; then
     test_result_finish FAIL "Invalid WiFi readiness options"
 fi
+wifi_dependency_recovery="${CHECK_DEPS_RECOVER:-1}"
 # shellcheck disable=SC2034 # Consumed by check_dependencies.
 CHECK_DEPS_RECOVER=0
 if ! check_dependencies find grep cat stat awk readlink sort mktemp tr; then
@@ -91,12 +94,13 @@ WIFI_FW_PROBE_LOG_DIR="${WIFI_FW_PROBE_LOG_DIR:-$RESULT_DIR}"
 WIFI_FW_PROBE_LOG_TAG="${WIFI_FW_PROBE_LOG_TAG:-WiFi_Firmware_Driver/probe}"
 WIFI_FW_LOAD_LOG_TAG="${WIFI_FW_LOAD_LOG_TAG:-WiFi_Firmware_Driver/firmware}"
 WIFI_HEALTH_UNVERIFIED=0
-wifi_has_probe_failures "$WIFI_FW_PROBE_LOG_DIR/initial" "$WIFI_FW_PROBE_LOG_TAG" initial
+# Retain boot evidence before driver preparation or optional network recovery.
+wifi_has_probe_failures "$WIFI_FW_PROBE_LOG_DIR/initial" "$WIFI_FW_PROBE_LOG_TAG" initial driver
 probe_rc=$?
 case "$probe_rc" in
     0)
         wifi_dump_runtime_info "$RESULT_DIR/runtime" || true
-        test_result_finish FAIL "WiFi driver probe/runtime errors captured in $WIFI_FW_PROBE_LOG_DIR/initial"
+        test_result_finish FAIL "WiFi driver probe/runtime errors shown above as WIFI-ERROR, saved in $WIFI_FW_PROBE_LOG_DIR/initial/wifi_probe_failures.log"
         ;;
     2)
         WIFI_HEALTH_UNVERIFIED=1
@@ -113,6 +117,20 @@ if [ -z "$wifi_families" ]; then
         test_result_finish FAIL "WiFi boot fallback has no matching runtime driver or PHY"
     fi
     test_result_finish SKIP "No supported WiFi family identified from runtime drivers or device modaliases, firmware directories alone do not identify hardware"
+fi
+# Recover optional diagnostics on supported host distros. Existing tools,
+# image-only execution and package-provider opt-outs keep their behavior.
+if pkg_package_recovery_supported_os "$(pkg_detect_os_id)" &&
+   [ "$wifi_dependency_recovery" = 1 ] &&
+   pkg_check_dependencies_recover_enabled; then
+    for wifi_tool in iw ip; do
+        if command -v "$wifi_tool" >/dev/null 2>&1; then
+            continue
+        fi
+        if ! pkg_ensure_command "$wifi_tool"; then
+            log_warn "Could not install $wifi_tool, continuing WiFi checks with image-provided tools and sysfs"
+        fi
+    done
 fi
 for wifi_family in $wifi_families; do
     log_info "Runtime WiFi family: $wifi_family"
@@ -131,8 +149,11 @@ for wifi_family in $wifi_families; do
         test_result_record FAIL "WiFi $wifi_family has no bound wireless PHY, inspect firmware and driver initialization"
     fi
 done
+# Print registration and interface evidence for successful checks too. Retained
+# and final kernel health below still decide whether this readiness is healthy.
+wifi_dump_runtime_info "$RESULT_DIR/runtime" || true
 # Validate retained boot candidates even if preparation changed the ring buffer.
-wifi_classify_probe_failures "$WIFI_FW_PROBE_LOG_DIR/initial"
+wifi_classify_probe_failures "$WIFI_FW_PROBE_LOG_DIR/initial" final driver
 probe_rc=$?
 case "$probe_rc" in
     0)
@@ -142,7 +163,7 @@ case "$probe_rc" in
         WIFI_HEALTH_UNVERIFIED=1
         ;;
 esac
-wifi_has_probe_failures "$WIFI_FW_PROBE_LOG_DIR/final" "$WIFI_FW_PROBE_LOG_TAG"
+wifi_has_probe_failures "$WIFI_FW_PROBE_LOG_DIR/final" "$WIFI_FW_PROBE_LOG_TAG" final driver
 probe_rc=$?
 case "$probe_rc" in
     0)
@@ -153,9 +174,6 @@ case "$probe_rc" in
         test_result_record SKIP "Final WiFi kernel health is unverified, inspect capture diagnostics"
         ;;
 esac
-if [ "$TEST_RESULT_FAIL_COUNT" -gt 0 ] || [ "$WIFI_HEALTH_UNVERIFIED" -eq 1 ]; then
-    wifi_dump_runtime_info "$RESULT_DIR/runtime" || true
-fi
 if [ "$TEST_RESULT_FAIL_COUNT" -eq 0 ] && [ "$WIFI_HEALTH_UNVERIFIED" -eq 1 ]; then
     test_result_finish SKIP "WiFi driver checks completed but required kernel or fallback health evidence is unavailable"
 fi
