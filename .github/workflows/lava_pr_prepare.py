@@ -22,7 +22,6 @@ import tarfile
 import tempfile
 import time
 from urllib.parse import quote, urljoin, urlsplit
-import zipfile
 import zlib
 from xml.etree import ElementTree
 
@@ -710,73 +709,64 @@ def validate_target_templates(plans, targets, config):
 
 
 def select_build(gh, config, targets, distro, override, image_name):
-    """Pin the producer attempt, leaving image access checks to each target/variant."""
+    """Pin the newest completed producer and verify each board's image publication."""
     repository = config["artifact_repository"]
     endpoint = f"/repos/{repository}/actions"
+    branch = config["target_ref"]
+    workflows = {f".github/workflows/{name}" for name in config["artifact_workflows"]}
     if override:
         runs = [producer_run(gh, endpoint, override)]
     else:
         runs = []
         for workflow in config["artifact_workflows"]:
             runs.extend(gh.get(f"{endpoint}/workflows/{workflow}/runs",
-                               branch="master", status="success", per_page=30)["workflow_runs"])
-        runs.sort(key=lambda run: run["created_at"], reverse=True)
-    reasons = []
-    for run in runs:
-        if (run["status"] != "completed" or run["conclusion"] != "success" or
-                run["head_branch"] != "master" or
-                Path(run["path"]).name not in config["artifact_workflows"]):
+                               branch=branch, status="completed", per_page=30)["workflow_runs"])
+    eligible = [run for run in runs if run.get("status") == "completed" and
+                run.get("head_branch") == branch and run.get("path") in workflows and
+                run.get("event") in {"schedule", "workflow_dispatch"} and
+                (run.get("head_repository") or {}).get("full_name") == repository]
+    if not eligible:
+        selection = f"Selected image run {override.strip()} is not a" if override else "No recent"
+        raise ValueError(f"{selection} completed nightly/extended build on {repository}:{branch}. "
+                         "Select a completed image-producing run on that branch.")
+    # A failed test or unrelated build must not send us back to weeks-old images.
+    # Select once, never fall back to older runs when this run lacks a board image.
+    run = max(eligible, key=lambda item: (item["created_at"], item["id"]))
+    attempt = run["run_attempt"]
+    reference = f"{run['id']}-{attempt}"
+    print(f"Selected images: {repository}:{branch}, {Path(run['path']).name}, "
+          f"run {reference}, created {run['created_at']}, workflow {run['conclusion']}", flush=True)
+    jobs = defaultdict(list)
+    for job in gh.pages(f"{endpoint}/runs/{run['id']}/attempts/{attempt}/jobs", "jobs", per_page=100):
+        if job.get("run_attempt") == attempt:
+            jobs[job["name"].rsplit(" / ", 1)[-1]].append(job)
+    required = ("Kas build images", "Stage build artifacts for publishing", "Upload artifacts to S3 bucket")
+    # compile.yml publishes to run_id-run_attempt. Run-level build-url artifacts
+    # can outlive or be overwritten by another attempt, so do not follow them.
+    prefix = f"{config['artifact_prefix']}{reference}/"
+    urls, unavailable, image_jobs = {}, {}, {}
+    for target in targets:
+        matches = jobs.get(f"{target}/{distro}", [])
+        if len(matches) != 1:
+            unavailable[target] = (f"Producer {reference} has {len(matches)} image jobs for {target}/{distro}, "
+                                   "expected one. Check the producer matrix or a cache-skipped build. "
+                                   "No older images were substituted.")
             continue
-        if override and "-" in override.strip():
-            # GitHub build-URL artifacts may be overwritten by a later attempt.
-            # Use this exact published prefix instead of following that pointer.
-            prefix = f"{config['artifact_prefix']}{run['id']}-{run['run_attempt']}/"
-            urls = {target: prefix + f"{distro}/{target}/{image_name}-{target}.rootfs.qcomflash.tar.gz"
-                    for target in targets}
-            return dict(id=run["id"], attempt=run["run_attempt"], url=run["html_url"],
-                        sha=run["head_sha"], prefix=prefix, images=urls)
-        artifacts = list(gh.pages(f"{endpoint}/runs/{run['id']}/artifacts", "artifacts", per_page=100))
-        names = {artifact["name"]: artifact for artifact in artifacts if not artifact["expired"]}
-        prefixes = set()
-        urls = {}
-        unavailable = {}
-        try:
-            for target in targets:
-                name = f"build-url_{target}_{distro}"
-                if name not in names:
-                    unavailable[target] = f"Missing or expired build URL artifact {name} in producer run {run['id']}"
-                    continue
-                artifact = names[name]
-                if artifact["size_in_bytes"] > 1024 * 1024:
-                    raise ValueError("Oversized build URL artifact")
-                try:
-                    response = gh.request("GET", f"{endpoint}/artifacts/{artifact['id']}/zip")
-                except APIError as error:
-                    if error.status not in {404, 410}:
-                        raise
-                    unavailable[target] = f"Build URL artifact {name} is unavailable, HTTP {error.status}"
-                    continue
-                with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
-                    if name not in archive.namelist() or archive.getinfo(name).file_size > 4096:
-                        raise ValueError(f"Invalid build URL artifact: {name}")
-                    prefix = archive.read(name).decode().strip().rstrip("/") + "/"
-                pattern = re.escape(config["artifact_prefix"]) + str(run["id"]) + r"-[1-9][0-9]*/"
-                if not re.fullmatch(pattern, prefix):
-                    raise ValueError("Build manifest does not belong to the selected producer run")
-                prefixes.add(prefix)
-                urls[target] = prefix + f"{distro}/{target}/{image_name}-{target}.rootfs.qcomflash.tar.gz"
-            if not prefixes:
-                raise ValueError("No selected target has a published build URL artifact")
-            if len(prefixes) != 1:
-                raise ValueError("Targets refer to different producer attempts")
-        except (ValueError, zipfile.BadZipFile) as error:
-            reasons.append(f"{run['id']}: {error}")
+        job = matches[0]
+        steps = {step["name"]: step.get("conclusion") for step in job.get("steps", [])}
+        missing = [f"{name} ({steps.get(name, 'absent')})" for name in required if steps.get(name) != "success"]
+        if job.get("status") != "completed" or job.get("conclusion") != "success" or missing:
+            detail = ", ".join(missing) or f"job {job.get('status')}/{job.get('conclusion')}"
+            unavailable[target] = (f"Producer {reference}, {target}/{distro} did not successfully build and "
+                                   f"publish images: {detail}. See {job['html_url']}. "
+                                   "No older images were substituted.")
             continue
-        # Do not downgrade the other machines when one image is unavailable.
-        return dict(id=run["id"], url=run["html_url"], sha=run["head_sha"],
-                    prefix=prefixes.pop(), images=urls, unavailable_images=unavailable)
-    raise ValueError("No recent successful published build covers the selected targets, supply an explicit run ID. " +
-                     ", ".join(reasons[:6]))
+        image_jobs[target] = job["id"]
+        urls[target] = prefix + f"{distro}/{target}/{image_name}-{target}.rootfs.qcomflash.tar.gz"
+    # Actual file access is still checked per target/variant before submission.
+    return dict(id=run["id"], attempt=attempt, url=run["html_url"], sha=run["head_sha"],
+                branch=branch, workflow=run["path"], created_at=run["created_at"],
+                prefix=prefix, images=urls, image_jobs=image_jobs, unavailable_images=unavailable)
 
 
 def catalogue(source):
@@ -1355,7 +1345,7 @@ def prepare(folder):
     else:
         build = select_build(producer, config, targets, distro, os.environ.get("NIGHTLY_RUN_ID", ""), image_name)
         if image_type == "both":
-            # Both images must come from the same successful producer attempt.
+            # Both images must come from the same verified board-build attempt.
             build["overlay_images"] = {target: build["prefix"] +
                                        f"{distro}/{target}/{variants['overlay']}-{target}.rootfs.qcomflash.tar.gz"
                                        for target in targets}
@@ -1551,6 +1541,9 @@ def prepare(folder):
     manifest["job_limit"] = job_limit
     save_json(folder / "manifest.json", manifest)
     if not manifest["jobs"]:
+        if manifest["unavailable_targets"]:
+            raise ValueError("No LAVA jobs prepared, selected targets have unavailable images or prerequisites: " +
+                             " | ".join(manifest["unavailable_targets"]))
         raise ValueError("No runnable PR tests for the selected targets. Check exclusions or provide suite selections.")
     if len(manifest["jobs"]) > job_limit:
         raise ValueError(f"Prepared {len(manifest['jobs'])} jobs exceeds the {job_limit} job budget")
