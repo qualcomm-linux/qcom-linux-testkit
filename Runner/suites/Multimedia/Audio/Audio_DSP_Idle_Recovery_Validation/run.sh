@@ -60,9 +60,9 @@ usage() {
 Usage: $0 [options]
 Validate ALSA playback after a selected DSP synthetic crash.
   --exercise <value>  Explicit opt-in on an isolated target
-  --card-id <value>  Stable ALSA card ID, never a numeric first-card fallback
-  --pcm <value>  Hardware playback PCM number for the provisioned route
-  --processor <value>  Exact runtime remoteproc name or owner device name
+  --card-id <value>  Optional stable ALSA card ID override, otherwise discover
+  --pcm <value>  Optional playback PCM override, otherwise discover the route
+  --processor <value>  Optional exact remoteproc name or owner device override
   --timeout <value>  Per-operation and recovery deadline in seconds
   --play-seconds <value>  Baseline and recovered silence playback duration
   --rate <value>  Configured S16_LE sample rate
@@ -141,20 +141,23 @@ done
 if [ "$TIMEOUT" -gt 600 ] || [ "$PLAY_SECONDS" -lt 2 ] || [ "$PLAY_SECONDS" -ge "$TIMEOUT" ]; then
     test_result_finish FAIL "Use timeout at most 600, playback at least 2 seconds and shorter than timeout"
 fi
-if [ -z "$CARD_ID" ] || [ -z "$PCM" ] || [ -z "$PROCESSOR" ]; then
-    test_result_finish SKIP "Supply stable --card-id, --pcm and the exact --processor for the provisioned audio route"
+if [ -n "$CARD_ID" ] && ! printf '%s\n' "$CARD_ID" | grep -Eq '^[A-Za-z0-9_]+$'; then
+    test_result_finish FAIL "Invalid card ID override"
 fi
-if ! printf '%s\n' "$CARD_ID" | grep -Eq '^[A-Za-z0-9_]+$' ||
-    ! printf '%s\n' "$PCM" | grep -Eq '^[0-9]+$' ||
-    ! printf '%s\n' "$PROCESSOR" | grep -Eq '^[A-Za-z0-9_.:@-]+$' || [ "$PROCESSOR" = auto ]; then
-    test_result_finish FAIL "Invalid card ID, PCM number or explicit processor selector"
+if [ -n "$PCM" ] && ! printf '%s\n' "$PCM" | grep -Eq '^[0-9]+$'; then
+    test_result_finish FAIL "Invalid PCM number override"
+fi
+if [ -n "$PROCESSOR" ] && {
+    ! printf '%s\n' "$PROCESSOR" | grep -Eq '^[A-Za-z0-9_.:@-]+$' || [ "$PROCESSOR" = auto ];
+}; then
+    test_result_finish FAIL "Invalid explicit processor selector, omit --processor for discovery"
 fi
 RPROC_RUNNER="$TOOLS/../suites/Kernel/Baseport/Remoteproc_Restart_Validation/run.sh"
 if [ ! -r "$RPROC_RUNNER" ] || ! command -v test_run_start >/dev/null 2>&1; then
     test_result_finish SKIP "The shared Remoteproc_Restart_Validation crash implementation is not integrated"
 fi
 RPROC_RUNNER=$(readlink -f "$RPROC_RUNNER") || test_result_finish FAIL "Cannot resolve the remoteproc runner"
-if ! CHECK_DEPS_NO_EXIT=1 check_dependencies aplay alsactl amixer readlink stat sort cmp sleep id; then
+if ! CHECK_DEPS_NO_EXIT=1 check_dependencies aplay alsactl amixer readlink stat sort cmp sleep id cut; then
     test_result_finish SKIP "Audio recovery tools remain unavailable after permitted dependency recovery"
 fi
 [ "$(id -u)" = 0 ] || test_result_finish SKIP "DSP injection and mixer restoration require root"
@@ -162,23 +165,58 @@ test_run_start
 # shellcheck disable=SC2034 # Consumed by the shared recovery helpers.
 TEST_RUN_TIMEOUT="$TIMEOUT"
 # shellcheck disable=SC2034 # Consumed by the shared recovery helpers.
-TEST_RUN_PROCESSORS="$PROCESSOR"
+TEST_RUN_PROCESSORS="${PROCESSOR:-auto}"
 remoteproc_inventory || test_run_finish
-if [ "$(wc -l <"$TEST_RUN_DIR/remoteprocs.selected")" -ne 1 ]; then
+if [ -n "$PROCESSOR" ] && [ "$(wc -l <"$TEST_RUN_DIR/remoteprocs.selected")" -ne 1 ]; then
     test_run_finish FAIL "Processor selector must identify exactly one runtime remoteproc"
 fi
-IFS='|' read -r rproc name firmware state owner <"$TEST_RUN_DIR/remoteprocs.selected"
-log_info "Selected remoteproc=$rproc name=$name firmware=$firmware"
+if [ -n "$PROCESSOR" ]; then
+    IFS='|' read -r rproc name firmware state owner <"$TEST_RUN_DIR/remoteprocs.selected"
+    [ "$state" = running ] || test_run_finish FAIL "Selected processor=$name is initially $state"
+fi
+log_info "Audio selectors card=${CARD_ID:-runtime-discovery} PCM=${PCM:-runtime-discovery} processor=${PROCESSOR:-runtime-discovery}"
+selection_status=0
+audio_alsa_recovery_selection "$TEST_RUN_DIR/remoteprocs.selected" "$CARD_ID" "$PCM" \
+    >"$TEST_RUN_DIR/audio-selection" 2>"$TEST_RUN_DIR/audio-discovery.log" || selection_status=$?
+log_file_with_label "AUDIO-DISCOVERY" "$TEST_RUN_DIR/audio-discovery.log"
+if [ "$selection_status" -ne 0 ]; then
+    test_run_finish SKIP "No unambiguous DSP-owned playback route, provide sysfs supplier links or enabled sound-dai DT ownership and a configured PCM, selectors only narrow discovery"
+fi
+IFS='|' read -r CARD_ID card_index card_device card_inode PCM rproc name firmware state owner \
+    <"$TEST_RUN_DIR/audio-selection"
+if ! printf '%s\n' "$CARD_ID" | grep -Eq '^[A-Za-z0-9_]+$'; then
+    test_run_finish FAIL "Discovered card ID is not a supported ALSA selector"
+fi
+# Pass the proven owner identity to the child, never the generic auto selector.
+if [ -z "$PROCESSOR" ]; then
+    PROCESSOR=${owner##*/}
+fi
+if ! printf '%s\n' "$PROCESSOR" | grep -Eq '^[A-Za-z0-9_.:@-]+$' || [ "$PROCESSOR" = auto ]; then
+    test_run_finish FAIL "Discovered DSP owner is not a supported exact processor selector"
+fi
+if ! awk -F '|' -v selected="$PROCESSOR" '
+    {
+        owner = $5
+        sub(/^.*\//, "", owner)
+        if ($2 == selected || owner == selected) count++
+    }
+    END { exit (count != 1) }
+' "$TEST_RUN_DIR/remoteprocs.selected"; then
+    test_run_finish SKIP "Discovered DSP owner=$PROCESSOR is not unique, no crash will be injected"
+fi
+log_info "Selected card=$CARD_ID index=$card_index PCM=$PCM device=$card_device"
+log_info "Selected remoteproc=$rproc name=$name firmware=$firmware owner=$owner state=$state"
 [ "$state" = running ] || test_run_finish FAIL "Selected processor=$name is initially $state"
-identity=$(audio_alsa_card_identity "$CARD_ID") || test_run_finish SKIP "Selected ALSA card is absent or ambiguous"
-IFS='|' read -r card_index card_device card_inode <<EOF
-$identity
-EOF
+# Recheck the identity before using the discovered card, enumeration may change.
+identity=$(audio_alsa_card_identity "$CARD_ID") || test_run_finish FAIL "Selected card disappeared before baseline playback"
+if [ "$identity" != "$card_index|$card_device|$card_inode" ]; then
+    test_run_finish FAIL "Selected card changed during discovery, no crash will be injected"
+fi
 if ! audio_alsa_card_uses_remoteproc "$card_device" "$owner"; then
-    test_run_finish SKIP "No runtime component link proves card=$CARD_ID belongs to processor=$name"
+    test_run_finish FAIL "Selected card lost its DSP component link before baseline playback"
 fi
 if [ ! -d "/proc/asound/card$card_index/pcm${PCM}p" ]; then
-    test_run_finish SKIP "Selected hardware playback PCM=$PCM is absent on card=$CARD_ID"
+    test_run_finish FAIL "Selected playback PCM disappeared before baseline playback"
 fi
 # Only query configured mixer state. The job must provision a working route.
 if ! test_run_command mixer-save alsactl -f "$TEST_RUN_DIR/mixer.state" store "$CARD_ID" ||

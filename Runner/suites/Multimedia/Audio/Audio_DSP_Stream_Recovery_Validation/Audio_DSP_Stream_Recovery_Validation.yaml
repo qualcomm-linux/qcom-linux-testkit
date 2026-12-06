@@ -7,7 +7,9 @@ metadata:
   scope:
     - functional
 params:
-  EXERCISE: "0"
+  # Intentionally crashes the selected DSP, use an isolated validation target.
+  EXERCISE: "1"
+  # Empty selectors use runtime card, playback route and DSP ownership discovery.
   CARD_ID: null
   PCM: null
   PROCESSOR: null
