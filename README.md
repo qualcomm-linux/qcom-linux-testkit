@@ -167,11 +167,23 @@ automatically. Uncheck `include_meta_qcom` to omit baseline tests. Advanced
 `selections` JSON remains available for parameters, tags or fresh-boot tests,
 but a suite must not appear in both inputs.
 
+The `distro` selector also accepts performance, catchall, RT, next-kernel and
+U-Boot Yocto profiles. These use the exact selected profile's multimedia image
+directory, with the main pre-merge targets and plans, or LTS pre-merge targets
+and plans for RT 6.18 profiles. Missing or unpublished board/profile images are
+reported without substituting another profile or an older build. Leave
+`nightly_run` empty for the newest completed producer, or select an explicit
+run/attempt that published the requested profile. The default remains
+`meta-qcom-main`, and Debian, Ubuntu and CentOS remain separate native images.
+
 Approval by a repository writer or maintainer automatically requests one
-PR-only validation per approved commit, using the latest `meta-qcom-main`
-base multimedia images and enabled targets. Stale approvals and changes with
-no suite or configured association do not submit jobs. Shared-only changes,
-overlay images and tests needing explicit parameters use the manual workflow.
+PR-only validation per new approval, using the latest `meta-qcom-main`
+base and overlay multimedia images and enabled targets. A second approval of
+the same commit requests another run, while rerunning an already dispatched
+approval notification does not. Stale approvals and changes with no suite or
+configured association do not submit jobs. The repository Actions variable
+`LAVA_APPROVAL_IMAGE_TYPE` can select `base`, `overlay` or `both` (default).
+Shared-only changes and tests needing explicit parameters use the manual workflow.
 Up to three validation jobs run concurrently on GitHub-hosted `ubuntu-latest`
 runners. Requests enter three queues in round-robin order, with up to 100 pending
 jobs per queue. A request waits for its assigned queue, even if another queue is
