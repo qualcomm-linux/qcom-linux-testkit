@@ -38,9 +38,10 @@ On an isolated target, opt in through the CLI:
 ./run.sh --exercise 1 --streams /path/to/reference-clips --codec h264
 ```
 
-For LAVA, set the definition parameters `EXERCISE: "1"` and `STREAMS` to the
-provisioned clip directory. The YAML forwards these to the CLI, no exported
-environment variable is required. The default remains `--exercise 0`.
+The LAVA definition enables rebind with `EXERCISE: "1"` by default. Override it
+with `EXERCISE: "0"` to skip, and set `STREAMS` to the provisioned clip directory.
+The YAML forwards these to the CLI, no exported environment variable is required.
+Direct `run.sh` execution still defaults to `--exercise 0`.
 
 Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 SPDX-License-Identifier: BSD-3-Clause
