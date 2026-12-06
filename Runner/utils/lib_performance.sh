@@ -5724,6 +5724,44 @@ cpufreq_policy_cpu() (
     exit 4
 )
 
+# cpufreq_dt_expected_cpu
+# Print the first devicetree CPU node declaring DVFS and the property found:
+# an OPP table, a Qualcomm frequency domain, a performance domain or a "perf"
+# power domain (e.g. SCMI performance domains). Such a CPU should have a
+# CPUFreq policy. CPU nodes are matched by device_type, whatever their node
+# name (cpu@0, cpu0@0...). Like the kernel's of_get_next_cpu_node(), only CPU
+# nodes with a "fail" or "fail-*" status are excluded; "disabled" CPUs may be
+# brought up later and still count. Read-only. Return 0 when found, 1
+# otherwise, including on non-devicetree systems.
+cpufreq_dt_expected_cpu() {
+    cdec_root=$(dt_runtime_root) || return 1
+    [ -d "$cdec_root/cpus" ] || return 1
+    for cdec_type_file in "$cdec_root"/cpus/*/device_type; do
+        [ -r "$cdec_type_file" ] || continue
+        cdec_node=${cdec_type_file%/*}
+        [ "$(dt_property_text "$cdec_node" device_type 2>/dev/null)" = cpu ] || continue
+        case "$(dt_property_text "$cdec_node" status 2>/dev/null)" in
+            fail|fail-*)
+                continue
+                ;;
+        esac
+        for cdec_prop in operating-points-v2 operating-points qcom,freq-domain performance-domains; do
+            if dt_node_has_property "$cdec_node" "$cdec_prop"; then
+                printf '%s %s\n' "${cdec_node##*/}" "$cdec_prop"
+                return 0
+            fi
+        done
+        cdec_pd_names=$(dt_property_text "$cdec_node" power-domain-names 2>/dev/null) || continue
+        case " $cdec_pd_names " in
+            *" perf "*)
+                printf '%s %s\n' "${cdec_node##*/}" "power-domain-names perf"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
 # cpufreq_write <attribute-path> <value>
 # Write and verify a control. No stdout, return 1 on rejection/readback mismatch.
 cpufreq_write() {
