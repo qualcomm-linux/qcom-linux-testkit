@@ -15,9 +15,17 @@ metadata:
 params:
   # path to iris_v4l2_test binary
   APP_PATH: "/usr/bin/iris_v4l2_test"
+  # Optional directory of a staged iris_v4l2_test; installed tools take
+  # precedence. Reuses the sibling Video_V4L2_Runner.yaml parameter handling
+  # so stage_media() preparation can reach execution.
+  APP_FALLBACK_DIR: null
   # JSON config lives in the sibling Video_V4L2_config1/ directory.
   # run.steps cd into Video_V4L2_Runner/ so the path is relative to that dir.
   CONFIG_PATH: "../Video_V4L2_config1/QC08C_H264_Non_secure_Playback.json"
+  # Optional local media archive and extraction directory; uses runner
+  # defaults when unset.
+  CLIPS_TAR: null
+  CLIPS_DEST: null
   # platform is autodetected by the test script (lemans|monaco|kodiak|shikra)
   PLATFORM: ""
   # stack selection: auto|upstream|downstream|base|overlay|both
@@ -36,21 +44,27 @@ run:
   steps:
     - REPO_PATH=$PWD
     - cd Runner/suites/Multimedia/Video/Video_V4L2_Runner/
+    # Set up PATH to include the fallback binary directory when provided,
+    # matching the sibling Video_V4L2_Runner.yaml parameter handling so
+    # stage_media() preparation can reach execution.
+    - |
+      if [ -n "${APP_FALLBACK_DIR}" ]; then
+          test -f "${APP_FALLBACK_DIR}/iris_v4l2_test" || exit 1
+          chmod u+x "${APP_FALLBACK_DIR}/iris_v4l2_test" || exit 1
+          export PATH="${PATH}:/data/vendor/iris_test_app:${APP_FALLBACK_DIR}"
+      fi
     # Clear any stale result file so an early-exit run cannot reuse a previous
     # PASS verdict. test_result_init inside run.sh also removes it once
     # RESULT_ID and RES_FILE are resolved, but removing it here ensures the
     # publisher sees no file when run.sh exits before that point.
     # Testcase ID matches the JSON config filename (without extension) so the
     # LAVA result, .res file, and config are all identifiable by the same name.
-    # Each YAML uses its own unique ID so encode/decode verdicts are
-    # distinguishable in a shared LAVA plan or dashboard.
     - rm -f QC08C_H264_Non_secure_Playback.res || true
     # --testname overrides the result identity so run.sh writes
     # QC08C_H264_Non_secure_Playback.res and the verdict string inside it.
-    # Existing jobs that do not pass --testname still get Video_V4L2_Runner.res.
     # --missing-media-skip: missing clips → SKIP instead of FAIL on images that
     # never pre-staged these opt-in clips, without weakening genuine codec FAILures.
-    - VIDEO_POLICY_SCOPE="${VIDEO_POLICY_SCOPE}" VIDEO_VERIFY="${VIDEO_VERIFY}" VIDEO_MIN_PSNR="${VIDEO_MIN_PSNR}" ./run.sh --app "${APP_PATH}" --config "${CONFIG_PATH}" --platform "${PLATFORM}" --stack "${VIDEO_STACK}" --loglevel "${LOGLEVEL}" --retry-on-fail "${RETRY_ON_FAIL}" --post-test-sleep "${POST_TEST_SLEEP}" --testname "QC08C_H264_Non_secure_Playback" --missing-media-skip || true
+    - VIDEO_POLICY_SCOPE="${VIDEO_POLICY_SCOPE}" VIDEO_VERIFY="${VIDEO_VERIFY}" VIDEO_MIN_PSNR="${VIDEO_MIN_PSNR}" ./run.sh --app "${APP_PATH}" --config "${CONFIG_PATH}" ${CLIPS_TAR:+--clips-tar "${CLIPS_TAR}"} ${CLIPS_DEST:+--clips-dest "${CLIPS_DEST}"} --platform "${PLATFORM}" --stack "${VIDEO_STACK}" --loglevel "${LOGLEVEL}" --retry-on-fail "${RETRY_ON_FAIL}" --post-test-sleep "${POST_TEST_SLEEP}" --testname "QC08C_H264_Non_secure_Playback" --missing-media-skip || true
     # --expected-testcase-id enforces that the .res contains the correct testcase
     # identity; send-to-lava.sh exits non-zero if the file is absent or mismatched.
     - $REPO_PATH/Runner/utils/send-to-lava.sh QC08C_H264_Non_secure_Playback.res --expected-testcase-id QC08C_H264_Non_secure_Playback
