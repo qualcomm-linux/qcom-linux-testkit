@@ -129,6 +129,7 @@ PY
 #
 # Args:
 # $1 - output directory where dmesg logs should be collected
+# $2 - optional allow-unavailable, only for preflight when /dev/kvm is absent
 #
 # Behavior:
 # Uses scan_dmesg_errors from functestlib.sh when available.
@@ -153,12 +154,94 @@ kvm_check_boot_dmesg_errors() {
     cp "$kvm_log_dir/dmesg_errors.log" "$kvm_log_dir/kvm_errors.log" || return 1
     grep -Ei '(^|[^[:alnum:]_])(failed|failure|error|unavailable|panic|BUG|Oops)([^[:alnum:]_]|$)|not available|not in hyp|(^|:)[[:space:]]*KVM[[:space:]]+(is[[:space:]]+)?disabled' \
         "$kvm_log_dir/kvm_dmesg.log" >>"$kvm_log_dir/kvm_errors.log" || true
+    if [ "${2:-}" = allow-unavailable ]; then
+        # These exact arm64 initialization messages return ENODEV, not a
+        # functional KVM fault. Retain every other error, including when an
+        # availability message is present alongside an unrelated KVM fault.
+        awk '!/kvm([[:space:]]+\[[0-9]+\])?:[[:space:]]+(HYP mode not available|KVM disabled from command line)[[:space:]]*$/' \
+            "$kvm_log_dir/kvm_errors.log" >"$kvm_log_dir/kvm_faults.log" || return 1
+        if [ ! -s "$kvm_log_dir/kvm_faults.log" ]; then
+            return 0
+        fi
+    fi
     if [ -s "$kvm_log_dir/kvm_errors.log" ]; then
         cat "$kvm_log_dir/kvm_errors.log"
         log_fail "KVM/EL2 initialization errors found in $kvm_log_dir/kvm_errors.log"
         return 1
     fi
     return 0
+}
+
+# kvm_check_host_ready <output-directory>
+# Check build and runtime prerequisites before guest tools or assets. Returns
+# 0 when ready, 1 for a host fault, or 2 when inapplicable or evidence is missing.
+# KVM_HOST_REASON explains a nonzero result for the caller's shared result writer.
+# No hypervisor switch, module loading, or firmware change is performed.
+# shellcheck disable=SC2034 # KVM_HOST_REASON is consumed by the suite runners.
+kvm_check_host_ready() {
+    kvm_host_dir="$1"
+    KVM_HOST_REASON=""
+    kvm_host_config=$(kernel_config_state CONFIG_KVM) || kvm_host_config=unknown
+    kvm_host_virtualization=$(kernel_config_state CONFIG_VIRTUALIZATION) || kvm_host_virtualization=unknown
+    log_info "KVM host: kernel=$(uname -r) architecture=$(uname -m) CONFIG_KVM=$kvm_host_config CONFIG_VIRTUALIZATION=$kvm_host_virtualization"
+    kvm_host_device=0
+    kvm_check_device_node || kvm_host_device=$?
+    if [ "$kvm_host_device" -eq 1 ]; then
+        KVM_HOST_REASON="Existing /dev/kvm is unusable, check character-device provisioning and read/write permissions"
+        return 1
+    fi
+    if [ "$kvm_host_config" = n ] || [ "$kvm_host_virtualization" = n ]; then
+        if [ "$kvm_host_device" -eq 0 ]; then
+            KVM_HOST_REASON="Disabled kernel virtualization configuration conflicts with an existing /dev/kvm, verify the running-kernel configuration and device provisioning"
+            return 1
+        fi
+        KVM_HOST_REASON="Running kernel disables KVM (CONFIG_KVM=$kvm_host_config CONFIG_VIRTUALIZATION=$kvm_host_virtualization), use a KVM-enabled image and firmware boot mode to run guest tests"
+        return 2
+    fi
+
+    kvm_host_policy=""
+    if [ "$kvm_host_device" -eq 2 ]; then
+        kvm_host_policy=allow-unavailable
+    fi
+    if ! kvm_check_boot_dmesg_errors "$kvm_host_dir" "$kvm_host_policy"; then
+        KVM_HOST_REASON="KVM initialization contains faults, inspect $kvm_host_dir/kvm_errors.log and correct the kernel or firmware fault"
+        return 1
+    fi
+    log_file_with_label KVM-boot "$kvm_host_dir/kvm_dmesg.log"
+    if [ "${DMESG_ACCESS_STATUS:-unavailable}" != available ]; then
+        KVM_HOST_REASON="Kernel logs are unavailable, provide readable boot logs to establish KVM host availability and pre/post health"
+        return 2
+    fi
+    if [ "$kvm_host_device" -eq 0 ]; then
+        log_info "KVM host prerequisites available, proceeding to hardware-accelerated guest validation"
+        return 0
+    fi
+
+    if grep -Eq 'kvm([[:space:]]+\[[0-9]+\])?:[[:space:]]+HYP mode not available[[:space:]]*$' "$kvm_host_dir/kvm_dmesg.log"; then
+        KVM_HOST_REASON="Kernel reports HYP mode not available and /dev/kvm is absent, use firmware that exposes EL2 to Linux, a Gunyah boot without KVM cannot run these tests"
+        return 2
+    fi
+    if grep -Eq 'kvm([[:space:]]+\[[0-9]+\])?:[[:space:]]+KVM disabled from command line[[:space:]]*$' "$kvm_host_dir/kvm_dmesg.log"; then
+        KVM_HOST_REASON="Kernel reports KVM disabled from command line, boot without kvm-arm.mode=none to run KVM tests"
+        return 2
+    fi
+    case "$kvm_host_config" in
+        y)
+            KVM_HOST_REASON="CONFIG_KVM=y but /dev/kvm is absent without a recorded availability opt-out, check KVM initialization, firmware EL2 handoff and device provisioning"
+            return 1
+            ;;
+        m)
+            if [ -d /sys/module/kvm ]; then
+                KVM_HOST_REASON="The KVM module is loaded but /dev/kvm is absent, check module initialization and device provisioning"
+                return 1
+            fi
+            KVM_HOST_REASON="CONFIG_KVM=m but /dev/kvm is absent, provision and load the running-kernel KVM module before validation"
+            ;;
+        *)
+            KVM_HOST_REASON="No /dev/kvm and running-kernel KVM configuration is unavailable, provide the matching kernel config and a KVM-capable boot environment"
+            ;;
+    esac
+    return 2
 }
 
 # kvm_log_readiness <output-directory>
