@@ -1487,7 +1487,10 @@ video_scan_dmesg_if_enabled() {
     # faults that directly explain encoder/decoder failures.
     # msm_vidc is the downstream out-of-tree driver prefix; its error messages
     # match dmesg | grep -wE "msm_vidc" | grep -iE "err|error".
-    MODS='iris|venus|qcom_iris|iris_vpu|qcom-iris|iris-vpu|video-codec|msm_vidc'
+    # qcom-venus is the in-tree Venus driver producer name used by the shared
+    # runner's video_runtime_stack_status(); the anchored scanner does not
+    # match it through the plain 'venus' alternative.
+    MODS='iris|venus|qcom_iris|iris_vpu|qcom-iris|iris-vpu|video-codec|msm_vidc|qcom-venus'
     EXCL='using dummy regulator|not found|EEXIST|probe deferred'
     if scan_dmesg_errors "$logdir" "$MODS" "$EXCL"; then
         return 0
@@ -2283,14 +2286,20 @@ video_run_once() {
     log_info "[run] attempt=$vro_attempt rc=$rc lines=${vro_nlines:-0} retained_log=$vro_alogf"
     if [ "${vro_nlines:-0}" -gt 0 ]; then
         log_info "[run] --- $VIDEO_APP stdout/stderr (attempt $vro_attempt, ${vro_nlines} lines) ---"
-        sed 's/<<</< </g; s/>>>/ >>/g' "$vro_alogf" 2>/dev/null | \
+        # Escape <LAVA_ to break both single-bracket <LAVA_SIGNAL_...> and
+        # triple-bracket <<<LAVA_SIGNAL_...>>> protocol delimiters so the LAVA
+        # serial parser cannot reconstruct a testcase signal from displayed lines.
+        # sed 's/<<</< </g' is insufficient: it leaves <LAVA_SIGNAL_...> intact.
+        sed 's/<LAVA_/< LAVA_/g' "$vro_alogf" 2>/dev/null | \
             while IFS= read -r vro_ln; do log_info "[run] $vro_ln"; done
         log_info "[run] --- end attempt $vro_attempt ---"
     fi
-    # On failure include the executed JSON config content for complete diagnostics.
+    # On rc!=0 include the executed JSON config content for complete diagnostics.
+    # Escape <LAVA_ in config lines for the same reason as above.
     if [ "$rc" -ne 0 ] && [ -r "$cfg" ]; then
         log_info "[run] --- executed JSON config: $cfg ---"
-        while IFS= read -r vro_ln; do log_info "[cfg] $vro_ln"; done < "$cfg"
+        sed 's/<LAVA_/< LAVA_/g' "$cfg" 2>/dev/null | \
+            while IFS= read -r vro_ln; do log_info "[cfg] $vro_ln"; done
         log_info "[run] --- end JSON config ---"
     fi
 
@@ -2309,6 +2318,15 @@ video_run_once() {
     if video_iris_output_has_failure "$vro_alogf"; then
         log_fail "[run] $VIDEO_APP reported an explicit ERROR or FAIL marker"
         printf 'VALIDATION=FAIL reason=explicit-failure-marker\n' | tee -a "$vro_alogf" >> "$logf" 2>/dev/null
+        # Also dump the JSON config on explicit-failure-marker: the app can
+        # exit 0 and still print "Failed", so the rc-based dump above is not
+        # triggered; include the config here for complete diagnostics.
+        if [ -r "$cfg" ]; then
+            log_info "[run] --- executed JSON config: $cfg ---"
+            sed 's/<LAVA_/< LAVA_/g' "$cfg" 2>/dev/null | \
+                while IFS= read -r vro_ln; do log_info "[cfg] $vro_ln"; done
+            log_info "[run] --- end JSON config ---"
+        fi
         return 1
     fi
 
