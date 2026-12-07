@@ -76,7 +76,7 @@ run:
       ARGS_C1="--stack base $ARGS_COMMON --dir $REPO_ROOT/suites/Multimedia/Video/Video_V4L2_config1 --testname Video_V4L2_config1 --missing-media-skip"
       # shellcheck disable=SC2086
       sh -lc "$RPATH $ARGS_C1" || true
-      "$REPO_ROOT/utils/send-to-lava.sh" "$RESFILE_C1" --expected-testcase-id Video_V4L2_config1 || true
+      "$REPO_ROOT/utils/send-to-lava.sh" "$RESFILE_C1" --expected-testcase-id Video_V4L2_config1
 
       # Optional roll-up (ignored if absent)
       "$REPO_ROOT/utils/result_parse.sh" || true
