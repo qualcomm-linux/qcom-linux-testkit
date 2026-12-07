@@ -36,8 +36,13 @@ PREMERGE_PROFILES = {
     "qcom-distro_linux-qcom-6.18": "qcom-distro_linux-qcom-6.18",
     "performance": "qcom-distro",
     "performance_linux-qcom-rt-6.18": "qcom-distro_linux-qcom-6.18",
+    "performance_linux-qcom-7.3-es": "qcom-distro_linux-qcom-7.3-es",
     "qcom-distro-catchall": "qcom-distro",
     "qcom-distro-catchall_linux-qcom-rt-6.18": "qcom-distro_linux-qcom-6.18",
+    "qcom-distro-catchall_linux-qcom-6.18_u-boot-qcom": "qcom-distro_linux-qcom-6.18",
+    "qcom-distro-catchall_linux-qcom-7.3-es": "qcom-distro_linux-qcom-7.3-es",
+    "qcom-distro_linux-qcom-6.18_u-boot-qcom-fit": "qcom-distro_linux-qcom-6.18",
+    "qcom-distro_linux-qcom-7.3-es": "qcom-distro_linux-qcom-7.3-es",
     "qcom-distro_linux-qcom-next-rt": "qcom-distro",
     "qcom-distro_linux-qcom-next": "qcom-distro",
     "qcom-distro_linux-qcom-rt-6.18": "qcom-distro_linux-qcom-6.18",
@@ -395,16 +400,21 @@ def select_targets(gh, config, distro, requested):
     for name, job in document["jobs"].items():
         settings = job.get("with", {})
         profile = settings.get("distro_name", "") + settings.get("distro_suffix", "")
-        if profile == premerge_profile and settings.get("devices_premerge"):
+        if profile == premerge_profile and ("devices_premerge" in settings or "devices" in settings):
             matches.append((name, settings))
     if len(matches) != 1:
         raise ValueError(f"Expected one enabled meta-qcom pre-merge profile for {premerge_profile} "
                          f"(image profile {distro})")
     name, settings = matches[0]
-    targets = [target.strip() for target in settings["devices_premerge"].split(",")]
+    # Some kernel profiles declare only devices. Never widen an explicitly
+    # supplied pre-merge list, including an empty or malformed one.
+    target_field = "devices_premerge" if "devices_premerge" in settings else "devices"
+    if not isinstance(settings[target_field], str):
+        raise ValueError(f"meta-qcom {target_field} must contain unique literal machine names")
+    targets = [target.strip() for target in settings[target_field].split(",")]
     if (len(targets) != len(set(targets)) or
             any(not re.fullmatch(r"[a-z0-9][a-z0-9-]*", target) for target in targets)):
-        raise ValueError("meta-qcom devices_premerge must contain unique literal machine names")
+        raise ValueError(f"meta-qcom {target_field} must contain unique literal machine names")
     excluded = [target for target in targets if target in config.get("excluded_targets", [])]
     eligible = [target for target in targets if target not in excluded]
     selected = []
@@ -456,7 +466,7 @@ def select_targets(gh, config, distro, requested):
     return dict(repository=repository, revision=revision, workflow=config["target_workflow"],
                 image_profile=distro, premerge_profile=premerge_profile,
                 plans_ref=plans_ref, plans_revision=plans_revision,
-                job=name, kernel=settings.get("kernel"), targets=targets, selected=selected,
+                job=name, kernel=settings.get("kernel"), target_field=target_field, targets=targets, selected=selected,
                 excluded=excluded)
 
 
@@ -716,12 +726,12 @@ def resolve_plans(folder):
     print(f"meta-qcom {target_matrix['revision']} selects lava-test-plans {revision}")
 
 
-def validate_target_templates(plans, targets, config):
-    """Reject missing lab mappings/templates before image or hardware operations."""
+def validate_target_templates(plans, targets):
+    """Require trusted device templates, lab availability is checked before submission."""
     gaps = []
     for target in targets:
-        if not config["targets"].get(target):
-            gaps.append(f"{target}: Foundries device mapping is not confirmed")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", target):
+            raise ValueError("Device templates require literal machine names")
         relative = Path("projects/meta-qcom/devices") / target
         if not (plans / "lava_test_plans" / relative).is_file():
             gaps.append(f"{target}: device template is absent from the pinned lava-test-plans")
@@ -1007,6 +1017,15 @@ def render_baseline(plans, target, context, config, native=None, distro_plans=No
         native_context(environment, target, context, native, distro_plans)
     context["device_type"] = f"projects/meta-qcom/devices/{target}"
     device = environment.get_template(context["device_type"]).make_module(context)
+    # Reuse the already rendered trusted device template, including inherited
+    # device types. New meta-qcom machines do not need a duplicate local map.
+    device_job = yaml.safe_load(str(device))
+    device_type = device_job.get("device_type") if isinstance(device_job, dict) else None
+    if not isinstance(device_type, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", device_type):
+        raise ValueError(f"{target}: pinned template must declare a literal Foundries device type")
+    if target in config["targets"] and config["targets"][target] != device_type:
+        raise ValueError(f"{target}: configured Foundries device type differs from the pinned template")
+    context["expected_device_type"] = device_type
     excluded_groups = context.get("native_excluded_groups", getattr(device, "EXCLUDED_TESTPLANS", []))
     if not native or native["image_distro"] != "debian":
         context["EXCLUDED_TESTS"] = getattr(device, "EXCLUDED_TESTS", [])
@@ -1042,6 +1061,7 @@ def render_baseline(plans, target, context, config, native=None, distro_plans=No
             board = native["native_boards"][target]
             if board == "qcs6490-rb3gen2-vision-kit" or (native["image_distro"] == "debian" and board == "qcs6490-rb3gen2"):
                 job["device_type"] = "qcs6490-rb3gen2-vision-kit"
+                context["expected_device_type"] = job["device_type"]
         if not any(action.get("test", {}).get("definitions") for action in job["actions"]):
             raise ValueError(f"Mandatory group {group} rendered no tests")
         jobs[group] = job
@@ -1301,7 +1321,7 @@ def prepare(folder):
     if git(plans, "rev-parse", "HEAD").decode().strip() != plans_revision:
         raise ValueError("lava-test-plans checkout does not match the resolved meta-qcom pin")
     if not native:
-        validate_target_templates(plans, targets, config)
+        validate_target_templates(plans, targets)
     # Keep historical names in saved requests so older reruns select the same artifact.
     image_variants = {"base": "multimedia", "overlay": "proprietary",
                       "multimedia": "multimedia", "proprietary": "proprietary", "both": "both"}
@@ -1433,7 +1453,7 @@ def prepare(folder):
                        PR_NUMBER=str(number), PR_URL=pr["html_url"])
         if native:
             try:
-                validate_target_templates(plans, [target], config)
+                validate_target_templates(plans, [target])
                 jobs, excluded = render_baseline(plans, target, context, config, native=target_matrix,
                                                  distro_plans=Path(os.environ.get("LAVA_DISTRO_PLANS_PATH", "distro-lava-test-plans")))
                 url = context["ROOTFS_URL"]
@@ -1494,11 +1514,7 @@ def prepare(folder):
             manifest["baseline_helpers"].append(dict(target=target, path=changed, definitions=coverage, **variant_fields))
         manifest["selections"].extend(dict(target=target, **variant_fields, **row) for row in selection)
         for group, job in jobs.items():
-            expected_device = config["targets"][target]
-            if native and (target_matrix["native_boards"][target] == "qcs6490-rb3gen2-vision-kit" or
-                           (distro == "debian" and target_matrix["native_boards"][target] == "qcs6490-rb3gen2")):
-                expected_device = "qcs6490-rb3gen2-vision-kit"
-            if job["device_type"] != expected_device:
+            if job["device_type"] != context["expected_device_type"]:
                 raise ValueError(f"{target}: Foundries device type differs from the pinned template")
             job["timeouts"]["queue"] = {"minutes": config["queue_minutes"]}
             preparation_error = ""

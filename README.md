@@ -167,11 +167,14 @@ automatically. Uncheck `include_meta_qcom` to omit baseline tests. Advanced
 `selections` JSON remains available for parameters, tags or fresh-boot tests,
 but a suite must not appear in both inputs.
 
-The `distro` selector also accepts performance, catchall, RT, next-kernel and
-U-Boot Yocto profiles. These use the exact selected profile's multimedia image
-directory, with the main pre-merge targets and plans, or LTS pre-merge targets
-and plans for RT 6.18 profiles. Missing or unpublished board/profile images are
-reported without substituting another profile or an older build. Leave
+The `distro` selector also accepts performance, catchall, RT, next-kernel,
+7.3 ES and U-Boot/FIT Yocto profiles. These use the exact selected profile's
+multimedia image directory, with matching main, LTS 6.18 or 7.3 ES targets and
+plans from meta-qcom. Targets use `devices_premerge` when declared, otherwise
+the matching test profile's `devices`. New machines use their pinned device
+templates without requiring a local board mapping, and still undergo Foundries
+device and tag checks before submission. Missing or unpublished board/profile
+images are reported without substituting another profile or an older build. Leave
 `nightly_run` empty for the newest completed producer, or select an explicit
 run/attempt that published the requested profile. The default remains
 `meta-qcom-main`, and Debian, Ubuntu and CentOS remain separate native images.
