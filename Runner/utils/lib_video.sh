@@ -1485,7 +1485,9 @@ video_scan_dmesg_if_enabled() {
     # health. The generic system-error filter does not establish codec health;
     # these patterns surface firmware load failures, probe errors, and driver
     # faults that directly explain encoder/decoder failures.
-    MODS='iris|venus|qcom_iris|iris_vpu|qcom-iris|iris-vpu|video-codec'
+    # msm_vidc is the downstream out-of-tree driver prefix; its error messages
+    # match dmesg | grep -wE "msm_vidc" | grep -iE "err|error".
+    MODS='iris|venus|qcom_iris|iris_vpu|qcom-iris|iris-vpu|video-codec|msm_vidc'
     EXCL='using dummy regulator|not found|EEXIST|probe deferred'
     if scan_dmesg_errors "$logdir" "$MODS" "$EXCL"; then
         return 0
@@ -2177,7 +2179,15 @@ video_run_once() {
     # not lost when the runner retries.
     vro_attempt=1
     if [ -f "$logf" ]; then
-        vro_prev="$(grep -c '^BEGIN-RUN' "$logf" 2>/dev/null || printf '%s' 0)"
+        # Use awk to guarantee exactly one validated decimal count on stdout
+        # regardless of whether the aggregate log is empty, absent, or was
+        # truncated by an interrupted run. grep -c on an empty file exits 1
+        # and the || fallback appends another 0, producing a two-line string
+        # that causes arithmetic expansion to abort in POSIX dash.
+        vro_prev="$(awk '/^BEGIN-RUN/{c++} END{print c+0}' "$logf" 2>/dev/null)"
+        case "$vro_prev" in
+            ''|*[!0-9]*) vro_prev=0 ;;
+        esac
         vro_attempt=$((vro_prev + 1))
     fi
 
@@ -2261,17 +2271,27 @@ video_run_once() {
 
     printf 'END-RUN rc=%s\n' "$rc" | tee -a "$vro_alogf" >> "$logf" 2>/dev/null
 
-    # Print the application's native stdout/stderr to the LAVA serial console
+    # Replay the application's native stdout/stderr to the LAVA serial console
     # so the actual failure message is visible without downloading log files.
-    # Cap at 60 lines to avoid flooding; the full output is in $vro_alogf.
+    # The complete per-attempt log is replayed (not just a tail) so early
+    # decisive ERROR markers are not hidden by later output.
+    # LAVA protocol delimiters (<<< >>>) are escaped in the displayed copy so
+    # embedded signals in the app output are not interpreted as testcase
+    # verdicts by the LAVA dispatcher; the raw $vro_alogf is kept intact.
+    # On failure the executed JSON config is also included for full diagnostics.
     vro_nlines="$(wc -l < "$vro_alogf" 2>/dev/null | tr -d ' ')"
     log_info "[run] attempt=$vro_attempt rc=$rc lines=${vro_nlines:-0} retained_log=$vro_alogf"
     if [ "${vro_nlines:-0}" -gt 0 ]; then
-        log_info "[run] --- $VIDEO_APP stdout/stderr (attempt $vro_attempt, last 60 lines) ---"
-        tail -n 60 "$vro_alogf" 2>/dev/null | while IFS= read -r vro_ln; do
-            log_info "[run] $vro_ln"
-        done
+        log_info "[run] --- $VIDEO_APP stdout/stderr (attempt $vro_attempt, ${vro_nlines} lines) ---"
+        sed 's/<<</< </g; s/>>>/ >>/g' "$vro_alogf" 2>/dev/null | \
+            while IFS= read -r vro_ln; do log_info "[run] $vro_ln"; done
         log_info "[run] --- end attempt $vro_attempt ---"
+    fi
+    # On failure include the executed JSON config content for complete diagnostics.
+    if [ "$rc" -ne 0 ] && [ -r "$cfg" ]; then
+        log_info "[run] --- executed JSON config: $cfg ---"
+        while IFS= read -r vro_ln; do log_info "[cfg] $vro_ln"; done < "$cfg"
+        log_info "[run] --- end JSON config ---"
     fi
 
     if [ "$rc" -ne 0 ]; then
