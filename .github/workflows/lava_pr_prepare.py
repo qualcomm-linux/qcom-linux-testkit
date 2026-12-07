@@ -995,7 +995,7 @@ def native_context(environment, target, context, matrix, distro_plans):
         context["BOOT_OS_PROMPT"].append(r"password for qcom:")
 
 
-def render_baseline(plans, target, context, config, native=None, distro_plans=None):
+def render_baseline(plans, target, context, config, native=None, distro_plans=None, image_profile=""):
     templates = plans / "lava_test_plans"
     plan_groups = {path.stem for path in (templates / "testplans/meta-qcom/qcom-distro/pre-merge").glob("*.yaml")}
     if plan_groups != set(config["groups"]):
@@ -1031,6 +1031,14 @@ def render_baseline(plans, target, context, config, native=None, distro_plans=No
         # This output is parsed as a LAVA job, never served as HTML.
         # nosemgrep: python.flask.security.xss.audit.direct-use-of-jinja2.direct-use-of-jinja2
         job = yaml.safe_load(template.render(context))
+        if not native and image_profile.split("_", 1)[0] == "performance":
+            # meta-qcom's performance images boot with quiet, so the kernel
+            # banner is not a valid readiness signal. Keep the real login,
+            # password, shell-prompt and kernel-error checks in LoginAction.
+            for action in job["actions"]:
+                boot = action.get("boot", {})
+                if boot.get("method") == "minimal":
+                    boot.setdefault("parameters", {})["kernel-start-message"] = ""
         if native:
             # Ubuntu's default qcom user requires its password for sudo.
             if native["image_distro"] == "ubuntu":
@@ -1445,7 +1453,7 @@ def prepare(folder):
                 manifest["unavailable_targets"].append(reason)
                 continue
         else:
-            jobs, excluded = render_baseline(plans, target, context, config)
+            jobs, excluded = render_baseline(plans, target, context, config, image_profile=distro)
         url = context["ROOTFS_URL"]
         try:
             if url not in verified_image_urls:
