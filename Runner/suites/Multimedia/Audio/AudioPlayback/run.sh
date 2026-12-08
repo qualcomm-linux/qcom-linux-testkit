@@ -292,6 +292,10 @@ else
   LOGDIR="$AUDIO_WORK_DIR/results/${TESTNAME}"
 fi
 
+# Clear the result file before any check, so that the publisher reads only the
+# result of this run.
+test_result_init "$RESULT_TESTNAME" "$RES_FILE" || exit 1
+
 if ! LOGDIR="$(audio_create_run_directory "$LOGDIR")"; then
   log_fail "$TESTNAME FAIL - cannot create artifacts under CWD=$AUDIO_WORK_DIR"
   echo "$RESULT_TESTNAME FAIL" >"$RES_FILE"
@@ -574,13 +578,17 @@ fi
 case "$LOOPS" in
   ''|*[!0-9]*)
     log_error "Invalid --loops value: $LOOPS (must be positive integer)"
-    exit 1
+    test_result_init "$RESULT_TESTNAME" "$RES_FILE" || exit 1
+    test_result_record FAIL "$TESTNAME FAIL - invalid --loops value: $LOOPS"
+    test_result_finish
     ;;
 esac
 
 if [ "$LOOPS" -le 0 ] 2>/dev/null; then
   log_error "Invalid --loops value: $LOOPS (must be positive)"
-  exit 1
+  test_result_init "$RESULT_TESTNAME" "$RES_FILE" || exit 1
+  test_result_record FAIL "$TESTNAME FAIL - invalid --loops value: $LOOPS"
+  test_result_finish
 fi
 
 
@@ -1276,7 +1284,7 @@ then
        [ "$audio_remoteproc_rc" -eq 0 ] 2>/dev/null; then
       log_warn "$TESTNAME: ALSA playback probe evidence follows, artifact=$AUDIO_ALSA_PLAYBACK_PROBE_LOG"
       log_file_with_label \
-        "ALSA-PROBE" "$AUDIO_ALSA_PLAYBACK_PROBE_LOG" 40
+        "ALSA-PROBE" "$AUDIO_ALSA_PLAYBACK_PROBE_LOG" 40 escape
       log_fail "$TESTNAME FAIL - requested or applicable playback route '$SINK_REQUESTED' is unavailable on $AUDIO_BACKEND and direct ALSA, reason=${AUDIO_ALSA_PLAYBACK_REASON:-probe failed}, verify sound-card registration, topology, the requested UCM device, mixer routing, and image audio packages"
       echo "$RESULT_TESTNAME FAIL" >"$RES_FILE"
       exit 1
@@ -1361,6 +1369,13 @@ if [ "$dur_s" -gt 0 ] 2>/dev/null; then
   log_info "Watchdog/timeout: ${TIMEOUT}"
 else
   log_info "Watchdog/timeout: automatic per discovered clip, duration plus ${playback_timeout_grace}s grace"
+fi
+
+# The headset state is logged for information only when --backend alsa and
+# the headphones sink are requested explicitly; the test runs either way.
+if [ "$AUDIO_BACKEND_REQUESTED" = "alsa" ] && [ "$AUDIO_PLAYBACK_ROUTE_EXPLICIT" -eq 1 ] &&
+   [ "$SINK_CHOICE" = "headphones" ]; then
+  audio_log_headset_state playback "$ALSA_ROUTE_UCM_CARD" "$ALSA_ROUTE_UCM_DEVICE"
 fi
 
 # ------------- Test Execution (Matrix or Clip Discovery) -------------
@@ -1483,9 +1498,14 @@ if [ "$USE_CLIP_DISCOVERY" = "true" ]; then
         audio_run_with_timeout_as_test_user --require-session "$effective_timeout" paplay --device="$SINK_NAME" "$clip_path" >>"$logf" 2>&1
         rc=$?
       else
-        log_info "[$case_name] exec: aplay -D \"$SINK_NAME\" \"$clip_path\""
-        audio_run_with_timeout_as_test_user "$effective_timeout" aplay -D "$SINK_NAME" "$clip_path" >>"$logf" 2>&1
+        # aplay runs with LC_ALL=C, so its XRUN and error messages are the
+        # untranslated ones that audio_alsa_output_scan matches.
+        log_info "[$case_name] exec: env LC_ALL=C aplay -D \"$SINK_NAME\" \"$clip_path\""
+        alsa_scan_mark="$(audio_log_size "$logf")"
+        audio_run_with_timeout_as_test_user "$effective_timeout" env LC_ALL=C aplay -D "$SINK_NAME" "$clip_path" >>"$logf" 2>&1
         rc=$?
+        alsa_scan_end="$(audio_log_size "$logf")"
+        alsa_ok_before="$ok_runs"
       fi
 
       end_s="$(date +%s 2>/dev/null || echo 0)"
@@ -1561,11 +1581,43 @@ if [ "$USE_CLIP_DISCOVERY" = "true" ]; then
         log_fail "[$case_name] loop $i FAILED (rc=$rc, ${last_elapsed}s) - see $logf"
       fi
 
+      # With the ALSA backend requested (--backend alsa or AUDIO_BACKEND=alsa),
+      # aplay must exit 0, or stop at the watchdog of an explicit --timeout
+      # after enough playback, and print no error or XRUN text. These checks
+      # can only fail a loop that the checks above passed.
+      if [ "$AUDIO_BACKEND_REQUESTED" = "alsa" ] && [ "$ok_runs" -gt "$alsa_ok_before" ]; then
+        alsa_loop_failed=""
+        if [ "$rc" -ne 0 ] &&
+           ! { [ "$rc" -eq 124 ] && [ "$dur_s" -gt 0 ] 2>/dev/null && [ "$last_elapsed" -ge "$min_ok" ]; }; then
+          alsa_loop_failed="aplay exit status $rc"
+          log_info "AUDIO_VALIDATION scope=playback-runtime policy=alsa-explicit check=player-exit status=FAIL reason=nonzero-exit case=$case_name backend=$AUDIO_BACKEND rc=$rc elapsed_s=$last_elapsed"
+        else
+          log_info "AUDIO_VALIDATION scope=playback-runtime policy=alsa-explicit check=player-exit status=PASS case=$case_name backend=$AUDIO_BACKEND rc=$rc elapsed_s=$last_elapsed"
+        fi
+        if alsa_scan_hit="$(audio_alsa_output_scan "$logf" "$alsa_scan_mark" "$alsa_scan_end" "$clip_path")"; then
+          log_info "AUDIO_VALIDATION scope=playback-runtime policy=alsa-explicit check=player-output status=PASS case=$case_name backend=$AUDIO_BACKEND"
+        else
+          alsa_loop_failed="${alsa_loop_failed:+$alsa_loop_failed, }aplay printed: $alsa_scan_hit"
+          log_info "AUDIO_VALIDATION scope=playback-runtime policy=alsa-explicit check=player-output status=FAIL reason=error-text case=$case_name backend=$AUDIO_BACKEND"
+        fi
+        if [ -n "$alsa_loop_failed" ]; then
+          ok_runs="$alsa_ok_before"
+          log_fail "[$case_name] loop $i FAILED the ALSA player checks ($alsa_loop_failed) - see $logf"
+        fi
+      fi
+
       i=$((i + 1))
     done
 
     # Aggregate result for this clip
-    if [ "$ok_runs" -ge 1 ]; then
+    # With the ALSA backend requested every loop must pass, as in AudioRecord;
+    # with other backends one passing loop is enough.
+    clip_loops_required=1
+    if [ "$AUDIO_BACKEND_REQUESTED" = "alsa" ]; then
+      clip_loops_required="$LOOPS"
+      log_info "[$case_name] validated loops: $ok_runs/$LOOPS"
+    fi
+    if [ "$ok_runs" -ge "$clip_loops_required" ]; then
       pass=$((pass + 1))
       echo "$case_name PASS" >> "$LOGDIR/summary.txt"
     else
