@@ -5,7 +5,11 @@
 
 from collections import defaultdict
 from copy import deepcopy
+from functools import partial
+from fnmatch import fnmatchcase
 import base64
+import gzip
+import hashlib
 import io
 import json
 import os
@@ -15,21 +19,44 @@ import shlex
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 from urllib.parse import quote, urljoin, urlsplit
-import zipfile
+import zlib
+from xml.etree import ElementTree
 
 import requests
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
-IMAGE_DISTROS = {"meta-qcom-main": "qcom-distro", "meta-qcom-lts-6.18": "qcom-distro_linux-qcom-6.18",
-                 "qcom-distro": "qcom-distro", "qcom-distro_linux-qcom-6.18": "qcom-distro_linux-qcom-6.18"}
+# Image publication profiles do not each have their own pre-merge test job.
+# Reuse its target list and plan pin, never its image directory or filenames.
+PREMERGE_PROFILES = {
+    "qcom-distro": "qcom-distro",
+    "qcom-distro_linux-qcom-6.18": "qcom-distro_linux-qcom-6.18",
+    "performance": "qcom-distro",
+    "performance_linux-qcom-rt-6.18": "qcom-distro_linux-qcom-6.18",
+    "performance_linux-qcom-7.3-es": "qcom-distro_linux-qcom-7.3-es",
+    "qcom-distro-catchall": "qcom-distro",
+    "qcom-distro-catchall_linux-qcom-rt-6.18": "qcom-distro_linux-qcom-6.18",
+    "qcom-distro-catchall_linux-qcom-6.18_u-boot-qcom": "qcom-distro_linux-qcom-6.18",
+    "qcom-distro-catchall_linux-qcom-7.3-es": "qcom-distro_linux-qcom-7.3-es",
+    "qcom-distro_linux-qcom-6.18_u-boot-qcom-fit": "qcom-distro_linux-qcom-6.18",
+    "qcom-distro_linux-qcom-7.3-es": "qcom-distro_linux-qcom-7.3-es",
+    "qcom-distro_linux-qcom-next-rt": "qcom-distro",
+    "qcom-distro_linux-qcom-next": "qcom-distro",
+    "qcom-distro_linux-qcom-rt-6.18": "qcom-distro_linux-qcom-6.18",
+    "qcom-distro_u-boot-qcom": "qcom-distro",
+}
+IMAGE_DISTROS = {profile: profile for profile in PREMERGE_PROFILES} | {
+    "meta-qcom-main": "qcom-distro",
+    "meta-qcom-lts-6.18": "qcom-distro_linux-qcom-6.18",
+}
 # Reuse the trusted repository's inventory parser, independent of the launch directory.
 sys.path.insert(1, str(ROOT / "scripts"))
 
 import generate_test_inventory_html as inventory
-from lava_pr_validation import API, GITHUB, LAVA, REPOSITORY, artifact_token_name, digest, github, lava, previous_request, save_json
+from lava_pr_validation import API, APIError, GITHUB, LAVA, REPOSITORY, artifact_token_name, digest, github, lava, previous_request, save_json
 
 
 def git(directory, *arguments):
@@ -81,8 +108,12 @@ def snapshot(folder, pr, requested):
     return destination, sha, base, changed, repository
 
 
-def check_download(url, access=None):
-    """Check artifact access before allocating hardware, without retaining secrets."""
+class ArtifactUnavailable(ValueError):
+    """A published object is missing, not an authentication or service failure."""
+
+
+def check_download(url, access=None, download_path=None):
+    """Probe access, or download bounded media for hashing, without retaining secrets."""
     parsed = urlsplit(url)
     public = (parsed.hostname == "github.com" and
               parsed.path.startswith(f"/{REPOSITORY}/releases/download/"))
@@ -105,13 +136,15 @@ def check_download(url, access=None):
                 char in access["qli_token"] for char in "\r\n"):
             raise ValueError("QLI artifact authentication is unavailable")
         headers["QLIAuthorization"] = access["qli_token"]
+    if download_path is not None:
+        headers["Accept-Encoding"] = "identity"
     origin = parsed.hostname
     # The QLI gateway exposes both the object URL and its /download/ route.
     object_path = parsed.path[9:] if parsed.path.startswith("/download/") else parsed.path
     bucket, separator, object_key = object_path.lstrip("/").partition("/")
     cdn_host = None
     visited = set()
-    deadline = time.monotonic() + 120
+    deadline = time.monotonic() + (600 if download_path is not None else 120)
     for redirect in range(5):
         if url in visited:
             raise ValueError(f"Artifact redirect loop: {parsed.path}")
@@ -167,7 +200,7 @@ def check_download(url, access=None):
                         if destination.hostname != origin:
                             # The redirected URL carries any required signature.
                             # Never forward QLI credentials outside its gateway.
-                            headers = {}
+                            headers = {"Accept-Encoding": "identity"} if download_path is not None else {}
                     # Once credentials are removed, a later redirect cannot add them back.
                     print(f"Artifact redirect HTTP {response.status_code}: {urlsplit(url).hostname} -> {destination.hostname}")
                     url = destination_url
@@ -175,9 +208,27 @@ def check_download(url, access=None):
                 if response.status_code not in (200, 206):
                     if response.status_code in (401, 403):
                         raise RuntimeError(f"Artifact access denied: {parsed.path}, HTTP {response.status_code}")
+                    if response.status_code in (404, 410):
+                        raise ArtifactUnavailable(f"Required artifact unavailable: {parsed.path}, HTTP {response.status_code}")
                     raise ValueError(f"Required artifact unavailable: {parsed.path}, HTTP {response.status_code}")
                 if "text/html" in response.headers.get("Content-Type", "").lower():
                     raise ValueError(f"Artifact service returned an HTML page: {parsed.path}")
+                if download_path is not None:
+                    if response.status_code != 200 or response.headers.get("Content-Encoding", "identity") != "identity":
+                        raise ValueError(f"Media download requires a complete, unencoded response: {parsed.path}")
+                    checksum = hashlib.sha256()
+                    size = 0
+                    with open(download_path, "wb") as output:
+                        for chunk in response.iter_content(chunk_size=1024 * 1024):
+                            size += len(chunk)
+                            if size > 4 * 1024 ** 3 or time.monotonic() > deadline:
+                                raise ValueError(f"Media download exceeds the 4 GiB or 10 minute limit: {parsed.path}")
+                            output.write(chunk)
+                            checksum.update(chunk)
+                    length = response.headers.get("Content-Length")
+                    if not size or (length is not None and size != int(length)):
+                        raise ValueError(f"Empty or incomplete media download: {parsed.path}")
+                    return dict(sha256sum=checksum.hexdigest(), bytes=size)
                 if not next(response.iter_content(chunk_size=1), b""):
                     raise ValueError(f"Artifact service returned an empty file: {parsed.path}")
                 print(f"Artifact access verified: {parsed.path}")
@@ -187,8 +238,204 @@ def check_download(url, access=None):
     raise ValueError(f"Too many redirects checking artifact: {parsed.path}")
 
 
+def media_asset(name, urls, saved, cache, access, dispatcher_access):
+    """Inspect each required bundle once, pin its content and retain only metadata."""
+    if name not in cache:
+        try:
+            pinned = (saved or {}).get(name)
+            url = pinned["url"] if pinned else urls[name]
+            if dispatcher_access is not access and dispatcher_access.get("qli_token") != access.get("qli_token"):
+                check_download(url, dispatcher_access)
+            with tempfile.TemporaryDirectory(prefix="testkit-media-") as temporary:
+                archive_path = Path(temporary) / "media.tar.gz"
+                metadata = check_download(url, access, download_path=archive_path)
+                expanded = 0
+                files = 0
+                wav_parents = set()
+                video_apps = []
+                deadline = time.monotonic() + 120
+                with gzip.open(archive_path, "rb") as payload:
+                    with tarfile.open(fileobj=payload, mode="r|") as archive:
+                        for count, member in enumerate(archive, start=1):
+                            path = PurePosixPath(member.name)
+                            if (path.is_absolute() or ".." in path.parts or "\\" in member.name or
+                                    not (member.isfile() or member.isdir()) or member.mode & 0o7000 or member.issparse()):
+                                raise ValueError(f"Unsafe entry in {name} media archive")
+                            expanded += member.size
+                            if count > 100000 or expanded > 16 * 1024 ** 3 or time.monotonic() > deadline:
+                                raise ValueError(f"{name} archive exceeds inspection limits (100000 entries, 16 GiB, 2 minutes)")
+                            if member.isfile() and member.size:
+                                files += 1
+                                if path.suffix.lower() == ".wav":
+                                    wav_parents.add(path.parent.as_posix())
+                                if name == "test_binaries" and path.name == "iris_v4l2_test":
+                                    # Inspect ELF metadata, never execute a downloaded
+                                    # tool on the controller. All selected boards are ARM64.
+                                    header = archive.extractfile(member).read(64)
+                                    if (len(header) == 64 and header[:7] == b"\x7fELF\x02\x01\x01" and
+                                            header[16:18] in {b"\x02\x00", b"\x03\x00"} and
+                                            header[18:20] == b"\xb7\x00"):
+                                        video_apps.append(path.as_posix())
+                    # Read the gzip trailer too, otherwise a damaged CRC can go
+                    # unnoticed when tar stops at its earlier end-of-archive marker.
+                    while payload.read(1024 * 1024):
+                        if payload.tell() > 16 * 1024 ** 3 or time.monotonic() > deadline:
+                            raise ValueError(f"{name} archive exceeds inspection size or time limits")
+                if not files:
+                    raise ValueError(f"{name} media archive contains no nonempty files")
+                metadata.update(url=url, expanded_bytes=expanded)
+                if name == "audio":
+                    # AudioPlayback discovers WAVs only in the selected directory.
+                    if len(wav_parents) != 1:
+                        raise ValueError("Audio archive must contain one directory of WAV clips")
+                    directory = wav_parents.pop()
+                    if not re.fullmatch(r"[A-Za-z0-9_./-]+", directory):
+                        raise ValueError("Audio archive directory is not a portable shell path")
+                    metadata["directory"] = str(PurePosixPath("/home/testkit-media/audio") / directory)
+                elif name == "test_binaries":
+                    if len(video_apps) != 1 or not re.fullmatch(r"[A-Za-z0-9_./-]+", video_apps[0]):
+                        raise ValueError("Test_binaries archive must contain one ARM64 iris_v4l2_test at an unambiguous path")
+                    metadata["directory"] = str(PurePosixPath("/home/testkit-media/tools") / PurePosixPath(video_apps[0]).parent)
+                if pinned and metadata != pinned:
+                    raise ValueError(f"{name} media changed since the original attempt, start a new workflow run")
+                print(f"Media verified: {name}, {metadata['bytes']} bytes, SHA256 {metadata['sha256sum']}")
+                cache[name] = metadata
+        except (ValueError, RuntimeError, OSError, tarfile.TarError, EOFError, zlib.error) as error:
+            # Avoid retrying a bad bundle for every board or image variant.
+            cache[name] = str(error)
+    if isinstance(cache[name], str):
+        raise ValueError(cache[name])
+    return cache[name]
+
+
+def stage_media(job, documents, resolve, token_name):
+    """Attach media to the flashed filesystem and wire selected YAML consumers."""
+    required = []
+    for definition in entries(job):
+        suite = PurePosixPath(definition["path"]).parent.as_posix()
+        params = effective_params(definition, documents)
+        name, parameter = "", ""
+        if suite == "Runner/suites/Multimedia/Audio/AudioPlayback":
+            if params.get("AUDIO_CLIPS_BASE_DIR", "").rstrip("/") in {"", "/home/AudioClips"}:
+                name, parameter = "audio", "AUDIO_CLIPS_BASE_DIR"
+        elif suite == "Runner/suites/Multimedia/GSTreamer/Audio/Audio_Playback":
+            if not any(params.get(key) for key in ("AUDIO_CLIP", "AUDIO_ASSETS", "AUDIO_ASSETS_URL", "AUDIO_CLIPS_DIR")):
+                name, parameter = "audio", "AUDIO_CLIPS_DIR"
+        elif suite == "Runner/suites/Multimedia/GSTreamer/Video/Video_Encode_Decode":
+            # Basic H.264/H.265 decode consumes the preceding encode output.
+            # Only VP9 and the dedicated input-clip tests use this bundle.
+            test_type = params.get("VIDEO_TEST_TYPE", "basic")
+            needs_clips = test_type in {"all", "drc", "concurrency"} or (
+                test_type == "basic" and params.get("VIDEO_TEST_MODE") != "encode" and
+                "vp9" in re.split(r"[,\s]+", params.get("VIDEO_CODECS", "h264,h265,vp9")))
+            if not params.get("VIDEO_CLIP_PATH") and not params.get("VIDEO_CLIP_URL") and needs_clips:
+                name, parameter = "video", "VIDEO_CLIP_PATH"
+        elif suite == "Runner/suites/Multimedia/Video/Video_V4L2_Runner":
+            if (params.get("APP_PATH", "") in {"", "/usr/bin/iris_v4l2_test"} and
+                    not params.get("APP_FALLBACK_DIR")):
+                required.append((definition, "test_binaries", "APP_FALLBACK_DIR"))
+            if not params.get("CLIPS_TAR"):
+                name, parameter = "video", "CLIPS_TAR"
+        if not name:
+            continue
+        required.append((definition, name, parameter))
+    for definition, name, parameter in required:
+        document = documents[definition["path"]]
+        if parameter not in (document.get("params") or {}) or not any(
+                re.search(r"\$\{?" + parameter + r"\b", step) for step in document["run"]["steps"]):
+            raise ValueError(f"{definition['path']} does not consume {parameter}. Rebase the PR onto the media YAML update.")
+    if not required:
+        return
+    # QDL edits rootfs_image within qcomflash. Legacy fastboot edits the rootfs
+    # before flashing. Do not attach media to boot/ramdisk or a download tarball.
+    images = []
+    for action in job["actions"]:
+        deploy = action.get("deploy", {})
+        if deploy.get("to") == "qdl" and deploy.get("rootfs_image") and "qcomflash" in deploy:
+            images.append(deploy["qcomflash"])
+        elif deploy.get("to") == "fastboot" and "rootfs" in deploy.get("images", {}):
+            if "format" not in deploy["images"]["rootfs"] or "sparse" not in deploy["images"]["rootfs"]:
+                raise ValueError("Fastboot media staging requires explicit rootfs format and sparse settings in the template")
+            images.append(deploy["images"]["rootfs"])
+    if len(images) != 1:
+        raise ValueError("Media staging requires one QDL or fastboot rootfs deployment")
+    bundles = {name: resolve(name) for name in sorted({name for definition, name, parameter in required})}
+    # Commit only a complete overlay configuration, failed preparation must leave
+    # the original deployment valid and retain its existing overlays and params.
+    image = deepcopy(images[0])
+    image.setdefault("format", "ext4")
+    overlays = image.setdefault("overlays", {})
+    if image.pop("apply-overlay", False):
+        overlays["lava"] = True
+    for name, bundle in bundles.items():
+        key = f"testkit-{name}"
+        if key in overlays:
+            raise ValueError(f"Template already declares the {key} overlay")
+        overlay = dict(url=bundle["url"], sha256sum=bundle["sha256sum"])
+        if urlsplit(bundle["url"]).hostname == "qli-prod-artifacts.qualcomm.com":
+            overlay["headers"] = {"QLIAuthorization": token_name}
+        if name == "audio":
+            overlay.update(format="tar", compression="gz", path="/home/testkit-media/audio")
+        elif name == "test_binaries":
+            overlay.update(format="tar", compression="gz", path="/home/testkit-media/tools")
+        else:
+            overlay.update(format="file", path="/home/testkit-media/video_clips_iris.tar.gz")
+        overlays[key] = overlay
+    images[0].clear()
+    images[0].update(image)
+    for definition, name, parameter in required:
+        destination = bundles[name].get("directory", "/home/testkit-media/video_clips_iris.tar.gz")
+        definition.setdefault("params", {})[parameter] = destination
+        print(f"Media staged: {definition['name']} uses {parameter}={destination}")
+
+
+def prepare_ostree_handoff(job):
+    """Expose QDL-injected files from the physical sysroot on OSTree boots."""
+    deployments = [action["deploy"] for action in job["actions"]
+                   if action.get("deploy", {}).get("to") == "qdl"]
+    boots = [action["boot"] for action in job["actions"]
+             if action.get("boot", {}).get("method") == "minimal" and
+             action["boot"].get("auto_login")]
+    if not deployments or not boots:
+        return
+    # OSTree mounts the deployment as / and the flashed filesystem as /sysroot.
+    # Keep the test workspace beneath writable /var, even on immutable roots.
+    workspace = "/var/lib/lava-testkit"
+    job.setdefault("context", {})["lava_test_results_dir"] = workspace + "/lava-%s"
+    paths = [workspace]
+    if any(isinstance(overlay, dict) and
+           overlay.get("path", "").startswith("/home/testkit-media/")
+           for deploy in deployments
+           for overlay in deploy.get("qcomflash", {}).get("overlays", {}).values()):
+        paths.append("/home/testkit-media")
+    for destination in paths:
+        # These are controller-owned paths, never PR-provided shell fragments.
+        # Bind only the dedicated payload directories, not /var or /home.
+        script = "\n".join([
+            "if [ -e /run/ostree-booted ]; then",
+            f"    source=/sysroot{destination}",
+            f"    destination={destination}",
+            '    if [ ! -d "$source" ]; then',
+            '        printf "[testkit] ERROR: missing injected directory %s\\n" "$source" >&2',
+            "        exit 1",
+            "    fi",
+            '    mkdir -p "$destination"',
+            '    if [ ! "$source" -ef "$destination" ]; then',
+            '        mount --bind "$source" "$destination"',
+            "    fi",
+            '    printf "[testkit] OSTree payload available at %s\\n" "$destination"',
+            "fi",
+        ])
+        # LoginAction does not check command exit status. End the login session
+        # on setup failure so a missing media bind cannot become a testcase SKIP.
+        command = f"sh -ec {shlex.quote(script)} || exit 1"
+        for boot in boots:
+            boot["auto_login"].setdefault("login_commands", []).append(command)
+
+
 def select_targets(gh, config, distro, requested):
     """Resolve machines or configured device types against the selected pre-merge list."""
+    premerge_profile = PREMERGE_PROFILES[distro]
     repository = config["artifact_repository"]
     revision = gh.get(f"/repos/{repository}/commits/{config['target_ref']}")["sha"]
     response = gh.get(f"/repos/{repository}/contents/{config['target_workflow']}", ref=revision)
@@ -197,15 +444,21 @@ def select_targets(gh, config, distro, requested):
     for name, job in document["jobs"].items():
         settings = job.get("with", {})
         profile = settings.get("distro_name", "") + settings.get("distro_suffix", "")
-        if profile == distro and settings.get("devices_premerge"):
+        if profile == premerge_profile and ("devices_premerge" in settings or "devices" in settings):
             matches.append((name, settings))
     if len(matches) != 1:
-        raise ValueError(f"Expected one enabled meta-qcom pre-merge profile for {distro}")
+        raise ValueError(f"Expected one enabled meta-qcom pre-merge profile for {premerge_profile} "
+                         f"(image profile {distro})")
     name, settings = matches[0]
-    targets = [target.strip() for target in settings["devices_premerge"].split(",")]
+    # Some kernel profiles declare only devices. Never widen an explicitly
+    # supplied pre-merge list, including an empty or malformed one.
+    target_field = "devices_premerge" if "devices_premerge" in settings else "devices"
+    if not isinstance(settings[target_field], str):
+        raise ValueError(f"meta-qcom {target_field} must contain unique literal machine names")
+    targets = [target.strip() for target in settings[target_field].split(",")]
     if (len(targets) != len(set(targets)) or
             any(not re.fullmatch(r"[a-z0-9][a-z0-9-]*", target) for target in targets)):
-        raise ValueError("meta-qcom devices_premerge must contain unique literal machine names")
+        raise ValueError(f"meta-qcom {target_field} must contain unique literal machine names")
     excluded = [target for target in targets if target in config.get("excluded_targets", [])]
     eligible = [target for target in targets if target not in excluded]
     selected = []
@@ -253,10 +506,237 @@ def select_targets(gh, config, distro, requested):
     plans_revision = gh.get("/repos/qualcomm-linux/lava-test-plans/commits/" + quote(plans_ref, safe=""))["sha"]
     if not re.fullmatch(r"[0-9a-f]{40}", plans_revision):
         raise ValueError("meta-qcom lava-test-plans reference did not resolve to a commit")
+    print(f"Image profile {distro} uses {premerge_profile} pre-merge targets and plans")
     return dict(repository=repository, revision=revision, workflow=config["target_workflow"],
+                image_profile=distro, premerge_profile=premerge_profile,
                 plans_ref=plans_ref, plans_revision=plans_revision,
-                job=name, kernel=settings.get("kernel"), targets=targets, selected=selected,
+                job=name, kernel=settings.get("kernel"), target_field=target_field, targets=targets, selected=selected,
                 excluded=excluded)
+
+
+def producer_file(gh, repository, revision, path):
+    """Read configuration from the image-producing commit, never execute it."""
+    response = gh.get(f"/repos/{repository}/contents/{path}", ref=revision)
+    return base64.b64decode(response["content"]).decode("utf-8")
+
+
+def producer_run(gh, endpoint, reference):
+    """Resolve a run or an exact run-attempt without substituting newer images."""
+    match = re.fullmatch(r"([1-9][0-9]*)(?:-([1-9][0-9]*))?", reference.strip())
+    if not match:
+        raise ValueError("Image build must be RUN_ID or RUN_ID-ATTEMPT, for example 45989101207-1")
+    path = f"{endpoint}/runs/{match[1]}"
+    if match[2]:
+        path += f"/attempts/{match[2]}"
+    try:
+        run = gh.get(path)
+    except APIError as error:
+        if error.status == 404:
+            raise ValueError(f"Image run/attempt {reference.strip()} was not found or is not readable. "
+                             "Check its repository, attempt number and producer read-token access.") from None
+        raise
+    if run.get("id") != int(match[1]) or (match[2] and run.get("run_attempt") != int(match[2])):
+        raise ValueError("The image producer returned a different run or attempt")
+    return run
+
+
+def debian_build_inventory(gh, build):
+    """Read actual packaged boards from the successful image job in this attempt."""
+    endpoint = f"/repos/{build['repository']}/actions"
+    jobs = gh.pages(f"{endpoint}/runs/{build['id']}/attempts/{build['attempt']}/jobs", "jobs", per_page=100)
+    name = rf"build \({re.escape(build['release'])}(?:, console, default)?\) / Build and upload images"
+    matches = [job for job in jobs if re.fullmatch(name, job["name"]) and
+               job.get("run_attempt") == build["attempt"] and job.get("conclusion") == "success"]
+    if len(matches) != 1:
+        raise ValueError(f"No unique successful {build['release']} console image build in "
+                         f"{build['id']}-{build['attempt']}. Select an attempt that built and uploaded images.")
+    job = matches[0]
+    steps = {step["name"]: step for step in job["steps"]}
+    required = ["Build flashable files with debos", "Stage debos artifacts for publishing", "Upload private artifacts (S3)"]
+    if any(steps.get(name, {}).get("conclusion") != "success" for name in required):
+        raise ValueError("Debian flash packaging/upload steps did not complete successfully")
+    stage = steps["Stage debos artifacts for publishing"]
+    # Read one bounded log, without executing producer code or downloading GBs of images.
+    payload = bytearray()
+    deadline = time.monotonic() + 120
+    try:
+        response = gh.request("GET", f"{endpoint}/jobs/{job['id']}/logs", stream=True)
+    except APIError as error:
+        if error.status in {401, 403, 404, 410}:
+            raise ValueError(f"Cannot read Debian packaging evidence for job {job['id']} (HTTP {error.status}). "
+                             "Check META_QCOM_READ_TOKEN/PAT Actions read access and producer log retention.") from None
+        raise
+    with response:
+        for chunk in response.iter_content(chunk_size=65536):
+            payload.extend(chunk)
+            if len(payload) > 64 * 1024 * 1024 or time.monotonic() > deadline:
+                raise ValueError("Debian packaging inventory exceeds its log size/time limit")
+    bundles, files, roots, uploaded = {}, defaultdict(set), set(), set()
+    destinations = {storage: " to s3://" + urlsplit(build["prefix"]).path.lstrip("/") +
+                    f"{build['release']}-flash-{storage}.tar.gz" for storage in ("emmc", "ufs")}
+    for line in payload.decode("utf-8", errors="replace").splitlines():
+        timestamp, separator, message = line.partition(" ")
+        if not separator:
+            continue
+        if message.startswith("upload: "):
+            uploaded.update(storage for storage, destination in destinations.items() if message.endswith(destination))
+        if not stage["started_at"][:19] <= timestamp[:19] <= stage["completed_at"][:19]:
+            continue
+        # These are bundle-flash-dirs.sh output and tar's member listing, not recipe declarations.
+        chosen = re.fullmatch(r"choosen target (emmc|ufs) for (flash_[a-z0-9-]+_(?:emmc|ufs|nvme))", message)
+        if chosen:
+            bundles[chosen[2]] = chosen[1]
+        member = re.fullmatch(r"(flash_[a-z0-9-]+_(?:emmc|ufs|nvme))/(.+)", message)
+        if member and ".." not in PurePosixPath(member[2]).parts:
+            files[member[1]].add(member[2])
+        if message in {"disk-ufs.img2", "disk-sdcard.img2"}:
+            roots.add(message)
+    deployments = defaultdict(list)
+    for directory, storage in bundles.items():
+        rootfs = "disk-ufs.img2" if storage == "ufs" else "disk-sdcard.img2"
+        if storage not in uploaded or rootfs not in roots or "rawprogram0.xml" not in files[directory]:
+            continue
+        board, board_storage = directory.removeprefix("flash_").rsplit("_", 1)
+        deployments[board].append(dict(directory=directory, storage=board_storage, rootfs=rootfs,
+                                       tarball=f"flash-{storage}.tar.gz", files=sorted(files[directory])))
+    if not deployments:
+        raise ValueError("No verified Debian flash inventory. Check the selected attempt's packaging/upload log.")
+    build.update(deployments=dict(deployments), inventory_job=job["id"])
+    print(f"Debian image inventory {build['id']}-{build['attempt']}: {', '.join(sorted(deployments))}")
+    return list(deployments)
+
+
+def native_image_source(gh, config, distro, override):
+    """Pin a successful nightly or an explicitly selected published build attempt."""
+    provider = config["native_images"][distro]
+    repository = provider["repository"]
+    endpoint = f"/repos/{repository}/actions"
+    workflow = gh.get(f"{endpoint}/workflows/{provider['workflow']}")
+    runs = ([producer_run(gh, endpoint, override)] if override else
+            gh.get(f"{endpoint}/workflows/{provider['workflow']}/runs",
+                   branch="main", event="schedule", status="success", per_page=30)["workflow_runs"])
+    allowed = {f".github/workflows/{provider['workflow']}"}
+    if override:
+        allowed.update(f".github/workflows/{name}" for name in provider.get("manual_workflows", []))
+    eligible = [run for run in runs if run.get("status") == "completed" and
+                (run.get("conclusion") == "success" or (override and distro == "debian")) and
+                run.get("event") in ({"schedule", "workflow_dispatch", "push"} if override else {"schedule"}) and
+                run.get("head_branch") == "main" and run.get("path") in allowed and
+                (override or run.get("workflow_id") == workflow["id"]) and
+                run.get("repository", {}).get("full_name") == repository]
+    if not eligible:
+        raise ValueError(f"No eligible completed main image build in {repository}. "
+                         "Automatic selection requires a successful scheduled build. "
+                         "Explicit runs must use a configured image workflow and successful image build/upload.")
+    run = max(eligible, key=lambda item: (item["created_at"], item["id"]))
+    revision = run["head_sha"]
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("The nightly producer did not return a full source SHA")
+    build = dict(id=run["id"], attempt=run["run_attempt"], revision=revision,
+                 repository=repository, workflow=Path(run["path"]).name, url=run["html_url"],
+                 prefix=f"https://qli-prod-artifacts.qualcomm.com/{provider['bucket']}/"
+                        f"{repository}/{run['id']}-{run['run_attempt']}/")
+    source = partial(producer_file, gh, repository, revision)
+    if distro == "debian":
+        workflow_config = yaml.safe_load(source(".github/workflows/build.yml"))
+        images = workflow_config["jobs"]["build"]["strategy"]["matrix"]["include"]
+        suites = [row["suite"] for row in images if row.get("variant") == "console" and
+                  row.get("profile") == "default" and
+                  "linux-image-qcom-next" in row.get("kernelpackages", "").split(",")]
+        if not suites:
+            raise ValueError("Debian nightly no longer declares a default qcom-next console image")
+        build.update(release=suites[0], variant="console", kernel="qcom-next")
+        coverage = yaml.safe_load(source(".github/lava-boards.yml"))["qcom-next"]
+        build["default_boards"] = coverage.get("premerge") or coverage["boot"]
+        boards = debian_build_inventory(gh, build)
+        pin = yaml.safe_load(source(".github/workflows/test-distro.yml"))["env"]["LAVA_TEST_PLANS_REF"]
+        if not isinstance(pin, str) or not re.fullmatch(r"[A-Za-z0-9_./-]+", pin):
+            raise ValueError("Debian producer must declare a literal lava-test-plans reference")
+        build["plans_revision"] = gh.get(f"/repos/qualcomm-linux/lava-test-plans/commits/{quote(pin, safe='')}")["sha"]
+    elif distro == "ubuntu":
+        # Manual producer runs construct their own matrix, which can differ
+        # from the scheduled build-matrix.json. Resolve the image actually built.
+        jobs = gh.pages(f"{endpoint}/runs/{build['id']}/attempts/{build['attempt']}/jobs", "jobs", per_page=100)
+        choices = [(job, re.fullmatch(r"build \(([a-z0-9-]+), iot, server\)", job["name"])) for job in jobs]
+        choices = [(job, match[1]) for job, match in choices if match and
+                   job.get("run_attempt") == build["attempt"] and job.get("conclusion") == "success"]
+        if len(choices) != 1:
+            raise ValueError(f"Ubuntu {build['id']}-{build['attempt']} must contain one successful IoT server build. "
+                             "Desktop-only runs and attempts that did not rebuild the server image are not supported.")
+        job, release = choices[0]
+        steps = {step["name"]: step.get("conclusion") for step in job["steps"]}
+        required = ["Build Rootfs", "Deploy image and manifest products (flat-meta path)",
+                    "Generate Final Image Tarballs", "Upload Image Tarballs to S3"]
+        if any(steps.get(name) != "success" for name in required):
+            raise ValueError(f"Ubuntu {build['id']}-{build['attempt']} did not publish a QDL IoT server image to its run prefix. "
+                             "Select a server build with targets.json and successful flat-meta deployment/upload steps.")
+        build["inventory_job"] = job["id"]
+        product = yaml.safe_load(source(f"config/{release}/iot/qcom-product.conf"))
+        if product.get("Distro") != "ubuntu" or "qcom-next" not in product.get("kernel_variants", "qcom-next").split():
+            raise ValueError("Ubuntu server nightly no longer provides the qcom-next image")
+        build.update(release=release, variant="server", kernel="qcom-next")
+        boards = [row["name"] for row in json.loads(source(f"config/{release}/iot/targets.json"))]
+        build["image_name"] = f"qcom-ubuntu-iot-{release}-server-qcom-next.images"
+    else:
+        workflow_text = source(".github/workflows/build-rpm.yml")
+        declared = set(re.findall(r"\bTARGET_BOARDS=([a-z0-9,-]+)(?=\s)", workflow_text))
+        if len(declared) != 1:
+            raise ValueError("CentOS nightly must declare one literal TARGET_BOARDS list")
+        boards = next(iter(declared)).split(",")
+        workflow_config = yaml.safe_load(workflow_text)
+        kernel_refs = [step["with"]["kernel-ref"] for job in workflow_config["jobs"].values()
+                       for step in job.get("steps", []) if step.get("uses") == "./.github/actions/build-kernel-rpm"]
+        kiwi = ElementTree.fromstring(source("kiwi/config.xml"))
+        release = re.fullmatch(r"centos-(stream[0-9]+)-aarch64", kiwi.get("name", ""))
+        profiles = {profile.get("name") for profile in kiwi.findall("./profiles/profile")}
+        if not release or "console" not in profiles or len(kernel_refs) != 1:
+            raise ValueError("CentOS nightly no longer declares a Stream console image and one kernel reference")
+        build.update(release=release[1], variant="console", kernel=kernel_refs[0])
+    if (not boards or len(boards) != len(set(boards)) or
+            any(not isinstance(board, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", board) for board in boards) or
+            not re.fullmatch(r"[a-z0-9-]+", build["release"])):
+        raise ValueError(f"Invalid {distro} nightly board or release configuration")
+    build["boards"] = boards
+    return build
+
+
+def native_target_matrix(gh, config, distro, requested, override):
+    """Intersect native image coverage with the maintained pre-merge device mappings."""
+    if os.environ.get("IMAGE_TYPE", "base") not in {"base", "multimedia"}:
+        raise ValueError(f"{distro} publishes native console/server images, no base/overlay pair. Select image_type=base.")
+    matrix = select_targets(gh, config, "qcom-distro", "meta-qcom")
+    build = native_image_source(gh, config, distro, override)
+    aliases = config["native_images"][distro].get("board_aliases", {})
+    board_map = {}
+    for board in build["boards"]:
+        machine = aliases.get(board, board)
+        if machine not in config["targets"]:
+            matches = [name for name, device in config["targets"].items() if device == board]
+            machine = matches[0] if len(matches) == 1 else None
+        if machine in config["targets"] and machine not in config.get("excluded_targets", []):
+            if machine in board_map:
+                raise ValueError(f"Several native image boards map to {machine}, configure an explicit mapping")
+            board_map[machine] = board
+    if requested.strip() == "meta-qcom":
+        supplied = build.get("default_boards", build["boards"])
+    else:
+        supplied = list(dict.fromkeys(value.strip() for value in requested.split(",") if value.strip()))
+    selected, unavailable = [], []
+    for value in supplied:
+        matches = [name for name in board_map if value in {name, board_map[name], config['targets'][name]} or
+                   aliases.get(value) == name]
+        if len(matches) != 1:
+            unavailable.append(f"{value}: no published and mapped {distro} image in "
+                               f"{build['id']}-{build['attempt']}. Available: {', '.join(board_map)}")
+        elif matches[0] not in selected:
+            selected.append(matches[0])
+            if value != matches[0]:
+                print(f"Resolved {distro} board {value} to {matches[0]} ({board_map[matches[0]]})")
+    if not selected:
+        raise ValueError("No runnable distro targets. " + ". ".join(unavailable))
+    matrix.update(targets=list(board_map), selected=selected, native_build=build, native_boards=board_map,
+                  image_distro=distro, unavailable=unavailable)
+    return matrix
 
 
 def resolve_plans(folder):
@@ -267,27 +747,35 @@ def resolve_plans(folder):
         target_matrix = dict(previous["target_matrix"], plans_revision=previous["plans_revision"])
     else:
         distro_choice = os.environ.get("IMAGE_DISTRO", "meta-qcom-main")
-        if distro_choice not in IMAGE_DISTROS:
-            raise ValueError("Choose meta-qcom-main or meta-qcom-lts-6.18")
-        distro = IMAGE_DISTROS[distro_choice]
         producer = API(GITHUB, os.environ.get("META_QCOM_READ_TOKEN") or os.environ.get("GH_TOKEN", ""))
-        target_matrix = select_targets(producer, config, distro, os.environ.get("TARGETS", "meta-qcom"))
+        if distro_choice in config.get("native_images", {}):
+            target_matrix = native_target_matrix(producer, config, distro_choice, os.environ.get("TARGETS", "meta-qcom"),
+                                                 os.environ.get("NIGHTLY_RUN_ID", ""))
+        elif distro_choice in IMAGE_DISTROS:
+            target_matrix = select_targets(producer, config, IMAGE_DISTROS[distro_choice], os.environ.get("TARGETS", "meta-qcom"))
+        else:
+            raise ValueError("Choose an image distro/profile from: " +
+                             ", ".join(list(IMAGE_DISTROS) + list(config.get("native_images", {}))))
     revision = target_matrix["plans_revision"]
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("Invalid saved lava-test-plans commit")
+    distro_revision = target_matrix.get("native_build", {}).get("plans_revision", "")
+    if distro_revision and not re.fullmatch(r"[0-9a-f]{40}", distro_revision):
+        raise ValueError("Invalid Debian producer lava-test-plans commit")
     save_json(folder / "target-matrix.json", target_matrix)
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             output.write(f"plans_revision={revision}\n")
+            output.write(f"distro_plans_revision={distro_revision}\n")
     print(f"meta-qcom {target_matrix['revision']} selects lava-test-plans {revision}")
 
 
-def validate_target_templates(plans, targets, config):
-    """Reject missing lab mappings/templates before image or hardware operations."""
+def validate_target_templates(plans, targets):
+    """Require trusted device templates, lab availability is checked before submission."""
     gaps = []
     for target in targets:
-        if not config["targets"].get(target):
-            gaps.append(f"{target}: Foundries device mapping is not confirmed")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", target):
+            raise ValueError("Device templates require literal machine names")
         relative = Path("projects/meta-qcom/devices") / target
         if not (plans / "lava_test_plans" / relative).is_file():
             gaps.append(f"{target}: device template is absent from the pinned lava-test-plans")
@@ -295,57 +783,65 @@ def validate_target_templates(plans, targets, config):
         raise ValueError("Pre-merge targets cannot be silently omitted. " + ", ".join(gaps))
 
 
-def select_build(gh, config, targets, distro, override, image_name, access=None):
+def select_build(gh, config, targets, distro, override, image_name):
+    """Pin the newest completed producer and verify each board's image publication."""
     repository = config["artifact_repository"]
     endpoint = f"/repos/{repository}/actions"
+    branch = config["target_ref"]
+    workflows = {f".github/workflows/{name}" for name in config["artifact_workflows"]}
     if override:
-        runs = [gh.get(f"{endpoint}/runs/{int(override)}")]
+        runs = [producer_run(gh, endpoint, override)]
     else:
         runs = []
         for workflow in config["artifact_workflows"]:
             runs.extend(gh.get(f"{endpoint}/workflows/{workflow}/runs",
-                               branch="master", status="success", per_page=30)["workflow_runs"])
-        runs.sort(key=lambda run: run["created_at"], reverse=True)
-    reasons = []
-    for run in runs:
-        if (run["status"] != "completed" or run["conclusion"] != "success" or
-                run["head_branch"] != "master" or
-                Path(run["path"]).name not in config["artifact_workflows"]):
+                               branch=branch, status="completed", per_page=30)["workflow_runs"])
+    eligible = [run for run in runs if run.get("status") == "completed" and
+                run.get("head_branch") == branch and run.get("path") in workflows and
+                run.get("event") in {"schedule", "workflow_dispatch"} and
+                (run.get("head_repository") or {}).get("full_name") == repository]
+    if not eligible:
+        selection = f"Selected image run {override.strip()} is not a" if override else "No recent"
+        raise ValueError(f"{selection} completed nightly/extended build on {repository}:{branch}. "
+                         "Select a completed image-producing run on that branch.")
+    # A failed test or unrelated build must not send us back to weeks-old images.
+    # Select once, never fall back to older runs when this run lacks a board image.
+    run = max(eligible, key=lambda item: (item["created_at"], item["id"]))
+    attempt = run["run_attempt"]
+    reference = f"{run['id']}-{attempt}"
+    print(f"Selected images: {repository}:{branch}, {Path(run['path']).name}, "
+          f"run {reference}, created {run['created_at']}, workflow {run['conclusion']}", flush=True)
+    jobs = defaultdict(list)
+    for job in gh.pages(f"{endpoint}/runs/{run['id']}/attempts/{attempt}/jobs", "jobs", per_page=100):
+        if job.get("run_attempt") == attempt:
+            jobs[job["name"].rsplit(" / ", 1)[-1]].append(job)
+    required = ("Kas build images", "Stage build artifacts for publishing", "Upload artifacts to S3 bucket")
+    # compile.yml publishes to run_id-run_attempt. Run-level build-url artifacts
+    # can outlive or be overwritten by another attempt, so do not follow them.
+    prefix = f"{config['artifact_prefix']}{reference}/"
+    urls, unavailable, image_jobs = {}, {}, {}
+    for target in targets:
+        matches = jobs.get(f"{target}/{distro}", [])
+        if len(matches) != 1:
+            unavailable[target] = (f"Producer {reference} has {len(matches)} image jobs for {target}/{distro}, "
+                                   "expected one. Check the producer matrix or a cache-skipped build. "
+                                   "No older images were substituted.")
             continue
-        artifacts = list(gh.pages(f"{endpoint}/runs/{run['id']}/artifacts", "artifacts", per_page=100))
-        names = {artifact["name"]: artifact for artifact in artifacts if not artifact["expired"]}
-        prefixes = set()
-        urls = {}
-        try:
-            for target in targets:
-                name = f"build-url_{target}_{distro}"
-                if name not in names:
-                    raise ValueError(f"Missing {name}")
-                artifact = names[name]
-                if artifact["size_in_bytes"] > 1024 * 1024:
-                    raise ValueError("Oversized build URL artifact")
-                response = gh.request("GET", f"{endpoint}/artifacts/{artifact['id']}/zip")
-                with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
-                    if name not in archive.namelist() or archive.getinfo(name).file_size > 4096:
-                        raise ValueError(f"Invalid build URL artifact: {name}")
-                    prefix = archive.read(name).decode().strip().rstrip("/") + "/"
-                pattern = re.escape(config["artifact_prefix"]) + str(run["id"]) + r"-[1-9][0-9]*/"
-                if not re.fullmatch(pattern, prefix):
-                    raise ValueError("Build manifest does not belong to the selected producer run")
-                prefixes.add(prefix)
-                urls[target] = prefix + f"{distro}/{target}/{image_name}-{target}.rootfs.qcomflash.tar.gz"
-            if len(prefixes) != 1:
-                raise ValueError("Targets refer to different producer attempts")
-        except (ValueError, zipfile.BadZipFile) as error:
-            reasons.append(f"{run['id']}: {error}")
+        job = matches[0]
+        steps = {step["name"]: step.get("conclusion") for step in job.get("steps", [])}
+        missing = [f"{name} ({steps.get(name, 'absent')})" for name in required if steps.get(name) != "success"]
+        if job.get("status") != "completed" or job.get("conclusion") != "success" or missing:
+            detail = ", ".join(missing) or f"job {job.get('status')}/{job.get('conclusion')}"
+            unavailable[target] = (f"Producer {reference}, {target}/{distro} did not successfully build and "
+                                   f"publish images: {detail}. See {job['html_url']}. "
+                                   "No older images were substituted.")
             continue
-        # Missing published images are an error, not a silent downgrade to an older build.
-        for url in urls.values():
-            check_download(url, access)
-        return dict(id=run["id"], url=run["html_url"], sha=run["head_sha"],
-                    prefix=prefixes.pop(), images=urls)
-    raise ValueError("No recent successful published build covers all targets, supply an explicit run ID. " +
-                     ", ".join(reasons[:6]))
+        image_jobs[target] = job["id"]
+        urls[target] = prefix + f"{distro}/{target}/{image_name}-{target}.rootfs.qcomflash.tar.gz"
+    # Actual file access is still checked per target/variant before submission.
+    return dict(id=run["id"], attempt=attempt, url=run["html_url"], sha=run["head_sha"],
+                branch=branch, workflow=run["path"], created_at=run["created_at"],
+                prefix=prefix, images=urls, image_jobs=image_jobs, unavailable_images=unavailable)
 
 
 def catalogue(source):
@@ -442,30 +938,141 @@ def affected_suites(changes, owners, config):
     return reasons
 
 
-def render_baseline(plans, target, context, config):
+def plan_environment(plans):
     # Resolution runs before the selected plan's Python dependencies are installed.
     from jinja2 import Environment, FileSystemLoader, StrictUndefined
     from lava_test_plans.utils import compression
 
+    templates = plans / "lava_test_plans"
+    # Pinned LAVA templates produce YAML and shell, HTML escaping corrupts their values.
+    environment = Environment(  # nosemgrep: python.flask.security.xss.audit.direct-use-of-jinja2.direct-use-of-jinja2
+        loader=FileSystemLoader([
+            str(templates), str(templates / "testplans"),
+            str(templates / "testcases"), str(templates / "devices"), str(ROOT / ".github/ci")]),
+        undefined=StrictUndefined,
+        autoescape=False,
+        extensions=["jinja2.ext.loopcontrols"])
+    environment.globals["compression"] = compression
+    return environment
+
+
+def native_context(environment, target, context, matrix, distro_plans):
+    """Use native flash layouts, retaining board-specific QDL programmers and stages."""
+    build = matrix["native_build"]
+    distro = matrix["image_distro"]
+    board = matrix["native_boards"][target]
+    device = environment.get_template(f"projects/meta-qcom/devices/{target}").make_module(context)
+    stages = deepcopy(device.qdl_stages)
+    if distro == "debian":
+        if git(distro_plans, "rev-parse", "HEAD").decode().strip() != build["plans_revision"]:
+            raise ValueError("Debian deployment checkout does not match the image producer's template pin")
+        template = f"projects/qcom-deb-images/devices/{board}"
+        device_root = distro_plans / "lava_test_plans"
+        if not (device_root / template).is_file() and "deployments" in build:
+            # Producer board names and LAVA project names can differ, e.g.
+            # RB3Gen2's vision-kit package. Match the declared flash directory.
+            directories = {item["directory"] for item in build["deployments"].get(board, [])}
+            matches = [path for path in (device_root / "projects/qcom-deb-images/devices").glob("*")
+                       if path.is_file() and any(directory in directories for directory in
+                           re.findall(r'''{%\s*set\s+qdl_image_dir\s*=\s*["']([a-z0-9_-]+)["']\s*-?%}''',
+                                      path.read_text(encoding="utf-8")))]
+            if len(matches) == 1:
+                template = matches[0].relative_to(device_root).as_posix()
+            elif len(matches) > 1:
+                raise ValueError(f"{board}: several pinned Debian devices declare the packaged flash directory")
+        recovery = not (distro_plans / "lava_test_plans" / template).is_file()
+        if recovery:
+            template = f"devices/{board}"
+        native_environment = plan_environment(distro_plans)
+        native_values = dict(context, PROJECT="projects/qcom-deb-images/", BUILD_DOWNLOAD_URL=build["prefix"])
+        native = native_environment.get_template(template).make_module(native_values)
+        policy = native_environment.get_template("projects/qcom-deb-images/include/excluded-tests.jinja2").make_module(native_values)
+        context["EXCLUDED_TESTS"] = getattr(native, "EXCLUDED_TESTS", policy.EXCLUDED_TESTS)
+        context["native_excluded_groups"] = getattr(native, "EXCLUDED_TESTPLANS", policy.EXCLUDED_TESTPLANS)
+        stages = deepcopy(native.qdl_stages)
+        if not stages:
+            raise ValueError(f"{board}: pinned device has no QDL stages")
+        if "deployments" in build:
+            layouts = [item for item in build["deployments"].get(board, []) if item["storage"] == stages[-1]["storage"]]
+            if len(layouts) != 1:
+                raise ValueError(f"{board}: no unique packaged layout for pinned QDL storage {stages[-1]['storage']}")
+            layout = layouts[0]
+            directory, rootfs, tarball = layout["directory"], layout["rootfs"], layout["tarball"]
+            if not recovery and (directory, rootfs, tarball) != (native.qdl_image_dir, native.qdl_rootfs_image, native.qdl_tarball):
+                raise ValueError(f"{board}: packaged layout differs from the pinned Debian device template")
+            # A discovered directory alone is insufficient. Require each flash
+            # stage's programmer, rawprogram and patch files before submitting.
+            for stage in stages:
+                required = [stage.get("firehose_program", native.firehose_program),
+                            *stage.get("rawprogram", native.rawprogram).split(),
+                            *stage.get("patch", native.patch).split()]
+                for name in required:
+                    pattern = str(PurePosixPath(stage.get("path", "")) / name)
+                    if not any(fnmatchcase(path, pattern) for path in layout["files"]):
+                        raise ValueError(f"{board}: packaged image lacks {pattern} required by the pinned QDL stage")
+            if recovery:
+                print(f"Recovered Debian {board} deployment from {template} at {build['plans_revision']} "
+                      f"and verified {directory} in image build {build['id']}-{build['attempt']}")
+            context.update(firehose_program=native.firehose_program, rawprogram=native.rawprogram, patch=native.patch)
+        elif recovery:
+            raise ValueError(f"{board}: no Debian device template or verified packaging inventory")
+        else:
+            # Previously saved requests retain their already-resolved layout.
+            directory, rootfs, tarball = native.qdl_image_dir, native.qdl_rootfs_image, native.qdl_tarball
+        filename = f"{build['release']}-{tarball}"
+        username, hostname = "debian", "debian"
+    elif distro == "ubuntu":
+        filename = build["image_name"] + ".tar.gz"
+        directory = f"{build['image_name']}/{board}"
+        rootfs = f"{build['image_name']}/rootfs.img"
+        # qcom-build-utils places each storage in a sibling directory, including
+        # spinor before the OS storage. The rootfs is shared at the archive root.
+        stages = [dict(stage, path=stage["storage"]) for stage in stages]
+        username, hostname = "qcom", "qcom"
+    else:
+        if len(stages) != 1 or stages[0]["storage"] != "ufs":
+            raise ValueError(f"{target}: the CentOS publisher currently provides UFS packages only")
+        filename = f"console-flash_{board}_ufs.tar.gz"
+        directory, rootfs = ".", "rootfs.img"
+        username, hostname = "qcom", "centos"
+    context.update(PROJECT="lava-distros/", OS_INFO=distro,
+                   ROOTFS_URL=build["prefix"] + filename, IMAGE_FILE_NAME=filename,
+                   qdl_image_dir=directory, qdl_rootfs_image=rootfs, qdl_stages=stages,
+                   AUTO_LOGIN_USERNAME=username, AUTO_LOGIN_PASSWORD=username,
+                   AUTO_LOGIN_SU_COMMAND="sudo -i", AUTO_LOGIN_PASSWORD_PROMPT="Password",
+                   BOOT_OS_PROMPT=[f"{username}@{hostname}", f"root@{hostname}"],
+                   user_pre_boot_commands=["network_turn_on"])
+    if distro in {"debian", "centos"}:
+        context["AUTO_LOGIN_NEW_PASSWORD"] = "Testkit-validation-42"
+        context["AUTO_LOGIN_PASSWORD_CHANGE_PROMPTS"] = ["[Cc]urrent.*password", "[Nn]ew password", "Retype new password"]
+    else:
+        context["BOOT_OS_PROMPT"].append(r"password for qcom:")
+
+
+def render_baseline(plans, target, context, config, native=None, distro_plans=None, image_profile=""):
     templates = plans / "lava_test_plans"
     plan_groups = {path.stem for path in (templates / "testplans/meta-qcom/qcom-distro/pre-merge").glob("*.yaml")}
     if plan_groups != set(config["groups"]):
         raise ValueError("meta-qcom pre-merge groups changed, review the controller's supported groups. "
                          f"Plan: {', '.join(sorted(plan_groups)) or 'none'}. "
                          f"Controller: {', '.join(config['groups'])}")
-    # Pinned LAVA templates produce YAML and shell, HTML escaping corrupts their values.
-    environment = Environment(  # nosemgrep: python.flask.security.xss.audit.direct-use-of-jinja2.direct-use-of-jinja2
-        loader=FileSystemLoader([
-            str(templates), str(templates / "testplans"),
-            str(templates / "testcases"), str(templates / "devices")]),
-        undefined=StrictUndefined,
-        autoescape=False,
-        extensions=["jinja2.ext.loopcontrols"])
-    environment.globals["compression"] = compression
+    environment = plan_environment(plans)
+    if native:
+        native_context(environment, target, context, native, distro_plans)
     context["device_type"] = f"projects/meta-qcom/devices/{target}"
     device = environment.get_template(context["device_type"]).make_module(context)
-    excluded_groups = getattr(device, "EXCLUDED_TESTPLANS", [])
-    context["EXCLUDED_TESTS"] = getattr(device, "EXCLUDED_TESTS", [])
+    # Reuse the already rendered trusted device template, including inherited
+    # device types. New meta-qcom machines do not need a duplicate local map.
+    device_job = yaml.safe_load(str(device))
+    device_type = device_job.get("device_type") if isinstance(device_job, dict) else None
+    if not isinstance(device_type, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", device_type):
+        raise ValueError(f"{target}: pinned template must declare a literal Foundries device type")
+    if target in config["targets"] and config["targets"][target] != device_type:
+        raise ValueError(f"{target}: configured Foundries device type differs from the pinned template")
+    context["expected_device_type"] = device_type
+    excluded_groups = context.get("native_excluded_groups", getattr(device, "EXCLUDED_TESTPLANS", []))
+    if not native or native["image_distro"] != "debian":
+        context["EXCLUDED_TESTS"] = getattr(device, "EXCLUDED_TESTS", [])
     jobs, excluded = {}, []
     context["excluded_definitions"] = []
     for group in config["groups"]:
@@ -487,6 +1094,26 @@ def render_baseline(plans, target, context, config):
         # This output is parsed as a LAVA job, never served as HTML.
         # nosemgrep: python.flask.security.xss.audit.direct-use-of-jinja2.direct-use-of-jinja2
         job = yaml.safe_load(template.render(context))
+        if not native and image_profile.split("_", 1)[0] == "performance":
+            # meta-qcom's performance images boot with quiet, so the kernel
+            # banner is not a valid readiness signal. Keep the real login,
+            # password, shell-prompt and kernel-error checks in LoginAction.
+            for action in job["actions"]:
+                boot = action.get("boot", {})
+                if boot.get("method") == "minimal":
+                    boot.setdefault("parameters", {})["kernel-start-message"] = ""
+        if native:
+            # Ubuntu's default qcom user requires its password for sudo.
+            if native["image_distro"] == "ubuntu":
+                for action in job["actions"]:
+                    if action.get("boot", {}).get("method") == "minimal":
+                        action["boot"]["auto_login"]["login_commands"].append("qcom")
+            # Retain the producer's RB3Gen2 alias. LAVA owns its canonical
+            # device-type mapping, aliases do not replace fixture tags.
+            board = native["native_boards"][target]
+            if board == "qcs6490-rb3gen2-vision-kit" or (native["image_distro"] == "debian" and board == "qcs6490-rb3gen2"):
+                job["device_type"] = "qcs6490-rb3gen2-vision-kit"
+                context["expected_device_type"] = job["device_type"]
         if not any(action.get("test", {}).get("definitions") for action in job["actions"]):
             raise ValueError(f"Mandatory group {group} rendered no tests")
         jobs[group] = job
@@ -704,6 +1331,8 @@ def append_tests(jobs, affected, documents, by_suite, selections, config, source
 
 
 def prepare(folder):
+    from jinja2 import TemplateError
+
     token_name = artifact_token_name()
     run_id = os.environ["VALIDATION_RUN_ID"]
     attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
@@ -729,17 +1358,22 @@ def prepare(folder):
     if pr["state"] != "open" or pr["base"]["ref"] != "main":
         raise ValueError("Select an open PR targeting main")
     distro_choice = os.environ.get("IMAGE_DISTRO", "meta-qcom-main")
-    if distro_choice not in IMAGE_DISTROS:
-        raise ValueError("Choose meta-qcom-main or meta-qcom-lts-6.18")
-    distro = IMAGE_DISTROS[distro_choice]
+    native = distro_choice in config.get("native_images", {})
+    if distro_choice not in IMAGE_DISTROS and not native:
+        raise ValueError("Choose an image distro/profile from: " +
+                         ", ".join(list(IMAGE_DISTROS) + list(config.get("native_images", {}))))
+    distro = distro_choice if native else IMAGE_DISTROS[distro_choice]
     producer = API(GITHUB, os.environ.get("META_QCOM_READ_TOKEN") or os.environ.get("GH_TOKEN", ""))
     target_matrix = json.loads((folder / "target-matrix.json").read_text(encoding="utf-8"))
+    if native and target_matrix.get("image_distro") != distro:
+        raise ValueError("The resolved nightly does not match the selected distro")
     targets = target_matrix["selected"]
     plans_revision = target_matrix["plans_revision"]
     plans = Path(os.environ["LAVA_PLANS_PATH"]).resolve()
     if git(plans, "rev-parse", "HEAD").decode().strip() != plans_revision:
         raise ValueError("lava-test-plans checkout does not match the resolved meta-qcom pin")
-    validate_target_templates(plans, targets, config)
+    if not native:
+        validate_target_templates(plans, targets)
     # Keep historical names in saved requests so older reruns select the same artifact.
     image_variants = {"base": "multimedia", "overlay": "proprietary",
                       "multimedia": "multimedia", "proprietary": "proprietary", "both": "both"}
@@ -747,12 +1381,18 @@ def prepare(folder):
     if image_choice not in image_variants:
         raise ValueError("Choose the base or overlay multimedia image, or both")
     image_type = image_variants[image_choice]
+    if native:
+        if image_type != "multimedia":
+            raise ValueError(f"{distro} has no published base/overlay pair. Select image_type=base for its native image.")
+        image_type = "native"
     if previous and (previous["pr"] != number or previous["distro"] != distro or
                      previous["image_type"] != image_type or
                      previous["plans_revision"] != plans_revision):
         raise ValueError("Rerun inputs differ from the saved request, use a new manual validation run")
     variants = {"base": "qcom-multimedia-image", "overlay": "qcom-multimedia-proprietary-image"}
-    if image_type != "both":
+    if native:
+        variants = {"native": "native"}
+    elif image_type != "both":
         variant = "base" if image_type == "multimedia" else "overlay"
         variants = {variant: variants[variant]}
     image_name = next(iter(variants.values()))
@@ -783,37 +1423,38 @@ def prepare(folder):
                          "not automatic shared-library consumers. Provide test_names or selections, "
                          "or enable include_meta_qcom.")
     access = {}
-    if previous and not all(previous.get(key) for key in ("audio_url", "audio_sha256")):
+    legacy_media = bool(previous) and "media_assets" not in previous
+    if legacy_media and not all(previous.get(key) for key in ("audio_url", "audio_sha256")):
         raise ValueError("The earlier request did not pin its audio asset, use a new manual validation run")
-    audio_url = previous["audio_url"] if previous else config["audio_url"]
-    audio_sha256 = previous["audio_sha256"] if previous else config["audio_sha256"]
-    if not re.fullmatch(r"[0-9a-f]{64}", audio_sha256):
-        raise ValueError("Configure the published AudioClips SHA256")
-    check_download(audio_url, access)
+    audio_url = previous["audio_url"] if previous else config["media_urls"]["audio"]
+    audio_sha256 = previous.get("audio_sha256", "") if previous else ""
+    if legacy_media:
+        if not re.fullmatch(r"[0-9a-f]{64}", audio_sha256):
+            raise ValueError("Configure the published AudioClips SHA256")
+        check_download(audio_url, access)
     if previous:
         build = previous["build"]
+    elif native:
+        build = dict(target_matrix["native_build"], images={})
     else:
-        build = select_build(producer, config, targets, distro, os.environ.get("NIGHTLY_RUN_ID", ""), image_name, access)
+        build = select_build(producer, config, targets, distro, os.environ.get("NIGHTLY_RUN_ID", ""), image_name)
         if image_type == "both":
-            # Both images must come from the same successful producer attempt.
+            # Both images must come from the same verified board-build attempt.
             build["overlay_images"] = {target: build["prefix"] +
                                        f"{distro}/{target}/{variants['overlay']}-{target}.rootfs.qcomflash.tar.gz"
                                        for target in targets}
     overlay_images = build.get("overlay_images", {}) if image_type == "both" else {}
     if image_type == "both" and set(overlay_images) != set(targets):
         raise ValueError("Saved request does not contain both images for every selected target")
-    for url in [*(build["images"].values() if previous else []), *overlay_images.values()]:
-        check_download(url, access)
-    image_urls = [*build["images"].values(), *overlay_images.values()]
+    dispatcher_access = access
     if os.environ.get("QLI_S3_TOKEN") or os.environ.get("QLI_ARTIFACT_TOKEN"):
         # GitHub and the dispatcher can use different registered credentials.
         # A successful controller probe alone cannot prove LAVA can fetch images.
         record = lava().get(f"/api/v0.2/remote-artifact-tokens/{token_name}/")
         dispatcher_access = {"qli_token": record.get("token")}
-        if dispatcher_access["qli_token"] != access.get("qli_token"):
-            for url in [audio_url, *image_urls]:
-                if urlsplit(url).hostname == "qli-prod-artifacts.qualcomm.com":
-                    check_download(url, dispatcher_access)
+        if (legacy_media and dispatcher_access["qli_token"] != access.get("qli_token") and
+                urlsplit(audio_url).hostname == "qli-prod-artifacts.qualcomm.com"):
+            check_download(audio_url, dispatcher_access)
     source_url = f"https://github.com/{repository}/archive/{sha}.tar.gz"
     manifest = dict(pr=number, sha=sha, merge_base=base, repository=repository,
                     distro=distro, image_type=image_type, build=build, run_id=run_id,
@@ -827,13 +1468,27 @@ def prepare(folder):
                     audio_url=audio_url, audio_sha256=audio_sha256,
                     artifact_token_name=token_name,
                     artifact_verification="controller",
+                    unavailable_targets=list(target_matrix.get("unavailable", [])),
                     submit_requested=os.environ.get("SUBMIT_REQUEST", "false").lower() == "true",
                     request_minutes=config["request_minutes"])
+    media_cache = {}
+    if not legacy_media:
+        manifest["media_assets"] = deepcopy(previous["media_assets"]) if previous else {}
+        manifest["media_urls"] = deepcopy(previous["media_urls"]) if previous else config["media_urls"]
+    resolve_media = partial(media_asset, urls=manifest.get("media_urls", config["media_urls"]),
+                            saved=previous.get("media_assets") if previous else None,
+                            cache=media_cache, access=access, dispatcher_access=dispatcher_access)
     (folder / "jobs").mkdir()
     baseline_job_count = 0
+    verified_image_urls = set()
     for target, variant in ((target, variant) for target in targets for variant in variants):
+        if build.get("unavailable_images", {}).get(target):
+            reason = f"{target} ({variant}): {build['unavailable_images'][target]}"
+            print(f"SKIP {reason}", flush=True)
+            manifest["unavailable_targets"].append(reason)
+            continue
         image_name = variants[variant]
-        rootfs_url = (overlay_images if image_type == "both" and variant == "overlay" else build["images"])[target]
+        rootfs_url = "" if native else (overlay_images if image_type == "both" and variant == "overlay" else build["images"])[target]
         variant_fields = {"image_variant": variant} if image_type == "both" else {}
         context = dict(PROJECT="projects/meta-qcom/", PROJECT_NAME="meta-qcom", OS_INFO="qcom-distro",
                        LAVA_JOB_PRIORITY=50,  # Match meta-qcom's CI queue priority.
@@ -848,7 +1503,37 @@ def prepare(folder):
                        TEST_DEFINITIONS_REPOSITORY=f"https://github.com/{repository}",
                        TEST_DEFINITIONS_REVISION=sha, TEST_DEFINITIONS_REVISION_SHA=sha,
                        PR_NUMBER=str(number), PR_URL=pr["html_url"])
-        jobs, excluded = render_baseline(plans, target, context, config)
+        if native:
+            try:
+                validate_target_templates(plans, [target])
+                jobs, excluded = render_baseline(plans, target, context, config, native=target_matrix,
+                                                 distro_plans=Path(os.environ.get("LAVA_DISTRO_PLANS_PATH", "distro-lava-test-plans")))
+                url = context["ROOTFS_URL"]
+                if previous and build["images"].get(target, url) != url:
+                    raise ValueError("Native deployment no longer matches the immutable image request")
+            except (ValueError, TemplateError) as failure:
+                reason = f"{target}: {failure}"
+                print(reason)
+                manifest["unavailable_targets"].append(reason)
+                continue
+        else:
+            jobs, excluded = render_baseline(plans, target, context, config, image_profile=distro)
+        url = context["ROOTFS_URL"]
+        try:
+            if url not in verified_image_urls:
+                check_download(url, access)
+                if dispatcher_access is not access and dispatcher_access.get("qli_token") != access.get("qli_token"):
+                    check_download(url, dispatcher_access)
+                verified_image_urls.add(url)
+        except ValueError as failure:
+            if not native and not isinstance(failure, ArtifactUnavailable):
+                raise
+            reason = f"{target} ({variant}): {failure}"
+            print(f"SKIP {reason}", flush=True)
+            manifest["unavailable_targets"].append(reason)
+            continue
+        if native:
+            build["images"][target] = url
         if include_meta_qcom:
             baseline_job_count += len(jobs)
         manifest["exclusions"].extend(f"{variant}: {item}" if image_type == "both" else item for item in excluded)
@@ -881,13 +1566,22 @@ def prepare(folder):
             manifest["baseline_helpers"].append(dict(target=target, path=changed, definitions=coverage, **variant_fields))
         manifest["selections"].extend(dict(target=target, **variant_fields, **row) for row in selection)
         for group, job in jobs.items():
-            if job["device_type"] != config["targets"][target]:
+            if job["device_type"] != context["expected_device_type"]:
                 raise ValueError(f"{target}: Foundries device type differs from the pinned template")
             job["timeouts"]["queue"] = {"minutes": config["queue_minutes"]}
+            preparation_error = ""
+            if not legacy_media:
+                try:
+                    stage_media(job, documents, resolve_media, token_name)
+                except ValueError as error:
+                    preparation_error = f"Media setup for {target}/{variant}/{group}: {error}"
+                    print(preparation_error)
+            if not native:
+                prepare_ostree_handoff(job)
             # Retain native meta-qcom deployment, flashing stages and device setup.
             for action in job["actions"]:
                 deploy = action.get("deploy", {})
-                if "audio" in deploy.get("images", {}):
+                if legacy_media and "audio" in deploy.get("images", {}):
                     audio = deploy["images"]["audio"]
                     audio["sha256sum"] = audio_sha256
                     if urlsplit(audio_url).hostname == "qli-prod-artifacts.qualcomm.com":
@@ -910,6 +1604,10 @@ def prepare(folder):
                                                      "testkit-workflow-run": run_id,
                                                      "testkit-workflow-attempt": attempt,
                                                      "testkit-sha": sha})
+            if native:
+                job["metadata"].update({"distro": distro, "suite": build["release"], "variant": build["variant"],
+                                        "build-url": build["prefix"], "build-run-id": str(build["id"]),
+                                        "source-repo": build["repository"], "source-sha": build["revision"]})
             filename = f"jobs/{target}-{group}.yaml"
             if image_type == "both":
                 filename = f"jobs/{target}-{variant}-{group}.yaml"
@@ -927,10 +1625,17 @@ def prepare(folder):
                                          run_id=run_id, run_attempt=attempt,
                                          device_type=job["device_type"], definition_hash=digest(job),
                                           definitions=result_definitions))
+            if preparation_error:
+                manifest["jobs"][-1]["preparation_error"] = preparation_error
+    if not legacy_media:
+        manifest["media_assets"].update({name: data for name, data in media_cache.items() if isinstance(data, dict)})
     job_limit = baseline_job_count + config["max_additional_jobs"]
     manifest["job_limit"] = job_limit
     save_json(folder / "manifest.json", manifest)
     if not manifest["jobs"]:
+        if manifest["unavailable_targets"]:
+            raise ValueError("No LAVA jobs prepared, selected targets have unavailable images or prerequisites: " +
+                             " | ".join(manifest["unavailable_targets"]))
         raise ValueError("No runnable PR tests for the selected targets. Check exclusions or provide suite selections.")
     if len(manifest["jobs"]) > job_limit:
         raise ValueError(f"Prepared {len(manifest['jobs'])} jobs exceeds the {job_limit} job budget")

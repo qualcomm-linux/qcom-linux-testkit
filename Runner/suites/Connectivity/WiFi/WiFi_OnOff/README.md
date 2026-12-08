@@ -155,8 +155,10 @@ replace runtime validation.
 Global `regulatory.db` lookup failures are retained as regulatory diagnostics
 instead of stopping the interface toggle. Inspect `wifi_regulatory_warnings.log`
 under the initial and final capture directories. The selected interface must
-still complete down/up and restoration successfully. Malformed regulatory data,
-device firmware failures and captured driver crashes remain failures.
+still complete down/up and restoration successfully. A rejected global database
+is WARN only after every discovered PHY proves usable self-managed regulatory
+rules. Missing query evidence is SKIP. Unusable regulatory state, device firmware
+failures and captured driver crashes remain FAIL.
 
 Country-setting and random-MAC fallbacks require a usable matching radio,
 a valid MAC and, for country rejection, usable regulatory channels. PASS also

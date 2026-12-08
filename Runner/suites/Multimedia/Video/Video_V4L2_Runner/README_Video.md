@@ -234,6 +234,12 @@ existing online fetch-failure result, it does not become a codec failure.
 ./run.sh --config overlay_vp9Decoder.json --clips-tar /path/to/video_clips_iris.tar.gz
 ```
 
+In LAVA, set `CLIPS_TAR` to an archive already on the device. Optional
+`CLIPS_DEST` overrides its extraction directory. Leave both unset to retain
+the runner's existing asset discovery.
+`APP_FALLBACK_DIR` can expose a staged `iris_v4l2_test` when the image does not
+provide it. Installed tools and an explicit `APP_PATH` retain precedence.
+
 When the configured clips are already present, per-test asset recovery is
 bypassed. `--extract-input-clips false` retains the existing no-fetch behavior.
 Local `--clips-tar` remains an explicit extraction request even with automatic

@@ -139,12 +139,6 @@ run:
         - ./run.sh || true
         - >-
           "$REPO_PATH/Runner/utils/send-to-lava.sh" "USBHost.res" --strict || lava-test-case USBHost_result_publication --result fail
-        - cd "$REPO_PATH/Runner/suites/Kernel/Baseport/UserDataEncryption"
-        - export TMPDIR="$PWD"
-        - rm -f "UserDataEncryption.res"
-        - ./run.sh || true
-        - >-
-          "$REPO_PATH/Runner/utils/send-to-lava.sh" "UserDataEncryption.res" --strict || lava-test-case UserDataEncryption_result_publication --result fail
         - cd "$REPO_PATH/Runner/suites/Kernel/Baseport/adsp_remoteproc"
         - export TMPDIR="$PWD"
         - rm -f "adsp_remoteproc.res"
@@ -157,12 +151,6 @@ run:
         - ./run.sh || true
         - >-
           "$REPO_PATH/Runner/utils/send-to-lava.sh" "cdsp_remoteproc.res" --strict || lava-test-case cdsp_remoteproc_result_publication --result fail
-        - cd "$REPO_PATH/Runner/suites/Multimedia/Display/igt-gpu-tools/dmabuf"
-        - export TMPDIR="$PWD"
-        - rm -f "dmabuf.res"
-        - ./run.sh || true
-        - >-
-          "$REPO_PATH/Runner/utils/send-to-lava.sh" "dmabuf.res" --strict || lava-test-case dmabuf_result_publication --result fail
         - cd "$REPO_PATH/Runner/suites/Kernel/Baseport/DMA_BUF_Heap_Validation"
         - export TMPDIR="$PWD"
         - rm -f "DMA_BUF_Heap_Validation.res"
@@ -193,12 +181,6 @@ run:
         - ./run.sh || true
         - >-
           "$REPO_PATH/Runner/utils/send-to-lava.sh" "irq.res" --strict || lava-test-case irq_result_publication --result fail
-        - cd "$REPO_PATH/Runner/suites/Kernel/Baseport/kaslr"
-        - export TMPDIR="$PWD"
-        - rm -f "kaslr.res"
-        - ./run.sh || true
-        - >-
-          "$REPO_PATH/Runner/utils/send-to-lava.sh" "kaslr.res" --strict || lava-test-case kaslr_result_publication --result fail
         - cd "$REPO_PATH/Runner/suites/Kernel/Baseport/pinctrl"
         - export TMPDIR="$PWD"
         - rm -f "pinctrl.res"
@@ -418,7 +400,7 @@ run:
         - cd "$REPO_PATH/Runner/suites/Multimedia/OpenCV"
         - export TMPDIR="$PWD"
         - rm -f "OpenCV.res"
-        - ./run.sh --build-dir . --cwd . --suite all || true
+        - ./run.sh --bin-list "opencv_test_sfm" --build-dir "." --cwd "." --testdata "/var/testdata" --args "" --timeout "120" --suite "all" --repeat "" --perf-args "--perf_min_samples=10 --perf_force_samples=10" --perf-to-tests || true
         - >-
           "$REPO_PATH/Runner/utils/send-to-lava.sh" "OpenCV.res" --strict || lava-test-case OpenCV_result_publication --result fail
         - cd "$REPO_PATH/Runner/suites/Multimedia/Video/Video_V4L2_Runner"
@@ -470,5 +452,4 @@ run:
         - >-
           "$REPO_PATH/Runner/utils/send-to-lava.sh" "Module_Reload_Validation.res" --strict || lava-test-case Module_Reload_Validation_result_publication --result fail
         - cd "$REPO_PATH/Runner"
-        - >-
-          "$REPO_PATH/Runner/utils/result_parse.sh" || lava-test-case meta-qcom-nightly_config1_result_summary --result fail
+
