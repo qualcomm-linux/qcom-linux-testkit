@@ -156,7 +156,7 @@ def github():
 
 
 def dispatch_approval():
-    """Revalidate a review notification, then dispatch one PR-only run per approved SHA."""
+    """Revalidate a review notification, then dispatch one PR-only run per approval."""
     if os.environ.get("GITHUB_EVENT_NAME") != "workflow_run" or os.environ.get("GITHUB_REPOSITORY") != REPOSITORY:
         raise ValueError("Approval dispatch requires this repository's trusted workflow_run event")
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
@@ -219,24 +219,26 @@ def dispatch_approval():
                for item in files):
         print("No changed suites or configured associations. Use manual test_names for shared-only changes.")
         return
-    marker = f"testkit-lava-approval:{number}:{sha}"
+    # A fresh approval requests fresh validation, even for the same head. Legacy
+    # SHA-only claims cannot identify the review and must not block a new one.
+    marker = f"testkit-lava-approval:{number}:{sha}:{review_id}"
     checks = list(gh.pages(f"{endpoint}/commits/{sha}/check-runs", "check_runs", per_page=100, filter="all"))
     claims = [check for check in checks if check.get("external_id") == marker and
               check.get("app", {}).get("slug") == "github-actions"]
     if any(check.get("conclusion") != "failure" for check in claims):
-        print("This approved revision already has an automatic dispatch. Use a manual run for another validation.")
+        print("This approval already has an automatic dispatch. Submit a new approval or use a manual run for another validation.")
         return
     image_type = os.environ.get("LAVA_APPROVAL_IMAGE_TYPE", "").strip() or "both"
     if image_type not in {"base", "overlay", "both"}:
         raise ValueError("Set repository Actions variable LAVA_APPROVAL_IMAGE_TYPE to base, overlay or both")
     image_label = "base + overlay" if image_type == "both" else image_type
     # Record intent before POST. An interrupted or ambiguous dispatch must not
-    # submit duplicate hardware work when another approval notification arrives.
+    # submit duplicate hardware work when the same approval notification is retried.
     claim = gh.request("POST", f"{endpoint}/check-runs", json=dict(
         name="LAVA approval dispatch", head_sha=sha, external_id=marker, status="completed", conclusion="neutral",
         details_url=f"https://github.com/{REPOSITORY}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
         output=dict(title="LAVA approval dispatch reserved", summary=(
-            f"Automatic Yocto {image_label} dispatch reserved. "
+            f"Automatic Yocto {image_label} dispatch reserved for review {review_id}. "
             "If this workflow does not confirm acceptance, use a manual validation run."
         )))).json()
     inputs = dict(pr=number, revision=sha, targets="meta-qcom", include_meta_qcom="false",
@@ -252,9 +254,10 @@ def dispatch_approval():
         raise
     gh.request("PATCH", f"{endpoint}/check-runs/{claim['id']}", json=dict(
         status="completed", conclusion="neutral", output=dict(title="LAVA approval dispatched",
-        summary=f"PR-only validation requested for Yocto {image_label} images. "
+        summary=f"Review {review_id} requested PR-only validation for Yocto {image_label} images. "
         "Hardware results are reported by the separate LAVA PR validation check.")))
-    message = f"Dispatched PR #{number} at {sha}, changed tests only, latest meta-qcom-main {image_label} images."
+    message = (f"Dispatched PR #{number} at {sha} for review {review_id}, changed tests only, "
+               f"latest meta-qcom-main {image_label} images.")
     print(message)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:

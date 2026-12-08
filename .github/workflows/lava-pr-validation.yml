@@ -26,12 +26,25 @@ on:
         description: Full PR commit SHA, empty resolves current PR head. Reruns retain the original SHA.
         type: string
       distro:
-        description: Image distro. meta-qcom-main and meta-qcom-lts-6.18 are Yocto builds.
+        description: Image distro or exact Yocto build profile from master. Unpublished profiles/boards are reported without substitution.
         default: meta-qcom-main
         type: choice
         options:
           - meta-qcom-main
           - meta-qcom-lts-6.18
+          - performance
+          - performance_linux-qcom-rt-6.18
+          - performance_linux-qcom-7.3-es
+          - qcom-distro-catchall
+          - qcom-distro-catchall_linux-qcom-rt-6.18
+          - qcom-distro-catchall_linux-qcom-6.18_u-boot-qcom
+          - qcom-distro-catchall_linux-qcom-7.3-es
+          - qcom-distro_linux-qcom-6.18_u-boot-qcom-fit
+          - qcom-distro_linux-qcom-7.3-es
+          - qcom-distro_linux-qcom-next-rt
+          - qcom-distro_linux-qcom-next
+          - qcom-distro_linux-qcom-rt-6.18
+          - qcom-distro_u-boot-qcom
           - debian
           - ubuntu
           - centos
@@ -44,7 +57,7 @@ on:
           - overlay
           - both
       nightly_run:
-        description: Image RUN_ID or RUN_ID-ATTEMPT (e.g. 45989101207-2). Empty selects the latest successful nightly. Reruns retain the images.
+        description: Image RUN_ID or RUN_ID-ATTEMPT. Empty uses the latest completed Yocto nightly's successful board builds, or the latest successful native-distro nightly. Reruns retain the images.
         type: string
       selections:
         description: Advanced JSON suite selections for params, tags or fresh_boot. Do not repeat suites from test_names.

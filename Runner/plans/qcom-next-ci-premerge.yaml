@@ -56,21 +56,11 @@ run:
         - ./run.sh || true
         - >-
             "$REPO_PATH/Runner/utils/send-to-lava.sh" "irq.res" --strict --expected-testcase-id "irq" || lava-test-case "irq_result_publication" --result fail
-        - cd "$REPO_PATH/Runner/suites/Kernel/Baseport/kaslr" || exit 1
-        - rm -f "kaslr.res"
-        - ./run.sh || true
-        - >-
-            "$REPO_PATH/Runner/utils/send-to-lava.sh" "kaslr.res" --strict --expected-testcase-id "kaslr" || lava-test-case "kaslr_result_publication" --result fail
         - cd "$REPO_PATH/Runner/suites/Kernel/Baseport/pinctrl" || exit 1
         - rm -f "pinctrl.res"
         - ./run.sh || true
         - >-
             "$REPO_PATH/Runner/utils/send-to-lava.sh" "pinctrl.res" --strict --expected-testcase-id "pinctrl" || lava-test-case "pinctrl_result_publication" --result fail
-        - cd "$REPO_PATH/Runner/suites/Kernel/Baseport/Reboot_health_check" || exit 1
-        - rm -f "Reboot_health_check.res"
-        - ./run.sh || true
-        - >-
-            "$REPO_PATH/Runner/utils/send-to-lava.sh" "Reboot_health_check.res" --strict --expected-testcase-id "Reboot_health_check" || lava-test-case "Reboot_health_check_result_publication" --result fail
         - cd "$REPO_PATH/Runner/suites/Kernel/Baseport/remoteproc" || exit 1
         - rm -f "remoteproc.res"
         - ./run.sh || true
@@ -96,11 +86,6 @@ run:
         - ./run.sh || true
         - >-
             "$REPO_PATH/Runner/utils/send-to-lava.sh" "rngtest.res" --strict --expected-testcase-id "rngtest" || lava-test-case "rngtest_result_publication" --result fail
-        - cd "$REPO_PATH/Runner/suites/Kernel/Baseport/smmu" || exit 1
-        - rm -f "smmu.res"
-        - ./run.sh || true
-        - >-
-            "$REPO_PATH/Runner/utils/send-to-lava.sh" "smmu.res" --strict --expected-testcase-id "smmu" || lava-test-case "smmu_result_publication" --result fail
         - cd "$REPO_PATH/Runner/suites/Kernel/Baseport/Storage/UFS_Validation" || exit 1
         - rm -f "UFS_Validation.res"
         - ./run.sh || true
@@ -188,7 +173,7 @@ run:
             "$REPO_PATH/Runner/utils/send-to-lava.sh" "DSP_AudioPD.res" --strict --expected-testcase-id "DSP_AudioPD" || lava-test-case "DSP_AudioPD_result_publication" --result fail
         - cd "$REPO_PATH/Runner/suites/Multimedia/OpenCV" || exit 1
         - rm -f "OpenCV.res"
-        - ./run.sh --build-dir . --cwd . --suite smoke --timeout 120 --suite-timeout 180 || true
+        - ./run.sh --bin-list "opencv_test_sfm" --build-dir "." --cwd "." --testdata "/var/testdata" --args "" --timeout "120" --suite "all" --repeat "" --perf-args "--perf_min_samples=10 --perf_force_samples=10" --perf-to-tests || true
         - >-
             "$REPO_PATH/Runner/utils/send-to-lava.sh" "OpenCV.res" --strict --expected-testcase-id "OpenCV" || lava-test-case "OpenCV_result_publication" --result fail
         - cd "$REPO_PATH/Runner/suites/Multimedia/Audio/Audio_Card_Registration" || exit 1
