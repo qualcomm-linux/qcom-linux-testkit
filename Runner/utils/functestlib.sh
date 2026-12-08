@@ -54,6 +54,10 @@ test_result_init() {
     TEST_RESULT_PASS_COUNT=0
     TEST_RESULT_FAIL_COUNT=0
     TEST_RESULT_SKIP_COUNT=0
+    TEST_RESULT_INITIALIZED=0
+    TEST_RESULT_FINALIZED=0
+    TEST_RESULT_FINAL_STATUS=""
+    TEST_RESULT_CLEANUP_DONE=0
 
     if [ -z "$TEST_RESULT_NAME" ] || [ -z "$TEST_RESULT_FILE" ]; then
         log_error "test_result_init requires a test name and result file"
@@ -68,10 +72,15 @@ test_result_init() {
     if [ "${TEST_RESULT_FILE_PREPARED:-0}" -eq 1 ] &&
        [ -f "$TEST_RESULT_FILE" ] &&
        [ ! -L "$TEST_RESULT_FILE" ]; then
-        : >"$TEST_RESULT_FILE"
+        if ! : >"$TEST_RESULT_FILE"; then
+            return 1
+        fi
     else
-        rm -f "$TEST_RESULT_FILE"
+        if ! rm -f "$TEST_RESULT_FILE"; then
+            return 1
+        fi
     fi
+    TEST_RESULT_INITIALIZED=1
 }
 
 # test_result_record <PASS|FAIL|SKIP> <message>
@@ -100,11 +109,12 @@ test_result_record() {
     esac
 }
 
-# test_result_finish [PASS|FAIL|SKIP] [message]
-# Writes the final result and exits successfully for LAVA result processing.
-# Without an explicit status, failures take precedence, then passes, then skip.
-test_result_finish() {
-    if [ -n "${TEST_RESULT_CLEANUP:-}" ]; then
+# test_result_finalize [PASS|FAIL|SKIP] [message]
+# Write the final result without exiting, for signal and cleanup handlers.
+test_result_finalize() {
+    if [ -n "${TEST_RESULT_CLEANUP:-}" ] &&
+       [ "${TEST_RESULT_CLEANUP_DONE:-0}" -ne 1 ]; then
+        TEST_RESULT_CLEANUP_DONE=1
         if ! "$TEST_RESULT_CLEANUP"; then
             test_result_record FAIL "Test-owned state restoration failed"
             # A requested PASS/SKIP must not replace cleanup failure.
@@ -149,7 +159,21 @@ test_result_finish() {
             ;;
     esac
 
-    printf '%s %s\n' "$TEST_RESULT_NAME" "$test_result_status" >"$TEST_RESULT_FILE"
+    if ! printf '%s %s\n' "$TEST_RESULT_NAME" "$test_result_status" >"$TEST_RESULT_FILE"; then
+        log_error "Could not write testcase result file: $TEST_RESULT_FILE"
+        TEST_RESULT_FINALIZED=0
+        return 1
+    fi
+    TEST_RESULT_FINALIZED=1
+    TEST_RESULT_FINAL_STATUS="$test_result_status"
+    return 0
+}
+
+# test_result_finish [PASS|FAIL|SKIP] [message]
+# Writes the final result and exits successfully for LAVA result processing.
+# Without an explicit status, failures take precedence, then passes, then skip.
+test_result_finish() {
+    test_result_finalize "$@" || exit 1
     exit 0
 }
 
@@ -1322,36 +1346,104 @@ detect_runner_root() {
 # ----------------------------
 # Additional Utility Functions
 # ----------------------------
-# Function is to check for network connectivity status
-check_network_status() {
-    echo "[INFO] Checking network connectivity..."
- 
-    # Prefer the egress/source IP chosen by the routing table (most accurate).
-    ip_addr=$(ip -4 route get 1.1.1.1 2>/dev/null \
-              | awk 'NR==1{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
- 
-    # Fallback: first global IPv4 on any UP interface (works even without a default route).
-    if [ -z "$ip_addr" ]; then
-        ip_addr=$(ip -o -4 addr show scope global up 2>/dev/null \
-                  | awk 'NR==1{split($4,a,"/"); print a[1]}')
-    fi
- 
-    if [ -n "$ip_addr" ]; then
-        echo "[PASS] Network is active. IP address: $ip_addr"
- 
-        # Quick reachability probe (single ICMP). BusyBox-compatible flags.
-        if ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
-            echo "[PASS] Internet is reachable."
-            return 0
-        else
-            echo "[WARN] Network active but no internet access."
-            return 2
-        fi
+# get_network_uplink_ipv4 [interface]
+# Print "interface IPv4" for a routed or connected physical/WiFi interface.
+# Use image-provided ifconfig and sysfs when ip is absent.
+# Return 1 when unavailable. Read-only, with no diagnostics on stdout.
+get_network_uplink_ipv4() (
+    net_uplink_selected="${1:-}"
+    net_uplink_route=""
+    if command -v ip >/dev/null 2>&1; then
+        net_uplink_addresses="$(ip -o -4 addr show scope global up 2>/dev/null | awk '
+            {
+                sub(/@.*/, "", $2)
+                split($4, address, "/")
+                print $2, address[1]
+            }
+        ')"
+        net_uplink_route="$(ip -4 route get "${NET_PROBE_ROUTE_IP:-1.1.1.1}" 2>/dev/null | awk '
+            NR == 1 {
+                for (field = 1; field < NF; field++) {
+                    if ($field == "dev") device = $(field + 1)
+                    if ($field == "src") source = $(field + 1)
+                }
+                if (device != "" && source != "") print device, source
+            }
+        ')"
+    elif command -v ifconfig >/dev/null 2>&1; then
+        net_uplink_addresses="$(
+            for net_uplink_node in /sys/class/net/*; do
+                [ -e "$net_uplink_node" ] || continue
+                net_uplink_name=${net_uplink_node##*/}
+                is_interface_up "$net_uplink_name" || continue
+                net_uplink_address=$(get_ip_address "$net_uplink_name")
+                [ -n "$net_uplink_address" ] || continue
+                printf '%s %s\n' "$net_uplink_name" "$net_uplink_address"
+            done
+        )"
     else
-        echo "[FAIL] No active network interface found."
         return 1
     fi
-}
+
+    # Prefer the route, then allow LAN-only access on real interfaces. An
+    # isolated Docker/virtual bridge address must not bypass WiFi recovery.
+    while read -r net_uplink_iface net_uplink_ip; do
+        [ -n "$net_uplink_iface" ] || continue
+        if [ -n "$net_uplink_selected" ] &&
+           [ "$net_uplink_iface" != "$net_uplink_selected" ]; then
+            continue
+        fi
+        case "$net_uplink_ip" in
+            ''|0.*|127.*|169.254.*)
+                continue
+                ;;
+        esac
+        if ! printf '%s\n' "$net_uplink_addresses" |
+            grep -Fxq -- "$net_uplink_iface $net_uplink_ip"; then
+            continue
+        fi
+        if [ -r "/sys/class/net/$net_uplink_iface/carrier" ] &&
+           [ "$(cat "/sys/class/net/$net_uplink_iface/carrier" 2>/dev/null)" != 1 ]; then
+            continue
+        fi
+        if [ "$net_uplink_iface $net_uplink_ip" != "$net_uplink_route" ] &&
+           [ ! -e "/sys/class/net/$net_uplink_iface/device" ] &&
+           [ ! -d "/sys/class/net/$net_uplink_iface/wireless" ] &&
+           [ ! -e "/sys/class/net/$net_uplink_iface/phy80211" ]; then
+            continue
+        fi
+        printf '%s %s\n' "$net_uplink_iface" "$net_uplink_ip"
+        return 0
+    done <<EOF
+$net_uplink_route
+$net_uplink_addresses
+EOF
+    return 1
+)
+
+# check_network_status [interface]
+# Log interface/address and probe status, returning 0 reachable, 2 unverified,
+# or 1 without a usable interface. Does not change network configuration.
+check_network_status() (
+    echo "[INFO] Checking network connectivity..."
+    if ! net_status_uplink="$(get_network_uplink_ipv4 "${1:-}")"; then
+        echo "[WARN] No connected uplink with a usable IPv4 address found"
+        return 1
+    fi
+    echo "[INFO] Network interface: ${net_status_uplink%% *}, IPv4: ${net_status_uplink#* }"
+    if check_network_status_rc "${net_status_uplink%% *}"; then
+        echo "[PASS] Network reachability probe passed"
+        return 0
+    else
+        net_status_rc=$?
+    fi
+    if [ "$net_status_rc" -eq 2 ]; then
+        echo "[WARN] Interface has IPv4, endpoint access still needs verification"
+    else
+        echo "[WARN] Network interface lost its usable IPv4 address or link"
+    fi
+    return "$net_status_rc"
+)
 
 # --- Make sure system time is sane (TLS needs a sane clock) ---
 ensure_reasonable_clock() {
@@ -3270,7 +3362,13 @@ get_ip_address() {
     if command -v ip >/dev/null 2>&1; then
         ip -4 -o addr show "$iface" | awk '{print $4}' | cut -d/ -f1 | head -n1
     elif command -v ifconfig >/dev/null 2>&1; then
-        ifconfig "$iface" 2>/dev/null | awk '/inet / {print $2}' | head -n1
+        ifconfig "$iface" 2>/dev/null | awk '
+            $1 == "inet" {
+                sub(/^addr:/, "", $2)
+                print $2
+                exit
+            }
+        '
     fi
 }
 
@@ -3759,6 +3857,7 @@ bounded_timeout_capture_process_state() {
 
     (
         # Isolate ownership and disable capture recursion for the reader.
+        # shellcheck disable=SC2030 # This diagnostic-reader subshell intentionally clears only its private timeout PID.
         BOUNDED_TIMEOUT_PID=""
         # shellcheck disable=SC2030  # Reader isolation is intentional, parent state must survive.
         BOUNDED_TIMEOUT_DIAGNOSTIC_FILE=""
@@ -4985,6 +5084,59 @@ interconnect_debugfs_dir() {
 
     return 1
 }
+
+# ---------------------------------------------------------------------------
+# SoC Infra helpers
+# ---------------------------------------------------------------------------
+
+# socinfra_debugfs_root
+# Prints the mounted debugfs root (/sys/kernel/debug or /debug).
+# Returns: 0 when found, 1 when debugfs is not mounted or not readable.
+socinfra_debugfs_root() {
+    for sdr_root in /sys/kernel/debug /debug; do
+        if [ -d "$sdr_root" ] && [ -r "$sdr_root" ] &&
+           grep -q " $sdr_root debugfs " /proc/mounts 2>/dev/null; then
+            printf '%s\n' "$sdr_root"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# socinfra_check_clk_rates <debugfs_root> <clock_name_prefix> <report_file>
+# Reads <debugfs_root>/clk/<prefix>*/clk_rate and checks that every file holds
+# exactly one non-negative integer. The content is validated as read, so a value
+# with embedded whitespace such as "12 34" is rejected and not merged into 1234.
+# One line per clock is written to <report_file>: "<clock> <value>", or
+# "<clock> NOT_INTEGER(<value>)" / "<clock> READ_ERROR" for a bad clock.
+# Sets SOCINFRA_CLK_TOTAL and SOCINFRA_CLK_BAD.
+# Returns: 0 all values are integers, 1 at least one value is not an integer or
+# cannot be read, 2 no clock matched the prefix.
+socinfra_check_clk_rates() {
+    SOCINFRA_CLK_TOTAL=0
+    SOCINFRA_CLK_BAD=0
+    : >"$3"
+    for scr_file in "$1/clk/$2"*/clk_rate; do
+        [ -e "$scr_file" ] || continue
+        scr_name=$(basename "$(dirname "$scr_file")")
+        SOCINFRA_CLK_TOTAL=$((SOCINFRA_CLK_TOTAL + 1))
+        # Command substitution drops only the trailing newline of the value.
+        if ! scr_val=$(cat "$scr_file" 2>/dev/null); then
+            SOCINFRA_CLK_BAD=$((SOCINFRA_CLK_BAD + 1))
+            printf '%s READ_ERROR\n' "$scr_name" >>"$3"
+        elif is_unsigned_number "$scr_val"; then
+            printf '%s %s\n' "$scr_name" "$scr_val" >>"$3"
+        else
+            SOCINFRA_CLK_BAD=$((SOCINFRA_CLK_BAD + 1))
+            # Keep the report to one line per clock, whatever the file held.
+            scr_shown=$(printf '%s' "$scr_val" | tr -c '[:print:]' '?')
+            printf '%s NOT_INTEGER(%s)\n' "$scr_name" "$scr_shown" >>"$3"
+        fi
+    done
+    [ "$SOCINFRA_CLK_TOTAL" -gt 0 ] || return 2
+    [ "$SOCINFRA_CLK_BAD" -eq 0 ]
+}
+
 
 ###############################################################################
 # dt_node_has_property <node-dir> <property>
@@ -8430,6 +8582,138 @@ systemd_service_is_active() {
     systemctl is-active --quiet "$svc"
 }
 
+# Check whether a systemd-specific testcase applies to the current DUT.
+# Set SYSTEMD_SERVICE_APPLICABILITY_REASON on failure so callers can report a
+# useful SKIP instead of marking non-systemd images as broken.
+# shellcheck disable=SC2034 # Public reason consumed by systemd suite runners after this helper returns.
+systemd_service_is_applicable() {
+    if ! command -v systemctl >/dev/null 2>&1; then
+        SYSTEMD_SERVICE_APPLICABILITY_REASON="systemctl is not installed on the DUT"
+        return 1
+    fi
+
+    if [ ! -r /proc/1/comm ]; then
+        SYSTEMD_SERVICE_APPLICABILITY_REASON="cannot identify PID 1; systemd service checks are not applicable"
+        return 1
+    fi
+
+    ssi_pid1_name=$(cat /proc/1/comm 2>/dev/null)
+    if [ "$ssi_pid1_name" != systemd ]; then
+        SYSTEMD_SERVICE_APPLICABILITY_REASON="PID 1 is '${ssi_pid1_name:-unknown}', not systemd"
+        return 1
+    fi
+
+    SYSTEMD_SERVICE_APPLICABILITY_REASON=""
+    return 0
+}
+
+# systemd_service_show <unit> <output-file> <timeout-seconds> [systemctl args...]
+# Query structured unit properties with the shared bounded timeout helper.
+# Callers inspect SYSTEMD_SERVICE_SHOW_STATUS,
+# SYSTEMD_SERVICE_SHOW_TIMED_OUT, and the parsed SYSTEMD_SERVICE_* state
+# variables. The systemctl exit status and timeout state remain distinct.
+# shellcheck disable=SC2034 # SYSTEMD_SERVICE_* values are this sourced helper's public outputs, consumed by suite runners.
+systemd_service_show() {
+    [ "$#" -ge 3 ] || return 125
+
+    sss_unit="$1"
+    sss_output="$2"
+    sss_timeout="$3"
+    shift 3
+
+    if [ "$#" -eq 0 ]; then
+        set -- --property=LoadState --property=ActiveState --property=SubState
+    fi
+
+    SYSTEMD_SERVICE_SHOW_STATUS=125
+    SYSTEMD_SERVICE_SHOW_TIMED_OUT=0
+    SYSTEMD_SERVICE_LOAD_STATE=""
+    SYSTEMD_SERVICE_ACTIVE_STATE=""
+    SYSTEMD_SERVICE_SUB_STATE=""
+    SYSTEMD_SERVICE_CONDITION_RESULT=""
+    SYSTEMD_SERVICE_CONDITION_TIMESTAMP_MONOTONIC=""
+    SYSTEMD_SERVICE_CONDITIONS=""
+    SYSTEMD_SERVICE_FRAGMENT_PATH=""
+
+    if ! command -v systemctl >/dev/null 2>&1 ||
+       ! command -v run_with_bounded_timeout >/dev/null 2>&1; then
+        SYSTEMD_SERVICE_SHOW_STATUS=127
+        return 127
+    fi
+
+    if ! : > "$sss_output"; then
+        SYSTEMD_SERVICE_SHOW_STATUS=125
+        return 125
+    fi
+
+    BOUNDED_TIMEOUT_EXPIRED=0
+    run_with_bounded_timeout "$sss_timeout" systemctl show "$sss_unit" "$@" \
+        --no-pager > "$sss_output" 2>&1
+    SYSTEMD_SERVICE_SHOW_STATUS=$?
+    SYSTEMD_SERVICE_SHOW_TIMED_OUT=${BOUNDED_TIMEOUT_EXPIRED:-0}
+    SYSTEMD_SERVICE_LOAD_STATE=$(sed -n 's/^LoadState=//p' "$sss_output" | head -n 1)
+    SYSTEMD_SERVICE_ACTIVE_STATE=$(sed -n 's/^ActiveState=//p' "$sss_output" | head -n 1)
+    SYSTEMD_SERVICE_SUB_STATE=$(sed -n 's/^SubState=//p' "$sss_output" | head -n 1)
+    SYSTEMD_SERVICE_CONDITION_RESULT=$(sed -n 's/^ConditionResult=//p' "$sss_output" | head -n 1)
+    SYSTEMD_SERVICE_CONDITION_TIMESTAMP_MONOTONIC=$(sed -n 's/^ConditionTimestampMonotonic=//p' "$sss_output" | head -n 1)
+    SYSTEMD_SERVICE_CONDITIONS=$(sed -n 's/^Conditions=//p' "$sss_output" | head -n 1)
+    SYSTEMD_SERVICE_FRAGMENT_PATH=$(sed -n 's/^FragmentPath=//p' "$sss_output" | head -n 1)
+    return "$SYSTEMD_SERVICE_SHOW_STATUS"
+}
+
+# Install bounded child cleanup without discarding init_env's stdout capture
+# cleanup. The runner's EXIT handler cancels any active bounded query, then
+# delegates to the stdout handler when capture is enabled.
+runner_bounded_timeout_cleanup() {
+    rbtc_status=$?
+    trap - EXIT HUP INT TERM
+    trap '' HUP INT TERM
+
+    rbtc_signal=0
+    case "$rbtc_status" in
+        129|130|143) rbtc_signal=1 ;;
+    esac
+
+    rbtc_cleanup_failed=0
+    # shellcheck disable=SC2031 # This EXIT trap reads the PID owned by direct parent-shell timeout calls.
+    if [ -n "${BOUNDED_TIMEOUT_PID:-}" ] && ! bounded_timeout_cancel; then
+        rbtc_cleanup_failed=1
+    fi
+
+    if [ "${TEST_RESULT_INITIALIZED:-0}" -eq 1 ]; then
+        if [ "$rbtc_signal" -eq 1 ]; then
+            if [ "${TEST_RESULT_FINAL_STATUS:-}" != FAIL ]; then
+                test_result_record FAIL "Runner interrupted by signal (exit status $rbtc_status)"
+            fi
+            test_result_finalize FAIL "Runner interrupted by signal (exit status $rbtc_status)" || true
+        elif [ "$rbtc_cleanup_failed" -eq 1 ]; then
+            if [ "${TEST_RESULT_FINAL_STATUS:-}" != FAIL ]; then
+                test_result_record FAIL "Bounded child cleanup failed"
+            fi
+            test_result_finalize FAIL "Bounded child cleanup failed" || true
+            rbtc_status=1
+        elif [ "$rbtc_status" -ne 0 ] &&
+             [ "${TEST_RESULT_FINALIZED:-0}" -ne 1 ]; then
+            test_result_record FAIL "Runner exited before finalizing the testcase (status $rbtc_status)"
+            test_result_finalize FAIL "Runner exited before finalizing the testcase (status $rbtc_status)" || true
+        fi
+    fi
+
+    if [ "${__RUN_STDOUT_ACTIVE:-0}" -eq 1 ] &&
+       command -v _runner_stdout_cleanup >/dev/null 2>&1; then
+        _runner_stdout_cleanup "$rbtc_status"
+    fi
+
+    exit "$rbtc_status"
+}
+
+runner_install_bounded_timeout_cleanup() {
+    trap 'runner_bounded_timeout_cleanup' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+}
+
 # Start a systemd service/unit quietly.
 systemd_service_start_safe() {
     svc="$1"
@@ -9077,10 +9361,11 @@ probe_classify_kernel_failures() (
     return 1
 )
 
-# scan_dmesg_errors OUTPUT_DIR MODULE_REGEX [EXCLUDE_REGEX]
+# scan_dmesg_errors OUTPUT_DIR MODULE_REGEX [EXCLUDE_REGEX] [FAULT_REGEX]
 # Capture the kernel log once and report non-benign errors for selected modules.
 # Inputs: retained output directory, extended module regex, and optional exclusion
-# regex. Set KERNEL_LOG_JOURNAL_FALLBACK=1 to permit journalctl fallback.
+# regex. Optional FAULT_REGEX selects fault headers and stack symbols, defaulting
+# to MODULE_REGEX. Set KERNEL_LOG_JOURNAL_FALLBACK=1 to permit journalctl fallback.
 # Outputs: retained snapshot, filtered errors, access diagnostics, timestamped
 # history, and exported DMESG_ACCESS_STATUS, DMESG_ACCESS_RC,
 # DMESG_ACCESS_PROVIDER, and DMESG_ACCESS_LOG values.
@@ -9091,6 +9376,7 @@ scan_dmesg_errors() {
     prefix="$1"
     module_regex="$2"   # e.g. 'qcom_camss|camss|isp'
     exclude_regex="${3:-"dummy regulator|supply [^ ]+ not found|using dummy regulator"}"
+    sde_fault_regex="${4:-$module_regex}"
 
     mkdir -p "$prefix"
 
@@ -9212,7 +9498,7 @@ scan_dmesg_errors() {
     # 2. Exclude lines with harmless patterns (using dummy regulator etc)
     grep -iE "^(\[[^]]+\][[:space:]]*)*($module_regex)([[:space:]][^:]*)?:.*($err_patterns)" "$DMESG_SNAPSHOT" \
         | grep -vEi -- "$exclude_regex" > "$DMESG_ERRORS" || true
-    kernel_log_filter_faults "$DMESG_SNAPSHOT" "$module_regex" "$exclude_regex" \
+    kernel_log_filter_faults "$DMESG_SNAPSHOT" "$sde_fault_regex" "$exclude_regex" \
         >>"$DMESG_ERRORS"
 
     cp "$DMESG_ERRORS" "$DMESG_HISTORY"
@@ -10885,43 +11171,24 @@ ensure_rootfs_min_size() {
     fi
     return 0
 }
-# ---- Connectivity probe (0 OK, 2 IP/no-internet, 1 no IP) ----
+# check_network_status_rc [interface]
+# Silent, read-only probe, returning 0 reachable, 2 IP/reachability unverified,
+# or 1 without a usable uplink. Bind the probe to the discovered interface.
 # Env overrides:
 #   NET_PROBE_ROUTE_IP=1.1.1.1
 #   NET_PING_HOST=8.8.8.8
-check_network_status_rc() {
-    net_probe_route_ip="${NET_PROBE_ROUTE_IP:-1.1.1.1}"
+check_network_status_rc() (
     net_ping_host="${NET_PING_HOST:-8.8.8.8}"
-
-    if command -v ip >/dev/null 2>&1; then
-        net_ip_addr="$(ip -4 route get "$net_probe_route_ip" 2>/dev/null \
-            | awk 'NR==1{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
-        if [ -z "$net_ip_addr" ]; then
-            net_ip_addr="$(ip -o -4 addr show scope global up 2>/dev/null \
-                | awk 'NR==1{split($4,a,"/"); print a[1]}')"
-        fi
-    else
-        net_ip_addr=""
-    fi
-
-    if [ -n "$net_ip_addr" ]; then
-        if command -v ping >/dev/null 2>&1; then
-            if ping -c 1 -W 2 "$net_ping_host" >/dev/null 2>&1 \
-               || ping -c 1 -w 2 "$net_ping_host" >/dev/null 2>&1; then
-                unset net_probe_route_ip net_ping_host net_ip_addr
-                return 0
-            fi
-            unset net_probe_route_ip net_ping_host net_ip_addr
-            return 2
-        else
-            unset net_probe_route_ip net_ping_host net_ip_addr
-            return 2
+    net_probe_uplink="$(get_network_uplink_ipv4 "${1:-}")" || return 1
+    net_probe_iface="${net_probe_uplink%% *}"
+    if command -v ping >/dev/null 2>&1; then
+        if ping -I "$net_probe_iface" -c 1 -W 2 "$net_ping_host" >/dev/null 2>&1 \
+           || ping -I "$net_probe_iface" -c 1 -w 2 "$net_ping_host" >/dev/null 2>&1; then
+            return 0
         fi
     fi
-
-    unset net_probe_route_ip net_ping_host net_ip_addr
-    return 1
-}
+    return 2
+)
 
 # ---- Interface snapshot (INFO log only) ----
 net_log_iface_snapshot() {
@@ -10935,6 +11202,10 @@ net_log_iface_snapshot() {
 
     if command -v ip >/dev/null 2>&1 && ip -o link show "$net_ifc" >/dev/null 2>&1; then
         if ip -o link show "$net_ifc" | awk -F'[<>]' '{print $2}' | grep -qw UP; then
+            net_admin="UP"
+        fi
+    elif command -v ifconfig >/dev/null 2>&1; then
+        if ifconfig "$net_ifc" 2>/dev/null | grep -qw UP; then
             net_admin="UP"
         fi
     fi
@@ -11023,7 +11294,8 @@ ensure_network_online() {
 
         net_log_iface_snapshot "$net_ifc"
 
-        check_network_status_rc; net_rc=$?
+        check_network_status_rc "$net_ifc"
+        net_rc=$?
         case "$net_rc" in
             0)
                 log_pass "[NET] ${net_ifc}: internet reachable"
@@ -11089,7 +11361,8 @@ ensure_network_online() {
                 fi
 
                 # If nmcli brought us up, do NOT fall back to wpa_supplicant
-                check_network_status_rc; net_rc=$?
+                check_network_status_rc "$net_wifi"
+                net_rc=$?
                 if [ "$net_rc" -eq 1 ]; then
                     log_info "[NET] ${net_wifi}: falling back to wpa_supplicant + DHCP"
                     if command -v wifi_connect_wpa_supplicant >/dev/null 2>&1; then
@@ -11113,7 +11386,8 @@ ensure_network_online() {
             fi
 
             net_log_iface_snapshot "$net_wifi"
-            check_network_status_rc; net_rc=$?
+            check_network_status_rc "$net_wifi"
+            net_rc=$?
             case "$net_rc" in
                 0)
                     log_pass "[NET] ${net_wifi}: internet reachable"
