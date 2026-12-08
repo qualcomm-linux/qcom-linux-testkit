@@ -366,6 +366,86 @@ directory.
 - Config01-Config10 (AudioClips v1.1): 8, 16, 22.05, 24, 32, 44.1 and 48 KHz; 8, 16, 24 and 32-bit; 1, 2, 6 and 8 channels
 - Config11-Config30 add 88.2, 96, 176.4, 192, 352.8, 384 and 768 KHz
 
+## ALSA test definitions
+
+This folder holds one LAVA definition per ALSA playback test, named
+`AudioPlayback_ALSA_<sink>_<rate>kHz_<bits>bit_<channels>ch.yaml`: the sink
+is `Speaker` (the speaker, `SINK_CHOICE` `speakers`) or `Headphones` (the
+headphones, `headphones`). Each one plays the clip of its `playback_configN`
+(column Config) from `/home/AudioClips`, once and at full length
+(`--timeout 0`). Its params `AUDIO_BACKEND` (`alsa`) and `SINK_CHOICE` are
+passed as `--backend` and `--sink`. `RES_SUFFIX` and `LAVA_TESTCASE_ID`
+repeat the file name, so the result file `AudioPlayback_<RES_SUFFIX>.res` and
+the LAVA test case carry the name of the definition.
+
+| Definition | Config | Sample Rate | Bit Depth | Channels | Sink |
+|------------|--------|-------------|-----------|----------|------|
+| `AudioPlayback_ALSA_Speaker_8kHz_16bit_6ch.yaml` | playback_config26 | 8 KHz | 16-bit | 6ch | speakers |
+| `AudioPlayback_ALSA_Speaker_8kHz_24bit_2ch.yaml` | playback_config27 | 8 KHz | 24-bit | 2ch | speakers |
+| `AudioPlayback_ALSA_Speaker_16kHz_24bit_8ch.yaml` | playback_config11 | 16 KHz | 24-bit | 8ch | speakers |
+| `AudioPlayback_ALSA_Speaker_22.05kHz_32bit_6ch.yaml` | playback_config16 | 22.05 KHz | 32-bit | 6ch | speakers |
+| `AudioPlayback_ALSA_Speaker_24kHz_32bit_1ch.yaml` | playback_config5 | 24 KHz | 32-bit | 1ch | speakers |
+| `AudioPlayback_ALSA_Speaker_32kHz_8bit_8ch.yaml` | playback_config7 | 32 KHz | 8-bit | 8ch | speakers |
+| `AudioPlayback_ALSA_Speaker_44.1kHz_8bit_2ch.yaml` | playback_config22 | 44.1 KHz | 8-bit | 2ch | speakers |
+| `AudioPlayback_ALSA_Speaker_48kHz_8bit_2ch.yaml` | playback_config9 | 48 KHz | 8-bit | 2ch | speakers |
+| `AudioPlayback_ALSA_Speaker_88.2kHz_8bit_1ch.yaml` | playback_config25 | 88.2 KHz | 8-bit | 1ch | speakers |
+| `AudioPlayback_ALSA_Speaker_96kHz_8bit_2ch.yaml` | playback_config29 | 96 KHz | 8-bit | 2ch | speakers |
+| `AudioPlayback_ALSA_Speaker_176.4kHz_8bit_2ch.yaml` | playback_config13 | 176.4 KHz | 8-bit | 2ch | speakers |
+| `AudioPlayback_ALSA_Speaker_192kHz_24bit_1ch.yaml` | playback_config14 | 192 KHz | 24-bit | 1ch | speakers |
+| `AudioPlayback_ALSA_Speaker_352.8kHz_16bit_1ch.yaml` | playback_config19 | 352.8 KHz | 16-bit | 1ch | speakers |
+| `AudioPlayback_ALSA_Speaker_384kHz_8bit_1ch.yaml` | playback_config21 | 384 KHz | 8-bit | 1ch | speakers |
+| `AudioPlayback_ALSA_Speaker_768kHz_16bit_2ch.yaml` | playback_config30 | 768 KHz | 16-bit | 2ch | speakers |
+| `AudioPlayback_ALSA_Headphones_8kHz_8bit_1ch.yaml` | playback_config10 | 8 KHz | 8-bit | 1ch | headphones |
+| `AudioPlayback_ALSA_Headphones_16kHz_8bit_6ch.yaml` | playback_config2 | 16 KHz | 8-bit | 6ch | headphones |
+| `AudioPlayback_ALSA_Headphones_16kHz_16bit_2ch.yaml` | playback_config1 | 16 KHz | 16-bit | 2ch | headphones |
+| `AudioPlayback_ALSA_Headphones_22.05kHz_32bit_8ch.yaml` | playback_config17 | 22.05 KHz | 32-bit | 8ch | headphones |
+| `AudioPlayback_ALSA_Headphones_24kHz_16bit_8ch.yaml` | playback_config18 | 24 KHz | 16-bit | 8ch | headphones |
+| `AudioPlayback_ALSA_Headphones_24kHz_24bit_6ch.yaml` | playback_config4 | 24 KHz | 24-bit | 6ch | headphones |
+| `AudioPlayback_ALSA_Headphones_32kHz_16bit_2ch.yaml` | playback_config6 | 32 KHz | 16-bit | 2ch | headphones |
+| `AudioPlayback_ALSA_Headphones_44.1kHz_16bit_1ch.yaml` | playback_config8 | 44.1 KHz | 16-bit | 1ch | headphones |
+| `AudioPlayback_ALSA_Headphones_48kHz_16bit_1ch.yaml` | playback_config23 | 48 KHz | 16-bit | 1ch | headphones |
+| `AudioPlayback_ALSA_Headphones_88.2kHz_32bit_2ch.yaml` | playback_config24 | 88.2 KHz | 32-bit | 2ch | headphones |
+| `AudioPlayback_ALSA_Headphones_96kHz_16bit_1ch.yaml` | playback_config28 | 96 KHz | 16-bit | 1ch | headphones |
+| `AudioPlayback_ALSA_Headphones_176.4kHz_24bit_1ch.yaml` | playback_config12 | 176.4 KHz | 24-bit | 1ch | headphones |
+| `AudioPlayback_ALSA_Headphones_192kHz_8bit_2ch.yaml` | playback_config15 | 192 KHz | 8-bit | 2ch | headphones |
+| `AudioPlayback_ALSA_Headphones_352.8kHz_8bit_2ch.yaml` | playback_config20 | 352.8 KHz | 8-bit | 2ch | headphones |
+| `AudioPlayback_ALSA_Headphones_768kHz_16bit_2ch.yaml` | playback_config30 | 768 KHz | 16-bit | 2ch | headphones |
+
+With the ALSA backend requested (`--backend alsa`, as in these definitions,
+or `AUDIO_BACKEND=alsa`), clip discovery mode adds two checks to every loop
+that the existing checks passed. The loop reports FAIL when `aplay` exits
+with a status other than 0 (a stop at the watchdog of an explicit `--timeout`
+after enough playback is accepted; with `--timeout 0` the automatic watchdog,
+clip duration plus five seconds, stops only an `aplay` that did not finish),
+or when `aplay` prints error or XRUN text for that loop: `ERROR`, `FAIL`,
+`NO SUCH`, `COMMAND NOT FOUND`, and the messages after which `aplay` recovers
+and exits 0 (`UNDERRUN`, `OVERRUN`, `ATTEMPTING RECOVER`, `TRYING RESUME`),
+any letter case; the clip path is removed before the scan. `aplay` runs with
+`LC_ALL=C`, so these messages are the untranslated ones. The FAIL line shows
+the matched text with `&`, `<` and `>` written as `&amp;`, `&lt;` and `&gt;`,
+so that LAVA cannot mistake it for a test result or another LAVA message; the
+loop log keeps the text as `aplay` printed it. Every loop must
+pass, as in AudioRecord; without the ALSA backend requested, one passing loop
+is enough. The checks log `AUDIO_VALIDATION scope=playback-runtime
+policy=alsa-explicit check=player-exit|player-output status=PASS|FAIL`. With
+`--sink headphones`, once the headphone route is found, a run also logs
+`AUDIO_HEADSET_STATE` with `connected`, `not-connected` or `unknown`, read
+from the jack control that the UCM device declares; the state never changes
+the result.
+
+| Dependency | Result when it is missing |
+|------------|---------------------------|
+| Base image (no `audioreach` kernel module loaded) | FAIL: the AudioReach runtime requires the PipeWire backend |
+| Headphones: a UCM HiFi playback device for the headphones route | FAIL: the explicit sink cannot be discovered |
+| Speaker: a UCM HiFi playback device, else a playback device in the ALSA inventory | FAIL when neither is found |
+| `alsaucm` | Headphones definitions FAIL (no UCM route); speaker definitions use the ALSA inventory |
+| `aplay` | SKIP on Yocto images (the image-provided client is absent); on Debian, Ubuntu and CentOS the runner installs it and reports FAIL when that fails |
+| The definition's clip (the table clip of its `CLIP_NAMES`) in `/home/AudioClips`; the definitions download nothing, and the clips of playback_config11-30 are not in the AudioClips v1.1 release | SKIP: the requested clip assets are unavailable |
+| A valid WAV clip (not corrupt, empty, all-zero, short or mismatched) | FAIL: clip validation |
+| Headset plugged in (headphones definitions) | The test runs; without a headset the audio is not heard |
+| `amixer` (headphones definitions) | Headset state `unknown`; no effect on the result |
+| A device tree that matches `EXPECTED_DT_COMPATIBLE`, when that parameter is set | FAIL: DT/FIT preflight |
+
 ## Prerequisites
 
 Yocto images must provide the following components. The suite does not change
@@ -532,6 +612,7 @@ Runner/
                 ├── run.sh
                 ├── Read_me.md
                 ├── AudioPlayback.yaml                
+                ├── AudioPlayback_ALSA_*.yaml
                 ├── AudioPlayback_Config01.yaml
                 ├── AudioPlayback_Config02.yaml
                 ├── ...

@@ -1,0 +1,26 @@
+metadata:
+  name: audio-playback-alsa-speaker-8khz-16bit-6ch
+  format: "Lava-Test Test Definition 1.0"
+  description: "ALSA speaker playback of the 8KHz, 16-bit, 6ch clip. Requirements: PR01990, PR36254, PR36313, PR36716, PR36730, PR36745, PR44825, PR44993"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  AUDIO_BACKEND: "alsa"  # Selects backend: pipewire, pulseaudio, or alsa, default: alsa
+  SINK_CHOICE: "speakers"  # Playback sink: speakers, headphones or null, default: speakers
+  CLIP_NAMES: "playback_config26"  # Playback configuration (yesterday_8KHz_30s_16b_6ch.wav: 8KHz, 16-bit, 6ch), default: playback_config26
+  AUDIO_CLIPS_BASE_DIR: "/home/AudioClips"  # Pre-staged clip directory, default: /home/AudioClips
+  TIMEOUT: "0"  # Playback timeout per loop (0=clip duration plus five seconds), default: 0
+  LOOPS: "1"  # Number of playback loops, default: 1
+  EXPECTED_DT_COMPATIBLE: ""  # Optional DT compatible string the board must expose, default: unset
+  RES_SUFFIX: "ALSA_Speaker_8kHz_16bit_6ch"  # Suffix for unique result file and log directory (generates AudioPlayback_ALSA_Speaker_8kHz_16bit_6ch.res and results/AudioPlayback_ALSA_Speaker_8kHz_16bit_6ch/)
+  LAVA_TESTCASE_ID: "AudioPlayback_ALSA_Speaker_8kHz_16bit_6ch"  # Testcase ID written into the .res file, default: AudioPlayback_ALSA_Speaker_8kHz_16bit_6ch
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Audio/AudioPlayback/
+    - ./run.sh --backend "${AUDIO_BACKEND}" --sink "${SINK_CHOICE}" --clip-name "${CLIP_NAMES}" --audio-clips-path "${AUDIO_CLIPS_BASE_DIR}" --no-extract-assets --timeout "${TIMEOUT}" --loops "${LOOPS}" ${EXPECTED_DT_COMPATIBLE:+--expected-dt-compatible "${EXPECTED_DT_COMPATIBLE}"} --res-suffix "${RES_SUFFIX}" --lava-testcase-id "${LAVA_TESTCASE_ID}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh AudioPlayback${RES_SUFFIX:+_${RES_SUFFIX}}.res
