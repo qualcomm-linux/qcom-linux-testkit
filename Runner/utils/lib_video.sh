@@ -1880,14 +1880,32 @@ video_prepare_app() {
 }
 
 video_iris_output_has_failure() {
-    # Return success when iris_v4l2_test emitted a conclusive failure marker.
+    # Return 0 (failure detected) when iris_v4l2_test emitted a conclusive
+    # failure marker; return 1 (no failure) otherwise.
     output_file="$1"
 
     [ -r "$output_file" ] || return 1
 
-    grep -Eiq \
+    # Check explicit ERROR/FAIL verdict markers printed by the app.
+    if grep -Eiq \
         '^[[:space:]]*(ERROR|FAIL)([[:space:]:!]|$)|^[[:space:]]*\[(ERROR|FAIL)\]|^[[:space:]]*FAILED!([[:space:]]|$)|Testcase(\[[^]]*\])?[[:space:]]*:[[:space:]]*Failed([[:space:]]|$)' \
-        "$output_file"
+        "$output_file"; then
+        return 0
+    fi
+
+    # Detect a fatal V4L2 poll fault: "V4l2Driver: poll error received" is
+    # printed both during normal EOS drain AND during an unexpected codec
+    # failure. The normal EOS path always prints "last flag for drain arrived"
+    # (the drain-complete signal) before the poll error; an unexpected fatal
+    # poll fault does not. Reject the result only when the poll error appears
+    # WITHOUT the normal drain-completion marker, so legitimate EOS completions
+    # that print SUCCESS are not misclassified as failures.
+    if grep -q 'V4l2Driver: poll error received' "$output_file" &&
+       ! grep -q 'last flag for drain arrived' "$output_file"; then
+        return 0
+    fi
+
+    return 1
 }
 
 # -----------------------------------------------------------------------------
