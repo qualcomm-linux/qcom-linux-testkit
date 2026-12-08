@@ -389,6 +389,50 @@ def stage_media(job, documents, resolve, token_name):
         print(f"Media staged: {definition['name']} uses {parameter}={destination}")
 
 
+def prepare_ostree_handoff(job):
+    """Expose QDL-injected files from the physical sysroot on OSTree boots."""
+    deployments = [action["deploy"] for action in job["actions"]
+                   if action.get("deploy", {}).get("to") == "qdl"]
+    boots = [action["boot"] for action in job["actions"]
+             if action.get("boot", {}).get("method") == "minimal" and
+             action["boot"].get("auto_login")]
+    if not deployments or not boots:
+        return
+    # OSTree mounts the deployment as / and the flashed filesystem as /sysroot.
+    # Keep the test workspace beneath writable /var, even on immutable roots.
+    workspace = "/var/lib/lava-testkit"
+    job.setdefault("context", {})["lava_test_results_dir"] = workspace + "/lava-%s"
+    paths = [workspace]
+    if any(isinstance(overlay, dict) and
+           overlay.get("path", "").startswith("/home/testkit-media/")
+           for deploy in deployments
+           for overlay in deploy.get("qcomflash", {}).get("overlays", {}).values()):
+        paths.append("/home/testkit-media")
+    for destination in paths:
+        # These are controller-owned paths, never PR-provided shell fragments.
+        # Bind only the dedicated payload directories, not /var or /home.
+        script = "\n".join([
+            "if [ -e /run/ostree-booted ]; then",
+            f"    source=/sysroot{destination}",
+            f"    destination={destination}",
+            '    if [ ! -d "$source" ]; then',
+            '        printf "[testkit] ERROR: missing injected directory %s\\n" "$source" >&2',
+            "        exit 1",
+            "    fi",
+            '    mkdir -p "$destination"',
+            '    if [ ! "$source" -ef "$destination" ]; then',
+            '        mount --bind "$source" "$destination"',
+            "    fi",
+            '    printf "[testkit] OSTree payload available at %s\\n" "$destination"',
+            "fi",
+        ])
+        # LoginAction does not check command exit status. End the login session
+        # on setup failure so a missing media bind cannot become a testcase SKIP.
+        command = f"sh -ec {shlex.quote(script)} || exit 1"
+        for boot in boots:
+            boot["auto_login"].setdefault("login_commands", []).append(command)
+
+
 def select_targets(gh, config, distro, requested):
     """Resolve machines or configured device types against the selected pre-merge list."""
     premerge_profile = PREMERGE_PROFILES[distro]
@@ -1532,6 +1576,8 @@ def prepare(folder):
                 except ValueError as error:
                     preparation_error = f"Media setup for {target}/{variant}/{group}: {error}"
                     print(preparation_error)
+            if not native:
+                prepare_ostree_handoff(job)
             # Retain native meta-qcom deployment, flashing stages and device setup.
             for action in job["actions"]:
                 deploy = action.get("deploy", {})
