@@ -9013,21 +9013,83 @@ detect_emmc_partition_block() {
     return 1
 }
 
-# Auto-detect UFS block device (via udev vendor info or path hint)
-# storage_is_ufs <sysfs-block-path>
-# Follow the block device ancestry to a bound UFS host, without udevadm.
-storage_is_ufs() (
-    storage_node=$(readlink -f "$1") || return 1
-    while [ -n "$storage_node" ] && [ "$storage_node" != / ]; do
-        storage_driver=$(readlink -f "$storage_node/driver" 2>/dev/null) || storage_driver=""
-        case "${storage_driver##*/}" in
+# storage_ufs_host_node <sysfs-block-path>
+# Print the sysfs directory of the bound UFS host above a block device.
+# Follows the block device ancestry to the first node bound to a UFS driver.
+# Returns: 0 with the path on stdout, 1 when no bound UFS host is found.
+storage_ufs_host_node() (
+    sufh_node=$(readlink -f "$1") || return 1
+    while [ -n "$sufh_node" ] && [ "$sufh_node" != / ]; do
+        sufh_driver=$(readlink -f "$sufh_node/driver" 2>/dev/null) || sufh_driver=""
+        case "${sufh_driver##*/}" in
             ufshcd*|ufs-qcom)
+                printf '%s\n' "$sufh_node"
                 return 0
                 ;;
         esac
-        storage_node=${storage_node%/*}
+        sufh_node=${sufh_node%/*}
     done
     return 1
+)
+
+# Auto-detect UFS block device (via udev vendor info or path hint)
+# storage_is_ufs <sysfs-block-path>
+# Boolean wrapper around storage_ufs_host_node, without udevadm.
+storage_is_ufs() {
+    storage_ufs_host_node "$1" >/dev/null
+}
+
+# storage_ufs_nr_hw_queues <ufs-host-sysfs-dir>
+# Print the block-layer hardware queue count of the SCSI host under a UFS host.
+# The host and scsi_host numbers are discovered, never assumed. Legacy
+# single-doorbell mode reports 1, MCQ mode reports more than one queue.
+# Returns: 0 with the count on stdout, 1 when no valid nr_hw_queues is found.
+storage_ufs_nr_hw_queues() (
+    suhq_dir="$1"
+    for suhq_file in "$suhq_dir"/host*/scsi_host/host*/nr_hw_queues; do
+        [ -r "$suhq_file" ] || continue
+        suhq_val=$(cat "$suhq_file" 2>/dev/null) || continue
+        case "$suhq_val" in
+            ''|*[!0-9]*)
+                continue
+                ;;
+        esac
+        printf '%s\n' "$suhq_val"
+        return 0
+    done
+    return 1
+)
+
+# storage_ufs_version_file <sysfs-file>
+# Print the <major>.<minor> encoded in a UFS version attribute such as 0x400.
+# Returns: 0 on success, 1 when the attribute is unreadable or not hexadecimal.
+storage_ufs_version_file() (
+    suvf_file="$1"
+    [ -r "$suvf_file" ] || return 1
+    suvf_raw=$(cat "$suvf_file") || return 1
+    suvf_hex=${suvf_raw#0x}
+    case "$suvf_hex" in
+        ''|*[!0-9a-fA-F]*)
+            return 1
+            ;;
+    esac
+    suvf_val=$((0x$suvf_hex))
+    printf '%s.%s\n' "$(( (suvf_val >> 8) & 255 ))" "$(( (suvf_val & 255) / 16 ))"
+)
+
+# storage_ufs_spec_version <ufs-host-sysfs-dir>
+# Print the UFS specification version of the storage device as <major>.<minor>.
+# Returns: 0 on success, 1 when the attribute is unreadable or not hexadecimal.
+storage_ufs_spec_version() (
+    storage_ufs_version_file "$1/device_descriptor/specification_version"
+)
+
+# storage_ufs_hci_version <ufs-host-sysfs-dir>
+# Print the UFSHCI version of the host controller as <major>.<minor>, for example 4.0.
+# This describes the controller, not the storage device behind it.
+# Returns: 0 on success, 1 when the attribute is unreadable or not hexadecimal.
+storage_ufs_hci_version() (
+    storage_ufs_version_file "$1/ufshci_capabilities/version"
 )
 
 # detect_ufs_partition_block
