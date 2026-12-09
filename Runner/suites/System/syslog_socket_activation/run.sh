@@ -1,0 +1,182 @@
+#!/bin/sh
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+SCRIPT_DIR="$(CDPATH='' cd "$(dirname "$0")" && pwd)" || exit 1
+INIT_ENV=""
+SEARCH="$SCRIPT_DIR"
+while [ "$SEARCH" != "/" ]; do
+    if [ -f "$SEARCH/init_env" ]; then
+        INIT_ENV="$SEARCH/init_env"
+        break
+    fi
+    SEARCH=$(dirname "$SEARCH")
+done
+
+if [ -z "$INIT_ENV" ]; then
+    echo "[ERROR] Could not find init_env, starting at $SCRIPT_DIR" >&2
+    exit 1
+fi
+
+# shellcheck disable=SC1090
+. "$INIT_ENV" || exit 1
+# shellcheck disable=SC1091
+. "$TOOLS/functestlib.sh" || exit 1
+# shellcheck disable=SC1091
+. "$TOOLS/lib_logger.sh" || exit 1
+
+TESTNAME="syslog_socket_activation"
+LAVA_CASE_ID="syslog_socket_activation"
+RES_FILE="$PWD/${TESTNAME}.res"
+SERVICE_NAME="rsyslog.service"
+SOCKET_NAME="syslog.socket"
+SERVICE_RESTORE_NEEDED=0
+
+test_result_init "$LAVA_CASE_ID" "$RES_FILE" || exit 1
+runner_install_bounded_timeout_cleanup
+RUN_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") || \
+    test_result_finish FAIL "Could not create a unique diagnostics directory"
+
+case "${REQUIRE_SYSLOG_SOCKET:-false}" in
+    1|yes|true|YES|TRUE) SOCKET_REQUIRED=yes ;;
+    0|no|false|NO|FALSE) SOCKET_REQUIRED=no ;;
+    *) test_result_finish FAIL "Invalid REQUIRE_SYSLOG_SOCKET value; expected yes or no" ;;
+esac
+
+# shellcheck disable=SC2317 # Invoked by test_result_finalize through TEST_RESULT_CLEANUP.
+syslog_socket_restore_service() {
+    [ "$SERVICE_RESTORE_NEEDED" -eq 1 ] || return 0
+
+    RESTORE_LOG="$RUN_DIR/rsyslog-restore.log"
+    systemd_service_show "$SERVICE_NAME" "$RESTORE_LOG" 5
+    if [ "$SYSTEMD_SERVICE_SHOW_STATUS" -eq 0 ] &&
+       [ "$SYSTEMD_SERVICE_ACTIVE_STATE" = active ] &&
+       [ "$SYSTEMD_SERVICE_SUB_STATE" = running ]; then
+        SERVICE_RESTORE_NEEDED=0
+        log_info "$SERVICE_NAME is active/running after cleanup"
+        return 0
+    fi
+
+    log_info "Restoring $SERVICE_NAME after the socket activation test"
+    BOUNDED_TIMEOUT_EXPIRED=0
+    run_with_bounded_timeout 15 systemctl start "$SERVICE_NAME" >"$RESTORE_LOG" 2>&1
+    RESTORE_STATUS=$?
+    RESTORE_TIMED_OUT=${BOUNDED_TIMEOUT_EXPIRED:-0}
+    log_file_with_label SYSLOG-RESTORE "$RESTORE_LOG" 30
+    if [ "$RESTORE_STATUS" -ne 0 ] || [ "$RESTORE_TIMED_OUT" -eq 1 ]; then
+        log_fail "Could not restore $SERVICE_NAME (status=$RESTORE_STATUS timed_out=$RESTORE_TIMED_OUT)"
+        return 1
+    fi
+
+    systemd_service_show "$SERVICE_NAME" "$RESTORE_LOG" 5
+    log_file_with_label SYSLOG-RESTORE-STATE "$RESTORE_LOG" 30
+    if [ "$SYSTEMD_SERVICE_SHOW_STATUS" -ne 0 ] ||
+       [ "$SYSTEMD_SERVICE_ACTIVE_STATE" != active ] ||
+       [ "$SYSTEMD_SERVICE_SUB_STATE" != running ]; then
+        log_fail "$SERVICE_NAME did not return to active/running during cleanup"
+        return 1
+    fi
+
+    SERVICE_RESTORE_NEEDED=0
+    return 0
+}
+
+# shellcheck disable=SC2034 # Read by test_result_finalize from functestlib.sh.
+TEST_RESULT_CLEANUP=syslog_socket_restore_service
+
+if ! systemd_service_is_applicable; then
+    test_result_finish SKIP "$SYSTEMD_SERVICE_APPLICABILITY_REASON"
+fi
+if ! command -v logger >/dev/null 2>&1; then
+    test_result_finish FAIL "logger command is not installed on the DUT"
+fi
+
+SERVICE_LOG="$RUN_DIR/rsyslog-initial.properties.log"
+systemd_service_show "$SERVICE_NAME" "$SERVICE_LOG" 5
+SERVICE_STATUS=$SYSTEMD_SERVICE_SHOW_STATUS
+SERVICE_TIMED_OUT=$SYSTEMD_SERVICE_SHOW_TIMED_OUT
+log_file_with_label RSYSLOG-INITIAL "$SERVICE_LOG" 30
+if [ "$SERVICE_TIMED_OUT" -eq 1 ]; then
+    test_result_finish FAIL "Querying $SERVICE_NAME exceeded its 5-second deadline"
+fi
+if [ "$SERVICE_STATUS" -ne 0 ]; then
+    test_result_finish FAIL "Could not query $SERVICE_NAME (status=$SERVICE_STATUS)"
+fi
+if [ "$SYSTEMD_SERVICE_LOAD_STATE" = not-found ] ||
+   [ "$SYSTEMD_SERVICE_LOAD_STATE" = masked ]; then
+    if [ "$SOCKET_REQUIRED" = yes ]; then
+        test_result_finish FAIL "$SERVICE_NAME is required but unavailable (LoadState=$SYSTEMD_SERVICE_LOAD_STATE)"
+    fi
+    test_result_finish SKIP "$SERVICE_NAME is optional and unavailable (LoadState=$SYSTEMD_SERVICE_LOAD_STATE)"
+fi
+if [ "$SYSTEMD_SERVICE_LOAD_STATE" != loaded ] ||
+   [ "$SYSTEMD_SERVICE_ACTIVE_STATE" != active ] ||
+   [ "$SYSTEMD_SERVICE_SUB_STATE" != running ]; then
+    test_result_finish FAIL "$SERVICE_NAME must be loaded and active/running before testing"
+fi
+
+SOCKET_LOG="$RUN_DIR/syslog-socket.properties.log"
+systemd_service_show "$SOCKET_NAME" "$SOCKET_LOG" 5
+SOCKET_STATUS=$SYSTEMD_SERVICE_SHOW_STATUS
+SOCKET_TIMED_OUT=$SYSTEMD_SERVICE_SHOW_TIMED_OUT
+log_file_with_label SYSLOG-SOCKET "$SOCKET_LOG" 30
+if [ "$SOCKET_TIMED_OUT" -eq 1 ]; then
+    test_result_finish FAIL "Querying $SOCKET_NAME exceeded its 5-second deadline"
+fi
+if [ "$SOCKET_STATUS" -ne 0 ]; then
+    test_result_finish FAIL "Could not query $SOCKET_NAME (status=$SOCKET_STATUS)"
+fi
+if [ "$SYSTEMD_SERVICE_LOAD_STATE" = not-found ] ||
+   [ "$SYSTEMD_SERVICE_LOAD_STATE" = masked ]; then
+    if [ "$SOCKET_REQUIRED" = yes ]; then
+        test_result_finish FAIL "$SOCKET_NAME is required but unavailable (LoadState=$SYSTEMD_SERVICE_LOAD_STATE)"
+    fi
+    test_result_finish SKIP "$SOCKET_NAME is optional and unavailable (LoadState=$SYSTEMD_SERVICE_LOAD_STATE)"
+fi
+if [ "$SYSTEMD_SERVICE_LOAD_STATE" != loaded ] ||
+   [ "$SYSTEMD_SERVICE_ACTIVE_STATE" != active ]; then
+    test_result_finish FAIL "$SOCKET_NAME must be loaded and active before testing"
+fi
+
+log_info "Stopping $SERVICE_NAME so the syslog socket must activate it"
+SERVICE_RESTORE_NEEDED=1
+STOP_LOG="$RUN_DIR/rsyslog-stop.log"
+BOUNDED_TIMEOUT_EXPIRED=0
+run_with_bounded_timeout 15 systemctl stop "$SERVICE_NAME" >"$STOP_LOG" 2>&1
+STOP_STATUS=$?
+STOP_TIMED_OUT=${BOUNDED_TIMEOUT_EXPIRED:-0}
+log_file_with_label SYSLOG-STOP "$STOP_LOG" 30
+if [ "$STOP_STATUS" -ne 0 ] || [ "$STOP_TIMED_OUT" -eq 1 ]; then
+    test_result_finish FAIL "Could not stop $SERVICE_NAME (status=$STOP_STATUS timed_out=$STOP_TIMED_OUT)"
+fi
+
+log_info "Emitting a fresh-token syslog message through the shared logging helper"
+if ! logging_emit_test_message "QLI_SYSLOG_SOCKET_ACTIVATION" ""; then
+    test_result_finish FAIL "Could not emit the syslog socket activation message"
+fi
+
+ATTEMPT=1
+SERVICE_ACTIVE=0
+while [ "$ATTEMPT" -le 15 ]; do
+    POLL_LOG="$RUN_DIR/rsyslog-poll.log"
+    systemd_service_show "$SERVICE_NAME" "$POLL_LOG" 3
+    if [ "$SYSTEMD_SERVICE_SHOW_STATUS" -eq 0 ] &&
+       [ "$SYSTEMD_SERVICE_ACTIVE_STATE" = active ] &&
+       [ "$SYSTEMD_SERVICE_SUB_STATE" = running ]; then
+        SERVICE_ACTIVE=1
+        break
+    fi
+    sleep 1
+    ATTEMPT=$((ATTEMPT + 1))
+done
+log_file_with_label SYSLOG-ACTIVATION-STATE "$POLL_LOG" 30
+
+if [ "$SERVICE_ACTIVE" -ne 1 ]; then
+    test_result_finish FAIL "$SERVICE_NAME did not return to active/running after the syslog message"
+fi
+if ! logging_verify_test_message_in_journalctl 5 1; then
+    test_result_finish FAIL "The unique syslog message was not found in the current-boot journal"
+fi
+
+test_result_record PASS "$SERVICE_NAME was activated by a fresh syslog message and returned to active/running"
+test_result_finish

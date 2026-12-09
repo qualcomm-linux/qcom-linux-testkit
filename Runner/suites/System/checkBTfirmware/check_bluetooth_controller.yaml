@@ -1,0 +1,15 @@
+metadata:
+  name: check_bluetooth_controller
+  format: "Lava-Test Test Definition 1.0"
+  description: "Check Bluetooth service and powered controller state"
+  maintainer:
+    - "Qualcomm Linux Testkit"
+
+params: {}
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/checkBTfirmware"
+    - ./run.sh || true
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" check_bluetooth_controller.res --strict --expected-testcase-id check_bluetooth_controller'

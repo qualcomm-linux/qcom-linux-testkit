@@ -1,0 +1,15 @@
+metadata:
+  name: check_video_device
+  format: "Lava-Test Test Definition 1.0"
+  description: "Check that the /dev/video0 device node is present"
+  maintainer:
+    - "Qualcomm Linux Testkit"
+
+params: {}
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/check_video_firmware"
+    - ./run.sh || true
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" check_video_device.res --strict --expected-testcase-id check_video_device'

@@ -1,0 +1,16 @@
+metadata:
+  name: rsyslog_service_running
+  format: "Lava-Test Test Definition 1.0"
+  description: "Verify rsyslog.service is loaded, active, and running"
+  maintainer:
+    - "Qualcomm Linux Testkit"
+
+params:
+  REQUIRE_RSYSLOG: "false"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/syslog_service"
+    - REQUIRE_RSYSLOG="${REQUIRE_RSYSLOG}" ./run.sh || true
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" rsyslog_service.res --strict --expected-testcase-id rsyslog_service_running'
