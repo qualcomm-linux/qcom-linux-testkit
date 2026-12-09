@@ -198,33 +198,97 @@ perf_time_token_to_sec() {
     }'
 }
 
-# Convert a segment like "2min 7.045s" or "187ms" to seconds.
+# Convert a systemd timespan like "1h 2min 7.045s" or "187ms" to seconds.
+# Accepts every unit systemd's format_timespan() emits: y, month, w, d, h, min,
+# s, ms, us/µs/μs (year = 365.25 d, month = 30.44 d, as in systemd).
+# Prints nothing if any component is not "<number><unit>" with a known unit, so a
+# partially understood duration is never returned as a smaller valid value.
 perf_time_segment_to_sec() {
   seg="$1"
   [ -n "$seg" ] || { echo ""; return 0; }
 
   printf '%s\n' "$seg" | awk '
+    BEGIN { sec = 0; seen = 0; bad = 0 }
     {
-      sec = 0
       for (i = 1; i <= NF; i++) {
         v = $i
-        if (v ~ /min/) {
-          gsub(/[^0-9.]/, "", v)
-          if (v != "") sec += v * 60
-        } else if (v ~ /ms$/) {
-          gsub(/[^0-9.]/, "", v)
-          if (v != "") sec += v / 1000.0
-        } else if (v ~ /s$/) {
-          gsub(/[^0-9.]/, "", v)
-          if (v != "") sec += v
-        }
+        if (!match(v, /^[0-9]+([.][0-9]+)?/)) { bad = 1; continue }
+        num = substr(v, 1, RLENGTH) + 0
+        unit = substr(v, RLENGTH + 1)
+        if (unit == "y") mul = 31557600
+        else if (unit == "month") mul = 2629800
+        else if (unit == "w") mul = 604800
+        else if (unit == "d") mul = 86400
+        else if (unit == "h") mul = 3600
+        else if (unit == "min") mul = 60
+        else if (unit == "s") mul = 1
+        else if (unit == "ms") mul = 0.001
+        else if (unit == "us" || unit == "µs" || unit == "μs") mul = 0.000001
+        else { bad = 1; continue }
+        sec += num * mul
+        seen = 1
       }
     }
     END {
-      if (sec > 0) {
+      if (seen && !bad) {
         printf("%.3f\n", sec)
       }
     }'
+}
+
+# perf_blame_line_duration <blame line>
+# Print the duration of one "systemd-analyze blame" line: every field before the
+# final unit name, so "1min 7.045s foo.service" gives "1min 7.045s". A line
+# with only one field prints nothing.
+perf_blame_line_duration() {
+  printf '%s\n' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*[^[:space:]]*[[:space:]]*$//'
+}
+
+# perf_usec_to_sec <usec>
+# Convert an integer microsecond count to seconds with 3 decimals.
+# Prints nothing for an empty or non-numeric value.
+perf_usec_to_sec() {
+  case "$1" in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  awk -v u="$1" 'BEGIN { printf("%.3f\n", u / 1000000) }'
+}
+
+# perf_systemd_checkpoint_times <unit>
+# Read when <unit> became active, from systemd's CLOCK_MONOTONIC timestamps.
+# This works on an unfinished boot too: ActiveEnterTimestampMonotonic=0 means
+# the unit has not been reached yet.
+# Sets:
+#   PERF_CHECKPOINT_SEC                 kernel start -> unit active
+#   PERF_CHECKPOINT_FROM_USERSPACE_SEC  systemd (userspace) start -> unit active
+# Both stay empty when the unit was not reached or systemctl is missing; the
+# second also stays empty when systemd has no userspace timestamp.
+# Returns 0 when the unit was reached, 1 otherwise.
+perf_systemd_checkpoint_times() {
+  pct_unit="$1"
+  PERF_CHECKPOINT_SEC=""
+  PERF_CHECKPOINT_FROM_USERSPACE_SEC=""
+
+  [ -n "$pct_unit" ] || return 1
+  command -v systemctl >/dev/null 2>&1 || return 1
+
+  pct_unit_us=$(systemctl show "$pct_unit" -p ActiveEnterTimestampMonotonic 2>/dev/null \
+    | sed -n 's/^ActiveEnterTimestampMonotonic=//p' | head -n 1)
+  pct_userspace_us=$(systemctl show -p UserspaceTimestampMonotonic 2>/dev/null \
+    | sed -n 's/^UserspaceTimestampMonotonic=//p' | head -n 1)
+
+  case "$pct_unit_us" in
+    ''|0|*[!0-9]*) return 1 ;;
+  esac
+  case "$pct_userspace_us" in
+    ''|0|*[!0-9]*) pct_userspace_us="" ;;
+  esac
+
+  PERF_CHECKPOINT_SEC=$(perf_usec_to_sec "$pct_unit_us")
+  if [ -n "$pct_userspace_us" ] && [ "$pct_unit_us" -ge "$pct_userspace_us" ]; then
+    PERF_CHECKPOINT_FROM_USERSPACE_SEC=$(perf_usec_to_sec "$((pct_unit_us - pct_userspace_us))")
+  fi
+  return 0
 }
 
 # Read UEFI loader times from efivars (if present)
@@ -265,7 +329,8 @@ perf_read_uefi_loader_times() {
 # PERF_FIRMWARE_SEC
 # PERF_LOADER_SEC
 # PERF_KERNEL_SEC
-# PERF_USERSPACE_SEC
+# PERF_INITRD_SEC      (empty when the boot has no initrd)
+# PERF_USERSPACE_SEC   (after switch-root; excludes initrd)
 # PERF_TOTAL_SEC
 # PERF_NETWORKD_WAIT_ONLINE_SEC
 # PERF_EXCLUDED_SERVICES_LIST
@@ -282,6 +347,7 @@ perf_parse_boot_times() {
   PERF_FIRMWARE_SEC=""
   PERF_LOADER_SEC=""
   PERF_KERNEL_SEC=""
+  PERF_INITRD_SEC=""
   PERF_USERSPACE_SEC=""
   PERF_TOTAL_SEC=""
   PERF_NETWORKD_WAIT_ONLINE_SEC=""
@@ -292,7 +358,7 @@ perf_parse_boot_times() {
   PERF_TOTAL_EFFECTIVE_SEC=""
 
   if [ ! -f "$at_file" ]; then
-    export PERF_FIRMWARE_SEC PERF_LOADER_SEC PERF_KERNEL_SEC PERF_USERSPACE_SEC PERF_TOTAL_SEC \
+    export PERF_FIRMWARE_SEC PERF_LOADER_SEC PERF_KERNEL_SEC PERF_INITRD_SEC PERF_USERSPACE_SEC PERF_TOTAL_SEC \
            PERF_NETWORKD_WAIT_ONLINE_SEC PERF_EXCLUDED_SERVICES_LIST PERF_EXCLUDED_SERVICES_SEC \
            PERF_EXCLUDED_TOTAL_SEC PERF_USERSPACE_EFFECTIVE_SEC PERF_TOTAL_EFFECTIVE_SEC
     return 0
@@ -300,33 +366,63 @@ perf_parse_boot_times() {
 
   line=$(grep -m1 'Startup finished in' "$at_file" 2>/dev/null || true)
   if [ -z "$line" ]; then
-    export PERF_FIRMWARE_SEC PERF_LOADER_SEC PERF_KERNEL_SEC PERF_USERSPACE_SEC PERF_TOTAL_SEC \
+    export PERF_FIRMWARE_SEC PERF_LOADER_SEC PERF_KERNEL_SEC PERF_INITRD_SEC PERF_USERSPACE_SEC PERF_TOTAL_SEC \
            PERF_NETWORKD_WAIT_ONLINE_SEC PERF_EXCLUDED_SERVICES_LIST PERF_EXCLUDED_SERVICES_SEC \
            PERF_EXCLUDED_TOTAL_SEC PERF_USERSPACE_EFFECTIVE_SEC PERF_TOTAL_EFFECTIVE_SEC
     return 0
   fi
 
-  firmware_tok=$(printf '%s\n' "$line" \
-    | sed -n 's/.*Startup finished in \([^ ]*\) (firmware).*/\1/p')
-  loader_tok=$(printf '%s\n' "$line" \
-    | sed -n 's/.*(firmware) + \([^ ]*\) (loader).*/\1/p')
-  kernel_tok=$(printf '%s\n' "$line" \
-    | sed -n 's/.*(loader) + \([^ ]*\) (kernel).*/\1/p')
-  userspace_seg=$(printf '%s\n' "$line" \
-    | sed -n 's/.*(kernel) + \(.*\) (userspace) =.*/\1/p')
-  total_seg=$(printf '%s\n' "$line" \
-    | sed -n 's/.*= \(.*\)$/\1/p')
+  # "Startup finished in <t> (firmware) + <t> (loader) + <t> (kernel) [+ <t> (initrd)] + <t> (userspace) = <t>"
+  # Any phase may be absent (no firmware/loader on non-UEFI boots, no initrd on most
+  # images) and <t> may contain spaces ("1min 7.434s"), so split on " + " and map each
+  # "<t> (<label>)" segment by its label instead of relying on fixed neighbours.
+  body=$(printf '%s\n' "$line" | tr -d '\r' | sed -n 's/.*Startup finished in //p')
+  phases="${body%% = *}"
+  total_seg=""
+  case "$body" in
+    *" = "*) total_seg="${body#* = }" ;;
+  esac
 
-  PERF_FIRMWARE_SEC=$(perf_time_token_to_sec "$firmware_tok")
-  PERF_LOADER_SEC=$(perf_time_token_to_sec "$loader_tok")
-  PERF_KERNEL_SEC=$(perf_time_token_to_sec "$kernel_tok")
+  firmware_seg=""
+  loader_seg=""
+  kernel_seg=""
+  initrd_seg=""
+  userspace_seg=""
+
+  phase_rows=$(printf '%s\n' "$phases" | awk '{
+    n = split($0, seg, / \+ /)
+    for (i = 1; i <= n; i++) {
+      s = seg[i]
+      if (s !~ /\([a-z]+\)[ \t]*$/) continue
+      lbl = s; sub(/^.*\(/, "", lbl); sub(/\).*$/, "", lbl)
+      t = s; sub(/[ \t]*\([a-z]+\)[ \t]*$/, "", t); sub(/^[ \t]+/, "", t)
+      print lbl "|" t
+    }
+  }')
+
+  while IFS='|' read -r phase_lbl phase_t; do
+    case "$phase_lbl" in
+      firmware) firmware_seg="$phase_t" ;;
+      loader) loader_seg="$phase_t" ;;
+      kernel) kernel_seg="$phase_t" ;;
+      initrd) initrd_seg="$phase_t" ;;
+      userspace) userspace_seg="$phase_t" ;;
+    esac
+  done <<EOF
+$phase_rows
+EOF
+
+  PERF_FIRMWARE_SEC=$(perf_time_segment_to_sec "$firmware_seg")
+  PERF_LOADER_SEC=$(perf_time_segment_to_sec "$loader_seg")
+  PERF_KERNEL_SEC=$(perf_time_segment_to_sec "$kernel_seg")
+  PERF_INITRD_SEC=$(perf_time_segment_to_sec "$initrd_seg")
   PERF_USERSPACE_SEC=$(perf_time_segment_to_sec "$userspace_seg")
   PERF_TOTAL_SEC=$(perf_time_segment_to_sec "$total_seg")
 
   # --- systemd-networkd-wait-online.service contribution ---
   if [ "$exclude_networkd" = "1" ] && [ -f "$blame_file" ]; then
-    net_seg=$(grep 'systemd-networkd-wait-online.service' "$blame_file" 2>/dev/null \
-      | head -n 1 | awk '{print $1, $2}')
+    net_line=$(grep 'systemd-networkd-wait-online.service' "$blame_file" 2>/dev/null | head -n 1)
+    net_seg=$(perf_blame_line_duration "$net_line")
     PERF_NETWORKD_WAIT_ONLINE_SEC=$(perf_time_segment_to_sec "$net_seg")
   fi
 
@@ -346,7 +442,7 @@ perf_parse_boot_times() {
       line_svc=$(grep " $svc\$" "$blame_file" 2>/dev/null | head -n 1)
       [ -n "$line_svc" ] || continue
 
-      seg_svc=$(printf '%s\n' "$line_svc" | awk '{print $1, $2}')
+      seg_svc=$(perf_blame_line_duration "$line_svc")
       sec_svc=$(perf_time_segment_to_sec "$seg_svc")
       [ -n "$sec_svc" ] || continue
 
@@ -393,7 +489,7 @@ perf_parse_boot_times() {
       | awk '{d = $1 - $2; if (d < 0) d = 0; printf("%.3f\n", d)}')
   fi
 
-  export PERF_FIRMWARE_SEC PERF_LOADER_SEC PERF_KERNEL_SEC PERF_USERSPACE_SEC PERF_TOTAL_SEC \
+  export PERF_FIRMWARE_SEC PERF_LOADER_SEC PERF_KERNEL_SEC PERF_INITRD_SEC PERF_USERSPACE_SEC PERF_TOTAL_SEC \
          PERF_NETWORKD_WAIT_ONLINE_SEC PERF_EXCLUDED_SERVICES_LIST PERF_EXCLUDED_SERVICES_SEC \
          PERF_EXCLUDED_TOTAL_SEC PERF_USERSPACE_EFFECTIVE_SEC PERF_TOTAL_EFFECTIVE_SEC
 }
@@ -3988,19 +4084,37 @@ perf_platform_probe_string() {
     } | tr '\000' '\n' | tr '\n' ' '
 }
 
+# perf_firmware_variant <normalized key>
+# Print the firmware variant named in a normalized platform string or alias:
+# "open-fw" when it contains the words "open fw" (from open-fw, open_fw, ...),
+# otherwise "closed".
+perf_firmware_variant() {
+    case " $1 " in
+        *" open fw "*) printf '%s\n' "open-fw" ;;
+        *) printf '%s\n' "closed" ;;
+    esac
+}
+
+# perf_alias_matches_platform <comma-separated aliases> <platform text>
+# Return 0 when one alias appears as whole words in the platform text.
+# The alias must also name the same firmware variant as the platform, so an
+# open-firmware board (for example rb3gen2-core-kit-open-fw) never matches a
+# closed-firmware row through its base name, and the reverse.
 perf_alias_matches_platform() {
     alias_list="$1"
     platform_text="$2"
- 
+
     platform_norm="$(perf_normalize_key "$platform_text")"
     [ -n "$platform_norm" ] || return 1
- 
+    platform_variant="$(perf_firmware_variant "$platform_norm")"
+
     alias_lines="$(printf '%s\n' "$alias_list" | tr ',' '\n')"
- 
+
     while IFS= read -r alias; do
         alias_norm="$(perf_normalize_key "$alias")"
         [ -n "$alias_norm" ] || continue
- 
+        [ "$(perf_firmware_variant "$alias_norm")" = "$platform_variant" ] || continue
+
         haystack=" $platform_norm "
         needle=" $alias_norm "
  
@@ -4016,6 +4130,9 @@ EOF
     return 1
 }
 
+# perf_goal_file_get_for_platform <goal_file> <metric> [platform_override]
+# On a match prints "<goal>\t<tolerance>\t<aliases>" (tolerance may be empty) and
+# returns 0; returns 1 when no row matches. Values are passed through unvalidated.
 perf_goal_file_get_for_platform() {
     goal_file="$1"
     metric="$2"
@@ -4025,7 +4142,16 @@ perf_goal_file_get_for_platform() {
 
     platform_text="$(perf_platform_probe_string "$platform_override")"
 
-    while read -r aliases file_metric goal_value tolerance_value _rest; do
+    cr="$(printf '\r')"
+
+    # "|| [ -n ... ]" keeps a last row that has no trailing newline;
+    # CR stripping keeps CRLF (Windows-edited) goal files working.
+    while read -r aliases file_metric goal_value tolerance_value _rest || [ -n "$aliases" ]; do
+        aliases="${aliases%"$cr"}"
+        file_metric="${file_metric%"$cr"}"
+        goal_value="${goal_value%"$cr"}"
+        tolerance_value="${tolerance_value%"$cr"}"
+
         case "$aliases" in
             ""|\#*) continue ;;
         esac
@@ -4033,7 +4159,9 @@ perf_goal_file_get_for_platform() {
         [ "$file_metric" = "$metric" ] || continue
 
         if perf_alias_matches_platform "$aliases" "$platform_text"; then
-            printf '%s:%s:%s\n' "$goal_value" "${tolerance_value:-}" "$aliases"
+            # Tab-separated: read(1) split the row on whitespace, so no field can
+            # contain a tab and values such as "10:2" reach validation unchanged.
+            printf '%s\t%s\t%s\n' "$goal_value" "${tolerance_value:-}" "$aliases"
             return 0
         fi
     done < "$goal_file"
