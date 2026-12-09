@@ -767,9 +767,9 @@ if [ -n "$BOOT_GOAL" ] || [ -n "$BOOT_GOAL_FILE" ]; then
     goal_record="$(perf_goal_file_get_for_platform "$BOOT_GOAL_FILE" "$BOOT_GOAL_METRIC" "$BOOT_GOAL_PLATFORM" || true)"
 
     if [ -n "$goal_record" ]; then
-      goal_value="$(printf '%s\n' "$goal_record" | awk -F: '{print $1}')"
-      file_tolerance="$(printf '%s\n' "$goal_record" | awk -F: '{print $2}')"
-      matched_aliases="$(printf '%s\n' "$goal_record" | awk -F: '{print $3}')"
+      goal_value="$(printf '%s\n' "$goal_record" | awk -F'\t' '{print $1}')"
+      file_tolerance="$(printf '%s\n' "$goal_record" | awk -F'\t' '{print $2}')"
+      matched_aliases="$(printf '%s\n' "$goal_record" | awk -F'\t' '{print $3}')"
 
       if [ -n "$file_tolerance" ]; then
         goal_tolerance="$file_tolerance"
