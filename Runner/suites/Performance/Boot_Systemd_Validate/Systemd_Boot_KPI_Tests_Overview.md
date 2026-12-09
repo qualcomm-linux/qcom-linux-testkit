@@ -34,13 +34,16 @@ Runs **once per boot** and collects detailed systemd boot KPIs:
 
 - `systemd-analyze time` (parsed into firmware/loader/kernel/userspace/total)
 - `systemd-analyze blame` (full + top-20)
-- `systemd-analyze critical-chain`
+- `systemd-analyze critical-chain` (full boot, plus `critical-chain sysinit.target`)
+- **`sysinit.target` checkpoint** (`sysinit_target_sec`, `userspace_to_sysinit_sec`)
 - `systemd-analyze plot` → `boot_analysis.svg` (optional)
 - `systemd-analyze dot` → `boot.dot`
 - `systemctl` unit dependency trees and per-unit state CSV
 - Journals: full boot, warnings, errors (when `journalctl` is available)
 - Optional **gating on required units** (e.g. “all critical services must be active”)
 - Optional **KPI goal gating** using `--goal` or `--goal-file`
+- Optional **per-checkpoint gating** (firmware, bootloader, kernel, userspace,
+  sysinit.target, total, ...) using `--goal-metrics`, with one LAVA result per metric
 - Optional **platform-aware KPI goal lookup** using `--goal-platform`
 - Optional **configurable goal deviation tolerance** using `--goal-tolerance-percent`
 - **UEFI loader timings** from efivars (Init/Exec/Total) when EFI vars exist
@@ -78,8 +81,12 @@ Options:
 
   --goal-file FILE    Platform-aware goal file containing boot KPI goals
 
-  --goal-metric NAME  KPI metric to gate.
-                      Default: boot_total_effective_sec
+  --goal-metric NAME  KPI metric to gate when --goal-metrics is not given.
+                      Default: boot_total_sec
+
+  --goal-metrics LIST Comma/space-separated KPI metrics to gate, or "all".
+                      Each metric is checked against its own goal-file row;
+                      metrics without a row for this platform are SKIPped.
 
   --goal-tolerance-percent PCT
                       Allowed percentage deviation above goal before FAIL.
@@ -117,7 +124,8 @@ Options:
 - `BOOT_KPI_ITERATIONS` – default for the `iterations` field in the KPI output
 - `BOOT_GOAL` – default inline KPI goal, same as passing `--goal`
 - `BOOT_GOAL_FILE` – default platform-aware goal file, same as passing `--goal-file`
-- `BOOT_GOAL_METRIC` – default metric for KPI gating
+- `BOOT_GOAL_METRIC` – default metric for KPI gating (default `boot_total_sec`)
+- `BOOT_GOAL_METRICS` – metric list (or `all`) for per-checkpoint gating, same as passing `--goal-metrics`
 - `BOOT_GOAL_TOLERANCE_PERCENT` – default allowed percentage deviation above goal before FAIL
 - `BOOT_GOAL_PLATFORM` – optional platform alias override for goal-file matching
 
@@ -141,6 +149,7 @@ All written under `OUT_DIR` (default: `./logs_Boot_Systemd_Validate`):
   - `analyze_time.txt` (raw `systemd-analyze time` output)  
   - `blame.txt`, `blame_top20.txt`  
   - `critical_chain.txt`  
+  - `critical_chain_sysinit.txt` (`systemd-analyze critical-chain sysinit.target`)  
   - `boot_analysis.svg` (unless `--no-svg`)  
   - `boot.dot`
 
@@ -159,7 +168,11 @@ All written under `OUT_DIR` (default: `./logs_Boot_Systemd_Validate`):
   - `boot_kpi_this_run.txt` – structured, human-readable KPI summary
 
 - **Optional KPI goal check**  
-  - `boot_kpi_goal_check.txt` – written only when `--goal` or `--goal-file` is used
+  - `boot_kpi_goal_check.txt` – summary table of every gated metric; written only
+    when `--goal` or `--goal-file` is used
+  - `boot_kpi_goal_check_<metric>.txt` – detailed report per gated metric
+  - `boot_kpi_goal_results.res` – one `Boot_Systemd_Validate_<metric> PASS|FAIL|SKIP`
+    line per metric; also appended to `Boot_Systemd_Validate.res`
 
 ---
 
@@ -177,10 +190,13 @@ Boot KPI (this run)
  firmware_time_sec : 3.765
  bootloader_time_sec : 0.176
  kernel_time_sec : 6.124
+ initrd_time_sec : none
  userspace_time_sec : 126.942
  userspace_effective_time_sec : 6.825
  boot_total_sec : 137.008
  boot_total_effective_sec : 16.891
+ sysinit_target_sec : 8.412
+ userspace_to_sysinit_sec : 2.288
 ```
 
 Fields:
@@ -192,8 +208,12 @@ Fields:
   - `LoaderTimeExecUSec-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f`
 
 - `firmware_time_sec`, `bootloader_time_sec`, `kernel_time_sec`,
-  `userspace_time_sec`, `boot_total_sec`  
-  Parsed from `systemd-analyze time`.
+  `initrd_time_sec`, `userspace_time_sec`, `boot_total_sec`  
+  Parsed from the `systemd-analyze time` line. Each `<time> (<label>)` phase is
+  read by its label, so boots without firmware/loader timings (non-UEFI) or with
+  an initrd are parsed correctly. `userspace_time_sec` is the time after the
+  initrd switch-root; the initrd phase is reported separately as
+  `initrd_time_sec` (`none` when the image has no initrd).
 
 - `userspace_effective_time_sec`, `boot_total_effective_sec`
 
@@ -203,8 +223,28 @@ Fields:
      `--exclude-networkd-wait-online` is passed.
   2. Any additional services given via `--exclude-services "svc1 svc2"`.
 
+- `sysinit_target_sec`, `userspace_to_sysinit_sec`
+
+  `sysinit.target` is the point where early system initialization (mounts,
+  udev, tmpfiles, journald, ...) is complete and normal services start. It is
+  read from systemd's monotonic timestamps:
+
+  - `sysinit_target_sec` = `sysinit.target` `ActiveEnterTimestampMonotonic`,
+    i.e. **kernel start → sysinit.target active** (includes kernel time, and
+    initrd time on images that use an initrd)
+  - `userspace_to_sysinit_sec` = `ActiveEnterTimestampMonotonic` −
+    manager `UserspaceTimestampMonotonic`, i.e. **systemd start →
+    sysinit.target active** (the early-userspace part only)
+
+  The units on the path to `sysinit.target` are captured in
+  `critical_chain_sysinit.txt`. They are measured even when the overall boot is
+  not finished (sysinit.target is usually reached before a stuck late unit), and
+  are `unknown` only when sysinit.target was not reached or the timestamps are
+  not available.
+
 If `systemd-analyze time` reports that boot is not yet finished, the script
-marks the timing fields as `unknown` and captures active jobs for debugging.
+marks the `systemd-analyze time` fields as `unknown` (the sysinit fields are
+still measured, see above) and captures active jobs for debugging.
 
 ---
 
@@ -220,10 +260,10 @@ KPI goal gating is enabled only when the user explicitly provides one of:
 --goal-file <file>
 ```
 
-The default metric is:
+Without `--goal-metrics`, a single metric is gated. The default is:
 
 ```text
-boot_total_effective_sec
+boot_total_sec
 ```
 
 Supported goal metrics:
@@ -233,13 +273,17 @@ uefi_time_sec
 firmware_time_sec
 bootloader_time_sec
 kernel_time_sec
+initrd_time_sec
 userspace_time_sec
 userspace_effective_time_sec
+sysinit_target_sec
+userspace_to_sysinit_sec
 boot_total_sec
 boot_total_effective_sec
 ```
 
-All goal checks are lower-is-better.
+All goal checks are lower-is-better. Each gated metric uses its own goal and
+its own tolerance.
 
 With tolerance enabled, the failure rule is:
 
@@ -316,17 +360,95 @@ If the runtime machine string is not stable, pass an explicit alias:
 ./run.sh   --goal-file boot_kpi_goals --goal-platform rb3gen2-core-kit
 ```
 
+#### Per-checkpoint gating (`--goal-metrics`)
+
+Gating only on the total boot time can hide a regression in one phase behind
+an improvement in another. `--goal-metrics` gates each boot checkpoint
+independently:
+
+```sh
+# gate an explicit list of checkpoints
+./run.sh --goal-file boot_kpi_goals \
+  --goal-metrics firmware_time_sec,bootloader_time_sec,kernel_time_sec,userspace_time_sec,sysinit_target_sec,boot_total_sec
+
+# gate every supported metric that has a goal row for this platform
+./run.sh --goal-file boot_kpi_goals --goal-metrics all
+```
+
+Rules:
+
+- Each metric is looked up in the goal file for the detected (or
+  `--goal-platform`) platform, with its own goal and tolerance.
+- A metric with **no goal row** for the platform is reported as **SKIP** and does
+  not fail the test. This lets new checkpoints (such as `sysinit_target_sec`)
+  be measured and reported before goals are agreed. Add a goal row to start
+  gating them.
+- A goal row that **matches** the platform but has an empty or non-numeric goal
+  (for example `rb3gen2 sysinit_target_sec` with no value) is a **FAIL**
+  (`reason=invalid_or_missing_goal`), not a SKIP, so a broken goal file cannot
+  pass silently. Goal and tolerance must be plain numbers: `10:2` is an invalid
+  goal and `2:bad` an invalid tolerance (`reason=invalid_tolerance_percent`).
+- Goal files may use CRLF line endings and may omit the final newline.
+- Phase times are converted from every unit `systemd-analyze` prints
+  (`y`, `month`, `w`, `d`, `h`, `min`, `s`, `ms`, `us`). A time with a component
+  that cannot be parsed is reported as `unknown`, which FAILs a gated metric.
+- An unknown metric name is a **FAIL**.
+- If gating is requested but **no** metric matched a goal row, the test **FAILs**
+  (to catch a wrong platform alias or goal file).
+- The overall `Boot_Systemd_Validate` result is FAIL when any gated metric FAILs.
+- An inline `--goal` always applies to `--goal-metric` only. Other metrics in
+  the list are read from `--goal-file`.
+
+Goal-file rows per checkpoint look like this (illustrative values; the shipped
+`boot_kpi_goals` has no `sysinit_target_sec` rows yet, so it is SKIPped):
+
+```text
+# platform aliases                       metric               goal    tolerance
+kodiak,qcs6490,rb3gen2-core-kit          firmware_time_sec    2.856   5
+kodiak,qcs6490,rb3gen2-core-kit          kernel_time_sec      1.499   5
+kodiak,qcs6490,rb3gen2-core-kit          sysinit_target_sec   4.000   10
+kodiak,qcs6490,rb3gen2-core-kit          boot_total_sec       20.374  20
+```
+
+Per-metric results are written to `Boot_Systemd_Validate.res` after the overall
+result, one LAVA test case per metric (compatible with `send-to-lava.sh --strict`):
+
+```text
+Boot_Systemd_Validate FAIL
+Boot_Systemd_Validate_firmware_time_sec PASS
+Boot_Systemd_Validate_bootloader_time_sec FAIL
+Boot_Systemd_Validate_kernel_time_sec PASS
+Boot_Systemd_Validate_userspace_time_sec PASS
+Boot_Systemd_Validate_sysinit_target_sec SKIP
+Boot_Systemd_Validate_boot_total_sec PASS
+```
+
 #### Goal check report
 
-When goal gating is enabled, the script writes:
+When goal gating is enabled, the script writes a summary table to:
 
 ```text
 boot_kpi_goal_check.txt
 ```
 
-under `OUT_DIR`.
+under `OUT_DIR`, for example:
 
-Example PASS content:
+```text
+# Boot KPI goal check (lower is better; FAIL when current_sec > allowed_max_sec)
+# platform=kodiak goal_file=boot_kpi_goals inline_goal=<none>
+metric                          current_sec   goal_sec  tol_pct  allowed_max_sec result
+firmware_time_sec                     2.900      2.856        5            2.999 PASS
+bootloader_time_sec                   0.300      0.235        5            0.247 FAIL
+kernel_time_sec                       1.400      1.499        5            1.574 PASS
+userspace_time_sec                   15.000     15.783       20           18.940 PASS
+sysinit_target_sec                    3.200          -        -                - SKIP(no_goal)
+boot_total_sec                       19.600     20.374       20           24.449 PASS
+```
+
+Each gated metric also gets a detailed report in
+`boot_kpi_goal_check_<metric>.txt`.
+
+Example PASS content (`boot_kpi_goal_check_boot_total_effective_sec.txt`):
 
 ```text
 metric=boot_total_effective_sec
@@ -358,6 +480,10 @@ result=FAIL
 - The example goal file is not used automatically.
 - This keeps existing KPI collection behavior unchanged for normal runs.
 - CI/LAVA jobs can opt into gating only when they want boot KPI thresholds enforced.
+- Without `--goal-metrics`, only `--goal-metric` (default `boot_total_sec`) is
+  gated, as before.
+- Metrics without a goal row are SKIPped, so adding new KPIs to `--goal-metrics`
+  never breaks a platform that has no goal for them yet.
 - The default tolerance is 2%, but CI can override it per job using
   `--goal-tolerance-percent` or `BOOT_GOAL_TOLERANCE_PERCENT`.
 
@@ -414,16 +540,32 @@ When `--verbose` is set, the script prints reasonable `.txt` artifacts from
 ./run.sh   --goal-file boot_kpi_goals --goal-platform qcs8300   --goal-tolerance-percent 5
 ```
 
+**8) Gate every boot checkpoint independently**
+
+```sh
+./run.sh   --boot-type cold   --goal-file boot_kpi_goals   --goal-metrics all
+```
+
+**9) Gate selected checkpoints, including sysinit.target**
+
+```sh
+./run.sh   --goal-file boot_kpi_goals   --goal-metrics "kernel_time_sec userspace_to_sysinit_sec sysinit_target_sec boot_total_sec"
+```
+
+From a LAVA job, set the `BOOT_GOAL_FILE` and `BOOT_GOAL_METRICS` test parameters
+of `Boot_Systemd_Validate.yaml` instead.
+
 The main KPI is in:
 
 ```text
 logs_Boot_Systemd_Validate/boot_kpi_this_run.txt
 ```
 
-When goal gating is enabled, the goal check report is in:
+When goal gating is enabled, the goal check reports are in:
 
 ```text
 logs_Boot_Systemd_Validate/boot_kpi_goal_check.txt
+logs_Boot_Systemd_Validate/boot_kpi_goal_check_<metric>.txt
 ```
 
 ---

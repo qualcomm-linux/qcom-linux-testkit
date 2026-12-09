@@ -20,7 +20,9 @@ SVG="${SVG:-yes}"
 BOOT_TYPE="${BOOT_TYPE:-unknown}"
 BOOT_GOAL="${BOOT_GOAL:-}"
 BOOT_GOAL_FILE="${BOOT_GOAL_FILE:-}"
-BOOT_GOAL_METRIC="${BOOT_GOAL_METRIC:-boot_total_effective_sec}"
+BOOT_GOAL_METRIC="${BOOT_GOAL_METRIC:-boot_total_sec}"
+# Comma/space-separated list of metrics to gate, or "all". Empty = gate BOOT_GOAL_METRIC only.
+BOOT_GOAL_METRICS="${BOOT_GOAL_METRICS:-}"
 BOOT_GOAL_TOLERANCE_PERCENT="${BOOT_GOAL_TOLERANCE_PERCENT:-2}"
 BOOT_GOAL_PLATFORM="${BOOT_GOAL_PLATFORM:-}"
 DISABLE_GETTY="${DISABLE_GETTY:-0}"
@@ -48,7 +50,9 @@ Options:
   --disable-sshd Disable sshd.service for this KPI run
   --goal SEC Gate selected boot KPI metric against max allowed seconds
   --goal-file FILE Platform-aware file containing boot KPI goals
-  --goal-metric METRIC KPI metric to gate, default: boot_total_effective_sec
+  --goal-metric METRIC KPI metric to gate, default: boot_total_sec
+  --goal-metrics LIST Comma/space-separated KPI metrics to gate from --goal-file, or "all"
+                      (each metric needs its own goal-file row; metrics without a row are SKIPped)
   --goal-tolerance-percent PCT Allowed percentage deviation above goal before FAIL, default: 2
   --goal-platform NAME Platform alias used to select a matching goal-file row
   --exclude-networkd-wait-online Exclude systemd-networkd-wait-online.service time from userspace/total
@@ -62,13 +66,21 @@ Artifacts in OUT:
   - boot_type.txt, clocksource.txt
   - sysinit_deps.txt, basic_deps.txt
   - units.list, unit_states.csv
-  - critical_chain.txt, blame.txt, blame_top20.txt, failed_units.txt
+  - critical_chain.txt, critical_chain_sysinit.txt, blame.txt, blame_top20.txt, failed_units.txt
   - analyze_time.txt
   - journal_boot.txt, journal_warn.txt, journal_err.txt (if journalctl present)
   - boot_analysis.svg (unless --no-svg)
   - boot.dot
   - boot_kpi_this_run.txt
-  - boot_kpi_goal_check.txt (only when --goal or --goal-file is used)
+  - boot_kpi_goal_check.txt (summary table; only when --goal or --goal-file is used)
+  - boot_kpi_goal_check_<metric>.txt (per-metric goal report)
+  - boot_kpi_goal_results.res (per-metric PASS/FAIL/SKIP lines, also appended to ${TESTNAME}.res)
+
+Supported goal metrics:
+  uefi_time_sec firmware_time_sec bootloader_time_sec kernel_time_sec
+  initrd_time_sec userspace_time_sec userspace_effective_time_sec
+  sysinit_target_sec userspace_to_sysinit_sec
+  boot_total_sec boot_total_effective_sec
 EOF
 }
 
@@ -218,6 +230,20 @@ while [ "$#" -gt 0 ]; do
         write_skip_and_exit0
       fi
       BOOT_GOAL_METRIC="$1"
+      ;;
+    --goal-metrics)
+      if [ "$#" -lt 2 ]; then
+        log_error "--goal-metrics requires a metric list or 'all'"
+        usage >&2
+        write_skip_and_exit0
+      fi
+      shift
+      if [ -z "${1:-}" ] || [ "${1#-}" != "$1" ]; then
+        log_error "--goal-metrics requires a metric list or 'all'"
+        usage >&2
+        write_skip_and_exit0
+      fi
+      BOOT_GOAL_METRICS="$1"
       ;;
     --goal-tolerance-percent)
       if [ "$#" -lt 2 ]; then
@@ -644,6 +670,7 @@ UEFI_TOTAL="${PERF_UEFI_TOTAL_SEC:-unknown}"
 FIRMWARE_SEC=""
 LOADER_SEC=""
 KERNEL_SEC=""
+INITRD_SEC=""
 USERSPACE_SEC=""
 TOTAL_SEC=""
 USERSPACE_EFF=""
@@ -655,6 +682,7 @@ if [ "$BOOT_NOT_FINISHED" -eq 0 ]; then
   FIRMWARE_SEC="${PERF_FIRMWARE_SEC:-}"
   LOADER_SEC="${PERF_LOADER_SEC:-}"
   KERNEL_SEC="${PERF_KERNEL_SEC:-}"
+  INITRD_SEC="${PERF_INITRD_SEC:-}"
   USERSPACE_SEC="${PERF_USERSPACE_SEC:-}"
   TOTAL_SEC="${PERF_TOTAL_SEC:-}"
 
@@ -701,7 +729,48 @@ if [ -n "$EXCL_SVC_SEC" ]; then
   log_info "Excluded services from userspace/total (sum=${EXCL_SVC_SEC}s): $EXCL_SVC_DETAIL boot_total_effective_sec=$TOTAL_EFF"
 fi
 
+# ---------- sysinit.target checkpoint ----------
+# sysinit_target_sec       : kernel start -> sysinit.target active (CLOCK_MONOTONIC)
+# userspace_to_sysinit_sec : systemd (userspace) start -> sysinit.target active
+# Measured even when the boot did not finish: sysinit.target is normally reached
+# long before a stuck late unit, and ActiveEnterTimestampMonotonic=0 means "not reached".
+SYSINIT_SEC=""
+USERSPACE_TO_SYSINIT_SEC=""
+rm -f "$OUT_DIR/critical_chain_sysinit.txt" 2>/dev/null || true
+if command -v systemctl >/dev/null 2>&1; then
+  sysinit_us=$(systemctl show sysinit.target -p ActiveEnterTimestampMonotonic 2>/dev/null \
+    | sed -n 's/^ActiveEnterTimestampMonotonic=//p' | head -n 1)
+  userspace_us=$(systemctl show -p UserspaceTimestampMonotonic 2>/dev/null \
+    | sed -n 's/^UserspaceTimestampMonotonic=//p' | head -n 1)
+
+  case "$sysinit_us" in
+    ''|0|*[!0-9]*) sysinit_us="" ;;
+  esac
+  case "$userspace_us" in
+    ''|0|*[!0-9]*) userspace_us="" ;;
+  esac
+
+  if [ -n "$sysinit_us" ]; then
+    SYSINIT_SEC=$(awk -v a="$sysinit_us" 'BEGIN { printf("%.3f", a / 1000000) }')
+    if [ -n "$userspace_us" ] && [ "$sysinit_us" -ge "$userspace_us" ]; then
+      USERSPACE_TO_SYSINIT_SEC=$(awk -v a="$sysinit_us" -v b="$userspace_us" \
+        'BEGIN { printf("%.3f", (a - b) / 1000000) }')
+    fi
+    log_info "sysinit.target reached: sysinit_target_sec=$SYSINIT_SEC userspace_to_sysinit_sec=${USERSPACE_TO_SYSINIT_SEC:-unknown}"
+  else
+    log_warn "sysinit.target ActiveEnterTimestampMonotonic not available; sysinit KPIs stay 'unknown'"
+  fi
+
+  if command -v systemd-analyze >/dev/null 2>&1; then
+    systemd-analyze critical-chain sysinit.target >"$OUT_DIR/critical_chain_sysinit.txt" 2>&1 || true
+    log_info "systemd-analyze critical-chain sysinit.target → $OUT_DIR/critical_chain_sysinit.txt"
+  fi
+fi
+
 # KPI printout (console + file)
+# "none" = boot finished and systemd-analyze reported no initrd phase
+initrd_unset="unknown"
+[ "$BOOT_NOT_FINISHED" -eq 0 ] && initrd_unset="none"
 kpi_file="$OUT_DIR/boot_kpi_this_run.txt"
 {
   echo "Boot KPI (this run)"
@@ -712,80 +781,157 @@ kpi_file="$OUT_DIR/boot_kpi_this_run.txt"
   echo " firmware_time_sec : ${FIRMWARE_SEC:-unknown}"
   echo " bootloader_time_sec : ${LOADER_SEC:-unknown}"
   echo " kernel_time_sec : ${KERNEL_SEC:-unknown}"
+  echo " initrd_time_sec : ${INITRD_SEC:-$initrd_unset}"
   echo " userspace_time_sec : ${USERSPACE_SEC:-unknown}"
   echo " userspace_effective_time_sec : ${USERSPACE_EFF:-unknown}"
   echo " boot_total_sec : ${TOTAL_SEC:-unknown}"
   echo " boot_total_effective_sec : ${TOTAL_EFF:-unknown}"
+  echo " sysinit_target_sec : ${SYSINIT_SEC:-unknown}"
+  echo " userspace_to_sysinit_sec : ${USERSPACE_TO_SYSINIT_SEC:-unknown}"
 } | tee "$kpi_file"
 
 log_info "Boot KPI breakdown (this run) → $kpi_file"
 
 # ---------- Optional KPI goal gating ----------
-if [ -n "$BOOT_GOAL" ] || [ -n "$BOOT_GOAL_FILE" ]; then
-  goal_report="$OUT_DIR/boot_kpi_goal_check.txt"
+# Every metric is gated independently against its own goal (lower is better).
+#   - BOOT_GOAL_METRICS empty  -> gate BOOT_GOAL_METRIC only (backward compatible)
+#   - BOOT_GOAL_METRICS="a,b"  -> gate each listed metric
+#   - BOOT_GOAL_METRICS="all"  -> gate every supported metric that has a goal row
+# An inline --goal applies to BOOT_GOAL_METRIC only; other metrics read --goal-file.
+# A metric without a goal row for this platform is reported as SKIP (not FAIL),
+# so new checkpoints (e.g. sysinit_target_sec) can be measured before goals exist.
+SUPPORTED_GOAL_METRICS="uefi_time_sec firmware_time_sec bootloader_time_sec kernel_time_sec initrd_time_sec userspace_time_sec userspace_effective_time_sec sysinit_target_sec userspace_to_sysinit_sec boot_total_sec boot_total_effective_sec"
 
-  case "$BOOT_GOAL_METRIC" in
-    uefi_time_sec)
-      goal_current="$UEFI_TOTAL"
-      ;;
-    firmware_time_sec)
-      goal_current="${FIRMWARE_SEC:-}"
-      ;;
-    bootloader_time_sec)
-      goal_current="${LOADER_SEC:-}"
-      ;;
-    kernel_time_sec)
-      goal_current="${KERNEL_SEC:-}"
-      ;;
-    userspace_time_sec)
-      goal_current="${USERSPACE_SEC:-}"
-      ;;
-    userspace_effective_time_sec)
-      goal_current="${USERSPACE_EFF:-}"
-      ;;
-    boot_total_sec)
-      goal_current="${TOTAL_SEC:-}"
-      ;;
-    boot_total_effective_sec)
-      goal_current="${TOTAL_EFF:-}"
-      ;;
-    *)
-      log_fail "Unknown boot KPI goal metric: $BOOT_GOAL_METRIC"
-      suite_rc=1
-      goal_current=""
-      ;;
+kpi_value() {
+  case "$1" in
+    uefi_time_sec) printf '%s\n' "$UEFI_TOTAL" ;;
+    firmware_time_sec) printf '%s\n' "${FIRMWARE_SEC:-}" ;;
+    bootloader_time_sec) printf '%s\n' "${LOADER_SEC:-}" ;;
+    kernel_time_sec) printf '%s\n' "${KERNEL_SEC:-}" ;;
+    initrd_time_sec) printf '%s\n' "${INITRD_SEC:-$initrd_unset}" ;;
+    userspace_time_sec) printf '%s\n' "${USERSPACE_SEC:-}" ;;
+    userspace_effective_time_sec) printf '%s\n' "${USERSPACE_EFF:-}" ;;
+    sysinit_target_sec) printf '%s\n' "${SYSINIT_SEC:-}" ;;
+    userspace_to_sysinit_sec) printf '%s\n' "${USERSPACE_TO_SYSINIT_SEC:-}" ;;
+    boot_total_sec) printf '%s\n' "${TOTAL_SEC:-}" ;;
+    boot_total_effective_sec) printf '%s\n' "${TOTAL_EFF:-}" ;;
+    *) return 1 ;;
   esac
+}
 
-  goal_value=""
-  goal_tolerance="$BOOT_GOAL_TOLERANCE_PERCENT"
-  goal_source="<none>"
+goal_report="$OUT_DIR/boot_kpi_goal_check.txt"
+goal_results_file="$OUT_DIR/boot_kpi_goal_results.res"
 
+# Drop stale reports from a previous run that reused the same OUT_DIR
+rm -f "$goal_report" "$goal_results_file" "$OUT_DIR"/boot_kpi_goal_check_*.txt 2>/dev/null || true
+
+if [ -n "$BOOT_GOAL" ] || [ -n "$BOOT_GOAL_FILE" ]; then
+  if [ -z "$BOOT_GOAL_METRICS" ]; then
+    goal_metrics="$BOOT_GOAL_METRIC"
+  elif [ "$BOOT_GOAL_METRICS" = "all" ]; then
+    goal_metrics="$SUPPORTED_GOAL_METRICS"
+  else
+    goal_metrics=$(printf '%s\n' "$BOOT_GOAL_METRICS" | tr ',' ' ')
+  fi
+
+  # Make sure an inline goal is never silently ignored
   if [ -n "$BOOT_GOAL" ]; then
-    goal_value="$BOOT_GOAL"
-    goal_source="inline"
-  elif [ -n "$BOOT_GOAL_FILE" ]; then
-    goal_record="$(perf_goal_file_get_for_platform "$BOOT_GOAL_FILE" "$BOOT_GOAL_METRIC" "$BOOT_GOAL_PLATFORM" || true)"
+    case " $goal_metrics " in
+      *" $BOOT_GOAL_METRIC "*) ;;
+      *) goal_metrics="$goal_metrics $BOOT_GOAL_METRIC" ;;
+    esac
+  fi
 
-    if [ -n "$goal_record" ]; then
-      goal_value="$(printf '%s\n' "$goal_record" | awk -F'\t' '{print $1}')"
-      file_tolerance="$(printf '%s\n' "$goal_record" | awk -F'\t' '{print $2}')"
-      matched_aliases="$(printf '%s\n' "$goal_record" | awk -F'\t' '{print $3}')"
+  if [ -n "$BOOT_GOAL_FILE" ] && [ ! -f "$BOOT_GOAL_FILE" ]; then
+    log_warn "Goal file not found: $BOOT_GOAL_FILE"
+  fi
 
-      if [ -n "$file_tolerance" ]; then
-        goal_tolerance="$file_tolerance"
-      fi
+  log_info "Boot KPI goal gating enabled: metrics=[$goal_metrics] platform=${BOOT_GOAL_PLATFORM:-auto} goal_file=${BOOT_GOAL_FILE:-<none>} inline_goal=${BOOT_GOAL:-<none>}"
 
-      goal_source="file:$BOOT_GOAL_FILE aliases:$matched_aliases"
+  {
+    echo "# Boot KPI goal check (lower is better; FAIL when current_sec > allowed_max_sec)"
+    echo "# platform=${BOOT_GOAL_PLATFORM:-auto} goal_file=${BOOT_GOAL_FILE:-<none>} inline_goal=${BOOT_GOAL:-<none>}"
+    printf '%-30s %12s %10s %8s %16s %s\n' "metric" "current_sec" "goal_sec" "tol_pct" "allowed_max_sec" "result"
+  } >"$goal_report"
+
+  goal_gated=0
+  goal_failed=0
+  goal_seen=" "
+
+  for m in $goal_metrics; do
+    case "$goal_seen" in
+      *" $m "*) continue ;;
+    esac
+    goal_seen="$goal_seen$m "
+
+    if ! m_current=$(kpi_value "$m"); then
+      log_fail "Unknown boot KPI goal metric: $m (supported: $SUPPORTED_GOAL_METRICS)"
+      printf '%-30s %12s %10s %8s %16s %s\n' "$m" "-" "-" "-" "-" "FAIL(unknown_metric)" >>"$goal_report"
+      goal_failed=1
+      continue
     fi
+
+    m_goal=""
+    m_tol="$BOOT_GOAL_TOLERANCE_PERCENT"
+    m_source="<none>"
+    m_has_goal=0
+
+    if [ -n "$BOOT_GOAL" ] && [ "$m" = "$BOOT_GOAL_METRIC" ]; then
+      m_goal="$BOOT_GOAL"
+      m_source="inline"
+      m_has_goal=1
+    elif [ -n "$BOOT_GOAL_FILE" ]; then
+      # A matched row is always gated, even if its goal value is empty or malformed:
+      # perf_goal_check_max_sec_with_tolerance then FAILs with invalid_or_missing_goal.
+      # Only "no row for this metric/platform" is a SKIP.
+      if goal_record="$(perf_goal_file_get_for_platform "$BOOT_GOAL_FILE" "$m" "$BOOT_GOAL_PLATFORM")"; then
+        m_has_goal=1
+        m_goal="$(printf '%s\n' "$goal_record" | awk -F'\t' '{print $1}')"
+        file_tolerance="$(printf '%s\n' "$goal_record" | awk -F'\t' '{print $2}')"
+        matched_aliases="$(printf '%s\n' "$goal_record" | awk -F'\t' '{print $3}')"
+        if [ -n "$file_tolerance" ]; then
+          m_tol="$file_tolerance"
+        fi
+        m_source="file:$BOOT_GOAL_FILE aliases:$matched_aliases"
+      fi
+    fi
+
+    if [ "$m_has_goal" -eq 0 ]; then
+      log_warn "No goal defined for $m on platform ${BOOT_GOAL_PLATFORM:-auto} (current_sec=${m_current:-unknown}); metric SKIPPED"
+      printf '%-30s %12s %10s %8s %16s %s\n' "$m" "${m_current:-unknown}" "-" "-" "-" "SKIP(no_goal)" >>"$goal_report"
+      echo "${TESTNAME}_${m} SKIP" >>"$goal_results_file"
+      continue
+    fi
+
+    goal_gated=$((goal_gated + 1))
+    m_report="$OUT_DIR/boot_kpi_goal_check_${m}.txt"
+
+    log_info "Boot KPI goal: metric=$m current_sec=${m_current:-unknown} goal=${m_goal:-<empty>}s tolerance=${m_tol:-<empty>}% source=$m_source"
+
+    if perf_goal_check_max_sec_with_tolerance "$m" "$m_current" "$m_goal" "$m_tol" "$m_report"; then
+      m_result="PASS"
+    else
+      m_result="FAIL"
+      goal_failed=1
+    fi
+
+    m_allowed="$(sed -n 's/^allowed_max_sec=//p' "$m_report" 2>/dev/null | head -n 1)"
+    printf '%-30s %12s %10s %8s %16s %s\n' "$m" "${m_current:-unknown}" "${m_goal:-<empty>}" "${m_tol:-<empty>}" "${m_allowed:--}" "$m_result" >>"$goal_report"
+    echo "${TESTNAME}_${m} $m_result" >>"$goal_results_file"
+  done
+
+  if [ "$goal_gated" -eq 0 ]; then
+    log_fail "Boot KPI goal gating requested, but no goal matched any of: $goal_metrics (platform=${BOOT_GOAL_PLATFORM:-auto})"
+    echo "# result=FAIL reason=no_goal_matched" >>"$goal_report"
+    goal_failed=1
   fi
 
-  log_info "Boot KPI goal gating enabled: metric=$BOOT_GOAL_METRIC current=${goal_current:-unknown}s goal=${goal_value:-unknown}s tolerance=${goal_tolerance}% source=$goal_source platform=${BOOT_GOAL_PLATFORM:-auto}"
-
-  if ! perf_goal_check_max_sec_with_tolerance "$BOOT_GOAL_METRIC" "$goal_current" "$goal_value" "$goal_tolerance" "$goal_report"; then
+  if [ "$goal_failed" -ne 0 ]; then
     suite_rc=1
+    log_fail "Boot KPI goal gating: FAIL (gated=$goal_gated) → $goal_report"
+  else
+    log_pass "Boot KPI goal gating: PASS (gated=$goal_gated) → $goal_report"
   fi
-
-  log_info "Boot KPI goal report → $goal_report"
 else
   log_info "Boot KPI goal gating not requested"
 fi
@@ -801,6 +947,10 @@ dump_debug_file "systemctl failed units" "$OUT_DIR/failed_units.txt" 80
 
 if [ -f "$OUT_DIR/boot_kpi_goal_check.txt" ]; then
   dump_debug_file "boot KPI goal check" "$OUT_DIR/boot_kpi_goal_check.txt" 40
+fi
+
+if [ -f "$OUT_DIR/critical_chain_sysinit.txt" ]; then
+  dump_debug_file "systemd critical-chain sysinit.target" "$OUT_DIR/critical_chain_sysinit.txt" 60
 fi
 
 if [ "$BOOT_NOT_FINISHED" -eq 1 ] && [ -f "$jobs_unfinished" ]; then
@@ -832,6 +982,11 @@ if [ "$suite_rc" -eq 0 ]; then
 else
   log_fail "$TESTNAME: FAIL"
   echo "$TESTNAME FAIL" >"$RES_FILE"
+fi
+
+# Per-metric goal results (one "<testcase> PASS|FAIL|SKIP" line each, --strict compatible)
+if [ -s "$goal_results_file" ]; then
+  cat "$goal_results_file" >>"$RES_FILE"
 fi
 
 # restore_governor via trap (if GOV_CHANGED=1)
