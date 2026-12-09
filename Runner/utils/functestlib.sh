@@ -9077,6 +9077,40 @@ storage_ufs_spec_version() (
     printf '%s.%s\n' "$(( (susv_val >> 8) & 255 ))" "$(( (susv_val & 255) / 16 ))"
 )
 
+# storage_ufs_power_info <ufs-host-sysfs-dir> <attribute>
+# Print one power_info attribute of a UFS host, for example gear or lane.
+# Returns: 0 with the trimmed value on stdout, 1 when it is unreadable or empty.
+storage_ufs_power_info() (
+    supi_file="$1/power_info/$2"
+    [ -r "$supi_file" ] || return 1
+    supi_val=$(cat "$supi_file" 2>/dev/null) || return 1
+    supi_val=$(printf '%s' "$supi_val" | tr -d '[:space:]')
+    [ -n "$supi_val" ] || return 1
+    printf '%s\n' "$supi_val"
+)
+
+# storage_ufs_max_gear <spec-version>
+# Print the highest HS gear number defined by a UFS spec version <major>.<minor>.
+# UFS 4.x maps to 5, 3.x to 4 and 2.x to 3. The host may negotiate less.
+# Returns: 0 with the gear on stdout, 1 when the spec version is unknown.
+storage_ufs_max_gear() (
+    sumg_major=${1%%.*}
+    case "$sumg_major" in
+        ''|*[!0-9]*)
+            return 1
+            ;;
+    esac
+    if [ "$sumg_major" -ge 4 ]; then
+        printf '5\n'
+    elif [ "$sumg_major" -eq 3 ]; then
+        printf '4\n'
+    elif [ "$sumg_major" -eq 2 ]; then
+        printf '3\n'
+    else
+        return 1
+    fi
+)
+
 # detect_ufs_partition_block
 # Print one runtime UFS block device. Whole devices are safe for read-only I/O.
 detect_ufs_partition_block() {
