@@ -12,4 +12,4 @@ run:
     - REPO_PATH=$PWD
     - cd Runner/suites/System/systemd_modules_load_services
     - ./run.sh || true
-    - $REPO_PATH/Runner/utils/send-to-lava.sh systemd_modules_load_service.res
+    - $REPO_PATH/Runner/utils/send-to-lava.sh systemd_modules_load_service.res --strict --expected-testcase-id systemd_modules_load_service

@@ -13,4 +13,4 @@ run:
     - REPO_PATH=$PWD
     - cd Runner/suites/System/check_libion
     - LIBDMABUFHEAP_REQUIRED="${LIBDMABUFHEAP_REQUIRED}" ./run.sh || true
-    - $REPO_PATH/Runner/utils/send-to-lava.sh check_libion.res
+    - $REPO_PATH/Runner/utils/send-to-lava.sh check_libion.res --strict --expected-testcase-id check_libion

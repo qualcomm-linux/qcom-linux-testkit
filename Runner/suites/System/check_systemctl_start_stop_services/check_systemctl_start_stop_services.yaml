@@ -12,4 +12,4 @@ run:
     - REPO_PATH=$PWD
     - cd Runner/suites/System/check_systemctl_start_stop_services
     - ./run.sh || true
-    - $REPO_PATH/Runner/utils/send-to-lava.sh adsprpcd_service.res
+    - $REPO_PATH/Runner/utils/send-to-lava.sh adsprpcd_service.res --strict --expected-testcase-id adsprpcd_service
