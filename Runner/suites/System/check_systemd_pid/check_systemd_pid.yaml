@@ -12,4 +12,4 @@ run:
     - REPO_PATH=$PWD
     - cd Runner/suites/System/check_systemd_pid
     - ./run.sh || true
-    - $REPO_PATH/Runner/utils/send-to-lava.sh check_systemd_pid.res
+    - $REPO_PATH/Runner/utils/send-to-lava.sh check_systemd_pid.res --strict --expected-testcase-id check_systemd_pid

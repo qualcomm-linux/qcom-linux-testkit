@@ -12,4 +12,4 @@ run:
     - REPO_PATH=$PWD
     - cd Runner/suites/System/check_esrt_mount_point
     - ./run.sh || true
-    - $REPO_PATH/Runner/utils/send-to-lava.sh check_esrt_mount_point.res
+    - $REPO_PATH/Runner/utils/send-to-lava.sh check_esrt_mount_point.res --strict --expected-testcase-id check_esrt_mount_point
