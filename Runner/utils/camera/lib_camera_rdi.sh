@@ -1,9 +1,10 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-3-Clause
-# Common helpers for Camera_RDI_FrameCapture.
+# Common helpers for physical-sensor and TPG RDI frame capture.
 
 # This file is sourced by:
 # Runner/suites/Multimedia/Camera/Camera_RDI_FrameCapture/run.sh
+# Runner/suites/Multimedia/Camera/Camera_TPG_RDI_FrameCapture/run.sh
 #
 # Keep this file limited to RDI-specific helpers:
 # - format preparation/restoration
@@ -11,9 +12,30 @@
 # - yavta timeout/capture handling
 # - stream-control cleanup
 # - retry/result tracking helpers
+# - native TPG controls, finite capture and owned media-state restoration
 
 # shellcheck disable=SC2317
 # Functions in this sourced helper are invoked by run.sh.
+
+# camera_rdi_media_parent(media_sysfs_path)
+# Print the nearest bound device owning a media node in bus or class sysfs.
+# Return 1 with no output when no valid bound parent can be resolved.
+camera_rdi_media_parent() {
+  crmp_node=$(readlink -f "$1" 2>/dev/null) || return 1
+  [ -d "$crmp_node" ] || return 1
+  if [ -L "$crmp_node/device" ]; then
+    crmp_node=$(readlink -f "$crmp_node/device" 2>/dev/null) || return 1
+    [ -d "$crmp_node" ] || return 1
+  fi
+  while [ "$crmp_node" != / ]; do
+    if [ -L "$crmp_node/driver" ] && [ -d "$crmp_node/driver" ]; then
+      printf '%s\n' "$crmp_node"
+      return 0
+    fi
+    crmp_node=$(dirname "$crmp_node")
+  done
+  return 1
+}
 
 camera_rdi_trim() {
   printf '%s' "${1:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
@@ -549,3 +571,182 @@ execute_capture_block() {
       ;;
   esac
 }
+
+# camera_tpg_run_logged <log> <command> [arguments...]
+# Bound a native media operation and replay its output without losing status.
+camera_tpg_run_logged() {
+  : "${ct_timeout:?TPG timeout is required}"
+  ct_log_file="$1"
+  shift
+  camera_rdi_log_cmd "$@"
+  run_with_timeout "$ct_timeout" "$@" >"$ct_log_file" 2>&1
+  ct_command_rc=$?
+  log_file_with_label "TPG" "$ct_log_file"
+  if [ "$ct_command_rc" -ne 0 ]; then
+    log_error "Native TPG operation failed with status $ct_command_rc, log=$ct_log_file"
+  fi
+  return "$ct_command_rc"
+}
+
+# camera_tpg_pattern_read <subdev> <log>
+# Retain native readback and print only its numeric value, diagnostics go to stderr.
+camera_tpg_pattern_read() (
+  camera_tpg_run_logged "$2" v4l2-ctl -d "$1" \
+    --get-ctrl=test_pattern >&2 || return 1
+  ct_read_value=$(awk '
+    /^[[:space:]]*test_pattern[[:space:]]*:/ {
+      count++
+      value = $0
+      sub(/^[[:space:]]*test_pattern[[:space:]]*:[[:space:]]*/, "", value)
+      sub(/[[:space:]]+\([^\r\n]*\)[[:space:]]*$/, "", value)
+      sub(/[[:space:]]*$/, "", value)
+      if (value !~ /^[0-9]+$/) invalid = 1
+    }
+    END {
+      if (count != 1 || invalid) exit 1
+      print value
+    }
+  ' "$2") || {
+    log_error "Cannot parse a unique numeric test_pattern readback from $1, log=$2" >&2
+    return 1
+  }
+  printf '%s\n' "$ct_read_value"
+)
+
+# camera_tpg_select_pattern <menu-log> <requested-index>
+# Select Color bars by its advertised name or verify an explicit menu index.
+camera_tpg_select_pattern() (
+  awk -v wanted="$2" '
+    /^[[:space:]]*test_pattern[[:space:]]/ { in_menu = 1; next }
+    in_menu && /^[[:space:]]*[A-Za-z_][A-Za-z_0-9]*[[:space:]]+0x/ { in_menu = 0 }
+    in_menu && /^[[:space:]]*[0-9]+:/ {
+      index_value = $1
+      sub(/:$/, "", index_value)
+      if (index_value == 0) next
+      if (wanted != "" && index_value == wanted) {
+        print index_value
+        found = 1
+        exit
+      }
+      label = tolower($0)
+      if (wanted == "" && label ~ /color[[:space:]_-]*bars/) {
+        print index_value
+        found = 1
+        exit
+      }
+    }
+    END { if (!found) exit 1 }
+  ' "$1"
+)
+
+# camera_tpg_apply_records <plan> <key> <-V|-l> <log-directory>
+# Apply every saved media record, collecting all failures for restoration.
+camera_tpg_apply_records() (
+  : "${ct_media:?TPG media node is required}"
+  ct_records_failed=0
+  ct_record_index=0
+  while IFS= read -r ct_record; do
+    case "$ct_record" in
+      "$2":*)
+        ct_record_index=$((ct_record_index + 1))
+        if ! camera_tpg_run_logged "$4/$2-$ct_record_index.log" \
+          media-ctl -d "$ct_media" "$3" "${ct_record#*:}"; then
+          ct_records_failed=1
+        fi
+        ;;
+    esac
+  done <"$1"
+  return "$ct_records_failed"
+)
+
+# camera_tpg_video_state <v4l2-format-log>
+# Print restorable S_FMT arguments from the native CAMSS capture format.
+camera_tpg_video_state() (
+  awk '
+    /Width\/Height[[:space:]]*:/ {
+      split($NF, dimensions, "/")
+      width = dimensions[1]
+      height = dimensions[2]
+    }
+    /Pixel Format[[:space:]]*:/ { split($0, parts, "\047"); format = parts[2] }
+    /Field[[:space:]]*:/ { field = $NF }
+    END {
+      if (width !~ /^[0-9]+$/ || height !~ /^[0-9]+$/ ||
+          length(format) != 4 || format ~ /[^A-Za-z0-9 ]/ || field != "None") exit 1
+      printf "width=%s,height=%s,pixelformat=%s,field=none\n", width, height, format
+    }
+  ' "$1"
+)
+
+# camera_tpg_restore
+# Restore only owned control, pad, link and video state, then verify readback.
+camera_tpg_restore() {
+  [ "${ct_restore_pending:-0}" -eq 1 ] || return 0
+  : "${ct_media:?}" "${ct_plan:?}" "${ct_route_dir:?}" "${ct_subdev:?}"
+  : "${ct_original_pattern:?}" "${ct_original_video:?}" "${ct_parser:?}"
+  ct_restore_failed=0
+  log_info "Restoring TPG route on $ct_media, source=$SENSOR video=$VIDEO"
+  # Disconnect the selected links before restoring propagated pad formats.
+  sed -n 's/^MEDIA_CTL_L:\(.*\)\[1\]$/TPG_STOP_LINK:\1[0]/p' \
+    "$ct_plan" >"$ct_route_dir/stop.plan"
+  camera_tpg_apply_records "$ct_route_dir/stop.plan" TPG_STOP_LINK -l \
+    "$ct_route_dir" || ct_restore_failed=1
+  camera_tpg_run_logged "$ct_route_dir/pattern-restore.log" \
+    v4l2-ctl -d "$ct_subdev" --set-ctrl="test_pattern=$ct_original_pattern" || ct_restore_failed=1
+  camera_tpg_apply_records "$ct_plan" TPG_RESTORE_FORMAT -V \
+    "$ct_route_dir" || ct_restore_failed=1
+  camera_tpg_run_logged "$ct_route_dir/video-restore.log" \
+    v4l2-ctl -d "$VIDEO" --set-fmt-video="$ct_original_video" || ct_restore_failed=1
+  camera_tpg_apply_records "$ct_plan" TPG_RESTORE_LINK -l \
+    "$ct_route_dir" || ct_restore_failed=1
+  camera_tpg_run_logged "$ct_route_dir/restored-topology.log" \
+    media-ctl -d "$ct_media" -p || ct_restore_failed=1
+  camera_tpg_run_logged "$ct_route_dir/restore-verify.log" python3 "$ct_parser" \
+    "$ct_route_dir/restored-topology.log" --verify-restored "$ct_plan" || ct_restore_failed=1
+  ct_restored_pattern=$(camera_tpg_pattern_read "$ct_subdev" \
+    "$ct_route_dir/pattern-restored-state.log") || ct_restore_failed=1
+  [ "$ct_restored_pattern" = "$ct_original_pattern" ] || ct_restore_failed=1
+  camera_tpg_run_logged "$ct_route_dir/video-restored-state.log" \
+    v4l2-ctl -d "$VIDEO" --get-fmt-video || ct_restore_failed=1
+  ct_restored_video=$(camera_tpg_video_state "$ct_route_dir/video-restored-state.log") || ct_restore_failed=1
+  [ "$ct_restored_video" = "$ct_original_video" ] || ct_restore_failed=1
+  if [ "$ct_restore_failed" -eq 0 ]; then
+    ct_restore_pending=0
+    log_info "Original TPG control, pad formats, links and video format restored"
+  else
+    log_error "TPG state restoration failed, inspect $ct_route_dir before reusing the camera"
+  fi
+  return "$ct_restore_failed"
+}
+
+# camera_tpg_capture <yavta|gstreamer> <frames> <output-directory>
+# Capture a finite frame set and require all requested nonempty frame files.
+camera_tpg_capture() (
+  : "${ct_route_dir:?TPG route directory is required}"
+  ct_capture_method="$1"
+  ct_frames="$2"
+  ct_capture_dir="$3"
+  mkdir "$ct_capture_dir" || return 1
+  if [ "$ct_capture_method" = yavta ]; then
+    if grep -Eq 'Video Capture Multiplanar|Video Capture MPlane' "$ct_route_dir/video-caps.log"; then
+      ct_buffer_type=capture-mplane
+    else
+      ct_buffer_type=capture
+    fi
+    camera_tpg_run_logged "$ct_route_dir/capture.log" yavta \
+      -B "$ct_buffer_type" --capture="$ct_frames" -f "$YAVTA_FMT" \
+      -s "${YAVTA_W}x${YAVTA_H}" --file="$ct_capture_dir/frame-#.bin" "$VIDEO" || return 1
+    ct_file_glob='frame-*.bin'
+  else
+    : "${ct_gst_format:?GStreamer Bayer format is required}"
+    camera_tpg_run_logged "$ct_route_dir/capture.log" gst-launch-1.0 -e -v \
+      v4l2src "device=$VIDEO" "num-buffers=$ct_frames" \
+      '!' "video/x-bayer,format=$ct_gst_format,width=$YAVTA_W,height=$YAVTA_H" \
+      '!' bayer2rgb '!' videoconvert '!' jpegenc '!' multifilesink \
+      "location=\"$ct_capture_dir/frame-%02d.jpg\"" || return 1
+    ct_file_glob='frame-*.jpg'
+  fi
+  ct_count=$(find "$ct_capture_dir" -type f -name "$ct_file_glob" -size +0c | wc -l | tr -d '[:space:]')
+  log_info "Captured $ct_count/$ct_frames nonempty frames, source=$SENSOR video=$VIDEO format=$YAVTA_FMT size=${YAVTA_W}x${YAVTA_H} directory=$ct_capture_dir"
+  [ "$ct_count" -eq "$ct_frames" ]
+)

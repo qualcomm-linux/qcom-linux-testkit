@@ -2266,6 +2266,29 @@ check_file_size() {
 # ==================== Camera Pipeline Builders ====================
 
 # -------------------- Camera format helpers --------------------
+# camera_bayer_format_to_gst_string <V4L2-format-name>
+# Print the native GStreamer Bayer caps name for an unpacked 8-bit format.
+# Packed 10/12/14-bit V4L2 formats are not equivalent to GStreamer *10le caps.
+camera_bayer_format_to_gst_string() {
+  case "$1" in
+    SBGGR8)
+      printf '%s\n' bggr
+      ;;
+    SGBRG8)
+      printf '%s\n' gbrg
+      ;;
+    SGRBG8)
+      printf '%s\n' grbg
+      ;;
+    SRGGB8)
+      printf '%s\n' rggb
+      ;;
+    *)
+      return 2
+      ;;
+  esac
+}
+
 # camera_format_to_gst_string <format>
 # Converts camera format name to GStreamer format string
 # Prints: GStreamer format string (NV12 or NV12_Q08C)
