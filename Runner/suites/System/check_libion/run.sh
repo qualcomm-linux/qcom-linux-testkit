@@ -61,23 +61,6 @@ QUERY_ERROR_LOG="$SCRIPT_DIR/${TEST_NAME}.query-errors.log"
 : >"$DEPENDENCY_LOG"
 : >"$QUERY_ERROR_LOG"
 
-PACKAGE_MANAGER=""
-if command -v dpkg-query >/dev/null 2>&1; then
-    PACKAGE_MANAGER="dpkg"
-elif command -v rpm >/dev/null 2>&1; then
-    PACKAGE_MANAGER="rpm"
-elif command -v opkg >/dev/null 2>&1; then
-    PACKAGE_MANAGER="opkg"
-else
-    test_result_record FAIL "No supported package database (dpkg-query, rpm, or opkg) is available; cannot inspect libdmabufheap dependencies"
-    test_result_finish
-fi
-
-if ! command -v awk >/dev/null 2>&1 || ! command -v grep >/dev/null 2>&1; then
-    test_result_record FAIL "awk and grep are required to parse package dependency metadata"
-    test_result_finish
-fi
-
 case "${LIBDMABUFHEAP_REQUIRED:-no}" in
     1|yes|true|YES|TRUE)
         PACKAGE_REQUIRED="yes"
@@ -90,6 +73,28 @@ case "${LIBDMABUFHEAP_REQUIRED:-no}" in
         test_result_finish
         ;;
 esac
+
+PACKAGE_MANAGER=""
+if command -v dpkg-query >/dev/null 2>&1; then
+    PACKAGE_MANAGER="dpkg"
+elif command -v rpm >/dev/null 2>&1; then
+    PACKAGE_MANAGER="rpm"
+elif command -v opkg >/dev/null 2>&1; then
+    PACKAGE_MANAGER="opkg"
+else
+    if [ "$PACKAGE_REQUIRED" = "yes" ]; then
+        test_result_record FAIL "libdmabufheap is required by this image, but no supported package database (dpkg-query, rpm, or opkg) is available"
+    else
+        log_info "No supported package database is available; optional libdmabufheap dependency metadata cannot be checked"
+        test_result_record SKIP "Package metadata tools are unavailable and libdmabufheap is optional"
+    fi
+    test_result_finish
+fi
+
+if ! command -v awk >/dev/null 2>&1 || ! command -v grep >/dev/null 2>&1; then
+    test_result_record FAIL "awk and grep are required to parse package dependency metadata"
+    test_result_finish
+fi
 
 log_info "Starting $TEST_NAME"
 log_info "Checking installed libdmabufheap package metadata with $PACKAGE_MANAGER"
@@ -165,7 +170,7 @@ while IFS= read -r package_name; do
                 >"$DEPENDENCY_QUERY_RAW" 2>"$QUERY_ERROR_LOG"
             QUERY_STATUS=$?
             if [ "$QUERY_STATUS" -eq 0 ]; then
-                awk -F: 'tolower($1) == "depends" { sub(/^[[:space:]]*/, "", $2); print $2 }' \
+                awk -f "$SCRIPT_DIR/opkg_status_dependencies.awk" \
                     "$DEPENDENCY_QUERY_RAW" >"$SCRIPT_DIR/${TEST_NAME}.dependencies.current" 2>>"$QUERY_ERROR_LOG"
                 QUERY_STATUS=$?
                 if [ "$QUERY_STATUS" -eq 0 ]; then

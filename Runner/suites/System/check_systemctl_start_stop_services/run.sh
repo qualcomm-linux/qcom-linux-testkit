@@ -62,39 +62,6 @@ read_service_unit() {
         "Id,ActiveState,SubState,Result,Job,LoadState" "$@"
 }
 
-# Return success when a space-separated compatible list contains an exact
-# compatible token.
-dt_compatible_has_token() {
-    fct_compat="$1"
-    fct_token="$2"
-    case " $fct_compat " in
-        *" $fct_token "*) return 0 ;;
-        *) return 1 ;;
-    esac
-}
-
-# Find the FastRPC channel node associated with a compute-cb node. On common
-# Qualcomm DTs, the domain label is on the parent fastrpc node, not on each
-# compute-cb child.
-find_fastrpc_channel_node() {
-    fcn_node="$1"
-    fcn_root="$2"
-
-    while [ "$fcn_node" != "$fcn_root" ] && [ "$fcn_node" != "/" ]; do
-        fcn_compatible=$(dt_property_text "$fcn_node" compatible 2>/dev/null || true)
-        fcn_name=${fcn_node##*/}
-        if [ "$fcn_name" = fastrpc ] ||
-           dt_compatible_has_token "$fcn_compatible" qcom,fastrpc; then
-            printf '%s\n' "$fcn_node"
-            return 0
-        fi
-        fcn_node=${fcn_node%/*}
-        [ -n "$fcn_node" ] || fcn_node="/"
-    done
-
-    return 1
-}
-
 # Confirm the runtime DT describes an enabled ADSP FastRPC channel. Return 0
 # when ADSP is applicable, 1 when a complete readable DT confirms it is not,
 # and 2 when the available evidence is incomplete or inconsistent.
