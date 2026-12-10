@@ -6,12 +6,15 @@ starts with `libion`. Unrelated or leftover `libion*` files elsewhere on the
 DUT do not affect the result.
 
 The suite reads the installed package database using `dpkg-query`, `rpm`, or
-`opkg`. It does not scan the filesystem and does not install or remove packages.
+`opkg` when one is available. If package-management tools are absent, the
+optional default reports **SKIP**; setting `LIBDMABUFHEAP_REQUIRED=yes` makes
+that condition **FAIL**. The suite does not scan the filesystem and does not
+install or remove packages.
 
 ## Requirements
 
-- The DUT must provide one supported package database: `dpkg-query`, `rpm`, or
-  `opkg`.
+- When package-management tools are available, one supported database tool is
+  used: `dpkg-query`, `rpm`, or `opkg`.
 - The suite directory must be writable for result and diagnostic files.
 - Keep `Runner/init_env` and `Runner/utils` with the suite in a testkit checkout.
 
@@ -30,14 +33,18 @@ this package. The default is `no`, so an image without the package reports
 **SKIP** because this dependency contract does not apply. The same variable can
 be set in the environment when running `run.sh` directly.
 
+The opkg dependency parser has a regression fixture for version epochs. Run
+`sh ./tests/test_opkg_dependency_parser.sh` from this suite directory to verify
+that a dependency such as `2:2.40` does not hide a following `libion` entry.
+
 ## Results and diagnostics
 
 - **PASS** means an installed `libdmabufheap*` package was found and its direct
   runtime dependency metadata contains no `libion` dependency.
-- **FAIL** means a dependency on `libion` was found, a required package is
-  missing, or package metadata could not be queried reliably.
-- **SKIP** means no matching package is installed and the package was not
-  marked as required.
+- **FAIL** means a dependency on `libion` was found, a required package or
+  package database is missing, or an available package query failed.
+- **SKIP** means the package is optional and either no matching package is
+  installed or package-management tools are unavailable.
 
 The result file is `check_libion.res`. Installed matching package names and
 dependency metadata are retained in `check_libion.packages.log` and

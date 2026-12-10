@@ -5223,6 +5223,47 @@ dt_node_enabled() (
 )
 
 ###############################################################################
+# dt_compatible_has_token <compatible-list> <token>
+# Returns success when a space-separated compatible list contains an exact
+# compatible token.
+###############################################################################
+dt_compatible_has_token() {
+    dtcht_compatible_list="${1:-}"
+    dtcht_token="${2:-}"
+    [ -n "$dtcht_token" ] || return 3
+    case " $dtcht_compatible_list " in
+        *" $dtcht_token "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+###############################################################################
+# find_fastrpc_channel_node <node-dir> <dt-root>
+# Prints the nearest FastRPC channel ancestor of a compute-cb node. On common
+# Qualcomm DTs, the domain label is on the parent fastrpc node.
+# Returns 1 when there is no matching ancestor and 3 for invalid arguments.
+###############################################################################
+find_fastrpc_channel_node() {
+    ffrcn_node="${1:-}"
+    ffrcn_root="${2:-}"
+    [ -n "$ffrcn_node" ] && [ -n "$ffrcn_root" ] || return 3
+
+    while [ "$ffrcn_node" != "$ffrcn_root" ] && [ "$ffrcn_node" != "/" ]; do
+        ffrcn_compatible=$(dt_property_text "$ffrcn_node" compatible 2>/dev/null || true)
+        ffrcn_name=${ffrcn_node##*/}
+        if [ "$ffrcn_name" = fastrpc ] ||
+           dt_compatible_has_token "$ffrcn_compatible" qcom,fastrpc; then
+            printf '%s\n' "$ffrcn_node"
+            return 0
+        fi
+        ffrcn_node=${ffrcn_node%/*}
+        [ -n "$ffrcn_node" ] || ffrcn_node="/"
+    done
+
+    return 1
+}
+
+###############################################################################
 # dt_count_enabled_cpu_nodes <dt-root>
 # Prints the number of enabled CPU nodes described by the supplied DT root.
 ###############################################################################
