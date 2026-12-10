@@ -1,0 +1,18 @@
+metadata:
+  name: DMABUF_Heap_Kselftest
+  format: "Lava-Test Test Definition 1.0"
+  description: "Run the upstream DMA-BUF heap kselftest and validate its TAP results"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  KSELFTEST_DMA_BIN: "/kselftest/dmabuf-heaps/dmabuf-heap"
+
+run:
+  steps:
+    - REPO_PATH="$PWD"
+    - cd "$REPO_PATH/Runner/suites/Kernel/Baseport/DMABUF_Heap_Kselftest"
+    - if [ -n "${KSELFTEST_DMA_BIN}" ]; then ./run.sh --binary-path "${KSELFTEST_DMA_BIN}"; else ./run.sh; fi
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" DMABUF_Heap_Kselftest.res --strict --expected-testcase-id DMABUF_Heap_Kselftest'
