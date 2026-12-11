@@ -1481,7 +1481,16 @@ video_scan_dmesg_if_enabled() {
     if [ "$dm" -ne 1 ] 2>/dev/null; then
         return 2
     fi
-    MODS='oom|memory|BUG|hung task|soft lockup|hard lockup|rcu|page allocation failure|I/O error'
+    # Use iris/venus-specific patterns to report video-driver and firmware
+    # health. The generic system-error filter does not establish codec health;
+    # these patterns surface firmware load failures, probe errors, and driver
+    # faults that directly explain encoder/decoder failures.
+    # msm_vidc is the downstream out-of-tree driver prefix; its error messages
+    # match dmesg | grep -wE "msm_vidc" | grep -iE "err|error".
+    # qcom-venus is the in-tree Venus driver producer name used by the shared
+    # runner's video_runtime_stack_status(); the anchored scanner does not
+    # match it through the plain 'venus' alternative.
+    MODS='iris|venus|qcom_iris|iris_vpu|qcom-iris|iris-vpu|video-codec|msm_vidc|qcom-venus'
     EXCL='using dummy regulator|not found|EEXIST|probe deferred'
     if scan_dmesg_errors "$logdir" "$MODS" "$EXCL"; then
         return 0
@@ -1871,14 +1880,43 @@ video_prepare_app() {
 }
 
 video_iris_output_has_failure() {
-    # Return success when iris_v4l2_test emitted a conclusive failure marker.
+    # Return 0 (failure detected) when iris_v4l2_test emitted a conclusive
+    # failure marker; return 1 (no failure) otherwise.
     output_file="$1"
 
     [ -r "$output_file" ] || return 1
 
-    grep -Eiq \
+    # Check explicit ERROR/FAIL verdict markers printed by the app.
+    if grep -Eiq \
         '^[[:space:]]*(ERROR|FAIL)([[:space:]:!]|$)|^[[:space:]]*\[(ERROR|FAIL)\]|^[[:space:]]*FAILED!([[:space:]]|$)|Testcase(\[[^]]*\])?[[:space:]]*:[[:space:]]*Failed([[:space:]]|$)' \
-        "$output_file"
+        "$output_file"; then
+        return 0
+    fi
+
+    # Detect fatal V4L2 poll faults via two distinct paths:
+    #
+    # 1. "V4l2Driver: poll error received" is printed both on normal EOS drain
+    #    AND on a codec failure. The normal EOS path always prints
+    #    "last flag for drain arrived" before this message; a fatal poll fault
+    #    does not go through the drain sequence and therefore lacks that marker.
+    #    Reject only when the poll-error-received message appears WITHOUT the
+    #    drain-completion marker so legitimate EOS completions are not
+    #    misclassified as failures.
+    if grep -q 'V4l2Driver: poll error received' "$output_file" &&
+       ! grep -q 'last flag for drain arrived' "$output_file"; then
+        return 0
+    fi
+
+    # 2. "V4l2Driver: poll error N" (N is a negative or positive integer error
+    #    code from a non-EINTR/non-EAGAIN syscall failure) is a distinct fatal
+    #    path that calls the same error callback and can still reach SUCCESS.
+    #    This pattern never appears on the normal EOS path (which prints
+    #    "poll error received", not a numeric code), so it is always fatal.
+    if grep -qE 'V4l2Driver: poll error -?[0-9]' "$output_file"; then
+        return 0
+    fi
+
+    return 1
 }
 
 # -----------------------------------------------------------------------------
@@ -2166,7 +2204,33 @@ video_run_once() {
 
     video_prepare_app || true
 
-    : > "$logf"
+    # Determine the attempt number for this testcase by counting previous
+    # BEGIN-RUN markers in the aggregate log. The aggregate log accumulates
+    # all attempts so the caller (JUnit, summary) can still read it; each
+    # attempt is also written to its own file so earlier failure evidence is
+    # not lost when the runner retries.
+    vro_attempt=1
+    if [ -f "$logf" ]; then
+        # Use awk to guarantee exactly one validated decimal count on stdout
+        # regardless of whether the aggregate log is empty, absent, or was
+        # truncated by an interrupted run. grep -c on an empty file exits 1
+        # and the || fallback appends another 0, producing a two-line string
+        # that causes arithmetic expansion to abort in POSIX dash.
+        vro_prev="$(awk '/^BEGIN-RUN/{c++} END{print c+0}' "$logf" 2>/dev/null)"
+        case "$vro_prev" in
+            ''|*[!0-9]*) vro_prev=0 ;;
+        esac
+        vro_attempt=$((vro_prev + 1))
+    fi
+
+    # Per-attempt log: separate retention of each attempt's native output.
+    vro_alogf="${logf%.log}.attempt${vro_attempt}.log"
+    : > "$vro_alogf"
+
+    # First attempt initialises the aggregate log; subsequent attempts append.
+    if [ "$vro_attempt" -eq 1 ]; then
+        : > "$logf"
+    fi
 
     # Point the app's Outputpath at a file in the log dir so what it wrote can
     # be checked; the bundled configs leave it empty. The caller has checked
@@ -2184,30 +2248,89 @@ video_run_once() {
         cfg="$vro_base.verify.json"
     fi
 
+    # Diagnostic header written to both the per-attempt and the aggregate log.
+    # Includes app identity, hash, selected stack/driver/node inventory, and
+    # the JSON configuration being executed so failures are self-describing.
     {
-        iso_now="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo now)"
+        iso_now="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || printf '%s' now)"
         printf 'BEGIN-RUN %s\n' "$iso_now"
-        printf 'APP=%s\n' "$VIDEO_APP"
+        printf 'APP=%s\n' "${VIDEO_APP:-unknown}"
         printf 'CFG=%s\n' "$cfg"
         printf 'LOGLEVEL=%s TIMEOUT=%s\n' "$lvl" "${tmo:-none}"
-        printf 'CMD=%s %s %s %s\n' "$VIDEO_APP" "--config" "$cfg" "--loglevel $lvl"
-    } >>"$logf" 2>&1
+        printf 'CMD=%s --config %s --loglevel %s\n' "$VIDEO_APP" "$cfg" "$lvl"
 
+        # App hash for build tracing
+        if command -v md5sum >/dev/null 2>&1 && [ -f "${VIDEO_APP:-}" ]; then
+            printf 'APP_MD5=%s\n' "$(md5sum "$VIDEO_APP" 2>/dev/null | awk '{print $1}')"
+        fi
+
+        # App build revision (best-effort; ignore if not supported by this binary)
+        vro_ver="$("${VIDEO_APP:-}" --version 2>/dev/null | head -n 1 | tr -d '\r')"
+        if [ -n "$vro_ver" ]; then
+            printf 'APP_VERSION=%s\n' "$vro_ver"
+        fi
+
+        # Selected stack and loaded codec driver inventory
+        printf 'STACK=%s PLATFORM=%s\n' "${VIDEO_STACK:-unknown}" "${VIDEO_PLATFORM:-auto}"
+        printf 'DRIVERS_LOADED=%s\n' \
+            "$("$LSMOD" 2>/dev/null | awk \
+               '$1 ~ /^(qcom_iris|iris_vpu|venus_core|venus_dec|venus_enc)$/ \
+                {printf "%s ", $1}' | sed 's/ $//')"
+
+        # V4L2 device node inventory
+        printf 'V4L2_NODES=%s\n' \
+            "$(ls /dev/video* 2>/dev/null | tr '\n' ' ' | sed 's/ $//')"
+    } | tee -a "$vro_alogf" >> "$logf" 2>/dev/null
+
+    # Run the application; capture to per-attempt file and append to aggregate.
     if video_have_run_with_timeout; then
-        if run_with_timeout "$tmo" "$VIDEO_APP" --config "$cfg" --loglevel "$lvl" >>"$logf" 2>&1; then
+        if run_with_timeout "$tmo" "$VIDEO_APP" --config "$cfg" --loglevel "$lvl" \
+                >> "$vro_alogf" 2>&1; then
             :
         else
             rc=$?
         fi
     else
-        if "$VIDEO_APP" --config "$cfg" --loglevel "$lvl" >>"$logf" 2>&1; then
+        if "$VIDEO_APP" --config "$cfg" --loglevel "$lvl" >> "$vro_alogf" 2>&1; then
             :
         else
             rc=$?
         fi
     fi
 
-    printf 'END-RUN rc=%s\n' "$rc" >>"$logf"
+    # Append per-attempt output to the aggregate log so callers still see it.
+    cat "$vro_alogf" >> "$logf" 2>/dev/null || true
+
+    printf 'END-RUN rc=%s\n' "$rc" | tee -a "$vro_alogf" >> "$logf" 2>/dev/null
+
+    # Replay the application's native stdout/stderr to the LAVA serial console
+    # so the actual failure message is visible without downloading log files.
+    # The complete per-attempt log is replayed (not just a tail) so early
+    # decisive ERROR markers are not hidden by later output.
+    # LAVA protocol delimiters (<<< >>>) are escaped in the displayed copy so
+    # embedded signals in the app output are not interpreted as testcase
+    # verdicts by the LAVA dispatcher; the raw $vro_alogf is kept intact.
+    # On failure the executed JSON config is also included for full diagnostics.
+    vro_nlines="$(wc -l < "$vro_alogf" 2>/dev/null | tr -d ' ')"
+    log_info "[run] attempt=$vro_attempt rc=$rc lines=${vro_nlines:-0} retained_log=$vro_alogf"
+    if [ "${vro_nlines:-0}" -gt 0 ]; then
+        log_info "[run] --- $VIDEO_APP stdout/stderr (attempt $vro_attempt, ${vro_nlines} lines) ---"
+        # Escape <LAVA_ to break both single-bracket <LAVA_SIGNAL_...> and
+        # triple-bracket <<<LAVA_SIGNAL_...>>> protocol delimiters so the LAVA
+        # serial parser cannot reconstruct a testcase signal from displayed lines.
+        # sed 's/<<</< </g' is insufficient: it leaves <LAVA_SIGNAL_...> intact.
+        sed 's/<LAVA_/< LAVA_/g' "$vro_alogf" 2>/dev/null | \
+            while IFS= read -r vro_ln; do log_info "[run] $vro_ln"; done
+        log_info "[run] --- end attempt $vro_attempt ---"
+    fi
+    # On rc!=0 include the executed JSON config content for complete diagnostics.
+    # Escape <LAVA_ in config lines for the same reason as above.
+    if [ "$rc" -ne 0 ] && [ -r "$cfg" ]; then
+        log_info "[run] --- executed JSON config: $cfg ---"
+        sed 's/<LAVA_/< LAVA_/g' "$cfg" 2>/dev/null | \
+            while IFS= read -r vro_ln; do log_info "[cfg] $vro_ln"; done
+        log_info "[run] --- end JSON config ---"
+    fi
 
     if [ "$rc" -ne 0 ]; then
         if [ "$rc" -eq 124 ] 2>/dev/null; then
@@ -2217,25 +2340,34 @@ video_run_once() {
         else
             log_fail "[run] $VIDEO_APP exited rc=$rc (no timeout enforced)"
         fi
-        printf 'VALIDATION=FAIL reason=nonzero-exit\n' >>"$logf"
+        printf 'VALIDATION=FAIL reason=nonzero-exit\n' | tee -a "$vro_alogf" >> "$logf" 2>/dev/null
         return "$rc"
     fi
 
-    if video_iris_output_has_failure "$logf"; then
+    if video_iris_output_has_failure "$vro_alogf"; then
         log_fail "[run] $VIDEO_APP reported an explicit ERROR or FAIL marker"
-        printf 'VALIDATION=FAIL reason=explicit-failure-marker\n' >>"$logf"
+        printf 'VALIDATION=FAIL reason=explicit-failure-marker\n' | tee -a "$vro_alogf" >> "$logf" 2>/dev/null
+        # Also dump the JSON config on explicit-failure-marker: the app can
+        # exit 0 and still print "Failed", so the rc-based dump above is not
+        # triggered; include the config here for complete diagnostics.
+        if [ -r "$cfg" ]; then
+            log_info "[run] --- executed JSON config: $cfg ---"
+            sed 's/<LAVA_/< LAVA_/g' "$cfg" 2>/dev/null | \
+                while IFS= read -r vro_ln; do log_info "[cfg] $vro_ln"; done
+            log_info "[run] --- end JSON config ---"
+        fi
         return 1
     fi
 
-    if ! grep -Eq "$suc" "$logf"; then
+    if ! grep -Eq "$suc" "$vro_alogf"; then
         log_fail "[run] $VIDEO_APP did not report the required success marker"
-        printf 'VALIDATION=FAIL reason=success-marker-missing\n' >>"$logf"
+        printf 'VALIDATION=FAIL reason=success-marker-missing\n' | tee -a "$vro_alogf" >> "$logf" 2>/dev/null
         return 1
     fi
 
     if [ -n "$vro_outf" ]; then
         if ! video_verify_iris_output "$cfg" "$vro_outf" "$(basename "${logf%.log}")"; then
-            printf 'VALIDATION=FAIL reason=output-mismatch\n' >>"$logf"
+            printf 'VALIDATION=FAIL reason=output-mismatch\n' | tee -a "$vro_alogf" >> "$logf" 2>/dev/null
             # shellcheck disable=SC2034  # read by the runner's retry guard
             VIDEO_OUTPUT_MISMATCH=1
             return 1
@@ -2244,7 +2376,7 @@ video_run_once() {
         rm -f "$vro_outf"
     fi
 
-    printf 'VALIDATION=PASS\n' >>"$logf"
+    printf 'VALIDATION=PASS\n' | tee -a "$vro_alogf" >> "$logf" 2>/dev/null
     return 0
 }
 
