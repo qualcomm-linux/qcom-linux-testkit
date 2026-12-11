@@ -263,6 +263,25 @@ pkg_provider_init() {
     return 0
 }
 
+# pkg_apply_runtime_dependency_policy
+# Opt in a caller to desktop-distro command recovery, without enabling it on
+# Yocto or unknown images. Preserve explicit recovery and image-only opt-outs.
+# Output: none. Returns: 0. Sets CHECK_DEPS_RECOVER in the caller's shell.
+pkg_apply_runtime_dependency_policy() {
+    case "$(pkg_detect_os_id)" in
+        debian|ubuntu|centos|rhel)
+            CHECK_DEPS_RECOVER=${CHECK_DEPS_RECOVER:-1}
+            ;;
+        *)
+            CHECK_DEPS_RECOVER=0
+            ;;
+    esac
+    if [ "${TESTKIT_IMAGE_ONLY:-0}" = 1 ]; then
+        CHECK_DEPS_RECOVER=0
+    fi
+    return 0
+}
+
 # Return success when dependency recovery is enabled.
 pkg_check_dependencies_recover_enabled() {
     if [ "${TESTKIT_IMAGE_ONLY:-0}" = 1 ]; then
