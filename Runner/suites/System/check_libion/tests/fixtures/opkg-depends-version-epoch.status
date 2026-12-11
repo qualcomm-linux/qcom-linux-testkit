@@ -1,0 +1,4 @@
+Package: libdmabufheap0
+Version: 1.0
+Depends: libc6 (>= 2:2.40), libion0
+Status: install user installed
