@@ -215,10 +215,60 @@ if [ "$allocator_ready" -eq 0 ]; then
     fi
 fi
 [ "$allocator_ready" -eq 1 ] || test_result_finish SKIP "ADSP endpoint has no exposed enabled allocator DT with memory-region and qcom,vmids"
-scan_dmesg_errors "$OUT_DIR" 'fastrpc|remoteproc|qcom.*pas|qcom_q6v5' 'not a crash|non-fatal' || true
+# Attribute kernel error messages to the ADSP only. The generic remoteproc
+# and PAS prefixes also match other DSPs, so a WPSS or CDSP crash failed this
+# test. Match the ADSP remoteproc class device and the platform device that
+# prefixes its PAS, glink, APR and FastRPC messages.
+adsp_log_regex='fastrpc'
+adsp_platform_device=""
+adsp_device_count=0
+while IFS='|' read -r adsp_path adsp_state adsp_firmware adsp_name; do
+    [ -n "$adsp_path" ] || continue
+    adsp_log_regex="$adsp_log_regex|remoteproc ${adsp_path##*/}"
+    adsp_runtime=$(readlink -f "$adsp_path") || continue
+    adsp_controller=${adsp_runtime%/remoteproc/*}
+    [ "$adsp_controller" != "$adsp_runtime" ] || continue
+    adsp_device=${adsp_controller##*/}
+    [ -n "$adsp_device" ] || continue
+    adsp_platform_device="$adsp_device"
+    adsp_device_count=$((adsp_device_count + 1))
+    adsp_device_regex=$(printf '%s\n' "$adsp_device" | sed 's/[][\\.*^$+?(){}|]/\\&/g')
+    adsp_log_regex="$adsp_log_regex|[^ :]+ $adsp_device_regex"
+done <<ADSP_LOG_INSTANCES
+$adsp_entries
+ADSP_LOG_INSTANCES
+log_info "Kernel log scope for ADSP errors: $adsp_log_regex"
+# Fault blocks are filtered separately below, so 'a^' disables the scanner's
+# own fault pass, which would apply the narrow device regex to stack frames.
+scan_dmesg_errors "$OUT_DIR" "$adsp_log_regex" 'not a crash|non-fatal' 'a^' || true
 if [ -s "$OUT_DIR/dmesg_errors.log" ]; then
     log_file_with_label AUDIOPD-ERROR "$OUT_DIR/dmesg_errors.log"
     test_result_finish FAIL "Captured FastRPC or ADSP kernel errors"
+fi
+# BUG, WARNING and Oops stacks often show only driver symbols such as
+# qcom_q6v5_pas, with no device name. Keep the broad driver regex for them
+# and drop a block only when it names a remoteproc platform device other than
+# the ADSP. Unnamed driver faults still fail. With several ADSP instances or
+# an unrecognized device name, no block is dropped.
+adsp_fault_regex='fastrpc|remoteproc|qcom.*pas|qcom_q6v5'
+adsp_identity_regex='[[:alnum:]_-]+[.]remoteproc[[:alnum:]_-]*'
+adsp_faults="$OUT_DIR/adsp_fault_blocks.log"
+: >"$adsp_faults" || test_result_finish FAIL "Cannot create ADSP fault evidence"
+if [ "${DMESG_ACCESS_STATUS:-unavailable}" = available ]; then
+    if [ "$adsp_device_count" -eq 1 ] &&
+       printf '%s\n' "$adsp_platform_device" | grep -Exq -- "$adsp_identity_regex"; then
+        kernel_log_filter_instance_faults "$OUT_DIR/dmesg_snapshot.log" \
+            "$adsp_fault_regex" "$adsp_identity_regex" "$adsp_platform_device" >"$adsp_faults" ||
+            test_result_finish FAIL "ADSP fault-block filtering failed"
+    else
+        kernel_log_filter_faults "$OUT_DIR/dmesg_snapshot.log" \
+            "$adsp_fault_regex" 'not a crash|non-fatal' >"$adsp_faults" ||
+            test_result_finish FAIL "ADSP fault-block filtering failed"
+    fi
+fi
+if [ -s "$adsp_faults" ]; then
+    log_file_with_label AUDIOPD-FAULT "$adsp_faults"
+    test_result_finish FAIL "Captured ADSP driver kernel faults"
 fi
 PIDS=$(get_one_pid_by_name adsprpcd all 2>/dev/null || true)
 if [ -z "$PIDS" ]; then

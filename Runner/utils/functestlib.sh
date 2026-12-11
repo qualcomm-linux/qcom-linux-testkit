@@ -3937,6 +3937,34 @@ run_with_timeout_log() {
     run_with_timeout "$rwtl_timeout" "$@" > "$rwtl_log_file" 2>&1
 }
 
+# Purpose: Neutralize LAVA protocol markers in text replayed to the console.
+# LAVA matches "<LAVA_SIGNAL_...>" and "<LAVA_TEST_RUNNER ...>" anywhere in
+# the serial stream, so a kernel line carrying one could create or end test
+# results when a log is echoed back. Rewrite "<LAVA_" as "<-LAVA_".
+# Arguments:
+#   $1 - Text to make safe.
+# Output:
+#   Sets LAVA_SAFE_TEXT. Nothing is printed, so callers avoid a subshell.
+# Returns:
+#   0 always.
+lava_safe_text() {
+    lst_rest="$1"
+    LAVA_SAFE_TEXT=""
+    while :; do
+        case "$lst_rest" in
+            *"<LAVA_"*)
+                LAVA_SAFE_TEXT="$LAVA_SAFE_TEXT${lst_rest%%"<LAVA_"*}<-LAVA_"
+                lst_rest=${lst_rest#*"<LAVA_"}
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+    LAVA_SAFE_TEXT="$LAVA_SAFE_TEXT$lst_rest"
+    return 0
+}
+
 # Purpose: Replay a bounded number of lines from a file through the common
 # information logger.
 # Arguments:
@@ -3945,7 +3973,8 @@ run_with_timeout_log() {
 #   $3 - Optional maximum lines. Empty or zero preserves the historical full
 #        replay behavior.
 # Output:
-#   Sends each readable input line through log_info().
+#   Sends each readable input line through log_info(), with LAVA protocol
+#   markers neutralized by lava_safe_text(). The file is not modified.
 # Returns:
 #   0 after replaying the file. An unreadable file is treated as empty.
 log_file_with_label() {
@@ -3974,7 +4003,8 @@ log_file_with_label() {
            [ "$lfwl_emitted" -ge "$lfwl_max_lines" ]; then
             break
         fi
-        log_info "[$lfwl_label] $lfwl_line"
+        lava_safe_text "$lfwl_line"
+        log_info "[$lfwl_label] $LAVA_SAFE_TEXT"
         lfwl_emitted=$((lfwl_emitted + 1))
     done < "$lfwl_file"
 
@@ -9510,7 +9540,8 @@ scan_dmesg_errors() {
             log_info "Kernel-log scan found non-benign module errors in $DMESG_ERRORS (history: $DMESG_HISTORY)"
         fi
         while IFS= read -r line; do
-            log_info "[dmesg] $line"
+            lava_safe_text "$line"
+            log_info "[dmesg] $LAVA_SAFE_TEXT"
         done < "$DMESG_ERRORS"
         return 0
     fi
