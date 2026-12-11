@@ -1,0 +1,35 @@
+# Video_Runtime_PM_Validation
+
+Verify hardware decode correctness after an observed runtime suspend and resume.
+
+Yocto uses image-provided tools. Debian, Ubuntu and CentOS may recover missing
+mapped commands through the shared package provider, respecting privilege and
+image-only/recovery opt-outs. Custom assets still need provisioning.
+Missing optional evidence produces SKIP, an observed
+mismatch or malformed evidence produces FAIL. Logs are retained under
+`results/Video_Runtime_PM_Validation/run-*` and the result is `Video_Runtime_PM_Validation.res` in the working directory.
+
+Run `./run.sh --help` for options. The job supplies the reference clip directory
+and codec. Device and driver identity are derived from the actual hardware decode.
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `--streams` | `unset` | Extracted reference clips, including the published IRIS bundle |
+| `--codec` | `h264` | One codec to validate, h264, hevc or vp9 |
+| `--ffmpeg` | `ffmpeg` | Installed FFmpeg binary or path |
+| `--timeout` | `60` | Per-operation and readiness deadline in seconds |
+
+Requires Video_Codec_Quality from PR #643 and image-provided FFmpeg/v4l2-ctl.
+The LAVA YAML uses `/home/testkit-media/video`, provisioned by the job from
+`video_clips_iris.tar.gz`. Override `STREAMS` or direct-run `--streams` for another
+directory. Existing `codec-*` references take precedence, otherwise `.h264`,
+`.264`, `.h265`, `.hevc` or `.vp9` clips are selected for the requested codec.
+The original files are not renamed, and missing clips still produce SKIP.
+The baseline verifier identifies the actual FFmpeg-selected codec device.
+The same device must decode correctly after the lifecycle operation.
+No driver, firmware or PM policy is selected from a board-name map.
+Runtime PM must already be enabled. An unsupported interface skips, a supported
+device failing to suspend or resume correctly fails. Power policy is not changed.
+
+Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+SPDX-License-Identifier: BSD-3-Clause
