@@ -1587,7 +1587,7 @@ egli_pick_platform_flag() {
     return 0
   fi
 
-  # No platform selection flag supported — not an error
+  # No platform selection flag supported â€” not an error
   echo ""
   return 0
 }
@@ -1716,7 +1716,7 @@ egli_classify_pipeline() {
     return 0
   fi
 
-  # If it’s not obviously software, treat as GPU/hardware.
+  # If itâ€™s not obviously software, treat as GPU/hardware.
   printf '%s\n' "GPU (hardware)"
   return 0
 }
@@ -2318,6 +2318,198 @@ display_wayland_damage_validate() {
   ' "$logf"
 }
 
+
+# display_wayland_tablet_protocol_advertised
+#
+# Applicability check: return success only when the compositor advertises the
+# optional zwp_tablet_manager_v2 global in its Wayland registry. zwp_tablet_v2
+# is an optional protocol; many otherwise-healthy compositors legitimately do
+# not implement it. Callers must use this to decide SKIP vs. FAIL *before*
+# running a full client session, so an unsupported-but-healthy compositor is
+# never reported as a failure.
+#
+# This check is strictly protocol-advertisement only. It does not detect
+# physical tablet/stylus hardware, and it does not exercise or require any
+# stylus input events. There is no REQUIRE_TABLET_HW gate here; hardware-level
+# tablet/stylus event validation, if needed, should be implemented as a
+# separate, explicitly provisioned test.
+#
+# Requires an adopted Wayland environment (XDG_RUNTIME_DIR / WAYLAND_DISPLAY).
+#
+# Usage:
+# display_wayland_tablet_protocol_advertised
+# Returns:
+# 0 = zwp_tablet_manager_v2 is advertised by the compositor
+# 1 = not advertised, or applicability could not be determined
+display_wayland_tablet_protocol_advertised() {
+  dwtpa_log="${TMPDIR:-/tmp}/wayland_tablet_protocol_advertised.$$"
+  dwtpa_rc=1
+
+  if ! command -v wayland-info >/dev/null 2>&1; then
+    log_warn "display_wayland_tablet_protocol_advertised: wayland-info not available, cannot determine protocol applicability"
+    return 1
+  fi
+
+  if command -v run_with_timeout >/dev/null 2>&1; then
+    run_with_timeout "3s" wayland-info >"$dwtpa_log" 2>&1
+  else
+    wayland-info >"$dwtpa_log" 2>&1
+  fi
+
+  if grep -q 'zwp_tablet_manager_v2' "$dwtpa_log" 2>/dev/null; then
+    dwtpa_rc=0
+  fi
+
+  rm -f "$dwtpa_log" 2>/dev/null || true
+  return "$dwtpa_rc"
+}
+
+# Validate that the Wayland tablet protocol setup (zwp_tablet_v2) was
+# exercised by the client. Expects WAYLAND_DEBUG output in the provided
+# logfile.
+#
+# weston-tablet binds zwp_tablet_manager_v2 and creates a tablet seat so the
+# compositor can enumerate physical tablet devices. Both must appear in the log
+# for this validator to pass.
+#
+# Scope: this validates only the protocol *setup* sequence (manager bind +
+# seat creation). It does not detect physical tablet/stylus hardware presence
+# and does not validate stylus motion/pressure/button events. Callers should
+# gate applicability with display_wayland_tablet_protocol_advertised() before
+# invoking this, so an environment where the compositor simply does not
+# implement this optional protocol is reported as SKIP rather than FAIL.
+#
+# Usage:
+# display_wayland_tablet_validate "/path/to/run.log"
+# Returns:
+# 0 = zwp_tablet_manager_v2 was bound and at least one tablet seat was created
+# 1 = missing required evidence
+display_wayland_tablet_validate() {
+  logf="${1:-}"
+  [ -n "$logf" ] && [ -f "$logf" ] || return 1
+
+  # zwp_tablet_manager_v2 must have been bound via the registry.
+  if ! grep -Eq 'zwp_tablet_manager_v2[@#]' "$logf"; then
+    return 1
+  fi
+
+  # At least one zwp_tablet_seat_v2 must have been created, confirming the
+  # client successfully queried the compositor for tablet seat enumeration.
+  if ! grep -Eq 'zwp_tablet_seat_v2[@#]' "$logf"; then
+    return 1
+  fi
+
+  return 0
+}
+
+# Validate that the Wayland XDG-shell toplevel window was actually mapped by
+# the terminal client. Expects WAYLAND_DEBUG output in the provided logfile.
+#
+# weston-terminal binds xdg_wm_base, creates an xdg_surface for its
+# wl_surface, and assigns that xdg_surface the xdg_toplevel role. A toplevel
+# role alone is not sufficient evidence of a visible window: Weston's own
+# window_create() helper sends an initial, empty wl_surface.commit() before
+# the compositor ever sends a configure event, and that trace alone (just
+# create_surface, get_xdg_surface, set_title, commit) must not be reported as
+# a mapped window.
+#
+# To prove the window was actually mapped, this validator requires, for the
+# same xdg_surface/wl_surface pair:
+#   1. get_xdg_surface() associating an xdg_surface with a wl_surface
+#   2. get_toplevel() assigning the xdg_toplevel role to that xdg_surface
+#   3. a configure(serial) event sent by the compositor for that xdg_surface
+#   4. an ack_configure(serial) request from the client acknowledging that
+#      exact serial
+#   5. a non-null buffer attach() on the associated wl_surface (attach(nil,..)
+#      does not count)
+#   6. a later commit() on that same wl_surface, after the attach()
+#
+# The legacy wl_shell protocol is intentionally NOT treated as equivalent:
+# wl_shell never emits xdg_toplevel and has different (non-xdg) configure
+# semantics, so it is out of scope for this validator. A weston-terminal build
+# that only speaks wl_shell will correctly fail this check.
+#
+# Usage:
+# display_wayland_terminal_validate "/path/to/run.log"
+# Returns:
+# 0 = full xdg-shell configure/ack_configure handshake plus a non-null
+#     attach+commit were observed on the same terminal surface
+# 1 = missing required evidence, or legacy wl_shell was used instead
+display_wayland_terminal_validate() {
+  logf="${1:-}"
+  [ -n "$logf" ] && [ -f "$logf" ] || return 1
+
+  # xdg_wm_base (modern xdg-shell) must have been bound. Legacy wl_shell /
+  # xdg_shell (unstable v5) are not accepted here; see the function comment.
+  if ! grep -Eq 'xdg_wm_base[@#][0-9]+\.' "$logf"; then
+    return 1
+  fi
+
+  # Map each xdg_surface id to the wl_surface id it was created from.
+  dwtv_pairs="$(
+    grep -oE 'get_xdg_surface\(new id xdg_surface[@#][0-9]+, wl_surface[@#][0-9]+' "$logf" 2>/dev/null |
+      sed -E 's/.*xdg_surface[@#]([0-9]+), wl_surface[@#]([0-9]+).*/\1 \2/'
+  )"
+  [ -n "$dwtv_pairs" ] || return 1
+
+  # xdg_surface ids that were promoted to an xdg_toplevel.
+  dwtv_toplevel_ids="$(
+    grep -oE 'xdg_surface[@#][0-9]+\.get_toplevel\(new id xdg_toplevel[@#][0-9]+' "$logf" 2>/dev/null |
+      sed -E 's/xdg_surface[@#]([0-9]+)\.get_toplevel.*/\1/'
+  )"
+  [ -n "$dwtv_toplevel_ids" ] || return 1
+
+  dwtv_pairs_file="$(mktemp 2>/dev/null || printf '/tmp/dwtv_pairs.%s\n' "$$")"
+  printf '%s\n' "$dwtv_pairs" >"$dwtv_pairs_file"
+
+  dwtv_found=1
+
+  while IFS=' ' read -r dwtv_xdg_id dwtv_wl_id; do
+    [ -n "$dwtv_xdg_id" ] && [ -n "$dwtv_wl_id" ] || continue
+
+    # The xdg_surface must have been given the toplevel role.
+    printf '%s\n' "$dwtv_toplevel_ids" | grep -Fqx "$dwtv_xdg_id" || continue
+
+    # The compositor must have sent configure(serial) for this xdg_surface,
+    # and the client must have ack_configure()'d that exact serial.
+    dwtv_serials="$(
+      grep -E "xdg_surface[@#]${dwtv_xdg_id}\.configure\(" "$logf" 2>/dev/null |
+        sed -E "s/.*xdg_surface[@#]${dwtv_xdg_id}\.configure\(([0-9]+).*/\1/"
+    )"
+    [ -n "$dwtv_serials" ] || continue
+
+    dwtv_acked=0
+    for dwtv_serial in $dwtv_serials; do
+      if grep -Eq "xdg_surface[@#]${dwtv_xdg_id}\.ack_configure\(${dwtv_serial}([^0-9]|\$)" "$logf" 2>/dev/null; then
+        dwtv_acked=1
+        break
+      fi
+    done
+    [ "$dwtv_acked" -eq 1 ] || continue
+
+    # The wl_surface behind this xdg_surface must have a non-null buffer
+    # attach(), and a later commit() on the same surface. This rules out the
+    # initial empty commit some clients/compositors send before configure.
+    dwtv_attach_line="$(
+      grep -nE "wl_surface[@#]${dwtv_wl_id}\.attach\(wl_buffer[@#][0-9]+" "$logf" 2>/dev/null |
+        head -n 1 | cut -d: -f1
+    )"
+    [ -n "$dwtv_attach_line" ] || continue
+
+    dwtv_commit_line="$(
+      grep -nE "wl_surface[@#]${dwtv_wl_id}\.commit\(" "$logf" 2>/dev/null |
+        awk -F: -v min="$dwtv_attach_line" '$1 > min { print $1; exit }'
+    )"
+    [ -n "$dwtv_commit_line" ] || continue
+
+    dwtv_found=0
+    break
+  done <"$dwtv_pairs_file"
+
+  rm -f "$dwtv_pairs_file" 2>/dev/null || true
+
+  return "$dwtv_found"
+}
 ###############################################################################
 # Screenshot capture + delta validation
 ###############################################################################
@@ -2340,19 +2532,38 @@ display_screenshot_tool() {
 
 display_take_screenshot() {
   out="${1:-}"
+  dts_timeout="${2:-${DISPLAY_SCREENSHOT_TIMEOUT:-10}}"
   [ -n "$out" ] || return 1
 
   tool="$(display_screenshot_tool 2>/dev/null || true)"
   [ -n "$tool" ] || return 2
 
-  tmp_log="$(mktemp /tmp/weston_shot_XXXXXX.log 2>/dev/null || true)"
-  [ -n "$tmp_log" ] || tmp_log="/tmp/weston_shot.log"
+  case "$dts_timeout" in
+    ''|*[!0-9]*|0)
+      dts_timeout=10
+      ;;
+  esac
+
+  dts_log_dir="${PWD:-.}"
+  tmp_log="$(mktemp "$dts_log_dir/weston_shot_XXXXXX.log" 2>/dev/null || true)"
+  [ -n "$tmp_log" ] || tmp_log="$dts_log_dir/weston_shot.log"
 
   rc=0
+  dts_timed_out=0
   case "$tool" in
     weston-screenshooter)
-      # capture stdout+stderr to inspect authorization failures
-      weston-screenshooter "$out" >"$tmp_log" 2>&1 || rc=$?
+      # capture stdout+stderr to inspect authorization failures, bounded by
+      # an explicit timeout so a stuck compositor call cannot block cleanup.
+      if command -v run_with_bounded_timeout >/dev/null 2>&1; then
+        run_with_bounded_timeout "$dts_timeout" weston-screenshooter "$out" >"$tmp_log" 2>&1
+        rc=$?
+        if [ "$rc" -eq 124 ]; then
+          dts_timed_out=1
+          log_warn "display_take_screenshot: weston-screenshooter exceeded ${dts_timeout}s"
+        fi
+      else
+        weston-screenshooter "$out" >"$tmp_log" 2>&1 || rc=$?
+      fi
       ;;
     *)
       rm -f "$tmp_log" 2>/dev/null || true
@@ -2360,11 +2571,22 @@ display_take_screenshot() {
       ;;
   esac
 
-  # If compositor rejects capture, treat as "not permitted" (skip)
-  if grep -qiE 'unauthorized|protocol failure' "$tmp_log" 2>/dev/null; then
+  # If compositor rejects capture, treat as "not permitted" (skip). A timeout
+  # is never reclassified this way: it is always a real capture failure.
+  if [ "$dts_timed_out" -eq 0 ] &&
+     grep -qiE 'unauthorized|protocol failure' "$tmp_log" 2>/dev/null; then
     rm -f "$tmp_log" 2>/dev/null || true
     rm -f "$out" 2>/dev/null || true
     return 2
+  fi
+
+  if [ "$dts_timed_out" -eq 1 ]; then
+    if command -v log_file_with_label >/dev/null 2>&1; then
+      log_file_with_label "SCREENSHOT-TIMEOUT" "$tmp_log" 20
+    fi
+    rm -f "$tmp_log" 2>/dev/null || true
+    rm -f "$out" 2>/dev/null || true
+    return 1
   fi
 
   rm -f "$tmp_log" 2>/dev/null || true
@@ -2448,8 +2670,8 @@ display_screenshot_delta_end() {
     return 2
   fi
   if [ "$rc" -ne 0 ]; then
-    log_warn "Failed to capture screenshot after skipping screenshot delta validation"
-    return 2
+    log_fail "Failed to capture screenshot after (capture failure or timeout); this is a real failure, not an unavailable-tool skip"
+    return 3
   fi
 
   log_info "Screenshot after captured: $after"
@@ -6249,14 +6471,41 @@ display_prepare_desktop_graphics_stack() {
     esac
 }
 
+# display_prepare_image_weston_runtime <testname> [wait-secs] [flavour] [allow_relaunch]
+#
+# Prepare a usable Wayland socket for an image-provided (Yocto) Weston
+# runtime. When no socket exists yet, this helper can start Weston on an
+# overlay build (overlay_start_weston_drm) and can call
+# weston_force_primary_1080p60_if_not_60(), both of which start a compositor
+# process and/or alter its output configuration.
+#
+# allow_relaunch is an opt-in preparation policy gating that start/alter
+# behavior:
+#   1 (default) - preserves prior behavior for existing callers that do not
+#                 pass this argument: Weston may be started and its primary
+#                 output mode may be adjusted when no socket is found.
+#   0           - disables Weston startup and output-configuration changes.
+#                 When no socket exists, this helper fails instead of
+#                 starting Weston or altering its output configuration.
+#
+# New callers that must not unexpectedly start Weston or alter its output
+# configuration should explicitly pass their own ALLOW_RELAUNCH value
+# (0 or 1) as the 4th argument.
 display_prepare_image_weston_runtime() {
     dpiwr_testname="${1:-display-test}"
     dpiwr_wait_secs="${2:-10}"
     dpiwr_flavour="${3:-base}"
+    dpiwr_allow_relaunch="${4:-1}"
     dpiwr_sock=""
     dpiwr_new_sock=""
 
+    case "$dpiwr_allow_relaunch" in
+        0|1) ;;
+        *) dpiwr_allow_relaunch=1 ;;
+    esac
+
     log_info "Preserving image-provided Weston runtime behavior"
+    log_info "Weston preparation policy, allow_relaunch=$dpiwr_allow_relaunch"
 
     if command -v wayland_debug_snapshot >/dev/null 2>&1; then
         wayland_debug_snapshot "${dpiwr_testname}: start"
@@ -6280,6 +6529,7 @@ display_prepare_image_weston_runtime() {
     fi
 
     if [ -z "$dpiwr_sock" ] &&
+       [ "$dpiwr_allow_relaunch" -eq 1 ] &&
        [ "$dpiwr_flavour" = "base" ] &&
        command -v weston_wait_ready >/dev/null 2>&1; then
         log_info "No usable Wayland socket yet on base build, waiting briefly for the image-provided Weston runtime"
@@ -6302,6 +6552,11 @@ display_prepare_image_weston_runtime() {
     fi
 
     if [ -z "$dpiwr_sock" ]; then
+        if [ "$dpiwr_allow_relaunch" -ne 1 ]; then
+            log_fail "$dpiwr_testname FAIL - no image-provided Wayland socket is available and allow_relaunch=0 prevents starting Weston or altering its output configuration"
+            return 1
+        fi
+
         if [ "$dpiwr_flavour" = "overlay" ] &&
            command -v overlay_start_weston_drm >/dev/null 2>&1; then
             log_info "No usable Wayland socket, starting overlay Weston through overlay_start_weston_drm"
@@ -6710,4 +6965,134 @@ display_kmscube_has_initialization_evidence() {
         }
         END { exit(have_egl && have_gl ? 0 : 1) }
     ' "$dkhie_log"
+}
+
+###############################################################################
+# Runtime GPU driver ownership (independent of installed-vendor inventory)
+###############################################################################
+
+# display_runtime_graphics_mode [kgsl-module] [kgsl-device] [msm-module]
+#
+# Determine the GPU driver ownership actually selected for the *current boot*
+# (base = upstream MSM/freedreno, overlay = KGSL/Adreno), independent of which
+# EGL vendor JSON files happen to be installed on disk.
+#
+# display_detect_build_flavour() only inspects installed-vendor inventory
+# (presence of an Adreno EGL vendor JSON). With both Mesa and Adreno packages
+# installed, that inventory check can disagree with the renderer the running
+# compositor actually selected, especially for SHM-only clients that never
+# touch EGL at all. This helper instead delegates to the shared
+# mrv_qcom_gpu_boot_mode() helper (lib_module_reload.sh), which inspects the
+# msm skip_gpu kernel parameter and loaded-module/device evidence for the
+# current boot, i.e. the actual selected runtime/driver, not installed
+# package inventory.
+#
+# This helper does not replace display_detect_build_flavour() and does not
+# change its behavior or defaults for existing consumers (EGL vendor JSON
+# selection remains installed-inventory based). Callers that need to validate
+# an explicitly requested base/overlay mode against what is actually running
+# should use this helper instead of, or in addition to, DISPLAY_BUILD_FLAVOUR.
+#
+# Output on stdout: base, overlay, or unknown
+# Return: 0 when the runtime mode was determined; 1 when indeterminate or when
+# mrv_qcom_gpu_boot_mode is unavailable
+display_runtime_graphics_mode() {
+    drgm_kgsl_module="${1:-msm_kgsl}"
+    drgm_kgsl_device="${2:-/dev/kgsl-3d0}"
+    drgm_msm_module="${3:-msm}"
+    drgm_mode="unknown"
+
+    if ! command -v mrv_qcom_gpu_boot_mode >/dev/null 2>&1; then
+        printf '%s\n' "unknown"
+        return 1
+    fi
+
+    drgm_mode="$(
+        mrv_qcom_gpu_boot_mode \
+            "$drgm_kgsl_module" \
+            "$drgm_kgsl_device" \
+            "$drgm_msm_module" 2>/dev/null || true
+    )"
+
+    case "$drgm_mode" in
+        msm)
+            printf '%s\n' "base"
+            return 0
+            ;;
+        kgsl)
+            printf '%s\n' "overlay"
+            return 0
+            ;;
+        *)
+            printf '%s\n' "unknown"
+            return 1
+            ;;
+    esac
+}
+###############################################################################
+# Shared client-lifecycle stop helper (TERM then bounded KILL escalation)
+###############################################################################
+
+# display_client_stop_bounded PID
+#
+# Stop a background Wayland test client by sending SIGTERM and escalating to
+# SIGKILL only if the client survives a bounded grace period. This is the
+# single shared client-lifecycle stop helper intended to be reused by run.sh
+# testcases (e.g. weston-terminal, weston-tablet) so the TERM->KILL escalation
+# logic is not duplicated per-runner.
+#
+# When bounded_timeout_cancel() is available (functestlib.sh), it is reused
+# for the actual TERM->KILL escalation, relying on its zombie-safe liveness
+# checks via bounded_timeout_pid_running(). BOUNDED_TIMEOUT_PID is set to PID
+# before delegating so bounded_timeout_cancel() always operates on the
+# caller's client, not on any unrelated prior owner. A manual TERM->KILL
+# fallback with bounded polling is used when functestlib.sh's helper is
+# unavailable.
+#
+# Arguments:
+#   $1 - PID of the client to stop
+#
+# Return:
+#   0 - the client was stopped, or was not running
+#   1 - the client survived SIGKILL; the caller must retain PID ownership
+#       (do not reap) so it can reattempt the stop later, e.g. from a
+#       top-level EXIT trap.
+display_client_stop_bounded() {
+    dcsb_pid="${1:-}"
+
+    [ -n "$dcsb_pid" ] || return 0
+
+    if ! kill -0 "$dcsb_pid" 2>/dev/null; then
+        return 0
+    fi
+
+    kill -TERM "$dcsb_pid" 2>/dev/null || true
+
+    if command -v bounded_timeout_cancel >/dev/null 2>&1; then
+        BOUNDED_TIMEOUT_PID="$dcsb_pid"
+        bounded_timeout_cancel
+        return $?
+    fi
+
+    dcsb_waited=0
+    while [ "$dcsb_waited" -lt 3 ] && kill -0 "$dcsb_pid" 2>/dev/null; do
+        sleep 1
+        dcsb_waited=$((dcsb_waited + 1))
+    done
+
+    if kill -0 "$dcsb_pid" 2>/dev/null; then
+        kill -KILL "$dcsb_pid" 2>/dev/null || true
+        dcsb_waited=0
+        while [ "$dcsb_waited" -lt 3 ] && kill -0 "$dcsb_pid" 2>/dev/null; do
+            sleep 1
+            dcsb_waited=$((dcsb_waited + 1))
+        done
+
+        if kill -0 "$dcsb_pid" 2>/dev/null; then
+            return 1
+        fi
+    fi
+
+    wait "$dcsb_pid" 2>/dev/null || true
+    return 0
 }
