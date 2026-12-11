@@ -1,0 +1,17 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: pmu-cycle-event
+    description: "Validate the PMU cycle counter with perf: cycles on each online CPU, architected cpu_cycles per PMU instance, and scaling with workload."
+    maintainer:
+        - vnarapar@qti.qualcomm.com
+    os:
+        - linux
+    scope:
+        - functional
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Baseport/PMU_Cycle_Event
+        - ./run.sh || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh PMU_Cycle_Event.res
