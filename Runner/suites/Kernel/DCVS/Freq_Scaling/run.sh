@@ -66,8 +66,10 @@ parse_args() {
 parse_args "$@"
 OUT_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") || test_result_finish FAIL "Cannot create evidence directory in $PWD"
 log_info "CPUFreq evidence: $OUT_DIR"
+policy_count=0
 for policy_dir in /sys/devices/system/cpu/cpufreq/policy*; do
     [ -d "$policy_dir" ] || continue
+    policy_count=$((policy_count + 1))
     policy_name=${policy_dir##*/}
     mkdir "$OUT_DIR/$policy_name" || test_result_finish FAIL "Cannot create policy evidence"
     cpufreq_validate_policy "$policy_dir" "$OUT_DIR/$policy_name" load >"$OUT_DIR/$policy_name/validation.log" 2>&1
@@ -85,7 +87,11 @@ for policy_dir in /sys/devices/system/cpu/cpufreq/policy*; do
             ;;
     esac
 done
-if [ "$TEST_RESULT_PASS_COUNT" -eq 0 ] && [ "$TEST_RESULT_FAIL_COUNT" -eq 0 ]; then
+if [ "$policy_count" -eq 0 ] && dt_cpu=$(cpufreq_dt_expected_cpu); then
+    # CPUs declare DVFS but no policy exists: the cpufreq driver is missing,
+    # e.g. not enabled in the kernel config, or failed to probe.
+    test_result_record FAIL "No CPUFreq policy registered, but devicetree ${dt_cpu%% *} declares DVFS (${dt_cpu#* }), cpufreq driver missing or not probed"
+elif [ "$TEST_RESULT_PASS_COUNT" -eq 0 ] && [ "$TEST_RESULT_FAIL_COUNT" -eq 0 ]; then
     test_result_record SKIP "No exercisable CPUFreq policy, image must expose writable cpufreq controls"
 fi
 test_result_finish
