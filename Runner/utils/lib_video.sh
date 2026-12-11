@@ -1893,15 +1893,26 @@ video_iris_output_has_failure() {
         return 0
     fi
 
-    # Detect a fatal V4L2 poll fault: "V4l2Driver: poll error received" is
-    # printed both during normal EOS drain AND during an unexpected codec
-    # failure. The normal EOS path always prints "last flag for drain arrived"
-    # (the drain-complete signal) before the poll error; an unexpected fatal
-    # poll fault does not. Reject the result only when the poll error appears
-    # WITHOUT the normal drain-completion marker, so legitimate EOS completions
-    # that print SUCCESS are not misclassified as failures.
+    # Detect fatal V4L2 poll faults via two distinct paths:
+    #
+    # 1. "V4l2Driver: poll error received" is printed both on normal EOS drain
+    #    AND on a codec failure. The normal EOS path always prints
+    #    "last flag for drain arrived" before this message; a fatal poll fault
+    #    does not go through the drain sequence and therefore lacks that marker.
+    #    Reject only when the poll-error-received message appears WITHOUT the
+    #    drain-completion marker so legitimate EOS completions are not
+    #    misclassified as failures.
     if grep -q 'V4l2Driver: poll error received' "$output_file" &&
        ! grep -q 'last flag for drain arrived' "$output_file"; then
+        return 0
+    fi
+
+    # 2. "V4l2Driver: poll error N" (N is a negative or positive integer error
+    #    code from a non-EINTR/non-EAGAIN syscall failure) is a distinct fatal
+    #    path that calls the same error callback and can still reach SUCCESS.
+    #    This pattern never appears on the normal EOS path (which prints
+    #    "poll error received", not a numeric code), so it is always fatal.
+    if grep -qE 'V4l2Driver: poll error -?[0-9]' "$output_file"; then
         return 0
     fi
 
@@ -2268,8 +2279,11 @@ video_run_once() {
 
         # V4L2 device node inventory
         printf 'V4L2_NODES=%s\n' \
-            "$(ls /dev/video* 2>/dev/null | tr '\n' ' ' | sed 's/ $//')"
-    } | tee -a "$vro_alogf" >> "$logf" 2>/dev/null
+            "$(find /dev -maxdepth 1 -name 'video*' 2>/dev/null | sort | tr '\n' ' ' | sed 's/ $//')"
+    # Write the diagnostic header only to the per-attempt log here.
+    # The cat below appends the full per-attempt log (header + app output)
+    # to the aggregate exactly once, keeping the BEGIN-RUN counter accurate.
+    } >> "$vro_alogf" 2>/dev/null
 
     # Run the application; capture to per-attempt file and append to aggregate.
     if video_have_run_with_timeout; then
