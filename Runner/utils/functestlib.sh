@@ -9845,6 +9845,64 @@ qrtr_topology_has_service() {
     ' "$qths_file"
 }
 
+# qrtr_id_exists <instance_id>
+# Returns 0 when qrtr-lookup lists a service with this instance ID (3rd column).
+qrtr_id_exists() {
+    qie_target="$1"
+    qrtr-lookup 2>/dev/null | awk -v target="$qie_target" '
+        NR > 1 && $3 ~ /^[0-9]+$/ && $3 == target { found = 1; exit }
+        END { exit(found ? 0 : 1) }
+    '
+}
+
+# get_qrtr_id_from_name <name>
+# Prints the QRTR instance ID of a subsystem name (case insensitive).
+# Returns 1 and prints nothing when the name is unknown.
+get_qrtr_id_from_name() {
+    gqi_key=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+    case "$gqi_key" in
+        adsp|adsp-root)         printf '%s\n' "32" ;;
+        adsp-audiopd|audio)     printf '%s\n' "33" ;;
+        adsp-sensorpd|sensor)   printf '%s\n' "34" ;;
+        adsp-chargerpd|charger) printf '%s\n' "35" ;;
+        mpss|modem)             printf '%s\n' "5" ;;
+        mpss-oempd|modem-oempd) printf '%s\n' "6" ;;
+        cdsp)                   printf '%s\n' "64" ;;
+        cdsp1)                  printf '%s\n' "72" ;;
+        gpdsp0|gpdsp0-root)     printf '%s\n' "112" ;;
+        gpdsp0-user)            printf '%s\n' "113" ;;
+        gpdsp1|gpdsp1-root)     printf '%s\n' "120" ;;
+        gpdsp1-user)            printf '%s\n' "121" ;;
+        soccp)                  printf '%s\n' "141" ;;
+        dcp)                    printf '%s\n' "142" ;;
+        wpss)                   printf '%s\n' "128" ;;
+        *)                      return 1 ;;
+    esac
+}
+
+# get_qrtr_name_from_id <instance_id>
+# Prints a display name for a QRTR instance ID, or "Unknown Subsystem".
+get_qrtr_name_from_id() {
+    case "$1" in
+        32)  printf '%s\n' "ADSP Root" ;;
+        33)  printf '%s\n' "ADSP AudioPD" ;;
+        34)  printf '%s\n' "ADSP SensorPD" ;;
+        35)  printf '%s\n' "ADSP ChargerPD" ;;
+        5)   printf '%s\n' "MPSS Modem" ;;
+        6)   printf '%s\n' "MPSS OEMPD" ;;
+        64)  printf '%s\n' "CDSP Root" ;;
+        72)  printf '%s\n' "CDSP1" ;;
+        112) printf '%s\n' "GPDSP0 Root" ;;
+        113) printf '%s\n' "GPDSP0 User" ;;
+        120) printf '%s\n' "GPDSP1 Root" ;;
+        121) printf '%s\n' "GPDSP1 User" ;;
+        141) printf '%s\n' "SOCCP" ;;
+        142) printf '%s\n' "DCP" ;;
+        128) printf '%s\n' "WPSS" ;;
+        *)   printf '%s\n' "Unknown Subsystem" ;;
+    esac
+}
+
 ###############################################################################
 # Qualcomm RMTFS runtime helpers
 ###############################################################################
