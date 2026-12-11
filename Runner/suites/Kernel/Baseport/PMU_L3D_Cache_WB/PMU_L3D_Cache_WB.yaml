@@ -1,0 +1,25 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: pmu-l3d-cache-wb
+    description: "Validate the Arm PMUv3 l3d_cache_wb event encoding, counting, concurrent event sharing across perf sessions and grouping."
+    maintainer:
+        - vnarapar@qti.qualcomm.com
+    os:
+        - linux
+    scope:
+        - functional
+
+params:
+    # Concurrent perf sessions sharing the event (minimum 2).
+    SESSIONS: "2"
+    # Seconds each shared session streams memory (minimum 2).
+    SHARE_SECONDS: "3"
+    # Per perf invocation timeout in seconds.
+    TIMEOUT: "60"
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Baseport/PMU_L3D_Cache_WB
+        - ./run.sh --sessions "$SESSIONS" --share-seconds "$SHARE_SECONDS" --timeout "$TIMEOUT" || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh PMU_L3D_Cache_WB.res
