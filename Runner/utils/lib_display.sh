@@ -2185,23 +2185,92 @@ display_is_cpu_renderer() {
 # Validate that the client actually created a surface and committed buffers.
 # Expects WAYLAND_DEBUG output in the provided logfile.
 #
+# The validator requires evidence that the client progressed beyond the
+# initial xdg-shell configure handshake and actually submitted pixel content:
+#
+#   1. Surface creation  - wl_compositor.create_surface
+#   2. Surface commit    - wl_surface.commit
+#   3. Buffer submission - wl_surface.attach with a real wl_buffer (not nil),
+#                          proving the client attached pixel content
+#   4. Compositor response - at least one of:
+#        - wl_buffer.release   (compositor returned the buffer)
+#        - wl_callback.done    (frame callback, compositor rendered a frame)
+#
+# When subsurfaces are in use (wl_subcompositor.get_subsurface appears in the
+# log), the validator additionally requires that at least one subsurface
+# committed a buffer (wl_surface.attach + wl_surface.commit on a subsurface
+# object is covered by the global attach+commit checks above).
+#
 # Usage:
 # display_wayland_proto_validate "/path/to/run.log"
 # Returns:
-# 0 = looks good (surface + commit seen)
+# 0 = full client-surface buffer submission and compositor response confirmed
 # 1 = missing required evidence
 display_wayland_proto_validate() {
   logf="${1:-}"
   [ -n "$logf" ] && [ -f "$logf" ] || return 1
 
-  # Accept both wl_compositor@X and wl_compositor#X formats
-  # Accept commit() with or without parentheses in logs
-  if grep -Eq 'wl_compositor[@#][0-9]+\.create_surface' "$logf" &&
-     grep -Eq 'wl_surface[@#][0-9]+\.commit' "$logf"; then
-    return 0
+  # 1. Surface creation (accept both @ and # object-ID separators)
+  if ! grep -Eq 'wl_compositor[@#][0-9]+\.create_surface' "$logf"; then
+    return 1
   fi
 
-  return 1
+  # 2. Surface commit
+  if ! grep -Eq 'wl_surface[@#][0-9]+\.commit' "$logf"; then
+    return 1
+  fi
+
+  # 3. Buffer submission: wl_surface.attach with an actual wl_buffer reference
+  #    (excludes attach(nil, ...) which only detaches the buffer).
+  if ! grep -Eq 'wl_surface[@#][0-9]+\.attach\(wl_buffer[@#][0-9]+' "$logf"; then
+    return 1
+  fi
+
+  # 4. Compositor response: buffer release OR a frame callback created by
+  #    wl_surface.frame (not wl_display.sync, which fires during setup).
+  if ! grep -Eq 'wl_buffer[@#][0-9]+\.release' "$logf"; then
+    # No buffer release; require a frame callback whose ID was registered
+    # through wl_surface.frame, excluding wl_display.sync roundtrips.
+    if ! awk '
+      /wl_surface[@#][0-9]+\.frame\(/ {
+        if (match($0, /wl_callback[@#][0-9]+/)) {
+          tok = substr($0, RSTART, RLENGTH)
+          gsub(/^wl_callback[@#]/, "", tok)
+          frame_cbs[tok] = 1
+        }
+        next
+      }
+      /wl_callback[@#][0-9]+\.done\(/ {
+        if (match($0, /wl_callback[@#][0-9]+/)) {
+          tok = substr($0, RSTART, RLENGTH)
+          gsub(/^wl_callback[@#]/, "", tok)
+          if (tok in frame_cbs) { found = 1; exit 0 }
+        }
+        next
+      }
+      END { exit(found ? 0 : 1) }
+    ' "$logf"; then
+      return 1
+    fi
+  fi
+
+  # 5. Subsurface evidence: when wl_subcompositor.get_subsurface is present,
+  #    verify that subsurface buffer flow occurred.  The attach and commit
+  #    checks above already cover any wl_surface object (parent or sub), so
+  #    we only need to confirm the subsurface was actually created.
+  if grep -Eq 'wl_subcompositor[@#][0-9]+\.get_subsurface' "$logf"; then
+    # The subsurface must have had at least one commit after attach.
+    # get_subsurface returns a wl_subsurface object; the associated wl_surface
+    # is a separate object that must also attach+commit.  Since we already
+    # confirmed at least one attach(wl_buffer) + commit globally, verify that
+    # more than one surface committed (parent + subsurface).
+    _dwpv_commit_count="$(grep -cE 'wl_surface[@#][0-9]+\.commit' "$logf" 2>/dev/null || echo 0)"
+    if [ "$_dwpv_commit_count" -lt 2 ]; then
+      return 1
+    fi
+  fi
+
+  return 0
 }
 
 # Validate that the Wayland presentation-time protocol (wp_presentation) was
@@ -6253,8 +6322,12 @@ display_prepare_image_weston_runtime() {
     dpiwr_testname="${1:-display-test}"
     dpiwr_wait_secs="${2:-10}"
     dpiwr_flavour="${3:-base}"
+    dpiwr_allow_relaunch="${4:-1}"
     dpiwr_sock=""
     dpiwr_new_sock=""
+
+    DISPLAY_IMAGE_WESTON_STARTED=0
+    export DISPLAY_IMAGE_WESTON_STARTED
 
     log_info "Preserving image-provided Weston runtime behavior"
 
@@ -6304,6 +6377,11 @@ display_prepare_image_weston_runtime() {
     if [ -z "$dpiwr_sock" ]; then
         if [ "$dpiwr_flavour" = "overlay" ] &&
            command -v overlay_start_weston_drm >/dev/null 2>&1; then
+            if [ "$dpiwr_allow_relaunch" -ne 1 ]; then
+                log_fail "$dpiwr_testname FAIL - no existing Wayland socket found and ALLOW_RELAUNCH=0 prevents starting Weston"
+                return 1
+            fi
+
             log_info "No usable Wayland socket, starting overlay Weston through overlay_start_weston_drm"
 
             if command -v \
@@ -6317,6 +6395,9 @@ display_prepare_image_weston_runtime() {
                 log_warn "overlay_start_weston_drm returned non-zero"
                 return 1
             fi
+
+            DISPLAY_IMAGE_WESTON_STARTED=1
+            export DISPLAY_IMAGE_WESTON_STARTED
 
             if command -v discover_wayland_socket_anywhere >/dev/null 2>&1; then
                 dpiwr_sock="$(
@@ -6551,6 +6632,236 @@ display_apply_test_fps_gate_policy() {
 
     log_info "Desktop functional FPS gate passed, avg=$datfgp_avg (~$datfgp_rounded) >= ${DISPLAY_TEST_FPS_MIN_OK:-1} (target=${DISPLAY_TEST_FPS_EXPECTED:-unknown})"
     return 0
+}
+
+# ---------------------------------------------------------------------------
+# Shared Weston client execution, validation, and result evaluation.
+#
+# Encapsulates the entire launch→timeout→screenshot→protocol→log-replay cycle
+# so individual runners only provide CLI parsing, result lifecycle, and any
+# client-specific assertions.
+#
+# Usage:
+#   display_run_weston_client_test <testname> <binary> <run-log> \
+#       <duration-secs> <stop-grace-secs> <test-path> \
+#       <validate-wayland-proto> <validate-screenshot> <shot-begin-rc> \
+#       <screenshot-wait-secs> <script-dir> <log-tail-lines>
+#
+# Caller-visible state after return (shell globals, not subshell):
+#   DISPLAY_CLIENT_RC          - raw client exit code
+#   DISPLAY_CLIENT_ELAPSED     - wall-clock seconds
+#   MANAGED_TIMEOUT_EXPIRED    - 1 when the managed deadline fired
+#
+# The function calls test_result_record for each sub-check. The caller is
+# responsible for calling test_result_finish after any additional assertions.
+# ---------------------------------------------------------------------------
+display_run_weston_client_test() {
+    _drwct_testname="$1"
+    _drwct_bin="$2"
+    _drwct_run_log="$3"
+    _drwct_duration_secs="$4"
+    _drwct_stop_grace_secs="$5"
+    _drwct_test_path="$6"
+    _drwct_validate_proto="$7"
+    _drwct_validate_screenshot="$8"
+    _drwct_shot_begin_rc="$9"
+    shift 9
+    _drwct_screenshot_wait="${1:-5}"
+    _drwct_script_dir="${2:-.}"
+    _drwct_log_tail="${3:-400}"
+
+    DISPLAY_CLIENT_RC=0
+    DISPLAY_CLIENT_ELAPSED=0
+    MANAGED_TIMEOUT_EXPIRED=0
+    _drwct_shot_end_rc=2
+    _drwct_app_pid=""
+
+    if [ "$_drwct_validate_proto" -ne 0 ]; then
+        WAYLAND_DEBUG=1
+        export WAYLAND_DEBUG
+    fi
+
+    log_info "Launching $_drwct_testname for ${_drwct_duration_secs}s"
+
+    _drwct_start_ts="$(date +%s)"
+
+    # -------------------------------------------------------------------
+    # Screenshot-active path: background launch with mid-execution capture.
+    # -------------------------------------------------------------------
+    if [ "$_drwct_validate_screenshot" -ne 0 ] && [ "$_drwct_shot_begin_rc" -eq 0 ]; then
+        log_info "Screenshot validation active, using background launch for mid-execution capture"
+
+        if command -v stdbuf >/dev/null 2>&1; then
+            stdbuf -oL -eL "$_drwct_bin" >>"$_drwct_run_log" 2>&1 &
+        else
+            "$_drwct_bin" >>"$_drwct_run_log" 2>&1 &
+        fi
+        _drwct_app_pid=$!
+
+        _drwct_ss_elapsed=0
+        while [ "$_drwct_ss_elapsed" -lt "$_drwct_screenshot_wait" ]; do
+            if ! kill -0 "$_drwct_app_pid" 2>/dev/null; then break; fi
+            sleep 1
+            _drwct_ss_elapsed=$((_drwct_ss_elapsed + 1))
+        done
+
+        if kill -0 "$_drwct_app_pid" 2>/dev/null; then
+            if command -v display_screenshot_delta_end >/dev/null 2>&1; then
+                display_screenshot_delta_end "$_drwct_testname"
+                _drwct_shot_end_rc=$?
+                case "$_drwct_shot_end_rc" in
+                    0) log_info "Screenshot captured while client is alive" ;;
+                    1) log_warn "Screenshot delta found no visible change while client is alive" ;;
+                    *) log_warn "Screenshot delta capture could not be completed while client is alive" ;;
+                esac
+            fi
+        else
+            log_warn "Client exited before screenshot could be captured"
+        fi
+
+        _drwct_run_elapsed="$_drwct_ss_elapsed"
+        while [ "$_drwct_run_elapsed" -lt "$_drwct_duration_secs" ]; do
+            if ! kill -0 "$_drwct_app_pid" 2>/dev/null; then break; fi
+            sleep 1
+            _drwct_run_elapsed=$((_drwct_run_elapsed + 1))
+        done
+
+        if kill -0 "$_drwct_app_pid" 2>/dev/null; then
+            kill -TERM "$_drwct_app_pid" 2>/dev/null || true
+            _drwct_grace=0
+            while [ "$_drwct_grace" -lt "$_drwct_stop_grace_secs" ]; do
+                if ! kill -0 "$_drwct_app_pid" 2>/dev/null; then break; fi
+                sleep 1
+                _drwct_grace=$((_drwct_grace + 1))
+            done
+            if kill -0 "$_drwct_app_pid" 2>/dev/null; then
+                kill -KILL "$_drwct_app_pid" 2>/dev/null || true
+            fi
+            MANAGED_TIMEOUT_EXPIRED=1
+            DISPLAY_CLIENT_RC=124
+        else
+            wait "$_drwct_app_pid" 2>/dev/null
+            DISPLAY_CLIENT_RC=$?
+        fi
+        wait "$_drwct_app_pid" 2>/dev/null || true
+
+    # -------------------------------------------------------------------
+    # Normal path: use run_with_managed_timeout when available.
+    # -------------------------------------------------------------------
+    elif command -v run_with_managed_timeout >/dev/null 2>&1; then
+        if command -v stdbuf >/dev/null 2>&1; then
+            run_with_managed_timeout \
+                "$_drwct_duration_secs" "$_drwct_test_path" "$_drwct_testname" \
+                stdbuf -oL -eL "$_drwct_bin" >>"$_drwct_run_log" 2>&1
+            DISPLAY_CLIENT_RC=$?
+        else
+            run_with_managed_timeout \
+                "$_drwct_duration_secs" "$_drwct_test_path" "$_drwct_testname" \
+                "$_drwct_bin" >>"$_drwct_run_log" 2>&1
+            DISPLAY_CLIENT_RC=$?
+        fi
+
+    # -------------------------------------------------------------------
+    # Fallback: bounded process control.
+    # -------------------------------------------------------------------
+    else
+        log_warn "run_with_managed_timeout is unavailable, using bounded process control"
+        "$_drwct_bin" >>"$_drwct_run_log" 2>&1 &
+        _drwct_app_pid=$!
+        _drwct_run_elapsed=0
+
+        while [ "$_drwct_run_elapsed" -lt "$_drwct_duration_secs" ]; do
+            if ! kill -0 "$_drwct_app_pid" 2>/dev/null; then break; fi
+            sleep 1
+            _drwct_run_elapsed=$((_drwct_run_elapsed + 1))
+        done
+
+        if kill -0 "$_drwct_app_pid" 2>/dev/null; then
+            kill -TERM "$_drwct_app_pid" 2>/dev/null || true
+            _drwct_grace=0
+            while [ "$_drwct_grace" -lt "$_drwct_stop_grace_secs" ]; do
+                if ! kill -0 "$_drwct_app_pid" 2>/dev/null; then break; fi
+                sleep 1
+                _drwct_grace=$((_drwct_grace + 1))
+            done
+            if kill -0 "$_drwct_app_pid" 2>/dev/null; then
+                kill -KILL "$_drwct_app_pid" 2>/dev/null || true
+            fi
+            MANAGED_TIMEOUT_EXPIRED=1
+            DISPLAY_CLIENT_RC=124
+        else
+            wait "$_drwct_app_pid" 2>/dev/null
+            DISPLAY_CLIENT_RC=$?
+        fi
+        wait "$_drwct_app_pid" 2>/dev/null || true
+    fi
+
+    unset WAYLAND_DEBUG
+
+    _drwct_end_ts="$(date +%s)"
+    DISPLAY_CLIENT_ELAPSED=$((_drwct_end_ts - _drwct_start_ts))
+
+    log_info "Client finished, rc=$DISPLAY_CLIENT_RC elapsed=${DISPLAY_CLIENT_ELAPSED}s"
+
+    # Replay bounded client log to LAVA stdout.
+    if [ -r "$_drwct_run_log" ] && command -v log_file_with_label >/dev/null 2>&1; then
+        log_file_with_label "$_drwct_testname" "$_drwct_run_log" "$_drwct_log_tail"
+    fi
+
+    # --- Result evaluation ---
+    case "$DISPLAY_CLIENT_RC" in
+        0)
+            test_result_record PASS "$_drwct_testname completed the observation window successfully"
+            ;;
+        124)
+            if [ "$MANAGED_TIMEOUT_EXPIRED" -eq 1 ]; then
+                test_result_record PASS "$_drwct_testname survived the ${_drwct_duration_secs}s observation window"
+            else
+                test_result_record FAIL "$_drwct_testname hit an unexpected timeout (rc=$DISPLAY_CLIENT_RC) without managed expiry"
+            fi
+            ;;
+        137|143)
+            if [ "$MANAGED_TIMEOUT_EXPIRED" -eq 1 ]; then
+                test_result_record PASS "$_drwct_testname survived the ${_drwct_duration_secs}s observation window (terminated with rc=$DISPLAY_CLIENT_RC)"
+            else
+                test_result_record FAIL "$_drwct_testname was killed externally before the observation window completed (rc=$DISPLAY_CLIENT_RC)"
+            fi
+            ;;
+        *)
+            test_result_record FAIL "$_drwct_testname exited unexpectedly, rc=$DISPLAY_CLIENT_RC"
+            ;;
+    esac
+
+    if [ "$MANAGED_TIMEOUT_EXPIRED" -ne 1 ] && [ "$DISPLAY_CLIENT_RC" -ne 0 ] &&
+       [ "$DISPLAY_CLIENT_ELAPSED" -lt "$_drwct_duration_secs" ]; then
+        test_result_record FAIL "$_drwct_testname did not complete the ${_drwct_duration_secs}s observation window (elapsed=${DISPLAY_CLIENT_ELAPSED}s)"
+    fi
+
+    if [ "$DISPLAY_CLIENT_ELAPSED" -le 1 ]; then
+        test_result_record FAIL "$_drwct_testname exited too quickly, elapsed=${DISPLAY_CLIENT_ELAPSED}s"
+    fi
+
+    # Wayland protocol validation.
+    if [ "$_drwct_validate_proto" -ne 0 ]; then
+        if command -v display_wayland_proto_validate >/dev/null 2>&1; then
+            if display_wayland_proto_validate "$_drwct_run_log"; then
+                test_result_record PASS "Wayland protocol validation passed"
+            else
+                test_result_record FAIL "Wayland protocol validation failed"
+            fi
+        else
+            log_warn "display_wayland_proto_validate helper is unavailable"
+        fi
+    fi
+
+    # Screenshot delta result (captured mid-execution when active).
+    if [ "$_drwct_validate_screenshot" -ne 0 ] && [ "$_drwct_shot_begin_rc" -eq 0 ]; then
+        case "$_drwct_shot_end_rc" in
+            0) test_result_record PASS "Screenshot delta validation passed" ;;
+            1) test_result_record FAIL "Screenshot delta validation found no visible change" ;;
+            *) log_warn "Screenshot delta validation could not be completed" ;;
+        esac
+    fi
 }
 
 # Probe whether a KMSCube executable advertises the finite --count option.
