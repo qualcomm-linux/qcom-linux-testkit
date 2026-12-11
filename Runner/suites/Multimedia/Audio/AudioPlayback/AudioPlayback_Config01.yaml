@@ -1,7 +1,7 @@
 metadata:
   name: audio-playback-config01
   format: "Lava-Test Test Definition 1.0"
-  description: "Audio playback validation for Config01: 8KHz, 8-bit, 1ch"
+  description: "Audio playback validation for Config01: 16KHz, 16-bit, 2ch"
   os:
     - linux
   scope:
@@ -10,7 +10,7 @@ metadata:
 params:
   AUDIO_BACKEND: ""  # Selects backend: pipewire, pulseaudio, or alsa, default: auto-detect
   SINK_CHOICE: "speakers"  # Playback sink: speakers or null, default: speakers
-  CLIP_NAMES: "playback_config1"  # Test specific clips (Config01: 8KHz, 8-bit, 1ch)
+  CLIP_NAMES: "playback_config1"  # Test specific clips (Config01: 16KHz, 16-bit, 2ch)
   CLIP_FILTER: ""  # Filter clips by pattern (e.g., "48KHz" or "16b" or "2ch"), default: unset
   FORMATS: "wav"  # Audio formats: e.g. wav, default: wav
   DURATIONS: ""  # Playback durations: short, medium, long (legacy mode only, not used in config discovery mode), default: unset

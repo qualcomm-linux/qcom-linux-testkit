@@ -281,9 +281,9 @@ are retained alongside the existing PipeWire/PulseAudio diagnostics. Successful
 playback proves stream execution, not acoustic output at the physical speaker.
 
 - Supports **PipeWire**, **PulseAudio**, and direct **ALSA** backends
-- **10-clip test coverage**: Comprehensive validation across diverse audio formats (sample rates: 8KHz-48KHz, bit depths: 8b-32b, channels: 1ch-8ch)
+- **30-clip table**: playback_config1-30 (sample rates: 8KHz-384KHz and 768KHz, bit depths: 8b-32b, channels: 1ch-8ch); playback_config1-10 are the 10 AudioClips v1.1 clips
 - **Flexible clip selection**: 
-  - Use generic config names (playback_config1-playback_config10) for easy selection
+  - Use generic config names (playback_config1-playback_config30) for easy selection
   - Use descriptive names (e.g., play_48KHz_8b_2ch) for specific formats
   - Auto-discovery mode tests all available clips
 - **Clip filtering**: Filter tests by sample rate, bit rate, or channel configuration
@@ -304,6 +304,10 @@ digital-silence runs, DC offset, large sample transitions, and silent-channel
 counts are reported as diagnostic `AUDIO_VALIDATION` metrics and do not fail the
 default policy. Complete RIFF chunks after the audio `data` chunk are reported
 as `post_data_chunks` metadata and are not misclassified as trailing audio.
+The rate label of the clip name sets the expected sample rate: 8KHz, 16KHz,
+22.05KHz (also written 22.050KHz), 24KHz, 32KHz, 44.1KHz, 48KHz, 88.2KHz,
+96KHz, 176.4KHz, 192KHz, 352.8KHz, 384KHz and 768KHz. A clip with another
+rate label is played without the rate check, and the run logs a warning.
 - Validates playback using multiple evidence sources:
   - PipeWire/PulseAudio streaming state
   - ALSA and ASoC runtime status
@@ -315,28 +319,132 @@ as `post_data_chunks` metadata and are not misclassified as trailing audio.
 
 ## Audio Clip Configurations
 
-The test suite includes 10 diverse audio clip configurations covering various sample rates, bit depths, and channel configurations:
+`playback_configN` (also `ConfigN`) selects the clip that the table below names
+for N. A clips directory that holds any clip of the table is a table clip set:
+there N selects only its table clip, and a run whose table clip is not
+installed reports SKIP. In a custom clip set, a directory without any of the
+table clips, N selects the N-th clip of the sorted directory listing. Entries
+1-10 are the AudioClips v1.1 clips in their sorted order, so a directory that
+holds only those clips resolves playback_config1-10 to the same clips either
+way. A run without `--clip-name` and `--clip-filter` plays every clip in the
+directory.
 
-```  
-| Config   | Config Name       | Sample Rate | Bit Rate | Channels |
-|----------|-------------------|-------------|----------|----------|
-| Config01 | playback_config1  | 8 KHz       | 8-bit    | 1ch      |
-| Config02 | playback_config2  | 16 KHz      | 8-bit    | 6ch      |
-| Config03 | playback_config3  | 16 KHz      | 16-bit   | 2ch      |
-| Config04 | playback_config4  | 22.05 KHz   | 8-bit    | 1ch      |
-| Config05 | playback_config5  | 24 KHz      | 24-bit   | 6ch      |
-| Config06 | playback_config6  | 24 KHz      | 32-bit   | 1ch      |
-| Config07 | playback_config7  | 32 KHz      | 8-bit    | 8ch      |
-| Config08 | playback_config8  | 32 KHz      | 16-bit   | 2ch      |
-| Config09 | playback_config9  | 44.1 KHz    | 16-bit   | 1ch      |
-| Config10 | playback_config10 | 48 KHz      | 8-bit    | 2ch      |
-```   
+| Config   | Config Name       | File Name                            | Sample Rate | Bit Rate | Channels |
+|----------|-------------------|--------------------------------------|-------------|----------|----------|
+| Config01 | playback_config1  | yesterday_16KHz_30s_16b_2ch.wav      | 16 KHz      | 16-bit   | 2ch      |
+| Config02 | playback_config2  | yesterday_16KHz_30s_8b_6ch.wav       | 16 KHz      | 8-bit    | 6ch      |
+| Config03 | playback_config3  | yesterday_22.050KHz_30s_8b_1ch.wav   | 22.05 KHz   | 8-bit    | 1ch      |
+| Config04 | playback_config4  | yesterday_24KHz_30s_24b_6ch.wav      | 24 KHz      | 24-bit   | 6ch      |
+| Config05 | playback_config5  | yesterday_24KHz_30s_32b_1ch.wav      | 24 KHz      | 32-bit   | 1ch      |
+| Config06 | playback_config6  | yesterday_32KHz_30s_16b_2ch.wav      | 32 KHz      | 16-bit   | 2ch      |
+| Config07 | playback_config7  | yesterday_32KHz_30s_8b_8ch.wav       | 32 KHz      | 8-bit    | 8ch      |
+| Config08 | playback_config8  | yesterday_44.1KHz_30s_16b_1ch.wav    | 44.1 KHz    | 16-bit   | 1ch      |
+| Config09 | playback_config9  | yesterday_48KHz_30s_8b_2ch.wav       | 48 KHz      | 8-bit    | 2ch      |
+| Config10 | playback_config10 | yesterday_8KHz_30s_8b_1ch.wav        | 8 KHz       | 8-bit    | 1ch      |
+| Config11 | playback_config11 | yesterday_16KHz_30s_24b_8ch.wav      | 16 KHz      | 24-bit   | 8ch      |
+| Config12 | playback_config12 | yesterday_176.4KHz_30s_24b_1ch.wav   | 176.4 KHz   | 24-bit   | 1ch      |
+| Config13 | playback_config13 | yesterday_176.4KHz_30s_8b_2ch.wav    | 176.4 KHz   | 8-bit    | 2ch      |
+| Config14 | playback_config14 | yesterday_192KHz_30s_24b_1ch.wav     | 192 KHz     | 24-bit   | 1ch      |
+| Config15 | playback_config15 | yesterday_192KHz_30s_8b_2ch.wav      | 192 KHz     | 8-bit    | 2ch      |
+| Config16 | playback_config16 | yesterday_22.050KHz_30s_32b_6ch.wav  | 22.05 KHz   | 32-bit   | 6ch      |
+| Config17 | playback_config17 | yesterday_22.050KHz_30s_32b_8ch.wav  | 22.05 KHz   | 32-bit   | 8ch      |
+| Config18 | playback_config18 | yesterday_24KHz_30s_16b_8ch.wav      | 24 KHz      | 16-bit   | 8ch      |
+| Config19 | playback_config19 | yesterday_352.8KHz_30s_16b_1ch.wav   | 352.8 KHz   | 16-bit   | 1ch      |
+| Config20 | playback_config20 | yesterday_352.8KHz_30s_8b_2ch.wav    | 352.8 KHz   | 8-bit    | 2ch      |
+| Config21 | playback_config21 | yesterday_384KHz_30s_8b_1ch.wav      | 384 KHz     | 8-bit    | 1ch      |
+| Config22 | playback_config22 | yesterday_44.1KHz_30s_8b_2ch.wav     | 44.1 KHz    | 8-bit    | 2ch      |
+| Config23 | playback_config23 | yesterday_48KHz_30s_16b_1ch.wav      | 48 KHz      | 16-bit   | 1ch      |
+| Config24 | playback_config24 | yesterday_88.2KHz_30s_32b_2ch.wav    | 88.2 KHz    | 32-bit   | 2ch      |
+| Config25 | playback_config25 | yesterday_88.2KHz_30s_8b_1ch.wav     | 88.2 KHz    | 8-bit    | 1ch      |
+| Config26 | playback_config26 | yesterday_8KHz_30s_16b_6ch.wav       | 8 KHz       | 16-bit   | 6ch      |
+| Config27 | playback_config27 | yesterday_8KHz_30s_24b_2ch.wav       | 8 KHz       | 24-bit   | 2ch      |
+| Config28 | playback_config28 | yesterday_96KHz_30s_16b_1ch.wav      | 96 KHz      | 16-bit   | 1ch      |
+| Config29 | playback_config29 | yesterday_96KHz_30s_8b_2ch.wav       | 96 KHz      | 8-bit    | 2ch      |
+| Config30 | playback_config30 | yesterday_768KHz_30s_16b_2ch.wav     | 768 KHz     | 16-bit   | 2ch      |
 
 **Coverage Summary:**
-- Sample Rates: 8 KHz, 16 KHz, 22.05 KHz, 24 KHz, 32 KHz, 44.1 KHz, 48 KHz
-- Bit Depths: 8-bit, 16-bit, 24-bit, 32-bit
-- Channel Configurations: 1ch (Mono), 2ch (Stereo), 6ch (5.1 Surround), 8ch (7.1 Surround)
-- Total Configurations: 10 unique audio format combinations
+- Config01-Config10 (AudioClips v1.1): 8, 16, 22.05, 24, 32, 44.1 and 48 KHz; 8, 16, 24 and 32-bit; 1, 2, 6 and 8 channels
+- Config11-Config30 add 88.2, 96, 176.4, 192, 352.8, 384 and 768 KHz
+
+## ALSA test definitions
+
+This folder holds one LAVA definition per ALSA playback test, named
+`AudioPlayback_ALSA_<sink>_<rate>kHz_<bits>bit_<channels>ch.yaml`: the sink
+is `Speaker` (the speaker, `SINK_CHOICE` `speakers`) or `Headphones` (the
+headphones, `headphones`). Each one plays the clip of its `playback_configN`
+(column Config) from `/home/AudioClips`, once and at full length
+(`--timeout 0`). Its params `AUDIO_BACKEND` (`alsa`) and `SINK_CHOICE` are
+passed as `--backend` and `--sink`. `RES_SUFFIX` and `LAVA_TESTCASE_ID`
+repeat the file name, so the result file `AudioPlayback_<RES_SUFFIX>.res` and
+the LAVA test case carry the name of the definition.
+
+| Definition | Config | Sample Rate | Bit Depth | Channels | Sink |
+|------------|--------|-------------|-----------|----------|------|
+| `AudioPlayback_ALSA_Speaker_8kHz_16bit_6ch.yaml` | playback_config26 | 8 KHz | 16-bit | 6ch | speakers |
+| `AudioPlayback_ALSA_Speaker_8kHz_24bit_2ch.yaml` | playback_config27 | 8 KHz | 24-bit | 2ch | speakers |
+| `AudioPlayback_ALSA_Speaker_16kHz_24bit_8ch.yaml` | playback_config11 | 16 KHz | 24-bit | 8ch | speakers |
+| `AudioPlayback_ALSA_Speaker_22.05kHz_32bit_6ch.yaml` | playback_config16 | 22.05 KHz | 32-bit | 6ch | speakers |
+| `AudioPlayback_ALSA_Speaker_24kHz_32bit_1ch.yaml` | playback_config5 | 24 KHz | 32-bit | 1ch | speakers |
+| `AudioPlayback_ALSA_Speaker_32kHz_8bit_8ch.yaml` | playback_config7 | 32 KHz | 8-bit | 8ch | speakers |
+| `AudioPlayback_ALSA_Speaker_44.1kHz_8bit_2ch.yaml` | playback_config22 | 44.1 KHz | 8-bit | 2ch | speakers |
+| `AudioPlayback_ALSA_Speaker_48kHz_8bit_2ch.yaml` | playback_config9 | 48 KHz | 8-bit | 2ch | speakers |
+| `AudioPlayback_ALSA_Speaker_88.2kHz_8bit_1ch.yaml` | playback_config25 | 88.2 KHz | 8-bit | 1ch | speakers |
+| `AudioPlayback_ALSA_Speaker_96kHz_8bit_2ch.yaml` | playback_config29 | 96 KHz | 8-bit | 2ch | speakers |
+| `AudioPlayback_ALSA_Speaker_176.4kHz_8bit_2ch.yaml` | playback_config13 | 176.4 KHz | 8-bit | 2ch | speakers |
+| `AudioPlayback_ALSA_Speaker_192kHz_24bit_1ch.yaml` | playback_config14 | 192 KHz | 24-bit | 1ch | speakers |
+| `AudioPlayback_ALSA_Speaker_352.8kHz_16bit_1ch.yaml` | playback_config19 | 352.8 KHz | 16-bit | 1ch | speakers |
+| `AudioPlayback_ALSA_Speaker_384kHz_8bit_1ch.yaml` | playback_config21 | 384 KHz | 8-bit | 1ch | speakers |
+| `AudioPlayback_ALSA_Speaker_768kHz_16bit_2ch.yaml` | playback_config30 | 768 KHz | 16-bit | 2ch | speakers |
+| `AudioPlayback_ALSA_Headphones_8kHz_8bit_1ch.yaml` | playback_config10 | 8 KHz | 8-bit | 1ch | headphones |
+| `AudioPlayback_ALSA_Headphones_16kHz_8bit_6ch.yaml` | playback_config2 | 16 KHz | 8-bit | 6ch | headphones |
+| `AudioPlayback_ALSA_Headphones_16kHz_16bit_2ch.yaml` | playback_config1 | 16 KHz | 16-bit | 2ch | headphones |
+| `AudioPlayback_ALSA_Headphones_22.05kHz_32bit_8ch.yaml` | playback_config17 | 22.05 KHz | 32-bit | 8ch | headphones |
+| `AudioPlayback_ALSA_Headphones_24kHz_16bit_8ch.yaml` | playback_config18 | 24 KHz | 16-bit | 8ch | headphones |
+| `AudioPlayback_ALSA_Headphones_24kHz_24bit_6ch.yaml` | playback_config4 | 24 KHz | 24-bit | 6ch | headphones |
+| `AudioPlayback_ALSA_Headphones_32kHz_16bit_2ch.yaml` | playback_config6 | 32 KHz | 16-bit | 2ch | headphones |
+| `AudioPlayback_ALSA_Headphones_44.1kHz_16bit_1ch.yaml` | playback_config8 | 44.1 KHz | 16-bit | 1ch | headphones |
+| `AudioPlayback_ALSA_Headphones_48kHz_16bit_1ch.yaml` | playback_config23 | 48 KHz | 16-bit | 1ch | headphones |
+| `AudioPlayback_ALSA_Headphones_88.2kHz_32bit_2ch.yaml` | playback_config24 | 88.2 KHz | 32-bit | 2ch | headphones |
+| `AudioPlayback_ALSA_Headphones_96kHz_16bit_1ch.yaml` | playback_config28 | 96 KHz | 16-bit | 1ch | headphones |
+| `AudioPlayback_ALSA_Headphones_176.4kHz_24bit_1ch.yaml` | playback_config12 | 176.4 KHz | 24-bit | 1ch | headphones |
+| `AudioPlayback_ALSA_Headphones_192kHz_8bit_2ch.yaml` | playback_config15 | 192 KHz | 8-bit | 2ch | headphones |
+| `AudioPlayback_ALSA_Headphones_352.8kHz_8bit_2ch.yaml` | playback_config20 | 352.8 KHz | 8-bit | 2ch | headphones |
+| `AudioPlayback_ALSA_Headphones_768kHz_16bit_2ch.yaml` | playback_config30 | 768 KHz | 16-bit | 2ch | headphones |
+
+With the ALSA backend requested (`--backend alsa`, as in these definitions,
+or `AUDIO_BACKEND=alsa`), clip discovery mode adds two checks to every loop
+that the existing checks passed. The loop reports FAIL when `aplay` exits
+with a status other than 0 (a stop at the watchdog of an explicit `--timeout`
+after enough playback is accepted; with `--timeout 0` the automatic watchdog,
+clip duration plus five seconds, stops only an `aplay` that did not finish),
+or when `aplay` prints error or XRUN text for that loop: `ERROR`, `FAIL`,
+`NO SUCH`, `COMMAND NOT FOUND`, and the messages after which `aplay` recovers
+and exits 0 (`UNDERRUN`, `OVERRUN`, `ATTEMPTING RECOVER`, `TRYING RESUME`),
+any letter case; the clip path is removed before the scan. `aplay` runs with
+`LC_ALL=C`, so these messages are the untranslated ones. The FAIL line shows
+the matched text with `&`, `<` and `>` written as `&amp;`, `&lt;` and `&gt;`,
+so that LAVA cannot mistake it for a test result or another LAVA message; the
+loop log keeps the text as `aplay` printed it. Every loop must
+pass, as in AudioRecord; without the ALSA backend requested, one passing loop
+is enough. The checks log `AUDIO_VALIDATION scope=playback-runtime
+policy=alsa-explicit check=player-exit|player-output status=PASS|FAIL`. With
+`--sink headphones`, once the headphone route is found, a run also logs
+`AUDIO_HEADSET_STATE` with `connected`, `not-connected` or `unknown`, read
+from the jack control that the UCM device declares; the state never changes
+the result.
+
+| Dependency | Result when it is missing |
+|------------|---------------------------|
+| Base image (no `audioreach` kernel module loaded) | FAIL: the AudioReach runtime requires the PipeWire backend |
+| Headphones: a UCM HiFi playback device for the headphones route | FAIL: the explicit sink cannot be discovered |
+| Speaker: a UCM HiFi playback device, else a playback device in the ALSA inventory | FAIL when neither is found |
+| `alsaucm` | Headphones definitions FAIL (no UCM route); speaker definitions use the ALSA inventory |
+| `aplay` | SKIP on Yocto images (the image-provided client is absent); on Debian, Ubuntu and CentOS the runner installs it and reports FAIL when that fails |
+| The definition's clip (the table clip of its `CLIP_NAMES`) in `/home/AudioClips`; the definitions download nothing, and the clips of playback_config11-30 are not in the AudioClips v1.1 release | SKIP: the requested clip assets are unavailable |
+| A valid WAV clip (not corrupt, empty, all-zero, short or mismatched) | FAIL: clip validation |
+| Headset plugged in (headphones definitions) | The test runs; without a headset the audio is not heard |
+| `amixer` (headphones definitions) | Headset state `unknown`; no effect on the result |
+| A device tree that matches `EXPECTED_DT_COMPATIBLE`, when that parameter is set | FAIL: DT/FIT preflight |
 
 ## Prerequisites
 
@@ -504,6 +612,7 @@ Runner/
                 ├── run.sh
                 ├── Read_me.md
                 ├── AudioPlayback.yaml                
+                ├── AudioPlayback_ALSA_*.yaml
                 ├── AudioPlayback_Config01.yaml
                 ├── AudioPlayback_Config02.yaml
                 ├── ...
@@ -568,10 +677,10 @@ AUDIO_CLIPS_BASE_DIR="/tmp/ci-audio-staging/AudioClips" ./run-test.sh AudioPlayb
 **Directly from Test Directory**
 cd Runner/suites/Multimedia/Audio/AudioPlayback
 
-# Test all 10 clips (auto-discovery mode)
+# Test every clip of the folder (auto-discovery mode)
 ./run.sh --no-extract-assets
 
-# Test specific clips using playback_config naming (playback_config1 to playback_config10)
+# Test specific clips using playback_config naming (playback_config1 to playback_config30)
 ./run.sh --no-extract-assets --clip-name "playback_config1"
 ./run.sh --no-extract-assets --clip-name "playback_config1 playback_config5 playback_config10"
 
@@ -660,7 +769,7 @@ CLI Options
 Option	                    Description
 --backend	                Select backend: pipewire, pulseaudio, or alsa
 --sink	                    Playback sink: auto, speaker(s), headphone(s), headset, or null
---clip-name <names>         Test specific clips using playback_config1-playback_config10 or descriptive names (space-separated)
+--clip-name <names>         Test specific clips using playback_config1-playback_config30 or descriptive names (space-separated)
 --clip-filter <patterns>    Filter clips by sample rate, bit rate, or channels (space-separated patterns)
 --formats	                Audio formats (space/comma separated): e.g. wav 
 --durations	                Playback durations: short, medium, long (legacy mode only)
@@ -838,10 +947,12 @@ Results:
 ## Working directory and reruns
 
 Clip selection is resolved before audio-user/service and DSP preparation.
-The inventory prints each runtime filename, its `playback_configN` index and
-its semantic selector when the filename can be parsed. Indices follow the
-sorted installed inventory, they are not fixed sample-rate mappings. Exact
-WAV basenames are also accepted. Clip directory paths may contain spaces,
+The inventory prints each runtime filename, the `playback_configN` selector
+that resolves to it and its semantic selector when the filename can be parsed.
+`playback_configN` follows the rule in Audio Clip Configurations: the table
+clip in a table clip set, otherwise the N-th clip of the sorted installed
+inventory. A clip that no `playback_configN` selects is listed without one.
+Exact WAV basenames are also accepted. Clip directory paths may contain spaces,
 but individual filenames must not contain whitespace.
 
 Malformed selectors, conflicting modes and discovery-tool/access errors FAIL.
