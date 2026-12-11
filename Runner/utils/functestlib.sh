@@ -46,6 +46,47 @@ test_create_run_directory() {
     printf '%s\n' "$tcrd_run"
 }
 
+# test_resolve_executable <command-name> <optional-explicit-file>
+# Resolve an external command without installing packages. Only an explicit,
+# readable nonempty regular file may have its owner execute bit repaired.
+# Output: selected absolute path on stdout, diagnostics on stderr.
+# Returns: 0 when usable, 1 when discovery is absent, 2 for an invalid override.
+# Side effects: chmod u+x on the explicit file only when execution is missing.
+test_resolve_executable() {
+    tre_name=$1
+    tre_explicit=${2:-}
+    if [ -n "$tre_explicit" ]; then
+        tre_path=$tre_explicit
+        if [ ! -f "$tre_path" ]; then
+            tre_path=$(command -v "$tre_explicit" 2>/dev/null || true)
+        fi
+        if [ ! -f "$tre_path" ] || [ ! -r "$tre_path" ] || [ ! -s "$tre_path" ]; then
+            log_error "Invalid executable override=$tre_explicit, provide a readable nonempty regular file" >&2
+            return 2
+        fi
+        if [ ! -x "$tre_path" ]; then
+            if ! chmod u+x "$tre_path" || [ ! -x "$tre_path" ]; then
+                log_error "Cannot make executable override=$tre_explicit usable, check ownership and mount permissions" >&2
+                return 2
+            fi
+        fi
+    else
+        tre_path=$(command -v "$tre_name" 2>/dev/null || true)
+        if [ ! -f "$tre_path" ] || [ ! -r "$tre_path" ] || [ ! -s "$tre_path" ] || [ ! -x "$tre_path" ]; then
+            return 1
+        fi
+    fi
+    case "$tre_path" in
+        /*)
+            ;;
+        *)
+            tre_path="$PWD/$tre_path"
+            ;;
+    esac
+    printf '%s\n' "$tre_path"
+    return 0
+}
+
 # test_result_init <test-name> <result-file>
 # Initializes shared testcase result state and removes any stale result file.
 test_result_init() {
@@ -13075,6 +13116,45 @@ kernel_cpu_list_valid() {
             esac
         done
 }
+
+# kernel_cpuidle_snapshot <output-file>
+# Capture enabled and disabled state counters for the online CPU mask.
+# Columns: CPU, state, disabled, usage, time_us, rejected (- if unavailable).
+# Return 0 for a complete snapshot, 2 for no states, 1 for invalid/read errors.
+# No policy changes or kernel-log reads are performed.
+kernel_cpuidle_snapshot() (
+    kcs_output="$1"
+    kcs_online=$(cat /sys/devices/system/cpu/online 2>/dev/null) || exit 1
+    kernel_cpu_list_valid "$kcs_online" || exit 1
+    : >"$kcs_output" || exit 1
+    for kcs_cpu in $(expand_cpu_list "$kcs_online"); do
+        for kcs_state in /sys/devices/system/cpu/cpu"$kcs_cpu"/cpuidle/state[0-9]*; do
+            [ -d "$kcs_state" ] || continue
+            kcs_disabled=0
+            if [ -e "$kcs_state/disable" ]; then
+                kcs_disabled=$(kernel_attribute_value "$kcs_state/disable") || exit 1
+            fi
+            case "$kcs_disabled" in
+                0|1)
+                    ;;
+                *)
+                    exit 1
+                    ;;
+            esac
+            kcs_usage=$(kernel_attribute_value "$kcs_state/usage") || exit 1
+            kcs_time=$(kernel_attribute_value "$kcs_state/time") || exit 1
+            is_unsigned_number "$kcs_usage" && is_unsigned_number "$kcs_time" || exit 1
+            kcs_rejected=-
+            if [ -e "$kcs_state/rejected" ]; then
+                kcs_rejected=$(kernel_attribute_value "$kcs_state/rejected") || exit 1
+                is_unsigned_number "$kcs_rejected" || exit 1
+            fi
+            printf '%s %s %s %s %s %s\n' "$kcs_cpu" "${kcs_state##*/}" \
+                "$kcs_disabled" "$kcs_usage" "$kcs_time" "$kcs_rejected" >>"$kcs_output" || exit 1
+        done
+    done
+    [ -s "$kcs_output" ] || exit 2
+)
 
 # kernel_list_all_cpus
 # Print cpuN for every CPU directory, including CPUs that are offline.
