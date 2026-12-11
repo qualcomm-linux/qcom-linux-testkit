@@ -9013,21 +9013,102 @@ detect_emmc_partition_block() {
     return 1
 }
 
-# Auto-detect UFS block device (via udev vendor info or path hint)
-# storage_is_ufs <sysfs-block-path>
-# Follow the block device ancestry to a bound UFS host, without udevadm.
-storage_is_ufs() (
-    storage_node=$(readlink -f "$1") || return 1
-    while [ -n "$storage_node" ] && [ "$storage_node" != / ]; do
-        storage_driver=$(readlink -f "$storage_node/driver" 2>/dev/null) || storage_driver=""
-        case "${storage_driver##*/}" in
+# storage_ufs_host_node <sysfs-block-path>
+# Print the sysfs directory of the bound UFS host above a block device.
+# Follows the block device ancestry to the first node bound to a UFS driver.
+# Returns: 0 with the path on stdout, 1 when no bound UFS host is found.
+storage_ufs_host_node() (
+    sufh_node=$(readlink -f "$1") || return 1
+    while [ -n "$sufh_node" ] && [ "$sufh_node" != / ]; do
+        sufh_driver=$(readlink -f "$sufh_node/driver" 2>/dev/null) || sufh_driver=""
+        case "${sufh_driver##*/}" in
             ufshcd*|ufs-qcom)
+                printf '%s\n' "$sufh_node"
                 return 0
                 ;;
         esac
-        storage_node=${storage_node%/*}
+        sufh_node=${sufh_node%/*}
     done
     return 1
+)
+
+# Auto-detect UFS block device (via udev vendor info or path hint)
+# storage_is_ufs <sysfs-block-path>
+# Boolean wrapper around storage_ufs_host_node, without udevadm.
+storage_is_ufs() {
+    storage_ufs_host_node "$1" >/dev/null
+}
+
+# storage_ufs_nr_hw_queues <ufs-host-sysfs-dir>
+# Print the block-layer hardware queue count of the SCSI host under a UFS host.
+# The host and scsi_host numbers are discovered, never assumed. Legacy
+# single-doorbell mode reports 1, MCQ mode reports more than one queue.
+# Returns: 0 with the count on stdout, 1 when no valid nr_hw_queues is found.
+storage_ufs_nr_hw_queues() (
+    suhq_dir="$1"
+    for suhq_file in "$suhq_dir"/host*/scsi_host/host*/nr_hw_queues; do
+        [ -r "$suhq_file" ] || continue
+        suhq_val=$(cat "$suhq_file" 2>/dev/null) || continue
+        case "$suhq_val" in
+            ''|*[!0-9]*)
+                continue
+                ;;
+        esac
+        printf '%s\n' "$suhq_val"
+        return 0
+    done
+    return 1
+)
+
+# storage_ufs_spec_version <ufs-host-sysfs-dir>
+# Print the UFS specification version as <major>.<minor>, for example 4.0.
+# Returns: 0 on success, 1 when the attribute is unreadable or not hexadecimal.
+storage_ufs_spec_version() (
+    susv_file="$1/device_descriptor/specification_version"
+    [ -r "$susv_file" ] || return 1
+    susv_raw=$(cat "$susv_file") || return 1
+    susv_hex=${susv_raw#0x}
+    case "$susv_hex" in
+        ''|*[!0-9a-fA-F]*)
+            return 1
+            ;;
+    esac
+    susv_val=$((0x$susv_hex))
+    printf '%s.%s\n' "$(( (susv_val >> 8) & 255 ))" "$(( (susv_val & 255) / 16 ))"
+)
+
+# storage_ufs_power_info <ufs-host-sysfs-dir> <attribute>
+# Print one power_info attribute of a UFS host, for example gear or lane.
+# Returns: 0 with the trimmed value on stdout, 1 when it is unreadable or empty.
+storage_ufs_power_info() (
+    supi_file="$1/power_info/$2"
+    [ -r "$supi_file" ] || return 1
+    supi_val=$(cat "$supi_file" 2>/dev/null) || return 1
+    supi_val=$(printf '%s' "$supi_val" | tr -d '[:space:]')
+    [ -n "$supi_val" ] || return 1
+    printf '%s\n' "$supi_val"
+)
+
+# storage_ufs_max_gear <spec-version>
+# Print the highest HS gear number defined by a UFS spec version <major>.<minor>.
+# UFS 4.x maps to 5, 3.x to 4 and 2.x to 3. The host may negotiate less.
+# Returns: 0 with the gear on stdout, 1 when the spec version is unknown.
+storage_ufs_max_gear() (
+    sumg_major=${1%%.*}
+    case "$sumg_major" in
+        ''|*[!0-9]*)
+            return 1
+            ;;
+    esac
+    if [ "$sumg_major" -ge 4 ]; then
+        printf '5\n'
+    elif [ "$sumg_major" -eq 3 ]; then
+        printf '4\n'
+    elif [ "$sumg_major" -eq 2 ]; then
+        printf '3\n'
+    else
+        return 1
+    fi
 )
 
 # detect_ufs_partition_block
