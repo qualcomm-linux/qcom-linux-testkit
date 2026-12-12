@@ -1,0 +1,24 @@
+metadata:
+  name: Weston_Fullscreen_Request
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate a Weston fullscreen request, acknowledged configure and window buffer submission."
+
+params:
+  DURATION: "30"
+  SOCKET: null
+  BINARY: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Display/Weston_Fullscreen_Request/
+    - |
+      set -- --duration "$DURATION"
+      if [ -n "${SOCKET:-}" ]; then
+          set -- "$@" --socket "$SOCKET"
+      fi
+      if [ -n "${BINARY:-}" ]; then
+          set -- "$@" --binary "$BINARY"
+      fi
+      ./run.sh "$@" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Weston_Fullscreen_Request.res
