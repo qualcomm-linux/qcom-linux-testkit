@@ -1,0 +1,24 @@
+metadata:
+  name: Weston_Client_Coexistence_nine-mixed
+  format: "Lava-Test Test Definition 1.0"
+  description: "Three each of resizor, presentation-shm and scaler coexisting."
+
+params:
+  DURATION: "30"
+  SOCKET: null
+  CLIENT_DIR: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Display/Weston_Client_Coexistence/
+    - |
+      set -- --scenario nine-mixed --duration "$DURATION"
+      if [ -n "${SOCKET:-}" ]; then
+          set -- "$@" --socket "$SOCKET"
+      fi
+      if [ -n "${CLIENT_DIR:-}" ]; then
+          set -- "$@" --client-dir "$CLIENT_DIR"
+      fi
+      ./run.sh "$@" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Weston_Client_Coexistence.res
