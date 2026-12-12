@@ -9522,6 +9522,83 @@ scan_dmesg_errors() {
     return 1
 }
 
+# kernel_fault_scan BASELINE_SNAPSHOT SNAPSHOT OUTPUT
+# Report kernel-wide fault signatures logged after a baseline kernel-log capture.
+# Inputs: two dmesg_snapshot.log files written by scan_dmesg_errors, BASELINE
+# taken before the operation under test and SNAPSHOT after it, and an output
+# path. SNAPSHOT lines newer than the last timestamped BASELINE line are matched
+# against faults that drivers do not tag with their own name: oopses, BUG and
+# WARNING splats, panics, lockups, RCU stalls, lockdep and refcount reports,
+# KASAN reports, SErrors, SMMU context faults and remote processor NoC errors.
+# Outputs: matching lines in OUTPUT.
+# Returns: 0 when faults are found, 1 when none are, and 2 when no fault is
+# found but the evidence is unavailable: a snapshot is unreadable or carries no
+# printk timestamps, or SNAPSHOT does not overlap BASELINE, so lines logged in
+# between may be missing.
+kernel_fault_scan() {
+    kfs_base="$1"
+    kfs_snap="$2"
+    kfs_out="$3"
+
+    if [ ! -r "$kfs_base" ] || [ ! -r "$kfs_snap" ]; then
+        return 2
+    fi
+    if ! : >"$kfs_out"; then
+        return 2
+    fi
+    if ! awk -v base="$kfs_base" '
+        function stamp(line) {
+            if (match(line, /^\[[[:space:]]*[0-9]+\.[0-9]+\]/)) {
+                return substr(line, 2, RLENGTH - 2) + 0
+            }
+            return -1
+        }
+        BEGIN {
+            last = -1
+            while ((getline line < base) > 0) {
+                t = stamp(line)
+                if (t >= 0) {
+                    last = t
+                }
+            }
+            if (last < 0) {
+                exit 2
+            }
+            first = -1
+            newest = -1
+        }
+        {
+            t = stamp($0)
+            if (t >= 0) {
+                if (first < 0) {
+                    first = t
+                }
+                newest = t
+            }
+            if (t <= last) {
+                next
+            }
+            if ($0 ~ /Internal error: |Unable to handle kernel |Kernel panic - |BUG: |WARNING: CPU: [0-9]+ PID: |soft lockup - |hard LOCKUP|rcu: .*(stall|self-detected)|possible (circular|recursive) locking|refcount_t: |KASAN: |SError Interrupt|Unhandled context fault|NOC ERROR/) {
+                print
+                found = 1
+            }
+        }
+        END {
+            # Without a fault, SNAPSHOT must still hold the last BASELINE
+            # line, or the kernel log was cleared or wrapped in between
+            if (!found && (last < 0 || first < 0 || first > last || newest < last)) {
+                exit 2
+            }
+        }
+    ' "$kfs_snap" >"$kfs_out"; then
+        return 2
+    fi
+    if [ -s "$kfs_out" ]; then
+        return 0
+    fi
+    return 1
+}
+
 # wait_for_path <path> [timeout_sec]
 wait_for_path() {
     _p="$1"; _t="${2:-3}"
