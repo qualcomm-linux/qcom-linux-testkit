@@ -448,6 +448,7 @@ while IFS='|' read -r rpath rstate rfirm rname; do
                     dump_rproc_logs "$rpath" after-stop-fail
                 )
                 log_fail "$inst_id: stop FAIL"
+                test_result_record FAIL "$inst_id: SSR cycle $cycle/$SSR_CYCLES: stop failed"
                 stop_res="FAIL"
                 inst_fail=$((inst_fail + 1))
                 RESULT_LINES="$RESULT_LINES $inst_id: boot=$boot_res, stop=$stop_res, start=$start_res, ping=$ping_res"
@@ -483,6 +484,7 @@ while IFS='|' read -r rpath rstate rfirm rname; do
                     dump_rproc_logs "$rpath" after-start-fail
                 )
                 log_fail "$inst_id: start FAIL"
+                test_result_record FAIL "$inst_id: SSR cycle $cycle/$SSR_CYCLES: start failed"
                 start_res="FAIL"
                 inst_fail=$((inst_fail + 1))
                 RESULT_LINES="$RESULT_LINES $inst_id: boot=$boot_res, stop=$stop_res, start=$start_res, ping=$ping_res"
@@ -524,6 +526,7 @@ while IFS='|' read -r rpath rstate rfirm rname; do
             if [ "$start_res" = "FAIL" ]; then
                 break
             fi
+            test_result_record PASS "$inst_id: SSR cycle $cycle/$SSR_CYCLES: stop $((t1 - t0))s, start $((t3 - t2))s"
             cycle=$((cycle + 1))
         done
     else

@@ -66,6 +66,9 @@ with LAVA protocol records escaped. The check needs a readable kernel log with
 printk timestamps that still holds the end of the snapshot taken before the
 stop. Without these, the check is unavailable, and that also fails the cycle.
 
+Each cycle is recorded as a result of its own, with the stop and start times of
+a passing cycle, or the step that failed.
+
 ADSP also retains `--pre-stop-delay` (30 seconds) and
 `--fatal-on-unsuspended` for explicit SSR. These do not delay passive boot checks.
 `--pre-stop-delay` uses whole decimal seconds without leading zeros, at most
