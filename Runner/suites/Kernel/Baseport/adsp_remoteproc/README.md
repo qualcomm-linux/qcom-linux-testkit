@@ -47,6 +47,15 @@ only on a suitable validation setup.
 `SSR=1` in the environment selects SSR like `--ssr`, so a LAVA job can enable it
 through the definition parameters.
 
+`--ssr-cycles N`, or `SSR_CYCLES=N`, repeats the stop/start N times per
+instance, default 1, at most 1000, and stops at the first failed cycle. Each
+cycle waits `--pre-stop-delay` before stopping. A multi-cycle run keeps the
+artifacts of each cycle under `<remoteproc-id>/cycle<N>/`.
+
+```sh
+./run.sh --ssr --ssr-cycles 10 --pre-stop-delay 0
+```
+
 ADSP also retains `--pre-stop-delay` (30 seconds) and
 `--fatal-on-unsuspended` for explicit SSR. These do not delay passive boot checks.
 `--pre-stop-delay` uses whole decimal seconds without leading zeros, at most
