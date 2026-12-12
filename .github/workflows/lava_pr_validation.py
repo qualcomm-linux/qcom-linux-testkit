@@ -988,6 +988,71 @@ def unsubmitted_results(entry, error, precheck=False, skip=False):
             for name in definition.get("expected") or [Path(definition["path"]).stem]]
 
 
+def timed_out_definitions(job, observed):
+    """Identify an interrupted run and later actions from a fatal shell timeout.
+
+    Missing results alone do not establish whether a test started. Only use
+    LAVA's terminal job error, failed run record and matching action level for
+    a sequential, single-node definition. Other failures remain unclassified.
+    """
+    if (job.get("state") != "Finished" or job.get("health") != "Incomplete" or
+            job.get("multinode_definition")):
+        return {}
+    try:
+        definition = yaml.safe_load(job.get("definition", ""))
+        records = [dict(case=case, metadata=yaml.safe_load(case.get("metadata") or "{}"))
+                   for suite in observed if suite["suite"] == "lava" for case in suite["cases"]]
+    except (yaml.YAMLError, TypeError):
+        return {}
+    if not isinstance(definition, dict) or any(not isinstance(record["metadata"], dict) for record in records):
+        return {}
+    if not any(record["case"]["name"] == "job" and record["case"]["result"].lower() == "fail" and
+               re.fullmatch(r"lava-test-shell timed out after \d+ seconds",
+                            str(record["metadata"].get("error_msg", ""))) for record in records):
+        return {}
+    actions = definition.get("actions", [])
+    if not isinstance(actions, list) or any(not isinstance(action, dict) or "repeat" in action for action in actions):
+        return {}
+    positions = {}
+    for index, action in enumerate(actions, 1):
+        test = action.get("test")
+        if test is None:
+            continue
+        if (not isinstance(test, dict) or test.get("failure_retry", 1) != 1 or
+                test.get("namespace", "common") != "common"):
+            return {}
+        timeout = test.get("timeout", {})
+        if not isinstance(timeout, dict) or timeout.get("skip"):
+            return {}
+        definitions = test.get("definitions", [])
+        # Multiple definitions within an action need finer-grained evidence.
+        if not isinstance(definitions, list) or len(definitions) != 1:
+            return {}
+        item = definitions[0]
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str) or item["name"] in positions:
+            return {}
+        positions[item["name"]] = index
+    runs = {}
+    for record in records:
+        name = re.sub(r"^\d+_", "", record["case"]["name"])
+        if name in positions and record["metadata"].get("uuid"):
+            runs.setdefault(name, []).append(record["case"])
+    failed = [name for name, cases in runs.items() if len(cases) == 1 and cases[0]["result"].lower() == "fail"]
+    if len(failed) != 1:
+        return {}
+    name = failed[0]
+    position = positions[name]
+    if any(positions[run] > position or len(cases) != 1 for run, cases in runs.items()):
+        return {}
+    if not any(record["case"]["name"] == "lava-test-shell" and
+               record["case"]["result"].lower() == "fail" and
+               str(record["metadata"].get("level", "")) == f"{position}.1"
+               for record in records):
+        return {}
+    return {item: "INTERRUPTED" if item == name else "NOT RUN"
+            for item, index in positions.items() if index >= position}
+
+
 def collect_results(api, job, entry):
     """Count functional results, retaining infrastructure and missing evidence."""
     observed = []
@@ -995,6 +1060,7 @@ def collect_results(api, job, entry):
         cases = list(api.pages(
             f"/api/v0.2/jobs/{job['id']}/suites/{suite['id']}/tests/", limit=100))
         observed.append({"suite": suite["name"], "cases": cases})
+    execution = timed_out_definitions(job, observed)
     rows = []
     for definition in entry["definitions"]:
         # LAVA prefixes definition names with the test action ordinal.
@@ -1017,9 +1083,14 @@ def collect_results(api, job, entry):
             errors.append("No executed PASS/FAIL validation")
         if any(result not in {"pass", "fail", "skip"} for result in counts):
             errors.append("Unexpected result status")
+        status = execution.get(definition["name"]) if not cases and not candidates else None
+        if status:
+            errors = (["Execution interrupted by a fatal LAVA shell timeout"] if status == "INTERRUPTED" else
+                      ["Not run after an earlier test action timed out"])
         rows.append(dict(target=result_target(entry), group=entry["group"],
                          coverage=definition["coverage"], name=definition["name"],
-                         counts=dict(counts), errors=errors, job=job["id"], tests=cases))
+                         counts=dict(counts), errors=errors, job=job["id"], tests=cases,
+                         execution_status=status))
     infrastructure = [case for suite in observed if suite["suite"] == "lava"
                       for case in suite["cases"] if case["result"].lower() == "fail"]
     if job["state"] != "Finished" or job["health"] != "Complete" or infrastructure:
@@ -1076,9 +1147,11 @@ def result_matrix(rows, targets, by_group=True, lava_url=LAVA, compact=False):
                 qualifiers = [row.get("definition_name", row["name"]), row["group"]]
                 label += " (" + ", ".join(dict.fromkeys(value for value in qualifiers if value != label)) + ")"
             sources.setdefault(label, set()).add("Default" if row["coverage"] == "Baseline" else "PR")
-        value = grouped.setdefault((label, row["target"]), {"counts": Counter(), "errors": [], "jobs": set()})
+        value = grouped.setdefault((label, row["target"]),
+                                   {"counts": Counter(), "errors": [], "jobs": set(), "execution": []})
         value["counts"].update(row["counts"])
         value["errors"].extend(row["errors"])
+        value["execution"].append(row.get("execution_status"))
         if row["job"]:
             value["jobs"].add(row["job"])
     title = "Test group" if by_group else "Test" if compact else "Test/configuration"
@@ -1086,7 +1159,7 @@ def result_matrix(rows, targets, by_group=True, lava_url=LAVA, compact=False):
         return ["No functional test results are available."]
     columns = [title] + (["Source"] if mixed else []) + [cell(target) for target in targets]
     lines = ["| " + " | ".join(columns) + " |", "|" + "---|" * len(columns)]
-    colors = {"PASS": "🟢", "FAIL": "🔴", "SKIP": "🟡", "ERROR": "🔴", "NOT RUN": "⚪"}
+    colors = {"PASS": "🟢", "FAIL": "🔴", "SKIP": "🟡", "ERROR": "🔴", "NOT RUN": "⚪", "INTERRUPTED": "🔴"}
     for label in sorted({label for label, target in grouped}):
         values = [cell(label)]
         if mixed:
@@ -1099,6 +1172,8 @@ def result_matrix(rows, targets, by_group=True, lava_url=LAVA, compact=False):
             counts = value["counts"]
             if counts["fail"]:
                 status = "FAIL"
+            elif not any(counts.values()) and set(value["execution"]) <= {"INTERRUPTED", "NOT RUN"}:
+                status = "INTERRUPTED" if "INTERRUPTED" in value["execution"] else "NOT RUN"
             elif value["errors"]:
                 status = ("SKIP" if counts["skip"] and not counts["pass"] and
                           set(value["errors"]) == {"No executed PASS/FAIL validation"} else "ERROR")
@@ -1182,6 +1257,54 @@ def collect_jobs(folder, manifest):
                          name="Validation controller", counts={}, job=None, errors=[state["error"]]))
     save_json(folder / "results.json", identity | dict(rows=rows, evidence=evidence, cleanup_complete=cleanup_complete))
     return 0
+
+
+def testcase_rows(rows, entries):
+    """Use consistent public names without inventing results on missing targets.
+
+    A single observed name may label missing evidence for the same definition
+    and parameters on another target. Conflicting or multi-case observations
+    retain the YAML fallback, explicit expected names always take precedence.
+    """
+    definitions = {(result_target(entry), entry["group"], definition["name"]): definition
+                   for entry in entries for definition in entry.get("definitions", [])}
+    identities = {key: (key[1], definition["path"], definition.get("repository"), definition.get("revision"),
+                       digest(definition.get("params", {})))
+                  for key, definition in definitions.items()}
+    observed_names = {}
+    for row in rows:
+        identity = identities.get((row["target"], row["group"], row["name"]))
+        if identity is not None and row.get("tests"):
+            observed_names.setdefault(identity, set()).add(tuple(sorted({case["name"] for case in row["tests"]})))
+    case_rows = []
+    for row in rows:
+        key = (row["target"], row["group"], row["name"])
+        definition = definitions.get(key, {})
+        if not row.get("tests"):
+            names = definition.get("expected")
+            observed = observed_names.get(identities.get(key), set())
+            if not names and len(observed) == 1:
+                candidate = next(iter(observed))
+                if len(candidate) == 1:
+                    names = list(candidate)
+            if not names:
+                names = [row.get("display_name", Path(definition["path"]).stem if definition else row["name"])]
+            # Unsubmitted/precheck rows were already expanded to one row per
+            # expected case. Do not multiply those rows a second time.
+            if row.get("display_name") and definition.get("expected"):
+                names = [row["display_name"]]
+            case_rows.extend(row | {"display_name": name,
+                                    "definition_name": row.get("definition_name", row["name"])}
+                             for name in names)
+        elif row["errors"] and row["errors"] != ["No executed PASS/FAIL validation"]:
+            case_rows.append(row | {"counts": {}, "display_name": row["name"] + " (validation)"})
+        for case in row.get("tests", []):
+            result = case["result"].lower()
+            case_rows.append(row | {"name": row["name"] + " / " + case["name"],
+                                    "display_name": case["name"], "definition_name": row["name"],
+                                    "counts": {result: 1}, "execution_status": None,
+                                    "errors": [] if result in {"pass", "fail", "skip"} else ["Unexpected result status"]})
+    return case_rows
 
 
 def finish_jobs(folder, manifest, lifecycle=True):
@@ -1302,31 +1425,7 @@ def finish_jobs(folder, manifest, lifecycle=True):
             row["errors"] or row["counts"].get("fail") for row in rows if row["coverage"] != "Workflow"):
         notices.append("Workflow did not complete successfully. See the workflow artifacts.")
         lines += [notices[-1], ""]
-    # Missing results need the same public names as prechecks, not LAVA's
-    # generated definition IDs. Keep those IDs for configuration disambiguation.
-    result_names = {(result_target(entry), entry["group"], definition["name"]):
-                    definition.get("expected") or [Path(definition["path"]).stem]
-                    for entry in manifest.get("jobs", []) for definition in entry.get("definitions", [])}
-    case_rows = []
-    for row in rows:
-        if not row.get("tests"):
-            names = ([row["display_name"]] if row.get("display_name") else
-                     result_names.get((row["target"], row["group"], row["name"]), [row["name"]]))
-            case_rows.extend(row | {"display_name": name,
-                                    "definition_name": row.get("definition_name", row["name"])}
-                             for name in names)
-        elif row["errors"]:
-            case_rows.append(row | {
-                "counts": {}, "display_name": row["name"] + " (validation)"})
-        for case in row.get("tests", []):
-            result = case["result"].lower()
-            case_rows.append(row | {"name": row["name"] + " / " + case["name"],
-                                    "display_name": case["name"], "definition_name": row["name"],
-                                    "counts": {result: 1},
-                                    "errors": [] if result in {"pass", "fail", "skip"} else ["Unexpected result status"]})
-    # A SKIP row already exposes the lack of execution, avoid a duplicate ERROR row.
-    summary_rows = [row for row in case_rows if not (
-        row.get("tests") and not row["counts"] and row["errors"] == ["No executed PASS/FAIL validation"])]
+    summary_rows = testcase_rows(rows, manifest.get("jobs", []))
     functional = {"Baseline", "PR change", "PR addition"}
     test_rows = [row for row in summary_rows if row["coverage"] in functional]
     table_lines = result_matrix(test_rows, targets, by_group=False, lava_url=lava_url, compact=True) + [""]
