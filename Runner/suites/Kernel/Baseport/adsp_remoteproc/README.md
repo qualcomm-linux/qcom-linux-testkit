@@ -44,6 +44,9 @@ only on a suitable validation setup.
 ./run.sh --boot-to 30 --ssr --stop-to 10 --start-to 20
 ```
 
+`SSR=1` in the environment selects SSR like `--ssr`, so a LAVA job can enable it
+through the definition parameters.
+
 ADSP also retains `--pre-stop-delay` (30 seconds) and
 `--fatal-on-unsuspended` for explicit SSR. These do not delay passive boot checks.
 `--pre-stop-delay` uses whole decimal seconds without leading zeros, at most

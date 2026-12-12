@@ -60,8 +60,8 @@ PRE_STOP_DELAY="${PRE_STOP_DELAY:-30}" # FIXED delay before stopping ADSP (secon
 FATAL_ON_UNSUSPENDED="${FATAL_ON_UNSUSPENDED:-0}" # 1 = abort if audio not suspended/unsupported after delay
 
 # --- CLI ----------------------------------------------------------------------
-# Default: do NOT do SSR (stop/start). Enable explicitly with --ssr
-DO_SSR=0
+# Default: do NOT do SSR (stop/start). Enable explicitly with --ssr or SSR=1
+DO_SSR="${SSR:-0}"
 
 usage() {
     echo "Usage: $0 [--boot-to SEC] [--ssr] [--pre-stop-delay SEC] [--fatal-on-unsuspended] [--stop-to SEC] [--start-to SEC] [--poll-i SEC]" >&2
@@ -139,6 +139,13 @@ parse_args() {
                 ;;
         esac
     done
+    case "$DO_SSR" in
+        0|1)
+            ;;
+        *)
+            test_result_finish FAIL "SSR must be 0 or 1"
+            ;;
+    esac
     for ssr_seconds in "$STOP_TO" "$START_TO"; do
         case "$ssr_seconds" in
             ''|*[!0-9]*|0|0[0-9]*)
