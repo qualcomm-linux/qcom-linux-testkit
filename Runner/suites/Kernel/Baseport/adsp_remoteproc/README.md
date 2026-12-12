@@ -56,6 +56,16 @@ artifacts of each cycle under `<remoteproc-id>/cycle<N>/`.
 ./run.sh --ssr --ssr-cycles 10 --pre-stop-delay 0
 ```
 
+After each restart, the kernel log is also checked for faults that no driver
+tags with the instance name and that a stop or a recovery can cause elsewhere:
+oopses, BUG and WARNING splats, lockups, RCU stalls, lockdep and refcount
+reports, KASAN reports, SErrors, SMMU context faults and DSP-reported NoC
+errors. Any of these logged since the snapshot taken before the stop fails the
+cycle, with the lines in `kernel_faults.log`, which are replayed on the console
+with LAVA protocol records escaped. The check needs a readable kernel log with
+printk timestamps that still holds the end of the snapshot taken before the
+stop. Without these, the check is unavailable, and that also fails the cycle.
+
 ADSP also retains `--pre-stop-delay` (30 seconds) and
 `--fatal-on-unsuspended` for explicit SSR. These do not delay passive boot checks.
 `--pre-stop-delay` uses whole decimal seconds without leading zeros, at most

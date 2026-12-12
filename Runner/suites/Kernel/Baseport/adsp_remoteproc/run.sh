@@ -494,6 +494,33 @@ while IFS='|' read -r rpath rstate rfirm rname; do
                 cd "$OUT_DIR" || exit 1
                 dump_rproc_logs "$rpath" after-start
             )
+
+            # ---- Kernel health after the restart --------------------------------
+            scan_dmesg_errors "$cycle_dir/after-start" "remoteproc|qcom.*pas|qcom_q6v5" "not a crash|non-fatal" || true
+            kernel_fault_scan "$cycle_dir/before-stop/dmesg_snapshot.log" \
+                "$cycle_dir/after-start/dmesg_snapshot.log" \
+                "$cycle_dir/kernel_faults.log"
+            kfs_rc=$?
+            case "$kfs_rc" in
+                0)
+                    log_file_with_label_escaped KERNEL-FAULT "$cycle_dir/kernel_faults.log"
+                    test_result_record FAIL "$inst_id: kernel faults during SSR cycle $cycle, see $cycle_dir/kernel_faults.log"
+                    if [ "$start_res" != "FAIL" ]; then
+                        start_res="FAIL"
+                        inst_fail=$((inst_fail + 1))
+                    fi
+                    ;;
+                1)
+                    log_pass "$inst_id: no kernel faults during SSR cycle $cycle"
+                    ;;
+                *)
+                    test_result_record FAIL "$inst_id: kernel fault scan unavailable for SSR cycle $cycle, provide readable timestamped kernel logs, see $cycle_dir"
+                    if [ "$start_res" != "FAIL" ]; then
+                        start_res="FAIL"
+                        inst_fail=$((inst_fail + 1))
+                    fi
+                    ;;
+            esac
             if [ "$start_res" = "FAIL" ]; then
                 break
             fi
