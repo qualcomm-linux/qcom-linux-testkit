@@ -41,4 +41,9 @@ to stdout. The LAVA result remains next to run.sh as Freq_Scaling.res. Both laun
 from Runner and direct suite-directory execution are supported. Base utilities
 sh, cat, grep, awk, date, mkdir and mktemp must come from the image.
 
+CPUFREQ_SYS_CPU_ROOT (default /sys/devices/system/cpu) and CPUFREQ_DT_ROOT
+(default the runtime devicetree) override the inspected trees. They exist for
+tests/cpufreq_runners.sh, which runs both CPUFreq suites against fake sysfs and
+devicetree fixtures, and are not meant for device runs.
+
 SPDX-License-Identifier: BSD-3-Clause(C) Qualcomm Technologies, Inc. and/or its subsidiaries.
