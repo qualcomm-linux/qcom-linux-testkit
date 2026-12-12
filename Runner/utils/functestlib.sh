@@ -8067,7 +8067,11 @@ remoteproc_restore_running() (
     start_remoteproc "$rrr_path" "$2" "$3"
 )
 
-# Stop remoteproc
+# stop_remoteproc PATH [TIMEOUT] [POLL]
+# Stop a remote processor and wait until it is offline.
+# Returns: 0 once offline, 1 otherwise, with a warning when it is still running,
+# as the kernel only stops a remote processor on the release of its last
+# reference.
 stop_remoteproc() {
     rproc_path="$1"
     rproc_timeout="${2:-6}"
@@ -8090,7 +8094,14 @@ stop_remoteproc() {
     # shellcheck disable=SC2016 # Positional arguments belong to the child shell.
     run_with_bounded_timeout_capture "$rproc_timeout" "$rproc_evidence" \
         sh -c 'printf "%s\n" "$2" >"$1"' sh "$statef" stop || return 1
-    wait_remoteproc_state "$path" offline "$rproc_timeout" "$rproc_poll"
+    if wait_remoteproc_state "$path" offline "$rproc_timeout" "$rproc_poll"; then
+        return 0
+    fi
+    if [ "$(get_remoteproc_state "$path")" = running ]; then
+        log_warn "stop_remoteproc: $path is still running: another user holds it," \
+            "e.g. after a \"start\" was written to it while it was already running"
+    fi
+    return 1
 }
  
 # Start remoteproc
