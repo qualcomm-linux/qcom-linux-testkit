@@ -1,0 +1,18 @@
+metadata:
+  name: systemctl_start_stop_service
+  format: "Lava-Test Test Definition 1.0"
+  description: "Check systemctl stop/start behavior for an isolated temporary service"
+  maintainer:
+    - "Qualcomm Linux Testkit"
+
+params: {}
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - RESULT_DIR=$(mktemp -d "${TMPDIR:-/tmp}/qcom-systemctl-start-stop.XXXXXX")
+    - cd "$RESULT_DIR"
+    - '"$REPO_PATH/Runner/suites/System/systemctl_start_stop_service/run.sh" || true'
+    - grep -Eq '^systemctl_start_stop_service (PASS|FAIL|SKIP)$' "$RESULT_DIR/systemctl_start_stop_service.res"
+    - cat "$RESULT_DIR/systemctl_start_stop_service.res"
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" "$RESULT_DIR/systemctl_start_stop_service.res" --expected-testcase-id systemctl_start_stop_service'

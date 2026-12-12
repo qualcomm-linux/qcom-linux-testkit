@@ -20,13 +20,13 @@
 # 1 = validation failed
 # 2 = validation not applicable or dependency missing; caller should SKIP
 
-# Validate /dev/kvm presence, type, and access permissions.
+# Validate /dev/kvm presence and type without imposing access permissions.
 #
 # Returns:
-# 0 if /dev/kvm is present, character device, readable, and writable
-# 1 if /dev/kvm exists but is not usable
+# 0 if /dev/kvm is present and a character device
+# 1 if /dev/kvm exists but is not a character device
 # 2 if /dev/kvm is not present
-kvm_check_device_node() {
+kvm_check_device_node_presence() {
     if [ ! -e /dev/kvm ]; then
         log_skip "/dev/kvm is not present"
         return 2
@@ -36,6 +36,21 @@ kvm_check_device_node() {
         log_fail "/dev/kvm exists but is not a character device"
         return 1
     fi
+
+    log_pass "/dev/kvm is present as a character device"
+    return 0
+}
+
+# Validate /dev/kvm presence, type, and access permissions.
+#
+# Returns:
+# 0 if /dev/kvm is present, character device, readable, and writable
+# 1 if /dev/kvm exists but is not usable
+# 2 if /dev/kvm is not present
+kvm_check_device_node() {
+    kvm_check_device_node_presence
+    kvm_node_status=$?
+    [ "$kvm_node_status" -eq 0 ] || return "$kvm_node_status"
 
     if [ ! -r /dev/kvm ]; then
         log_fail "/dev/kvm exists but is not readable"
