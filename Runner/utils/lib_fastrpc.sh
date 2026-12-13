@@ -701,6 +701,39 @@ extract_test_summary_counts() {
     printf '%s:%s:%s:%s\n' "$total" "$passed" "$failed" "$skipped"
 }
 
+# fastrpc_log_reports_success LOG_FILE
+# Check a retained fastrpc_test log for the marker of an overall success.
+# Input: log path. Output: none.
+# Returns: 0 when the log reports success, 1 otherwise. Side effects: none.
+fastrpc_log_reports_success() {
+    [ -r "$1" ] || return 1
+    grep -F -q -e "All tests completed successfully" -e "All applicable tests PASSED" "$1"
+}
+
+# fastrpc_run_transaction BIN_DIR TIMEOUT LOG_FILE ARG...
+# Run fastrpc_test once from BIN_DIR with ARG..., e.g. -d 0 -t linux -U 0 for
+# the ADSP in a signed PD, bounded by TIMEOUT seconds. Needs lib_diag.sh and
+# the runtime environment of fastrpc_setup_runtime_layout().
+# Inputs: binary directory, positive timeout, log path and fastrpc_test
+# arguments. Output: the fastrpc_test output in LOG_FILE.
+# Returns: 0 when fastrpc_test exits 0 and reports success, 1 otherwise.
+# Side effects: sets FASTRPC_TRANSACTION_RC to the exit status of fastrpc_test,
+# 124 on timeout.
+fastrpc_run_transaction() {
+    frt_bin_dir="$1"
+    frt_timeout="$2"
+    frt_log="$3"
+    shift 3
+
+    (
+        cd "$frt_bin_dir" || exit 127
+        diag_run_with_timeout "$frt_timeout" ./fastrpc_test "$@"
+    ) >"$frt_log" 2>&1
+    FASTRPC_TRANSACTION_RC=$?
+    [ "$FASTRPC_TRANSACTION_RC" -eq 0 ] || return 1
+    fastrpc_log_reports_success "$frt_log"
+}
+
 # fastrpc_invocation_domain_unsupported_reason LOG_FILE DOMAIN_ID
 # Detect output proving that the installed test payload cannot represent a selected FastRPC domain.
 # Inputs: retained invocation log and numeric domain ID. Output: a stable reason token on stdout.

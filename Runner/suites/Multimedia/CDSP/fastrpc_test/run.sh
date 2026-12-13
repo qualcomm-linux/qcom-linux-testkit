@@ -740,7 +740,7 @@ for DOMAIN in $DOMAINS_TO_TEST; do
             fi
 
             # Track invocation result immediately
-            if [ "$rc" -eq 0 ] && [ -r "$iter_log" ] && grep -F -q -e "All tests completed successfully" -e "All applicable tests PASSED" "$iter_log"; then
+            if [ "$rc" -eq 0 ] && fastrpc_log_reports_success "$iter_log"; then
                 test_result_record "PASS" "$iter_tag: success"
                 combo_pass=$((combo_pass+1))
             else
