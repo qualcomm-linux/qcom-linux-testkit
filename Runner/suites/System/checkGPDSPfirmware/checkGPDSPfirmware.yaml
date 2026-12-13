@@ -19,7 +19,7 @@ run:
       fi
 
       REPO_PATH="${PUBLISHER%/Runner/utils/send-to-lava.sh}"
-      TEST_DIR="$REPO_PATH/Runner/suites/Core/checkGPDSPfirmware"
+      TEST_DIR="$REPO_PATH/Runner/suites/System/checkGPDSPfirmware"
       RESULT_FILE="$TEST_DIR/checkGPDSPfirmware.res"
 
       if [ ! -f "$TEST_DIR/run.sh" ]; then

@@ -4,9 +4,7 @@
 
 Verifies that CDSP firmware is configured and that all matching CDSP remoteproc
 
-instances are running on the DUT. The test runs locally on the DUT and does not
-
-use `adb`.
+instances are running on the DUT. The test runs locally on the DUT.
 
 
 
