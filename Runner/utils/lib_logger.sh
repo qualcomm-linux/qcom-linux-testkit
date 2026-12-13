@@ -93,8 +93,10 @@ logging_cleanup_owned_files() {
 }
 
 # Detect a readable system log file under /var/log for validation.
+# Pass "optional" for journald-only tests where a file sink is not required.
 # Logs candidate file presence to help CI debug missing or misrouted logs.
 logging_detect_log_file() {
+    log_file_mode="${1:-required}"
     LOGGING_ACTIVE_LOG_FILE=""
 
     log_info "----- /var/log candidate files -----"
@@ -126,7 +128,11 @@ logging_detect_log_file() {
         return 0
     fi
 
-    log_fail "No readable log file found under /var/log"
+    if [ "$log_file_mode" = optional ]; then
+        log_warn "No readable log file found under /var/log; file-sink validation is not applicable"
+    else
+        log_fail "No readable log file found under /var/log"
+    fi
     return 1
 }
 

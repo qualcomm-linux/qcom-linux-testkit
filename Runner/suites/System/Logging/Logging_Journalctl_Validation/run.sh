@@ -6,11 +6,11 @@
 # - verifies required logging tools are available
 # - verifies systemd-journald service is active
 # - prints journald service status to stdout
-# - detects an active /var/log sink file
+# - detects an optional /var/log sink file
 # - prints available log files under /var/log
 # - emits a custom test message through logger
 # - verifies the message in journalctl and prints the matched line
-# - verifies the message in the detected log file and prints the matched line
+# - verifies the message in a detected /var/log sink, when available
 # - validates journal storage mode sanity
 # - validates journal boot list sanity
 # - validates unit-scoped journal queries
@@ -94,10 +94,6 @@ if ! check_systemd_services systemd-journald.service; then
     test_result_finish FAIL "$TESTNAME : FAIL"
 fi
 
-if ! logging_detect_log_file; then
-    test_result_finish FAIL "$TESTNAME : FAIL"
-fi
-
 if ! logging_emit_test_message; then
     test_result_finish FAIL "$TESTNAME : FAIL"
 fi
@@ -106,8 +102,12 @@ if ! logging_verify_test_message_in_journalctl "$RETRY_COUNT" "$RETRY_SLEEP_SECS
     test_result_finish FAIL "$TESTNAME : FAIL"
 fi
 
-if ! logging_verify_test_message_in_log_file "$RETRY_COUNT" "$RETRY_SLEEP_SECS"; then
-    test_result_finish FAIL "$TESTNAME : FAIL"
+if logging_detect_log_file optional; then
+    if ! logging_verify_test_message_in_log_file "$RETRY_COUNT" "$RETRY_SLEEP_SECS"; then
+        test_result_finish FAIL "$TESTNAME : FAIL"
+    fi
+else
+    log_info "Skipping /var/log file-sink verification; journald validation remains applicable"
 fi
 
 if ! logging_check_journal_storage_mode; then
