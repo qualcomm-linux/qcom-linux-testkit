@@ -1,78 +1,22 @@
-\# checkCDSPfirmware
+# checkCDSPfirmware
 
+Checks that every CDSP remoteproc instance identified on the DUT uses CDSP firmware and is running.
 
+## Test procedure
 
-Verifies that CDSP firmware is configured and that all matching CDSP remoteproc
+The test searches /sys/class/remoteproc and falls back to /sys/remoteproc when the class path is unavailable. An entry is identified as CDSP when its remoteproc name or configured firmware contains cdsp, without regard to letter case.
 
-instances are running on the DUT. The test runs locally on the DUT.
+For each identified entry, the test requires a readable, nonempty firmware attribute containing cdsp, and a readable state of running. It fails when no CDSP entry is found, a required attribute is unavailable or invalid, or any identified entry is not running.
 
+## Requirements
 
+The DUT must expose remoteproc information through sysfs. The test requires the testkit Runner directory, including init_env and shared utilities, to remain together.
 
-\## What this test checks
+## Run
 
+From the repository root:
 
+    cd Runner/suites/System/checkCDSPfirmware
+    ./run.sh
 
-The test searches the remoteproc sysfs entries under:
-
-
-
-\- `/sys/class/remoteproc/`
-
-\- `/sys/remoteproc/` if the class path is unavailable
-
-
-
-It identifies CDSP entries using the remoteproc `name` or configured `firmware`
-
-path, then reads the state of each matching entry.
-
-
-
-\## Expected result
-
-
-
-For every identified CDSP remoteproc entry:
-
-
-
-\- The firmware attribute is readable.
-
-\- The state is `running`.
-
-
-
-The test fails if no CDSP entry is found, a matching entry's state cannot be
-
-read, or any matching entry is not running.
-
-
-
-\## Requirements
-
-
-
-\- The DUT must expose remoteproc information through sysfs.
-
-\- The test must have permission to read the relevant remoteproc `name`,
-
-&#x20; `firmware`, and `state` attributes.
-
-\- The testkit `Runner` directory, including `init\_env` and shared utilities,
-
-&#x20; must remain together.
-
-
-
-\## Run
-
-
-
-From this suite directory:
-
-
-
-```sh
-
-./run.sh
-
+The result is written to checkCDSPfirmware.res in the invocation directory.

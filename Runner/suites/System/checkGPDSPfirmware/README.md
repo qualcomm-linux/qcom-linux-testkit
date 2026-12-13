@@ -1,56 +1,22 @@
-\# checkGPDSPfirmware
+# checkGPDSPfirmware
 
+Checks that every GPDSP remoteproc instance identified on the DUT uses GPDSP firmware and is running.
 
+## Test procedure
 
-Verifies that remoteproc entries using GPDSP firmware are running on the DUT.
+The test searches /sys/class/remoteproc and falls back to /sys/remoteproc when the class path is unavailable. An entry is identified as GPDSP when its remoteproc name or configured firmware contains gpdsp, without regard to letter case.
 
+For each identified entry, the test requires a readable, nonempty firmware attribute containing gpdsp, and a readable state of running. It fails when no GPDSP entry is found, a required attribute is unavailable or invalid, or any identified entry is not running.
 
+## Requirements
 
-\## Test procedure
+The DUT must expose remoteproc information through sysfs. The test requires the testkit Runner directory, including init_env and shared utilities, to remain together.
 
+## Run
 
+From the repository root:
 
-1\. Inspect remoteproc firmware attributes.
+    cd Runner/suites/System/checkGPDSPfirmware
+    ./run.sh
 
-2\. Identify remoteproc entries whose firmware name contains `gpdsp`.
-
-3\. Read the state of every matching remoteproc entry.
-
-4\. Verify that every matching entry reports `running`.
-
-
-
-The test searches `/sys/class/remoteproc` and falls back to `/sys/remoteproc`
-
-if the class path is unavailable.
-
-
-
-\## Expected result
-
-
-
-The test passes when at least one matching GPDSP firmware entry is found and
-
-every matching entry has state `running`.
-
-
-
-It fails if no matching GPDSP firmware is found, a matching entry's state
-
-cannot be read, or any matching entry is not running.
-
-
-
-\## Result
-
-
-
-The test writes its result to:
-
-
-
-```text
-
-checkGPDSPfirmware.res
-
+The result is written to checkGPDSPfirmware.res in the invocation directory.

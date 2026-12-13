@@ -1,7 +1,7 @@
 metadata:
   name: checkGPDSPfirmware
   format: "Lava-Test Test Definition 1.0"
-  description: "Verify that matching GPDSP remoteproc firmware is running"
+  description: "Verify that every identified GPDSP remoteproc instance has matching firmware and is running"
   maintainer:
     - "Qualcomm Linux Testkit"
 
@@ -9,32 +9,9 @@ params: {}
 
 run:
   steps:
-    - |
-      SEARCH_ROOT="${TESTS_DIR:-$PWD}"
-      PUBLISHER="$(find "$SEARCH_ROOT" -type f -path '*/Runner/utils/send-to-lava.sh' -print -quit 2>/dev/null)"
-
-      if [ -z "$PUBLISHER" ]; then
-          echo "Could not find Runner/utils/send-to-lava.sh under $SEARCH_ROOT"
-          exit 1
-      fi
-
-      REPO_PATH="${PUBLISHER%/Runner/utils/send-to-lava.sh}"
-      TEST_DIR="$REPO_PATH/Runner/suites/System/checkGPDSPfirmware"
-      RESULT_FILE="$TEST_DIR/checkGPDSPfirmware.res"
-
-      if [ ! -f "$TEST_DIR/run.sh" ]; then
-          echo "Test script not found: $TEST_DIR/run.sh"
-          exit 1
-      fi
-
-      cd "$TEST_DIR" || exit 1
-      chmod +x ./run.sh
-      ./run.sh || true
-
-      if [ ! -f "$RESULT_FILE" ]; then
-          echo "Result file was not created: $RESULT_FILE"
-          exit 1
-      fi
-
-      cat "$RESULT_FILE"
-      "$PUBLISHER" "$RESULT_FILE"
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/checkGPDSPfirmware"
+    - rm -f checkGPDSPfirmware.res
+    - test -x ./run.sh
+    - ./run.sh || true
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" checkGPDSPfirmware.res --strict --expected-testcase-id checkGPDSPfirmware'
