@@ -119,6 +119,19 @@ if ! systemd_service_is_applicable; then
     test_result_finish SKIP "$SYSTEMD_SERVICE_APPLICABILITY_REASON"
 fi
 
+# The image may contain unit files newer than systemd's loaded configuration.
+# Reload before checking Triggers= or changing either unit so the test exercises
+# the service association that is actually present on disk.
+DAEMON_RELOAD_LOG="$RUN_DIR/systemd-daemon-reload.log"
+BOUNDED_TIMEOUT_EXPIRED=0
+run_with_bounded_timeout 15 systemctl daemon-reload >"$DAEMON_RELOAD_LOG" 2>&1
+DAEMON_RELOAD_STATUS=$?
+DAEMON_RELOAD_TIMED_OUT=$BOUNDED_TIMEOUT_EXPIRED
+log_file_with_label SYSTEMD-DAEMON-RELOAD "$DAEMON_RELOAD_LOG" 30
+if [ "$DAEMON_RELOAD_STATUS" -ne 0 ] || [ "$DAEMON_RELOAD_TIMED_OUT" -eq 1 ]; then
+    test_result_finish FAIL "Could not reload systemd unit configuration (status=$DAEMON_RELOAD_STATUS timed_out=$DAEMON_RELOAD_TIMED_OUT)"
+fi
+
 # Check optional-unit applicability before requiring the logging commands.
 SERVICE_APPLICABILITY_LOG="$RUN_DIR/rsyslog-applicability.properties.log"
 systemd_service_show "$SERVICE_NAME" "$SERVICE_APPLICABILITY_LOG" 5
@@ -292,6 +305,12 @@ if [ "$STOPPED_STATUS" -ne 0 ]; then
     test_result_finish FAIL "Could not verify the stopped state of $SERVICE_NAME (status=$STOPPED_STATUS)"
 fi
 if [ "$SYSTEMD_SERVICE_ACTIVE_STATE" != inactive ]; then
+    log_file_with_label SYSLOG-STOP "$STOP_LOG" 30
+    log_file_with_label SYSLOG-SOCKET-STOP "$SOCKET_STOP_LOG" 30
+    log_file_with_label SYSLOG-SOCKET-STOPPED "$SOCKET_STOPPED_LOG" 30
+    log_file_with_label SYSLOG-SOCKET-START "$SOCKET_START_LOG" 30
+    log_file_with_label SYSLOG-SOCKET-BEFORE-MESSAGE "$SOCKET_STATE_LOG" 30
+    log_file_with_label RSYSLOG-STOPPED "$STOPPED_LOG" 30
     test_result_finish FAIL "$SERVICE_NAME was reactivated before the test message (ActiveState=$SYSTEMD_SERVICE_ACTIVE_STATE)"
 fi
 
