@@ -13,7 +13,6 @@ SERVICE_NAME="adsprpcd.service"
 RES_FILE="$SCRIPT_DIR/${TEST_NAME}.res"
 # Clear any prior result before initialization can exit this runner.
 : >"$RES_FILE" || exit 1
-COMMAND_LOG="$SCRIPT_DIR/${TEST_NAME}.command.log"
 COMMAND_TIMEOUT=30
 STATE_PREFIX="$SCRIPT_DIR/${TEST_NAME}.state"
 
