@@ -157,6 +157,21 @@ parse_args() {
     if [ "${#BOOT_TO}" -gt 5 ] || [ "$BOOT_TO" -gt 86400 ]; then
         test_result_finish FAIL "--boot-to must not exceed 86400 seconds"
     fi
+    case "$PRE_STOP_DELAY" in
+        ''|*[!0-9]*|0[0-9]*)
+            test_result_finish FAIL "--pre-stop-delay requires whole decimal seconds without leading zeros"
+            ;;
+    esac
+    if [ "${#PRE_STOP_DELAY}" -gt 5 ] || [ "$PRE_STOP_DELAY" -gt 86400 ]; then
+        test_result_finish FAIL "--pre-stop-delay must not exceed 86400 seconds"
+    fi
+    case "$FATAL_ON_UNSUSPENDED" in
+        0|1)
+            ;;
+        *)
+            test_result_finish FAIL "FATAL_ON_UNSUSPENDED must be 0 or 1"
+            ;;
+    esac
     if ! command -v awk >/dev/null 2>&1; then
         test_result_finish SKIP "DSP poll validation requires image-provided awk"
     fi

@@ -46,6 +46,10 @@ only on a suitable validation setup.
 
 ADSP also retains `--pre-stop-delay` (30 seconds) and
 `--fatal-on-unsuspended` for explicit SSR. These do not delay passive boot checks.
+`--pre-stop-delay` uses whole decimal seconds without leading zeros, at most
+86400, and `FATAL_ON_UNSUSPENDED` in the environment must be 0 or 1.
+
+The LAVA definition passes each of its parameters on to `run.sh`.
 
 Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 SPDX-License-Identifier: BSD-3-Clause
