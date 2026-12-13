@@ -3986,6 +3986,52 @@ log_file_with_label() {
     return 0
 }
 
+# log_file_with_label_escaped LABEL FILE [MAX_LINES]
+# Replay a file like log_file_with_label(), for captured output such as kernel
+# logs or test tool output. LAVA acts on its protocol records, e.g.
+# <LAVA_SIGNAL_TESTCASE ...>, anywhere in the console output, so a space is
+# inserted after the "<" of every "<LAVA_" in the replayed lines, and a
+# captured record is not acted on again. FILE itself is left unchanged.
+# Returns: 0 after replaying the file. An unreadable file is treated as empty.
+log_file_with_label_escaped() {
+    lfwle_label="$1"
+    lfwle_file="$2"
+    lfwle_max_lines="${3:-0}"
+
+    [ -r "$lfwle_file" ] || return 0
+    case "$lfwle_max_lines" in
+        ''|*[!0-9]*)
+            lfwle_max_lines=0
+            ;;
+    esac
+
+    lfwle_total=$(awk 'END { print NR }' "$lfwle_file" 2>/dev/null)
+    case "$lfwle_total" in
+        ''|*[!0-9]*)
+            lfwle_total=0
+            ;;
+    esac
+
+    awk -v max="$lfwle_max_lines" '
+        max > 0 && NR > max {
+            exit
+        }
+        {
+            gsub(/<LAVA_/, "< LAVA_")
+            print
+        }
+    ' "$lfwle_file" 2>/dev/null | while IFS= read -r lfwle_line; do
+        log_info "[$lfwle_label] $lfwle_line"
+    done
+
+    if [ "$lfwle_max_lines" -gt 0 ] &&
+       [ "$lfwle_total" -gt "$lfwle_max_lines" ]; then
+        log_info "[$lfwle_label] omitted=$((lfwle_total - lfwle_max_lines)) total=$lfwle_total artifact=$lfwle_file"
+    fi
+
+    return 0
+}
+
 # Only apply a timeout if TIMEOUT is set; prefer `timeout`; avoid functestlib here
 runWithTimeoutIfSet() {
   # Normalize TIMEOUT: treat empty or non-numeric as 0
