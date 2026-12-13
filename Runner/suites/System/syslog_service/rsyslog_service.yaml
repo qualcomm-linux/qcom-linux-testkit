@@ -12,5 +12,6 @@ run:
   steps:
     - REPO_PATH=$PWD
     - cd "$REPO_PATH/Runner/suites/System/syslog_service"
+    - rm -f rsyslog_service.res
     - REQUIRE_RSYSLOG="${REQUIRE_RSYSLOG}" ./run.sh || true
     - '"$REPO_PATH/Runner/utils/send-to-lava.sh" rsyslog_service.res --strict --expected-testcase-id rsyslog_service_running'

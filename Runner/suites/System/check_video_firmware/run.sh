@@ -43,27 +43,28 @@ if [ ! -c /dev/video0 ]; then
     test_result_finish FAIL "/dev/video0 is missing or is not a character device"
 fi
 
-DMESG_LOG="$RUN_DIR/dmesg.log"
-if command -v dmesg >/dev/null 2>&1; then
-    BOUNDED_TIMEOUT_EXPIRED=0
-    run_with_bounded_timeout 5 dmesg >"$DMESG_LOG" 2>&1
-    DMESG_STATUS=$?
-    DMESG_TIMED_OUT=${BOUNDED_TIMEOUT_EXPIRED:-0}
-    if [ "$DMESG_STATUS" -eq 0 ] && [ "$DMESG_TIMED_OUT" -eq 0 ]; then
-        VIDEO_LOGS=$(grep -i 'video' "$DMESG_LOG" 2>/dev/null || true)
-        if [ -n "$VIDEO_LOGS" ]; then
-            printf '%s\n' "$VIDEO_LOGS" >"$RUN_DIR/video-kernel-lines.log"
-            log_file_with_label VIDEO-KERNEL "$RUN_DIR/video-kernel-lines.log" 40
-        else
-            log_info "No video-related lines found in dmesg"
-        fi
+VIDEO_DMESG_DIR="$RUN_DIR/video-dmesg"
+VIDEO_SCAN_LOG="$RUN_DIR/video-dmesg-scan.log"
+VIDEO_SCAN_DISPLAY="$RUN_DIR/video-dmesg-scan-display.log"
+scan_dmesg_errors "$VIDEO_DMESG_DIR" 'video|v4l2|venus' >"$VIDEO_SCAN_LOG" 2>&1 || true
+# Keep raw kernel evidence intact, but break angle-bracket protocol markers in
+# the displayed copy so kernel text cannot forge LAVA signals.
+tr '<>' '[]' <"$VIDEO_SCAN_LOG" >"$VIDEO_SCAN_DISPLAY"
+log_file_with_label VIDEO-DMESG-SCAN "$VIDEO_SCAN_DISPLAY" 40
+
+DMESG_LOG="$VIDEO_DMESG_DIR/dmesg_snapshot.log"
+VIDEO_LOGS="$RUN_DIR/video-kernel-lines.log"
+VIDEO_DISPLAY="$RUN_DIR/video-kernel-lines-display.log"
+if [ -s "$DMESG_LOG" ]; then
+    grep -i 'video' "$DMESG_LOG" >"$VIDEO_LOGS" 2>/dev/null || true
+    if [ -s "$VIDEO_LOGS" ]; then
+        tr '<>' '[]' <"$VIDEO_LOGS" >"$VIDEO_DISPLAY"
+        log_file_with_label VIDEO-KERNEL "$VIDEO_DISPLAY" 40
     else
-        log_file_with_label VIDEO-DMESG "$DMESG_LOG" 20
-        log_warn "Kernel-message collection failed or timed out; this is diagnostic only"
+        log_info "No video-related lines found in dmesg"
     fi
 else
-    log_info "dmesg command is unavailable; skipping kernel-log diagnostics"
+    log_warn "Kernel-message collection is unavailable; this is diagnostic only"
 fi
-
 test_result_record PASS "/dev/video0 is present as a character device"
 test_result_finish

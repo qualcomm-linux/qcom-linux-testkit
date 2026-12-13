@@ -12,5 +12,6 @@ run:
   steps:
     - REPO_PATH=$PWD
     - cd "$REPO_PATH/Runner/suites/System/syslog_socket_activation"
+    - rm -f syslog_socket_activation.res
     - REQUIRE_SYSLOG_SOCKET="${REQUIRE_SYSLOG_SOCKET}" ./run.sh || true
     - '"$REPO_PATH/Runner/utils/send-to-lava.sh" syslog_socket_activation.res --strict --expected-testcase-id syslog_socket_activation'

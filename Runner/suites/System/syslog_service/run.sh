@@ -40,6 +40,9 @@ case "${REQUIRE_RSYSLOG:-false}" in
 esac
 
 if ! systemd_service_is_applicable; then
+    if [ "$SERVICE_REQUIRED" = yes ]; then
+        test_result_finish FAIL "$SYSTEMD_SERVICE_APPLICABILITY_REASON"
+    fi
     test_result_finish SKIP "$SYSTEMD_SERVICE_APPLICABILITY_REASON"
 fi
 
