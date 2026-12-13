@@ -37,6 +37,9 @@ runner_install_bounded_timeout_cleanup
 RUN_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") || \
     test_result_finish FAIL "Could not create a unique diagnostics directory"
 
+LOGGING_OUTPUT_DIR="$RUN_DIR"
+export LOGGING_OUTPUT_DIR
+
 case "${REQUIRE_SYSLOG_SOCKET:-false}" in
     1|yes|true|YES|TRUE) SOCKET_REQUIRED=yes ;;
     0|no|false|NO|FALSE) SOCKET_REQUIRED=no ;;
@@ -45,42 +48,43 @@ esac
 
 # shellcheck disable=SC2317 # Invoked by test_result_finalize through TEST_RESULT_CLEANUP.
 syslog_socket_restore_service() {
-    [ "$SERVICE_RESTORE_NEEDED" -eq 1 ] || return 0
-
-    RESTORE_LOG="$RUN_DIR/rsyslog-restore.log"
-    systemd_service_show "$SERVICE_NAME" "$RESTORE_LOG" 5
-    if [ "$SYSTEMD_SERVICE_SHOW_STATUS" -eq 0 ] &&
-       [ "$SYSTEMD_SERVICE_ACTIVE_STATE" = active ] &&
-       [ "$SYSTEMD_SERVICE_SUB_STATE" = running ]; then
-        SERVICE_RESTORE_NEEDED=0
-        log_info "$SERVICE_NAME is active/running after cleanup"
-        return 0
+    RESTORE_STATUS_FINAL=0
+    if [ "$SERVICE_RESTORE_NEEDED" -eq 1 ]; then
+        RESTORE_LOG="$RUN_DIR/rsyslog-restore.log"
+        systemd_service_show "$SERVICE_NAME" "$RESTORE_LOG" 5
+        if [ "$SYSTEMD_SERVICE_SHOW_STATUS" -eq 0 ] &&
+           [ "$SYSTEMD_SERVICE_ACTIVE_STATE" = active ] &&
+           [ "$SYSTEMD_SERVICE_SUB_STATE" = running ]; then
+            SERVICE_RESTORE_NEEDED=0
+            log_info "$SERVICE_NAME is active/running after cleanup"
+        else
+            log_info "Restoring $SERVICE_NAME after the socket activation test"
+            BOUNDED_TIMEOUT_EXPIRED=0
+            run_with_bounded_timeout 15 systemctl start "$SERVICE_NAME" >"$RESTORE_LOG" 2>&1
+            RESTORE_STATUS=$?
+            RESTORE_TIMED_OUT=$BOUNDED_TIMEOUT_EXPIRED
+            log_file_with_label SYSLOG-RESTORE "$RESTORE_LOG" 30
+            if [ "$RESTORE_STATUS" -ne 0 ] || [ "$RESTORE_TIMED_OUT" -eq 1 ]; then
+                log_fail "Could not restore $SERVICE_NAME (status=$RESTORE_STATUS timed_out=$RESTORE_TIMED_OUT)"
+                RESTORE_STATUS_FINAL=1
+            else
+                systemd_service_show "$SERVICE_NAME" "$RESTORE_LOG" 5
+                log_file_with_label SYSLOG-RESTORE-STATE "$RESTORE_LOG" 30
+                if [ "$SYSTEMD_SERVICE_SHOW_STATUS" -ne 0 ] ||
+                   [ "$SYSTEMD_SERVICE_ACTIVE_STATE" != active ] ||
+                   [ "$SYSTEMD_SERVICE_SUB_STATE" != running ]; then
+                    log_fail "$SERVICE_NAME did not return to active/running during cleanup"
+                    RESTORE_STATUS_FINAL=1
+                else
+                    SERVICE_RESTORE_NEEDED=0
+                fi
+            fi
+        fi
     fi
 
-    log_info "Restoring $SERVICE_NAME after the socket activation test"
-    BOUNDED_TIMEOUT_EXPIRED=0
-    run_with_bounded_timeout 15 systemctl start "$SERVICE_NAME" >"$RESTORE_LOG" 2>&1
-    RESTORE_STATUS=$?
-    RESTORE_TIMED_OUT=${BOUNDED_TIMEOUT_EXPIRED:-0}
-    log_file_with_label SYSLOG-RESTORE "$RESTORE_LOG" 30
-    if [ "$RESTORE_STATUS" -ne 0 ] || [ "$RESTORE_TIMED_OUT" -eq 1 ]; then
-        log_fail "Could not restore $SERVICE_NAME (status=$RESTORE_STATUS timed_out=$RESTORE_TIMED_OUT)"
-        return 1
-    fi
-
-    systemd_service_show "$SERVICE_NAME" "$RESTORE_LOG" 5
-    log_file_with_label SYSLOG-RESTORE-STATE "$RESTORE_LOG" 30
-    if [ "$SYSTEMD_SERVICE_SHOW_STATUS" -ne 0 ] ||
-       [ "$SYSTEMD_SERVICE_ACTIVE_STATE" != active ] ||
-       [ "$SYSTEMD_SERVICE_SUB_STATE" != running ]; then
-        log_fail "$SERVICE_NAME did not return to active/running during cleanup"
-        return 1
-    fi
-
-    SERVICE_RESTORE_NEEDED=0
-    return 0
+    logging_cleanup_owned_files
+    return "$RESTORE_STATUS_FINAL"
 }
-
 # shellcheck disable=SC2034 # Read by test_result_finalize from functestlib.sh.
 TEST_RESULT_CLEANUP=syslog_socket_restore_service
 
@@ -90,10 +94,46 @@ if ! systemd_service_is_applicable; then
     fi
     test_result_finish SKIP "$SYSTEMD_SERVICE_APPLICABILITY_REASON"
 fi
-if ! command -v logger >/dev/null 2>&1; then
-    test_result_finish FAIL "logger command is not installed on the DUT"
+
+# Check optional-unit applicability before requiring the logging commands.
+SERVICE_APPLICABILITY_LOG="$RUN_DIR/rsyslog-applicability.properties.log"
+systemd_service_show "$SERVICE_NAME" "$SERVICE_APPLICABILITY_LOG" 5
+SERVICE_APPLICABILITY_STATUS=$SYSTEMD_SERVICE_SHOW_STATUS
+SERVICE_APPLICABILITY_TIMEOUT=$SYSTEMD_SERVICE_SHOW_TIMED_OUT
+SERVICE_APPLICABILITY_LOAD=$SYSTEMD_SERVICE_LOAD_STATE
+log_file_with_label RSYSLOG-APPLICABILITY "$SERVICE_APPLICABILITY_LOG" 30
+if [ "$SERVICE_APPLICABILITY_TIMEOUT" -eq 1 ] ||
+   [ "$SERVICE_APPLICABILITY_STATUS" -ne 0 ]; then
+    test_result_finish FAIL "Could not determine whether $SERVICE_NAME is available (status=$SERVICE_APPLICABILITY_STATUS timed_out=$SERVICE_APPLICABILITY_TIMEOUT)"
 fi
 
+SOCKET_APPLICABILITY_LOG="$RUN_DIR/syslog-socket-applicability.properties.log"
+systemd_service_show "$SOCKET_NAME" "$SOCKET_APPLICABILITY_LOG" 5
+SOCKET_APPLICABILITY_STATUS=$SYSTEMD_SERVICE_SHOW_STATUS
+SOCKET_APPLICABILITY_TIMEOUT=$SYSTEMD_SERVICE_SHOW_TIMED_OUT
+SOCKET_APPLICABILITY_LOAD=$SYSTEMD_SERVICE_LOAD_STATE
+log_file_with_label SYSLOG-SOCKET-APPLICABILITY "$SOCKET_APPLICABILITY_LOG" 30
+if [ "$SOCKET_APPLICABILITY_TIMEOUT" -eq 1 ] ||
+   [ "$SOCKET_APPLICABILITY_STATUS" -ne 0 ]; then
+    test_result_finish FAIL "Could not determine whether $SOCKET_NAME is available (status=$SOCKET_APPLICABILITY_STATUS timed_out=$SOCKET_APPLICABILITY_TIMEOUT)"
+fi
+
+if [ "$SERVICE_APPLICABILITY_LOAD" = not-found ] ||
+   [ "$SERVICE_APPLICABILITY_LOAD" = masked ] ||
+   [ "$SOCKET_APPLICABILITY_LOAD" = not-found ] ||
+   [ "$SOCKET_APPLICABILITY_LOAD" = masked ]; then
+    if [ "$SOCKET_REQUIRED" = yes ]; then
+        test_result_finish FAIL "Required syslog stack unit unavailable (rsyslog=$SERVICE_APPLICABILITY_LOAD syslog-socket=$SOCKET_APPLICABILITY_LOAD)"
+    fi
+    test_result_finish SKIP "Optional syslog stack unit unavailable (rsyslog=$SERVICE_APPLICABILITY_LOAD syslog-socket=$SOCKET_APPLICABILITY_LOAD)"
+fi
+
+if ! CHECK_DEPS_NO_EXIT=1 check_dependencies logger journalctl; then
+    if [ "$SOCKET_REQUIRED" = yes ]; then
+        test_result_finish FAIL "Required syslog stack dependencies are missing"
+    fi
+    test_result_finish SKIP "Optional syslog stack dependencies are missing"
+fi
 SERVICE_LOG="$RUN_DIR/rsyslog-initial.properties.log"
 systemd_service_show "$SERVICE_NAME" "$SERVICE_LOG" 5
 SERVICE_STATUS=$SYSTEMD_SERVICE_SHOW_STATUS

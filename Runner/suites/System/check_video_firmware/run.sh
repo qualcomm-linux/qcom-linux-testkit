@@ -50,7 +50,7 @@ scan_dmesg_errors "$VIDEO_DMESG_DIR" 'video|v4l2|venus' >"$VIDEO_SCAN_LOG" 2>&1 
 # Keep raw kernel evidence intact, but break angle-bracket protocol markers in
 # the displayed copy so kernel text cannot forge LAVA signals.
 tr '<>' '[]' <"$VIDEO_SCAN_LOG" >"$VIDEO_SCAN_DISPLAY"
-log_file_with_label VIDEO-DMESG-SCAN "$VIDEO_SCAN_DISPLAY" 40
+log_file_with_label VIDEO-DMESG-SCAN "$VIDEO_SCAN_DISPLAY"
 
 DMESG_LOG="$VIDEO_DMESG_DIR/dmesg_snapshot.log"
 VIDEO_LOGS="$RUN_DIR/video-kernel-lines.log"

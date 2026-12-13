@@ -218,6 +218,21 @@ while IFS='|' read -r rpath rstate rfirm rname; do
     start_res="NA"
     ping_res="SKIPPED"
 
+    firmware_lower=$(printf '%s' "$rfirm" | tr '[:upper:]' '[:lower:]')
+    fw_lower=$(printf '%s' "$FW" | tr '[:upper:]' '[:lower:]')
+    case "$firmware_lower" in
+        *"$fw_lower"*)
+            ;;
+        *)
+            test_result_record FAIL "$inst_id firmware attribute does not identify $FW (firmware=$rfirm)"
+            boot_res="FAIL"
+            inst_fail=$((inst_fail + 1))
+            RESULT_LINES="$RESULT_LINES
+ $inst_id: firmware=FAIL, boot=$boot_res, stop=$stop_res, start=$start_res, ping=$ping_res"
+            continue
+            ;;
+    esac
+
     # Boot check
     if wait_remoteproc_boot_ready "$rpath" "$BOOT_TO" "$POLL_I" "$OUT_DIR/$inst_id/boot" "$rstate"; then
         test_result_record PASS "$inst_id: boot readiness passed"

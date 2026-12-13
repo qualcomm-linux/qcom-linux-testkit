@@ -15,34 +15,81 @@ logging_run_bounded_command() {
         return 1
     fi
 
+    lrb_owned_output=0
+    if [ "$lrb_output" = /dev/null ]; then
+        if ! logging_create_temp_output; then
+            return 1
+        fi
+        lrb_output=$LOGGING_TEMP_OUTPUT
+        lrb_owned_output=1
+    fi
+
     BOUNDED_TIMEOUT_EXPIRED=0
-    run_with_bounded_timeout 5 "$@" >"$lrb_output" 2>/dev/null
+    run_with_bounded_timeout 5 "$@" >"$lrb_output" 2>&1
     LOGGING_COMMAND_STATUS=$?
     LOGGING_COMMAND_TIMED_OUT=$BOUNDED_TIMEOUT_EXPIRED
     if [ "$LOGGING_COMMAND_TIMED_OUT" -eq 1 ]; then
+        logging_replay_command_failure "$lrb_name" "$lrb_output"
+        [ "$lrb_owned_output" -eq 1 ] && rm -f "$lrb_output"
         log_fail "$lrb_name exceeded its 5-second deadline"
-        return 1
+        return "$LOGGING_COMMAND_STATUS"
     fi
     if [ "$LOGGING_COMMAND_STATUS" -ne 0 ]; then
+        logging_replay_command_failure "$lrb_name" "$lrb_output"
+        [ "$lrb_owned_output" -eq 1 ] && rm -f "$lrb_output"
         log_fail "$lrb_name failed (status=$LOGGING_COMMAND_STATUS)"
-        return 1
+        return "$LOGGING_COMMAND_STATUS"
     fi
+    [ "$lrb_owned_output" -eq 1 ] && rm -f "$lrb_output"
+    return 0
+}
+
+# Retain raw command output under the invocation directory and replay a safe
+# copy so command output cannot forge LAVA protocol signals.
+logging_replay_command_failure() {
+    lrcf_name="$1"
+    lrcf_output="$2"
+    [ -n "${LOGGING_OUTPUT_DIR:-}" ] || return 0
+    [ -f "$lrcf_output" ] || return 0
+
+    LOGGING_COMMAND_SEQUENCE=$((${LOGGING_COMMAND_SEQUENCE:-0} + 1))
+    lrcf_evidence="$LOGGING_OUTPUT_DIR/${lrcf_name}-failure-${LOGGING_COMMAND_SEQUENCE}.log"
+    lrcf_display="$LOGGING_OUTPUT_DIR/.logging-display.$$-${LOGGING_COMMAND_SEQUENCE}"
+    if ! cp "$lrcf_output" "$lrcf_evidence"; then
+        log_warn "Could not retain $lrcf_name output at $lrcf_evidence"
+        return 0
+    fi
+    if tr '<>' '[]' <"$lrcf_evidence" >"$lrcf_display"; then
+        log_file_with_label "LOGGING-$lrcf_name" "$lrcf_display"
+    else
+        log_warn "Could not prepare escaped $lrcf_name output; raw evidence: $lrcf_evidence"
+    fi
+    rm -f "$lrcf_display"
+    log_info "Raw $lrcf_name output retained at $lrcf_evidence"
     return 0
 }
 
 logging_create_temp_output() {
-    lcto_dir=$TMPDIR
+    lcto_dir="${LOGGING_OUTPUT_DIR:-}"
+    [ -n "$lcto_dir" ] || lcto_dir="${TMPDIR:-}"
     [ -n "$lcto_dir" ] || lcto_dir=/tmp
     if ! command -v mktemp >/dev/null 2>&1; then
         log_fail "Could not create a temporary logging output file: mktemp is unavailable"
         return 1
     fi
-    LOGGING_TEMP_OUTPUT="$(mktemp "$lcto_dir/qli-logging.XXXXXX" 2>/dev/null)"
+    LOGGING_TEMP_OUTPUT="$(mktemp "$lcto_dir/.logging-temp.XXXXXX" 2>/dev/null)"
     if [ -z "$LOGGING_TEMP_OUTPUT" ]; then
         log_fail "Could not create a temporary logging output file"
         return 1
     fi
     return 0
+}
+
+# Remove transient query/display files while preserving failure evidence.
+logging_cleanup_owned_files() {
+    [ -n "${LOGGING_OUTPUT_DIR:-}" ] || return 0
+    rm -f "$LOGGING_OUTPUT_DIR"/.logging-temp.* \
+        "$LOGGING_OUTPUT_DIR"/.logging-display.*
 }
 
 # Detect a readable system log file under /var/log for validation.
