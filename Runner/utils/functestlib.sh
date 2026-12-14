@@ -7888,8 +7888,8 @@ wait_remoteproc_boot_ready() (
 
     # Capture boot history before waiting so recovery or ring-buffer turnover
     # cannot erase evidence already available at entry.
-    br_initial_scan_log="$br_out/initial/dmesg_scan.log"
-    br_initial_scan_display="$br_out/initial/dmesg_scan_display.log"
+    br_initial_scan_log="$br_out/initial_dmesg_scan.log"
+    br_initial_scan_display="$br_out/initial_dmesg_scan_display.log"
     br_scan_status=0
     scan_dmesg_errors "$br_out/initial" 'remoteproc|qcom.*pas|qcom_q6v5' 'not a crash|non-fatal' \
         >"$br_initial_scan_log" 2>&1 || br_scan_status=$?
@@ -7935,8 +7935,8 @@ wait_remoteproc_boot_ready() (
     set -- "$br_out/initial/dmesg_snapshot.log"
     br_error_files="$br_out/initial/dmesg_errors.log"
     if [ "$br_state" != "$br_initial" ] || [ "$br_reason" != "ready" ]; then
-        br_final_scan_log="$br_out/final/dmesg_scan.log"
-        br_final_scan_display="$br_out/final/dmesg_scan_display.log"
+        br_final_scan_log="$br_out/final_dmesg_scan.log"
+        br_final_scan_display="$br_out/final_dmesg_scan_display.log"
         br_scan_status=0
         scan_dmesg_errors "$br_out/final" 'remoteproc|qcom.*pas|qcom_q6v5' 'not a crash|non-fatal' \
             >"$br_final_scan_log" 2>&1 || br_scan_status=$?
