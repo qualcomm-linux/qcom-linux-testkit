@@ -8049,7 +8049,7 @@ DSP_ERROR_FILES
     fi
     log_file_with_label DSP-BOOT "$br_out/readiness.log"
     if [ -s "$br_out/fatal_errors.log" ]; then
-        log_file_with_label DSP-FATAL "$br_out/fatal_errors.log"
+        log_file_with_label_escaped DSP-FATAL "$br_out/fatal_errors.log"
     fi
     if [ "$br_access" != "available" ] && [ "$br_access" != "available/available" ]; then
         log_warn "$br_id: kernel crash history is incomplete, provide readable boot kernel logs"
@@ -9555,9 +9555,7 @@ scan_dmesg_errors() {
         else
             log_info "Kernel-log scan found non-benign module errors in $DMESG_ERRORS (history: $DMESG_HISTORY)"
         fi
-        while IFS= read -r line; do
-            log_info "[dmesg] $line"
-        done < "$DMESG_ERRORS"
+        log_file_with_label_escaped dmesg "$DMESG_ERRORS"
         return 0
     fi
     if [ "$DMESG_ACCESS_PROVIDER" = "dmesg" ]; then
