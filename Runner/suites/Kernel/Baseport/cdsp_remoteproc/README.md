@@ -32,6 +32,8 @@ Diagnostics are retained under the invocation CWD in
 Initial state, transitions, elapsed seconds, final state and classification are
 printed to the console. The suite result remains `cdsp_remoteproc.res` in this directory.
 
+The focused LAVA definition checkCDSPfirmware.yaml is colocated with this runner so changed-suite and named-suite selection can discover it. It clears cdsp_remoteproc.res before each invocation and reports the shared runner result.
+
 The passive check never writes start/stop. Existing restart checks remain
 explicitly selected by `--ssr`, with `--stop-to` and `--start-to` retaining their
 10-second defaults and existing environment overrides. These restart timeouts do

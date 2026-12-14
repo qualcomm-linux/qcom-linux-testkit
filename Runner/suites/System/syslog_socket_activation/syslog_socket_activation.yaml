@@ -1,7 +1,7 @@
 metadata:
   name: syslog_socket_activation
   format: "Lava-Test Test Definition 1.0"
-  description: "Verify syslog.socket activates rsyslog.service for a fresh message"
+  description: "Verify syslog.socket and rsyslog log delivery for a fresh test message"
   maintainer:
     - "Qualcomm Linux Testkit"
 

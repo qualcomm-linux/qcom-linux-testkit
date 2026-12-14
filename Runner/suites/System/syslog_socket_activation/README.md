@@ -1,8 +1,10 @@
 # syslog_socket_activation
 
-Checks that sending a fresh syslog message activates `rsyslog.service` through
-`syslog.socket` and that the message appears in the current-boot journal. The
-test uses the shared logging helper to generate and verify a per-run token.
+Checks that `rsyslog.service` is stopped while `syslog.socket` is closed, then
+arms the socket and verifies a fresh test token reaches the rsyslog sink and
+current-boot journal. System log traffic may activate rsyslog while the socket
+is being armed, so the testcase records that state and still requires the
+unique token to reach both destinations.
 
 The test stops `rsyslog.service` during the check and restores it on normal,
 failure, or signal cleanup. Run it on a dedicated test device.

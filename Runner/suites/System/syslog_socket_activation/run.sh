@@ -248,6 +248,7 @@ run_with_bounded_timeout 15 systemctl stop "$SOCKET_NAME" >"$SOCKET_STOP_LOG" 2>
 SOCKET_STOP_STATUS=$?
 SOCKET_STOP_TIMED_OUT=$BOUNDED_TIMEOUT_EXPIRED
 if [ "$SOCKET_STOP_STATUS" -ne 0 ] || [ "$SOCKET_STOP_TIMED_OUT" -eq 1 ]; then
+    log_file_with_label SYSLOG-SOCKET-STOP-FAIL "$SOCKET_STOP_LOG" 30
     test_result_finish FAIL "Could not stop $SOCKET_NAME (status=$SOCKET_STOP_STATUS timed_out=$SOCKET_STOP_TIMED_OUT)"
 fi
 
@@ -270,30 +271,12 @@ run_with_bounded_timeout 15 systemctl stop "$SERVICE_NAME" >"$STOP_LOG" 2>&1
 STOP_STATUS=$?
 STOP_TIMED_OUT=${BOUNDED_TIMEOUT_EXPIRED:-0}
 if [ "$STOP_STATUS" -ne 0 ] || [ "$STOP_TIMED_OUT" -eq 1 ]; then
+    log_file_with_label RSYSLOG-STOP-FAIL "$STOP_LOG" 30
     test_result_finish FAIL "Could not stop $SERVICE_NAME (status=$STOP_STATUS timed_out=$STOP_TIMED_OUT)"
 fi
 
-SOCKET_START_LOG="$RUN_DIR/syslog-socket-start.log"
-BOUNDED_TIMEOUT_EXPIRED=0
-run_with_bounded_timeout 15 systemctl start "$SOCKET_NAME" >"$SOCKET_START_LOG" 2>&1
-SOCKET_START_STATUS=$?
-SOCKET_START_TIMED_OUT=$BOUNDED_TIMEOUT_EXPIRED
-if [ "$SOCKET_START_STATUS" -ne 0 ] || [ "$SOCKET_START_TIMED_OUT" -eq 1 ]; then
-    test_result_finish FAIL "Could not restart $SOCKET_NAME (status=$SOCKET_START_STATUS timed_out=$SOCKET_START_TIMED_OUT)"
-fi
-SOCKET_STATE_LOG="$RUN_DIR/syslog-socket-before-message.properties.log"
-systemd_service_show "$SOCKET_NAME" "$SOCKET_STATE_LOG" 5
-SOCKET_STATE_STATUS=$SYSTEMD_SERVICE_SHOW_STATUS
-SOCKET_STATE_TIMED_OUT=$SYSTEMD_SERVICE_SHOW_TIMED_OUT
-if [ "$SOCKET_STATE_TIMED_OUT" -eq 1 ]; then
-    test_result_finish FAIL "Checking $SOCKET_NAME before the test message exceeded its 5-second deadline"
-fi
-if [ "$SOCKET_STATE_STATUS" -ne 0 ] ||
-   [ "$SYSTEMD_SERVICE_ACTIVE_STATE" != active ]; then
-    test_result_finish FAIL "$SOCKET_NAME was not active while $SERVICE_NAME was stopped"
-fi
-
-
+# Verify the explicit stop while the socket is still closed.
+# Traffic received after the socket is armed may legitimately activate rsyslog before our marker.
 STOPPED_LOG="$RUN_DIR/rsyslog-stopped.properties.log"
 systemd_service_show "$SERVICE_NAME" "$STOPPED_LOG" 5
 STOPPED_STATUS=$SYSTEMD_SERVICE_SHOW_STATUS
@@ -306,12 +289,47 @@ if [ "$STOPPED_STATUS" -ne 0 ]; then
 fi
 if [ "$SYSTEMD_SERVICE_ACTIVE_STATE" != inactive ]; then
     log_file_with_label SYSLOG-STOP "$STOP_LOG" 30
-    log_file_with_label SYSLOG-SOCKET-STOP "$SOCKET_STOP_LOG" 30
-    log_file_with_label SYSLOG-SOCKET-STOPPED "$SOCKET_STOPPED_LOG" 30
-    log_file_with_label SYSLOG-SOCKET-START "$SOCKET_START_LOG" 30
-    log_file_with_label SYSLOG-SOCKET-BEFORE-MESSAGE "$SOCKET_STATE_LOG" 30
     log_file_with_label RSYSLOG-STOPPED "$STOPPED_LOG" 30
-    test_result_finish FAIL "$SERVICE_NAME was reactivated before the test message (ActiveState=$SYSTEMD_SERVICE_ACTIVE_STATE)"
+    test_result_finish FAIL "$SERVICE_NAME did not stop before $SOCKET_NAME was restarted (ActiveState=$SYSTEMD_SERVICE_ACTIVE_STATE)"
+fi
+
+SOCKET_START_LOG="$RUN_DIR/syslog-socket-start.log"
+BOUNDED_TIMEOUT_EXPIRED=0
+run_with_bounded_timeout 15 systemctl start "$SOCKET_NAME" >"$SOCKET_START_LOG" 2>&1
+SOCKET_START_STATUS=$?
+SOCKET_START_TIMED_OUT=$BOUNDED_TIMEOUT_EXPIRED
+if [ "$SOCKET_START_STATUS" -ne 0 ] || [ "$SOCKET_START_TIMED_OUT" -eq 1 ]; then
+    log_file_with_label SYSLOG-SOCKET-START-FAIL "$SOCKET_START_LOG" 30
+    test_result_finish FAIL "Could not restart $SOCKET_NAME (status=$SOCKET_START_STATUS timed_out=$SOCKET_START_TIMED_OUT)"
+fi
+SOCKET_STATE_LOG="$RUN_DIR/syslog-socket-before-message.properties.log"
+systemd_service_show "$SOCKET_NAME" "$SOCKET_STATE_LOG" 5
+SOCKET_STATE_STATUS=$SYSTEMD_SERVICE_SHOW_STATUS
+SOCKET_STATE_TIMED_OUT=$SYSTEMD_SERVICE_SHOW_TIMED_OUT
+if [ "$SOCKET_STATE_TIMED_OUT" -eq 1 ]; then
+    test_result_finish FAIL "Checking $SOCKET_NAME before the test message exceeded its 5-second deadline"
+fi
+if [ "$SOCKET_STATE_STATUS" -ne 0 ] ||
+   [ "$SYSTEMD_SERVICE_ACTIVE_STATE" != active ]; then
+    test_result_finish FAIL "$SOCKET_NAME was not active before the test marker"
+fi
+
+
+PRE_MESSAGE_LOG="$RUN_DIR/rsyslog-before-message.properties.log"
+systemd_service_show "$SERVICE_NAME" "$PRE_MESSAGE_LOG" 5
+PRE_MESSAGE_STATUS=$SYSTEMD_SERVICE_SHOW_STATUS
+PRE_MESSAGE_TIMED_OUT=$SYSTEMD_SERVICE_SHOW_TIMED_OUT
+if [ "$PRE_MESSAGE_TIMED_OUT" -eq 1 ] || [ "$PRE_MESSAGE_STATUS" -ne 0 ]; then
+    test_result_finish FAIL "Could not snapshot $SERVICE_NAME before the test message (status=$PRE_MESSAGE_STATUS timed_out=$PRE_MESSAGE_TIMED_OUT)"
+fi
+if [ "$SYSTEMD_SERVICE_ACTIVE_STATE" = active ] && [ "$SYSTEMD_SERVICE_SUB_STATE" = running ]; then
+    log_info "$SERVICE_NAME activated while $SOCKET_NAME was armed; verifying delivery of the unique test marker"
+elif [ "$SYSTEMD_SERVICE_ACTIVE_STATE" = activating ]; then
+    log_info "$SERVICE_NAME is activating while $SOCKET_NAME is armed; verifying delivery of the unique test marker"
+elif [ "$SYSTEMD_SERVICE_ACTIVE_STATE" = inactive ]; then
+    log_info "$SERVICE_NAME remains stopped with $SOCKET_NAME armed; the test marker should activate it"
+else
+    test_result_finish FAIL "$SERVICE_NAME entered unexpected state before the test message (ActiveState=$SYSTEMD_SERVICE_ACTIVE_STATE SubState=$SYSTEMD_SERVICE_SUB_STATE)"
 fi
 
 log_info "Emitting a fresh-token syslog message through the shared logging helper"
@@ -324,6 +342,7 @@ log_file_with_label SYSLOG-STOP "$SOCKET_STOP_LOG" 30
 log_file_with_label SYSLOG-SOCKET-STOPPED "$SOCKET_STOPPED_LOG" 30
 log_file_with_label SYSLOG-SOCKET-START "$SOCKET_START_LOG" 30
 log_file_with_label SYSLOG-SOCKET-BEFORE-MESSAGE "$SOCKET_STATE_LOG" 30
+log_file_with_label RSYSLOG-BEFORE-MESSAGE "$PRE_MESSAGE_LOG" 30
 
 ATTEMPT=1
 SERVICE_ACTIVE=0
@@ -351,5 +370,5 @@ if ! logging_verify_test_message_in_journalctl 5 1; then
     test_result_finish FAIL "The unique syslog message was not found in the current-boot journal"
 fi
 
-test_result_record PASS "$SERVICE_NAME was activated by a fresh syslog message and returned to active/running"
+test_result_record PASS "Fresh syslog marker was delivered to the configured rsyslog sink and journal; $SERVICE_NAME is active/running"
 test_result_finish
