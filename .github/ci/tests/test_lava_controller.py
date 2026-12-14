@@ -1,0 +1,357 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Offline controller regression tests, no credentials, targets or PR execution."""
+
+from pathlib import Path
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / ".github/workflows"))
+import lava_pr_validation as controller
+import lava_pr_prepare as preparation
+
+BASE, HEAD, MERGE, PLAN, CONTROLLER = (char * 40 for char in "abcde")
+SUITE = "Runner/suites/Kernel/Example"
+DEFINITION = f"{SUITE}/Example.yaml"
+
+
+def pull_request():
+    return dict(number=42, state="open", html_url="https://github.com/example/repo/pull/42",
+                head=dict(sha=HEAD, repo=dict(full_name="example/testkit")),
+                base=dict(sha=BASE, ref="main"), merge_commit_sha=MERGE, mergeable=True)
+
+
+class OfflineTest(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.folder = Path(self.temporary.name)
+        # Fail closed if any test accidentally reaches the real APIs.
+        network = patch("requests.sessions.Session.request", side_effect=AssertionError("Unexpected network access"))
+        network.start()
+        self.addCleanup(network.stop)
+        environment = patch.dict(os.environ, {
+            "PR_NUMBER": "42", "PR_REVISION": HEAD, "VALIDATION_RUN_ID": "123",
+            "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_RUN_NUMBER": "4",
+            "GITHUB_SHA": CONTROLLER, "GITHUB_OUTPUT": str(self.folder / "outputs"),
+            "INCLUDE_META_QCOM": "false", "SUBMIT_REQUEST": "true",
+        }, clear=True)
+        environment.start()
+        self.addCleanup(environment.stop)
+
+
+class RevisionTests(OfflineTest):
+    def test_current_head_requires_exact_merge_parents(self):
+        gh = Mock()
+        gh.get.side_effect = [{"object": {"sha": BASE}}, {"parents": [{"sha": BASE}, {"sha": HEAD}]}]
+        result = controller.test_revision(gh, pull_request(), HEAD)
+        self.assertEqual(result, dict(tested_sha=MERGE, tested_repository=controller.REPOSITORY,
+                                     base_sha=BASE, source_mode="base-plus-pr"))
+
+    def test_conflicts_stop_before_merge_lookup_or_hardware(self):
+        gh = Mock()
+        gh.get.return_value = {"object": {"sha": BASE}}
+        with self.assertRaisesRegex(ValueError, "merge conflicts"):
+            controller.test_revision(gh, pull_request() | {"mergeable": False}, HEAD)
+        gh.get.assert_called_once_with(f"/repos/{controller.REPOSITORY}/git/ref/heads/main")
+
+    def test_unknown_merge_is_retried_boundedly(self):
+        pr = pull_request() | {"merge_commit_sha": None, "mergeable": None}
+        gh = Mock()
+        gh.get.side_effect = [{"object": {"sha": BASE}}, pr, pr]
+        with patch.object(controller.time, "sleep") as sleep, self.assertRaisesRegex(ValueError, "not available"):
+            controller.test_revision(gh, pr, HEAD)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(gh.get.call_count, 3)
+
+    def test_merge_becomes_available_after_refresh(self):
+        gh = Mock()
+        gh.get.side_effect = [{"object": {"sha": BASE}}, pull_request(),
+                              {"parents": [{"sha": BASE}, {"sha": HEAD}]}]
+        with patch.object(controller.time, "sleep"):
+            result = controller.test_revision(gh, pull_request() | {"merge_commit_sha": None}, HEAD)
+        self.assertEqual(result["tested_sha"], MERGE)
+
+    def test_wrong_parents_and_moving_head_or_base_are_rejected(self):
+        for field in ("base", "head"):
+            with self.subTest(field=field), patch.object(controller.time, "sleep"):
+                moved = pull_request()
+                moved[field]["sha"] = "f" * 40
+                gh = Mock()
+                gh.get.side_effect = lambda path: (
+                    {"object": {"sha": BASE}} if "/git/ref/" in path else
+                    {"parents": [{"sha": HEAD}, {"sha": BASE}]} if "/git/commits/" in path else moved)
+                with self.assertRaisesRegex(ValueError, "not available"):
+                    controller.test_revision(gh, pull_request(), HEAD)
+
+    def test_stale_pr_metadata_cannot_pin_an_old_base(self):
+        gh = Mock()
+        stale = pull_request()
+        stale["base"]["sha"] = "f" * 40
+        gh.get.side_effect = [{"object": {"sha": BASE}},
+                              {"parents": [{"sha": "f" * 40}, {"sha": HEAD}]}, pull_request(),
+                              {"parents": [{"sha": BASE}, {"sha": HEAD}]}]
+        with patch.object(controller.time, "sleep"):
+            result = controller.test_revision(gh, stale, HEAD)
+        self.assertEqual(result["base_sha"], BASE)
+
+    def test_historical_head_does_not_require_merge(self):
+        gh = Mock()
+        result = controller.test_revision(gh, pull_request(), "f" * 40)
+        self.assertEqual(result["source_mode"], "historical-head")
+        self.assertEqual(result["tested_sha"], "f" * 40)
+        gh.get.assert_not_called()
+
+    def test_begin_pins_and_reruns_preserve_legacy_or_merge_inputs(self):
+        for mode in ("new", "legacy", "merged"):
+            with self.subTest(mode=mode):
+                previous = None if mode == "new" else dict(pr=42, sha=HEAD, lava_url=controller.LAVA)
+                pins = dict(tested_sha=MERGE, base_sha=BASE, tested_repository=controller.REPOSITORY,
+                            source_mode="base-plus-pr", controller_sha=CONTROLLER)
+                if mode == "merged":
+                    previous.update(pins)
+                gh = Mock()
+                gh.get.side_effect = [pull_request(), {"status": "identical"}, {"object": {"sha": BASE}},
+                                      {"parents": [{"sha": BASE}, {"sha": HEAD}]}]
+                with patch.object(controller, "github", return_value=gh), \
+                        patch.object(controller, "previous_request", return_value=previous), \
+                        patch.object(controller, "update_validation_status"):
+                    controller.begin_request(self.folder)
+                saved = json.loads((self.folder / "context.json").read_text())
+                self.assertEqual(saved["sha"], HEAD)
+                if mode == "legacy":
+                    self.assertNotIn("tested_sha", saved)
+                else:
+                    self.assertEqual({key: saved[key] for key in pins}, pins)
+
+
+class PreparationTests(OfflineTest):
+    def setUp(self):
+        super().setUp()
+        self.repo = self.folder / "git-fixture"
+        self.repo.mkdir()
+        self.real_git = preparation.git
+        self.git("init", "-b", "base")
+        self.git("config", "user.name", "Controller fixture")
+        self.git("config", "user.email", "fixture@example.invalid")
+        for name in ("Example", "Unrelated"):
+            suite = self.repo / "Runner/suites/Kernel" / name
+            suite.mkdir(parents=True)
+            # This would leave proof if PR code were ever accidentally executed.
+            (suite / "run.sh").write_text("#!/bin/sh\ntouch SHOULD_NOT_RUN\n")
+            (suite / f"{name}.yaml").write_text(yaml.safe_dump({
+                "metadata": {"name": name, "format": "Lava-Test Test Definition 1.0"},
+                "run": {"steps": ["./run.sh"]},
+            }))
+        (self.repo / "Runner/utils").mkdir()
+        (self.repo / "Runner/utils/helper.sh").write_text("# original\n")
+        self.commit("common")
+        self.git("checkout", "-b", "proposal")
+        (self.repo / "Runner/utils/helper.sh").write_text("# PR library change\n")
+        (self.repo / DEFINITION).write_text((self.repo / DEFINITION).read_text() + "params:\n  MODE: changed\n")
+        self.head = self.commit("PR")
+        self.git("checkout", "base")
+        (self.repo / "base-only").write_text("new base content\n")
+        self.base = self.commit("base")
+        self.git("merge", "--no-ff", "proposal", "-m", "merge")
+        self.merge = self.git("rev-parse", "HEAD").decode().strip()
+        self.pr = pull_request()
+        self.pr["head"]["sha"], self.pr["base"]["sha"] = self.head, self.base
+        self.pr["merge_commit_sha"] = self.merge
+        self.pins = dict(pr=42, sha=self.head, run_id="123", run_attempt="1", lava_url=controller.LAVA,
+                         tested_sha=self.merge, base_sha=self.base, tested_repository=controller.REPOSITORY,
+                         source_mode="base-plus-pr", controller_sha=CONTROLLER)
+
+        def local_git(directory, *arguments):
+            if arguments == ("rev-parse", "HEAD") and str(directory) == "/fixture-plans":
+                return PLAN.encode()
+            if arguments[0] == "fetch":
+                arguments = (*arguments[:2], str(self.repo), *arguments[3:])
+            return self.real_git(directory, *arguments)
+
+        redirect = patch.object(preparation, "git", side_effect=local_git)
+        redirect.start()
+        self.addCleanup(redirect.stop)
+
+    def git(self, *arguments):
+        return self.real_git(self.repo, *arguments)
+
+    def commit(self, message):
+        self.git("add", ".")
+        self.git("commit", "-m", message)
+        return self.git("rev-parse", "HEAD").decode().strip()
+
+    def test_snapshot_contains_base_and_pr_but_diff_only_selects_pr(self):
+        source, sha, _, changed, _ = preparation.snapshot(self.folder, self.pr, self.head, self.pins)
+        self.assertEqual(sha, self.head)
+        self.assertTrue((source / "base-only").is_file())
+        self.assertEqual((source / "Runner/utils/helper.sh").read_text(), "# PR library change\n")
+        self.assertNotIn("base-only", [row["path"] for row in changed])
+        owners, _, by_suite = preparation.catalogue(source)
+        selected = preparation.affected_suites(changed, owners, {"associations": {}})
+        self.assertEqual(set(selected), {SUITE})
+        self.assertEqual(set(preparation.named_suites("Example", by_suite)), {SUITE})
+        self.assertFalse(list(self.folder.rglob("SHOULD_NOT_RUN")))
+
+    def test_snapshot_rejects_merge_with_wrong_parent(self):
+        with self.assertRaisesRegex(ValueError, "exact base and PR head"):
+            preparation.snapshot(self.folder, self.pr, self.head, self.pins | {"tested_sha": self.head})
+
+    def test_historical_source_cannot_override_requested_revision(self):
+        pins = dict(source_mode="historical-head", tested_sha=self.merge, tested_repository="example/testkit")
+        with self.assertRaisesRegex(ValueError, "must match the requested PR revision"):
+            preparation.snapshot(self.folder, self.pr, self.head, pins)
+
+    def test_prepare_wires_pinned_archive_and_legacy_git_into_job(self):
+        for mode in ("base-plus-pr", "historical-head", "legacy"):
+            with self.subTest(mode=mode):
+                output = self.folder / mode
+                output.mkdir()
+                pins = dict(self.pins)
+                if mode != "base-plus-pr":
+                    pins.pop("base_sha")
+                    pins.update(tested_sha=self.head, tested_repository="example/testkit", source_mode=mode)
+                if mode == "legacy":
+                    for key in ("tested_sha", "tested_repository", "source_mode", "controller_sha"):
+                        pins.pop(key)
+                controller.save_json(output / "context.json", pins)
+                controller.save_json(output / "target-matrix.json", {
+                    "selected": ["fixture-board"], "plans_revision": PLAN,
+                })
+                tested = pins.get("tested_sha", self.head)
+                repository = pins.get("tested_repository", "example/testkit")
+                url = f"https://github.com/{repository}/archive/{tested}.tar.gz"
+
+                def render(plans, target, context, config, **kwargs):
+                    self.assertEqual(context["TEST_DEFINITIONS_REVISION"], tested)
+                    self.assertEqual(context["TEST_DEFINITIONS_REPOSITORY"], f"https://github.com/{repository}")
+                    context.update(expected_device_type="fixture-board", excluded_definitions=[])
+                    definitions = [{"name": name, "path": f"Runner/suites/Kernel/{name}/{name}.yaml",
+                                    "from": "url", "repository": url, "strip-components": 1}
+                                   for name in ("Example", "Unrelated")]
+                    return {"pre-merge-basic": {"device_type": "fixture-board", "actions": [
+                        {"test": {"definitions": definitions}}], "timeouts": {"job": {"minutes": 10}}}}, []
+
+                gh = Mock()
+                # The base may advance while this request waits for a slot.
+                gh.get.return_value = (self.pr | {"base": {"sha": self.merge, "ref": "main"}}
+                                       if mode == "base-plus-pr" else self.pr)
+                build = dict(id=456, prefix="https://example.invalid/images/", url="https://example.invalid/run",
+                             images={"fixture-board": "https://example.invalid/image.tar.gz"})
+                # A failed validate job can rerun without rerunning request.
+                # Its old context must retain the pinned merge and base.
+                with patch.dict(os.environ, {"PR_REVISION": self.head, "LAVA_PLANS_PATH": "/fixture-plans",
+                                             "GITHUB_RUN_ATTEMPT": "2"}), \
+                        patch.object(preparation, "github", return_value=gh), \
+                        patch.object(preparation, "previous_request", return_value=None), \
+                        patch.object(preparation, "artifact_token_name", return_value="fixture-token-name"), \
+                        patch.object(preparation, "validate_target_templates"), \
+                        patch.object(preparation, "select_build", return_value=build), \
+                        patch.object(preparation, "check_download"), \
+                        patch.object(preparation, "render_baseline", side_effect=render):
+                    preparation.prepare(output)
+                manifest = json.loads((output / "manifest.json").read_text())
+                self.assertEqual(manifest["sha"], self.head)
+                self.assertEqual(manifest["run_attempt"], "2")
+                self.assertEqual(len(manifest["jobs"]), 1)
+                job = yaml.safe_load((output / manifest["jobs"][0]["file"]).read_text())
+                definitions = preparation.entries(job)
+                self.assertEqual([item["path"] for item in definitions], [DEFINITION])
+                self.assertEqual(job["metadata"]["testkit-sha"], self.head)
+                if mode == "base-plus-pr":
+                    self.assertEqual(job["metadata"]["testkit-tested-sha"], self.merge)
+                    self.assertEqual(definitions[0]["from"], "url")
+                    self.assertEqual(definitions[0]["repository"], url)
+                    self.assertEqual(definitions[0]["strip-components"], 1)
+                    self.assertNotIn("revision", definitions[0])
+                else:
+                    self.assertEqual(definitions[0]["from"], "git")
+                    self.assertEqual(definitions[0]["revision"], self.head)
+                self.assertFalse(list(output.rglob("SHOULD_NOT_RUN")))
+
+
+class ReportingTests(OfflineTest):
+    def test_report_keeps_outcomes_and_warns_for_changed_base_and_head(self):
+        gh = Mock()
+        pr = pull_request()
+        pr["base"]["sha"], pr["head"]["sha"] = "f" * 40, "f" * 40
+        gh.get.side_effect = [pr, {"object": {"sha": "f" * 40}}]
+        gh.pages.return_value = []
+        manifest = dict(pr=42, sha=HEAD, base_sha=BASE, tested_sha=MERGE, controller_sha=CONTROLLER,
+                        source_mode="base-plus-pr", lava_url=controller.LAVA, run_id="123",
+                        run_attempt="1", submit_requested=True, jobs=[])
+        rows = [dict(target="fixture-board", group="basic", name=verdict, coverage="PR addition",
+                     counts={verdict: 1} if verdict != "error" else {}, job=12,
+                     errors=["fixture error"] if verdict == "error" else [], tests=[])
+                for verdict in ("pass", "fail", "skip", "error")]
+        manifest["jobs"] = [dict(key="fixture", target="fixture-board", group="basic", definitions=[
+            dict(name=row["name"], path=f"{row['name']}.yaml") for row in rows])]
+        controller.save_json(self.folder / "results.json", dict(
+            run_id="123", run_attempt="1", sha=HEAD, request_digest=controller.digest(manifest),
+            rows=rows, evidence=[], cleanup_complete=True))
+        with patch.object(controller, "github", return_value=gh):
+            self.assertEqual(controller.finish_jobs(self.folder, manifest, lifecycle=False), 1)
+        report = (self.folder / "pr-summary.md").read_text()
+        for expected in (BASE, HEAD, MERGE, CONTROLLER, "base branch has changed", "PR head has changed",
+                         "PASS", "FAIL", "SKIP", "ERROR"):
+            self.assertIn(expected, report)
+        self.assertIn("fixture error", (self.folder / "diagnostics.md").read_text())
+        self.assertEqual(gh.request.call_args.kwargs["json"]["body"], report.rstrip())
+        changed = manifest | {"tested_sha": HEAD}
+        with self.assertRaisesRegex(ValueError, "immutable request"):
+            controller.finish_jobs(self.folder, changed, lifecycle=False)
+
+
+class SchedulingTests(OfflineTest):
+    def test_cancellation_refuses_another_run_or_attempt(self):
+        api = Mock(username="fixture-user")
+        for run, attempt in (("other", "1"), ("123", "2")):
+            job = dict(id=12, state="Running", submitter="fixture-user", metadata={
+                "testkit-workflow-run": run, "testkit-workflow-attempt": attempt,
+                "testkit-request-key": "fixture",
+            })
+            with self.subTest(run=run, attempt=attempt), self.assertRaisesRegex(RuntimeError, "another run or attempt"):
+                controller.cancel_owned_job(api, job, "123", wait_seconds=0, run_attempt="1")
+        api.request.assert_not_called()
+
+    def test_busy_matching_board_is_eligible_missing_tag_does_not_block_other_jobs(self):
+        path = self.folder / "source" / DEFINITION
+        path.parent.mkdir(parents=True)
+        path.write_text("metadata: {name: Example}\n")
+        jobs = []
+        for tag in ("available", "missing"):
+            job = dict(device_type="fixture-board", tags=[tag], actions=[{"test": {"definitions": [
+                {"name": "Example", "path": DEFINITION}]}}])
+            filename = f"{tag}.yaml"
+            (self.folder / filename).write_text(yaml.safe_dump(job))
+            jobs.append(dict(key=tag, target="fixture-board", group=tag, file=filename,
+                             device_type="fixture-board", definition_hash=controller.digest(job),
+                             definitions=[{"path": DEFINITION}]))
+        api = Mock()
+        inventory = {
+            "/api/v0.2/tags/": [{"name": "available", "id": 1}, {"name": "missing", "id": 2}],
+            "/api/v0.2/devices/": [dict(hostname="board", device_type="fixture-board", tags=[1],
+                                       worker_host="worker", health="Good", state="Running")],
+            "/api/v0.2/workers/": [dict(hostname="worker", state="Online", health="Active")],
+        }
+        api.pages.side_effect = lambda path, **kwargs: inventory[path]
+        manifest = dict(lava_url=controller.LAVA, artifact_token_name="fixture", jobs=jobs, run_id="123")
+        with patch.object(controller, "definition_validation_error", return_value=""):
+            results = controller.validate_jobs(api, self.folder, manifest)
+        self.assertEqual(results[0]["eligible"], ["board"])
+        self.assertEqual(results[0]["error"], "")
+        self.assertTrue(results[1]["skip"])
+        self.assertIn("missing tags", results[1]["error"])
+        api.request.assert_called_once_with("HEAD", "/api/v0.2/remote-artifact-tokens/fixture/")
+
+
+if __name__ == "__main__":
+    unittest.main()

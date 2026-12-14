@@ -23,7 +23,7 @@ on:
         description: Comma-separated suite or YAML names, e.g. Ethernet_Inventory_Validation,AudioPlayback_Config01. Empty selects changed suites.
         type: string
       revision:
-        description: Full PR commit SHA, empty resolves current PR head. Reruns retain the original SHA.
+        description: Full PR commit SHA, empty tests current head merged with its base. Historical SHAs test that head alone. Reruns retain original revisions.
         type: string
       distro:
         description: Image distro or exact Yocto build profile from master. Unpublished profiles/boards are reported without substitution.

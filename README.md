@@ -193,6 +193,20 @@ jobs per queue. A request waits for its assigned queue, even if another queue is
 idle. Runs for the same PR remain serialized. Short request, reporting and
 recovery jobs run separately, and LAVA schedules the selected board jobs.
 
+New current-head requests test the exact GitHub merge candidate, combining the
+PR's runners, YAML and shared libraries with its captured base branch. Conflicts
+must be resolved before submitting hardware jobs. The controller itself runs
+from trusted `main`, PR controller changes are checked separately by the
+secret-free **LAVA controller checks** workflow without reserving hardware.
+This offline check does not replace device validation.
+
+Reports record the PR, base, tested-code and controller revisions and warn when
+the PR or base changes. Reruns keep the original revisions, start a new request
+to validate updated code. Explicit historical PR revisions run without a merge
+and are marked as historical evidence. Existing saved runs keep their original
+source method. Test selection is unchanged, use `test_names`, `selections` or
+`include_meta_qcom` to add relevant regression coverage for shared changes.
+
 Other CI systems can invoke the same suites and collect their result files
 and artifacts.
 

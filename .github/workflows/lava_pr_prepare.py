@@ -65,7 +65,7 @@ def git(directory, *arguments):
         env=dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1"))
 
 
-def snapshot(folder, pr, requested):
+def snapshot(folder, pr, requested, validation=None):
     """Use git objects as data, never checkout hooks, submodules or PR executables."""
     repository = pr["head"]["repo"]["full_name"]
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
@@ -73,13 +73,31 @@ def snapshot(folder, pr, requested):
     sha = requested or pr["head"]["sha"]
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise ValueError("revision must be a full lowercase commit SHA")
+    validation = validation or {}
+    if validation.get("source_mode") not in {None, "base-plus-pr", "historical-head"}:
+        raise ValueError("Unknown test source mode")
+    merged = validation.get("source_mode") == "base-plus-pr"
+    base_tip = validation["base_sha"] if merged else pr["base"]["sha"]
+    tested_sha = validation["tested_sha"] if merged else sha
+    if not all(re.fullmatch(r"[0-9a-f]{40}", value) for value in (base_tip, tested_sha)):
+        raise ValueError("Base and tested revisions must be full commit SHAs")
+    if merged and validation.get("tested_repository") != REPOSITORY:
+        raise ValueError("Merge candidate must belong to the base repository")
+    if not merged and (validation.get("tested_sha", sha) != sha or
+                       validation.get("tested_repository", repository) != repository):
+        raise ValueError("Historical or legacy source must match the requested PR revision")
     bare = folder / "source.git"
     bare.mkdir()
     git(bare, "init", "--bare")
-    git(bare, "fetch", "--no-tags", f"https://github.com/{REPOSITORY}.git", pr["base"]["sha"])
+    git(bare, "fetch", "--no-tags", f"https://github.com/{REPOSITORY}.git", base_tip)
     git(bare, "fetch", "--no-tags", f"https://github.com/{repository}.git", pr["head"]["sha"])
     git(bare, "merge-base", "--is-ancestor", sha, pr["head"]["sha"])
-    base = git(bare, "merge-base", pr["base"]["sha"], sha).decode().strip()
+    if merged:
+        git(bare, "fetch", "--no-tags", f"https://github.com/{REPOSITORY}.git", tested_sha)
+        parents = git(bare, "show", "-s", "--format=%P", tested_sha).decode().split()
+        if parents != [base_tip, sha]:
+            raise ValueError("Saved merge candidate does not contain the exact base and PR head")
+    base = git(bare, "merge-base", base_tip, sha).decode().strip()
     fields = git(bare, "diff", "--name-status", "-z", "--find-renames", base, sha).decode().split("\0")
     changed = []
     while fields and fields[0]:
@@ -90,7 +108,7 @@ def snapshot(folder, pr, requested):
             changed.append({"status": status, "path": fields.pop(0)})
     destination = folder / "source"
     destination.mkdir()
-    with tarfile.open(fileobj=io.BytesIO(git(bare, "archive", sha))) as archive:
+    with tarfile.open(fileobj=io.BytesIO(git(bare, "archive", tested_sha))) as archive:
         for member in archive:
             path = PurePosixPath(member.name)
             if path.is_absolute() or ".." in path.parts:
@@ -1398,8 +1416,16 @@ def prepare(folder):
         variant = "base" if image_type == "multimedia" else "overlay"
         variants = {variant: variants[variant]}
     image_name = next(iter(variants.values()))
-    source, sha, base, changes, repository = snapshot(
-        folder, pr, previous["sha"] if previous else os.environ.get("PR_REVISION", ""))
+    validation = json.loads((folder / "context.json").read_text(encoding="utf-8"))
+    requested = previous["sha"] if previous else os.environ.get("PR_REVISION", "") or pr["head"]["sha"]
+    if (validation["pr"] != number or validation["sha"] != requested or
+            validation["run_id"] != run_id or not 1 <= int(validation["run_attempt"]) <= int(attempt) or
+            validation["lava_url"] != LAVA):
+        raise ValueError("Request context does not match this preparation, run begin again")
+    provenance_keys = ("tested_sha", "tested_repository", "base_sha", "source_mode", "controller_sha")
+    if previous and any(validation.get(key) != previous.get(key) for key in provenance_keys):
+        raise ValueError("Rerun source revisions differ from the saved request")
+    source, sha, base, changes, repository = snapshot(folder, pr, requested, validation)
     if previous:
         if repository != previous["repository"]:
             raise ValueError("The PR source repository changed, use a new manual validation run")
@@ -1457,7 +1483,9 @@ def prepare(folder):
         if (legacy_media and dispatcher_access["qli_token"] != access.get("qli_token") and
                 urlsplit(audio_url).hostname == "qli-prod-artifacts.qualcomm.com"):
             check_download(audio_url, dispatcher_access)
-    source_url = f"https://github.com/{repository}/archive/{sha}.tar.gz"
+    tested_repository = validation.get("tested_repository", repository)
+    tested_sha = validation.get("tested_sha", sha)
+    source_url = f"https://github.com/{tested_repository}/archive/{tested_sha}.tar.gz"
     manifest = dict(pr=number, sha=sha, merge_base=base, repository=repository,
                     distro=distro, image_type=image_type, build=build, run_id=run_id,
                     run_attempt=attempt, changes=changes, lava_url=LAVA,
@@ -1473,6 +1501,7 @@ def prepare(folder):
                     unavailable_targets=list(target_matrix.get("unavailable", [])),
                     submit_requested=os.environ.get("SUBMIT_REQUEST", "false").lower() == "true",
                     request_minutes=config["request_minutes"])
+    manifest.update({key: validation[key] for key in provenance_keys if key in validation})
     media_cache = {}
     if not legacy_media:
         manifest["media_assets"] = deepcopy(previous["media_assets"]) if previous else {}
@@ -1502,8 +1531,8 @@ def prepare(folder):
                        AUTH_HEADER_NAME="QLIAuthorization", AUTH_HEADER_TOKEN=token_name,
                        DOCKER_IMAGE_POSTPROCESS=config["postprocess_image"],
                        target_downloads_timeout=40, target_deploy_timeout=20, TARGET_BOOT_TIMEOUT=10,
-                       TEST_DEFINITIONS_REPOSITORY=f"https://github.com/{repository}",
-                       TEST_DEFINITIONS_REVISION=sha, TEST_DEFINITIONS_REVISION_SHA=sha,
+                       TEST_DEFINITIONS_REPOSITORY=f"https://github.com/{tested_repository}",
+                       TEST_DEFINITIONS_REVISION=tested_sha, TEST_DEFINITIONS_REVISION_SHA=tested_sha,
                        PR_NUMBER=str(number), PR_URL=pr["html_url"])
         if native:
             try:
@@ -1593,12 +1622,17 @@ def prepare(folder):
             definitions = entries(job)
             if any(item.get("repository") != source_url for item in definitions):
                 raise ValueError("All test definitions must use the exact PR archive")
-            # Fetch definitions with git on the dispatcher.
-            # This does not require git in the image or execute PR code here.
+            # GitHub merge commits live outside normal clone refs. Keep the
+            # immutable archive for them, LAVA's git checkout cannot fetch it.
+            # Retain git for historical heads and pre-migration reruns.
             for definition in definitions:
-                definition.update({"from": "git", "repository": f"https://github.com/{repository}.git",
-                                   "revision": sha})
-                definition.pop("strip-components", None)
+                if validation.get("source_mode") == "base-plus-pr":
+                    definition.update({"from": "url", "strip-components": 1})
+                    definition.pop("revision", None)
+                else:
+                    definition.update({"from": "git", "repository": f"https://github.com/{repository}.git",
+                                       "revision": sha})
+                    definition.pop("strip-components", None)
             key = "testkit-" + digest(dict(lava_url=LAVA, run_id=run_id, sha=sha, repository=repository, build=build["prefix"],
                                           distro=distro, target=target, group=group, job=job))[:32]
             job["job_name"] = key
@@ -1606,6 +1640,8 @@ def prepare(folder):
                                                      "testkit-workflow-run": run_id,
                                                      "testkit-workflow-attempt": attempt,
                                                      "testkit-sha": sha})
+            job["metadata"].update({f"testkit-{key.replace('_', '-')}": validation[key]
+                                    for key in provenance_keys if key in validation})
             if native:
                 job["metadata"].update({"distro": distro, "suite": build["release"], "variant": build["variant"],
                                         "build-url": build["prefix"], "build-run-id": str(build["id"]),

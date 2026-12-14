@@ -353,6 +353,35 @@ def update_validation_status(gh, context, status, summary, conclusion=None):
         gh.request("POST", f"{endpoint}/statuses/{context['sha']}", json=payload)
 
 
+def test_revision(gh, pr, sha):
+    """Pin GitHub's merge candidate only when it contains the exact base and head."""
+    if sha != pr["head"]["sha"]:
+        # Keep explicit historical revisions available for debugging. They are
+        # not evidence for integrating the current PR into the current base.
+        return dict(tested_sha=sha, tested_repository=pr["head"]["repo"]["full_name"],
+                    source_mode="historical-head")
+    # PR metadata and its merge candidate can lag behind an updated branch.
+    base = gh.get(f"/repos/{REPOSITORY}/git/ref/heads/main")["object"]["sha"]
+    if not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{40}", base):
+        raise ValueError("Base branch revision must be a full commit SHA")
+    for attempt in range(3):
+        merge = pr.get("merge_commit_sha")
+        if pr.get("mergeable") is False:
+            raise ValueError("PR has merge conflicts, rebase or resolve them before hardware validation")
+        if isinstance(merge, str) and re.fullmatch(r"[0-9a-f]{40}", merge):
+            commit = gh.get(f"/repos/{REPOSITORY}/git/commits/{merge}")
+            if [parent["sha"] for parent in commit.get("parents", [])] == [base, sha]:
+                return dict(tested_sha=merge, tested_repository=REPOSITORY,
+                            base_sha=base, source_mode="base-plus-pr")
+        if attempt < 2:
+            time.sleep(2)
+            pr = gh.get(f"/repos/{REPOSITORY}/pulls/{pr['number']}")
+            if pr["head"]["sha"] != sha:
+                break
+    raise ValueError("The exact base-plus-PR merge is not available yet. Retry after GitHub finishes "
+                     "updating the PR, no hardware jobs were submitted")
+
+
 def begin_request(folder):
     """Bind the PR SHA before waiting for a runner, without executing PR code."""
     gh = github()
@@ -389,6 +418,17 @@ def begin_request(folder):
     context = dict(pr=int(number), sha=sha, run_id=run_id, run_attempt=attempt, lava_url=LAVA,
                    include_meta_qcom=include_meta_qcom,
                    submit_requested=os.environ.get("SUBMIT_REQUEST", "false") == "true")
+    if previous:
+        # Do not silently change what an existing run tests when it is retried.
+        context.update({key: previous[key] for key in
+                        ("tested_sha", "tested_repository", "base_sha", "source_mode", "controller_sha")
+                        if key in previous})
+    else:
+        context.update(test_revision(gh, pr, sha))
+        controller = os.environ["GITHUB_SHA"]
+        if not re.fullmatch(r"[0-9a-f]{40}", controller):
+            raise ValueError("Controller revision must be a full commit SHA")
+        context["controller_sha"] = controller
     save_json(folder / "context.json", context)
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         output.write(f"sha={sha}\ncontext_attempt={attempt}\n")
@@ -1401,6 +1441,13 @@ def finish_jobs(folder, manifest, lifecycle=True):
         lines[2] += ", PR tests only"
     if manifest.get("build"):
         lines.append(f"[Nightly {manifest['build']['id']}]({manifest['build']['url']})")
+    provenance = []
+    for label, key in (("Controller", "controller_sha"), ("Base", "base_sha"), ("Tested code", "tested_sha")):
+        if manifest.get(key):
+            provenance.append(f"{label}: `{manifest[key]}`")
+    if manifest.get("source_mode") == "historical-head":
+        provenance.append("Historical PR revision only, not a current base-plus-PR validation.")
+    lines += provenance
     notices = []
     if not manifest["submit_requested"]:
         lines[3] = "Result: **Preparation only, no hardware validation requested**"
@@ -1414,6 +1461,15 @@ def finish_jobs(folder, manifest, lifecycle=True):
         notices.append("PR access is unavailable. Results are retained in this workflow for publication recovery.")
     elif pr["head"]["sha"] != manifest["sha"]:
         notices.append("The PR head has changed. These results apply only to the commit above.")
+    if manifest.get("source_mode") == "base-plus-pr":
+        try:
+            current_base = gh.get(f"/repos/{REPOSITORY}/git/ref/heads/main")["object"]["sha"]
+        except (requests.RequestException, RuntimeError, ValueError):
+            notices.append("The current base revision could not be checked. Results apply only to the pinned revisions above.")
+        else:
+            if current_base != manifest["base_sha"]:
+                notices.append("The base branch has changed. These results apply to the pinned base-plus-PR "
+                               "revision above, review affected changes before requesting another hardware run.")
     lines += notices
     workflow_url = f"https://github.com/{REPOSITORY}/actions/runs/{os.environ.get('GITHUB_RUN_ID', manifest['run_id'])}"
     targets = sorted({result_target(entry) for entry in manifest.get("jobs", [])})
@@ -1465,6 +1521,8 @@ def finish_jobs(folder, manifest, lifecycle=True):
     pr_lines = [marker, f"<!-- testkit-lava-attempt:{attempt} -->",
                 f"## Test run [workflow]({workflow_url})",
                 f"## Test jobs for commit `{manifest['sha']}`", ""]
+    if provenance:
+        pr_lines += provenance + [""]
     if failed or not manifest["submit_requested"]:
         pr_lines += [lines[3], ""]
     if manifest.get("include_meta_qcom") is False:
