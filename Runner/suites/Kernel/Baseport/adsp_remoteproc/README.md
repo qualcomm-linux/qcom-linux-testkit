@@ -3,6 +3,8 @@
 Validates every runtime ADSP remoteproc discovered by the existing DT and
 firmware helpers. Requires image-provided tools, works without systemd and does
 not install packages. Existing applicability and optional RPMsg checks are retained.
+Without an ADSP remoteproc, the test only skips when a scan of the runtime DT
+finds no enabled ADSP, and fails when the DT could not be scanned.
 
 ```sh
 cd Runner/suites/Kernel/Baseport/adsp_remoteproc

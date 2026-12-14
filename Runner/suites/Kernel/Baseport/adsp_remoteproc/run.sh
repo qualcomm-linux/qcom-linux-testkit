@@ -312,10 +312,20 @@ discover_audio_stack_and_snapshot
 
 # --- Check DT presence for ADSP -----------------------------------------------
 entries=$(get_remoteproc_by_firmware "$FW" "" all) || entries=""
-if [ -z "$entries" ] && ! dt_has_remoteproc_fw "$FW"; then
-    log_skip "$TESTNAME SKIP – $FW not described in DT"
-    log_info "Writing to file $RES_FILE"
-    test_result_finish SKIP
+if [ -z "$entries" ]; then
+    dt_has_remoteproc_fw "$FW"
+    case $? in
+        0)
+            ;;
+        1)
+            log_skip "$TESTNAME SKIP – $FW not described in DT"
+            log_info "Writing to file $RES_FILE"
+            test_result_finish SKIP
+            ;;
+        *)
+            test_result_finish FAIL "No $FW remoteproc found, and the runtime DT could not be scanned to tell whether one is enabled"
+            ;;
+    esac
 fi
 log_info "DT indicates $FW is present"
 
