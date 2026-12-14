@@ -3974,6 +3974,13 @@ log_file_with_label() {
            [ "$lfwl_emitted" -ge "$lfwl_max_lines" ]; then
             break
         fi
+        # Replayed text must not be readable as a LAVA signal. Only the
+        # displayed copy is changed, the artifact file stays as captured.
+        case "$lfwl_line" in
+            *LAVA_*)
+                lfwl_line=$(printf '%s\n' "$lfwl_line" | sed 's/LAVA_/LAVA-/g')
+                ;;
+        esac
         log_info "[$lfwl_label] $lfwl_line"
         lfwl_emitted=$((lfwl_emitted + 1))
     done < "$lfwl_file"
