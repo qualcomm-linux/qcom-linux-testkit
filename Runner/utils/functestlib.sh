@@ -4607,15 +4607,16 @@ get_remoteproc_by_firmware() {
 #   Return:
 #     0 = DT describes this remoteproc firmware
 #     1 = DT does not describe it
+#     2 = unknown: no runtime DT, or it could not be scanned
 #     3 = misuse (no argument)
 # ------------------------------------------------------------------------------
 dt_has_remoteproc_fw() (
     dtfw_name="${1:-}"
     [ -n "$dtfw_name" ] || return 3
-    dtfw_root=$(dt_runtime_root) || return 1
-    dtfw_files=$(mktemp "$PWD/.remoteproc-dt.XXXXXX") || return 1
+    dtfw_root=$(dt_runtime_root) || return 2
+    dtfw_files=$(mktemp "$PWD/.remoteproc-dt.XXXXXX") || return 2
     trap 'rm -f "$dtfw_files"' 0
-    find "$dtfw_root" -type d >"$dtfw_files" || return 1
+    find "$dtfw_root" -type d >"$dtfw_files" || return 2
     while IFS= read -r dtfw_node; do
         dtfw_text="${dtfw_node##*/}"
         for dtfw_property in firmware-name qcom,firmware-name; do
