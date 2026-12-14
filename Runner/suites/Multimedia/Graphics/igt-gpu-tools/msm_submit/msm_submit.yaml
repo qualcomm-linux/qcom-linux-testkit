@@ -1,0 +1,23 @@
+metadata:
+  name: msm_submit
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validates the msm GEM submit ioctl with valid and invalid command submissions. Uses the IGT msm_submit test."
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  # Empty: msm_submit from PATH, then /usr/libexec/igt-gpu-tools/msm/msm_submit, then
+  # /usr/libexec/igt-gpu-tools/msm_submit.
+  IGT_BIN_PATH: ""
+  IGT_TIMEOUT: "300"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/igt-gpu-tools/msm_submit
+    - rm -f "msm_submit.res"
+    - export IGT_TIMEOUT="${IGT_TIMEOUT}"
+    - if [ -n "${IGT_BIN_PATH}" ]; then ./run.sh --bin-path "${IGT_BIN_PATH}"; else ./run.sh; fi || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh msm_submit.res --strict --expected-testcase-id msm_submit
