@@ -7811,7 +7811,25 @@ wait_remoteproc_state() {
             log_info "Waiting for state='$want' timed out (got='$cur')..."
             return 1
         }
-        sleep "$poll"
+        # Never sleep past the deadline when the poll interval exceeds the
+        # time left. Integer intervals need no external tool.
+        wrs_remaining=$((to - (now_ts - start_ts)))
+        wrs_sleep="$poll"
+        case "$poll" in
+            *[!0-9]*)
+                if command -v awk >/dev/null 2>&1; then
+                    wrs_sleep=$(awk -v remaining="$wrs_remaining" -v poll="$poll" '
+                        BEGIN { print poll < remaining ? poll : remaining }
+                    ')
+                fi
+                ;;
+            *)
+                if [ "$poll" -gt "$wrs_remaining" ]; then
+                    wrs_sleep="$wrs_remaining"
+                fi
+                ;;
+        esac
+        sleep "$wrs_sleep"
     done
 }
 
