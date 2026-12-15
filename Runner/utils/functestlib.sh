@@ -3919,6 +3919,32 @@ run_with_bounded_timeout_capture() {
     return "$rbtc_status"
 }
 
+# bounded_timeout_log_wait_state LABEL FILE
+# Replay where a timed out command was waiting, from the process state retained
+# in FILE by run_with_bounded_timeout_capture(): its State line, wchan, syscall
+# and kernel stack, e.g. to name the driver blocking a sysfs write in a console
+# log. The lines are kept in FILE.wait and replayed with LAVA records escaped.
+# Returns: 0. A missing or empty FILE replays nothing.
+bounded_timeout_log_wait_state() {
+    btlws_label="$1"
+    btlws_file="$2"
+
+    [ -s "$btlws_file" ] || return 0
+    awk '
+        /^--- / {
+            keep = ($0 ~ /\/(wchan|syscall|stack) ---$/)
+            if (keep) {
+                print
+            }
+            next
+        }
+        keep || /^State:/ {
+            print
+        }
+    ' "$btlws_file" >"$btlws_file.wait" 2>/dev/null || return 0
+    log_file_with_label_escaped "$btlws_label" "$btlws_file.wait" 80
+}
+
 # Purpose: Run a command with a timeout and capture stdout and stderr.
 # Arguments:
 #   $1 - Timeout in seconds.
@@ -8092,8 +8118,11 @@ stop_remoteproc() {
  
     rproc_evidence=$(mktemp "$PWD/remoteproc-stop.XXXXXX") || return 1
     # shellcheck disable=SC2016 # Positional arguments belong to the child shell.
-    run_with_bounded_timeout_capture "$rproc_timeout" "$rproc_evidence" \
-        sh -c 'printf "%s\n" "$2" >"$1"' sh "$statef" stop || return 1
+    if ! run_with_bounded_timeout_capture "$rproc_timeout" "$rproc_evidence" \
+        sh -c 'printf "%s\n" "$2" >"$1"' sh "$statef" stop; then
+        bounded_timeout_log_wait_state REMOTEPROC-STOP "$rproc_evidence"
+        return 1
+    fi
     if wait_remoteproc_state "$path" offline "$rproc_timeout" "$rproc_poll"; then
         return 0
     fi
@@ -8124,8 +8153,11 @@ start_remoteproc() {
  
     rproc_evidence=$(mktemp "$PWD/remoteproc-start.XXXXXX") || return 1
     # shellcheck disable=SC2016 # Positional arguments belong to the child shell.
-    run_with_bounded_timeout_capture "$rproc_timeout" "$rproc_evidence" \
-        sh -c 'printf "%s\n" "$2" >"$1"' sh "$statef" start || return 1
+    if ! run_with_bounded_timeout_capture "$rproc_timeout" "$rproc_evidence" \
+        sh -c 'printf "%s\n" "$2" >"$1"' sh "$statef" start; then
+        bounded_timeout_log_wait_state REMOTEPROC-START "$rproc_evidence"
+        return 1
+    fi
     wait_remoteproc_state "$path" running "$rproc_timeout" "$rproc_poll"
 }
 # Validate remoteproc running state with retries and logging
