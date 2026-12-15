@@ -48,6 +48,20 @@ class OfflineTest(unittest.TestCase):
         self.addCleanup(environment.stop)
 
 
+class ApprovalTests(OfflineTest):
+    def test_head_validation_state_uses_latest_controller_status(self):
+        gh = Mock()
+        gh.pages.return_value = [
+            {"context": "LAVA PR validation", "state": "pending", "creator": {"login": "contributor"}},
+            {"context": "Other", "state": "success", "creator": {"login": "github-actions[bot]"}},
+            {"context": "LAVA PR validation", "state": "success", "creator": {"login": "github-actions[bot]"}},
+            {"context": "LAVA PR validation", "state": "failure", "creator": {"login": "github-actions[bot]"}}]
+        self.assertEqual(controller.head_validation_state(gh, HEAD), "success")
+        gh.pages.assert_called_once_with(f"/repos/{controller.REPOSITORY}/commits/{HEAD}/statuses", per_page=100)
+        gh.pages.return_value = [{"context": "LAVA PR validation", "state": "pending", "creator": {"login": "someone"}}]
+        self.assertIsNone(controller.head_validation_state(gh, HEAD))
+
+
 class RevisionTests(OfflineTest):
     def test_current_head_requires_exact_merge_parents(self):
         gh = Mock()

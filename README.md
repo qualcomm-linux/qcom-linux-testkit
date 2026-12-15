@@ -183,7 +183,10 @@ Approval by a repository writer or maintainer automatically requests one
 PR-only validation per new approval, using the latest `meta-qcom-main`
 base and overlay multimedia images and enabled targets. A second approval of
 the same commit requests another run, while rerunning an already dispatched
-approval notification does not. Stale approvals and changes with no suite or
+approval notification does not. An approval does not dispatch when the same
+commit already has a pending or passing LAVA PR validation, for example from a
+manual or review-agent run. A failed, cancelled or timed-out validation still
+re-runs on approval. Stale approvals and changes with no suite or
 configured association do not submit jobs. The repository Actions variable
 `LAVA_APPROVAL_IMAGE_TYPE` can select `base`, `overlay` or `both` (default).
 Shared-only changes and tests needing explicit parameters use the manual workflow.

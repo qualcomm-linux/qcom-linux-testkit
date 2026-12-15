@@ -155,6 +155,17 @@ def github():
     return API(GITHUB, os.environ.get("GH_TOKEN", ""))
 
 
+def head_validation_state(gh, sha):
+    """Latest controller-owned LAVA PR validation status for this exact head, or None."""
+    # Commit statuses are listed newest first. Only the trusted controller's own
+    # status counts, a PR-controlled job cannot suppress an approval run.
+    for status in gh.pages(f"/repos/{REPOSITORY}/commits/{sha}/statuses", per_page=100):
+        if (status.get("context") == "LAVA PR validation" and
+                status.get("creator", {}).get("login") == "github-actions[bot]"):
+            return status.get("state")
+    return None
+
+
 def dispatch_approval():
     """Revalidate a review notification, then dispatch one PR-only run per approval."""
     if os.environ.get("GITHUB_EVENT_NAME") != "workflow_run" or os.environ.get("GITHUB_REPOSITORY") != REPOSITORY:
@@ -227,6 +238,13 @@ def dispatch_approval():
               check.get("app", {}).get("slug") == "github-actions"]
     if any(check.get("conclusion") != "failure" for check in claims):
         print("This approval already has an automatic dispatch. Submit a new approval or use a manual run for another validation.")
+        return
+    # Another dispatch, for example the review agent's after code LGTM or a manual
+    # run, may already validate this exact head. Do not repeat a pending or passing
+    # validation. A failed, cancelled or timed-out one still re-runs on approval.
+    if head_validation_state(gh, sha) in {"pending", "success"}:
+        print("This head already has a pending or passing LAVA PR validation. No duplicate jobs dispatched. "
+              "Use a manual run for another validation of the same head.")
         return
     image_type = os.environ.get("LAVA_APPROVAL_IMAGE_TYPE", "").strip() or "both"
     if image_type not in {"base", "overlay", "both"}:
