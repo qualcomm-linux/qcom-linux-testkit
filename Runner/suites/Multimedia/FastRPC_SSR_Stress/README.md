@@ -48,18 +48,28 @@ CYCLES=20 RECOVERY_TO=60 ./run.sh
 | `--timeout SEC` | `TIMEOUT` | 60 | timeout of each transaction, capped after a restart by the recovery time left |
 | `--settle SEC` | `SETTLE` | 5 | delay between cycles |
 | `--bin-dir DIR` | `BIN_DIR` | `/usr/bin` | directory containing `fastrpc_test` |
+| `--result-name NAME` | | `FastRPC_SSR_Stress` | testcase to report, also naming its result file and diagnostics directory |
 
-Command-line options win over variables. The LAVA definition passes each of
-its parameters on to `run.sh` as the matching option.
+Command-line options win over variables. The LAVA definitions pass each of
+their parameters on to `run.sh` as the matching option.
+
+There are two LAVA definitions:
+
+- `FastRPC_SSR_Stress.yaml` waits 5s between cycles, to let the drivers settle
+  after each recovery, and reports `FastRPC_SSR_Stress`.
+- `FastRPC_SSR_Stress_NoSettle.yaml` does not wait between cycles, stopping the
+  DSP again right after it recovered, to expose races, and reports
+  `FastRPC_SSR_Stress_NoSettle`.
 
 Each cycle is recorded as a result: its stop and start times, the time from the
 restart to the first successful transaction and the number of attempts, or the
 step that failed. Each passing cycle is also logged as a
 `[FASTRPC-SSR] cycle=N stop=Xs start=Ys recovery=Zs attempts=A` line. The
-result is `FastRPC_SSR_Stress.res` in this directory.
+result is `<result name>.res` in this directory, e.g.
+`FastRPC_SSR_Stress.res`.
 
 Diagnostics are kept under the invocation CWD in
-`results/FastRPC_SSR_Stress/run-*/`: boot readiness in `boot/`, the baseline
+`results/<result name>/run-*/`: boot readiness in `boot/`, the baseline
 transaction in `baseline.log`, and for each cycle in `cycle<N>/` the kernel
 log snapshots before and after the restart, the post-restart DSP health check
 in `restart-health/`, the output of each transaction attempt in

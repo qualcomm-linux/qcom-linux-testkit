@@ -43,16 +43,11 @@ fi
 # shellcheck disable=SC1091
 . "$TOOLS/lib_diag.sh"
 
-TESTNAME="FastRPC_SSR_Stress"
-RES_FILE="./$TESTNAME.res"
+SUITE_NAME="FastRPC_SSR_Stress"
+TESTNAME="$SUITE_NAME" # testcase reported, set with --result-name
 
-test_path=$(find_test_case_by_name "$TESTNAME")
+test_path=$(find_test_case_by_name "$SUITE_NAME")
 cd "$test_path" || exit 1
-
-test_result_init "$TESTNAME" "$RES_FILE" || exit 1
-
-log_info "-----------------------------------------------------------------------------------------"
-log_info "------------------- Starting $TESTNAME Testcase ----------------------------"
 
 # --- Tunables (override via env or CLI) ----------------------------------------
 DOMAIN_NAME="${DOMAIN_NAME:-adsp}" # DSP to restart, only adsp for now
@@ -79,17 +74,23 @@ Usage: $0 [options]
                       restart by the time left before --recovery-to (default: $TIMEOUT)
   --settle SEC        Delay between cycles (default: $SETTLE)
   --bin-dir DIR       Directory containing fastrpc_test (default: $BIN_DIR)
-Options can also be set through the variable named after them in capitals,
-e.g. CYCLES=20. Command-line options win.
+  --result-name NAME  Testcase to report, also naming its result file and
+                      diagnostics, e.g. for a variant (default: $SUITE_NAME)
+Options other than --result-name can also be set through the variable named
+after them in capitals, e.g. CYCLES=20. Command-line options win.
 EOF
 }
 
-# require_value OPTION COUNT: fail unless OPTION was given a value
+# The result file is named after --result-name, so the options are parsed
+# before it is set up, and an invalid option is only reported then.
+ARG_ERROR=""
+
+# require_value OPTION COUNT: unless OPTION was given a value, set ARG_ERROR
+# and return 1
 require_value() {
     if [ "$2" -lt 2 ]; then
-        log_fail "Missing value for $1"
-        usage
-        test_result_finish FAIL "Invalid or incomplete argument, see usage"
+        ARG_ERROR="Missing value for $1"
+        return 1
     fi
 }
 
@@ -108,48 +109,53 @@ check_count() {
 while [ $# -gt 0 ]; do
     case "$1" in
         --domain-name)
-            require_value "$1" $#
+            require_value "$1" $# || break
             DOMAIN_NAME="$2"
             shift 2
             ;;
         --cycles)
-            require_value "$1" $#
+            require_value "$1" $# || break
             CYCLES="$2"
             shift 2
             ;;
         --boot-to)
-            require_value "$1" $#
+            require_value "$1" $# || break
             BOOT_TO="$2"
             shift 2
             ;;
         --stop-to)
-            require_value "$1" $#
+            require_value "$1" $# || break
             STOP_TO="$2"
             shift 2
             ;;
         --start-to)
-            require_value "$1" $#
+            require_value "$1" $# || break
             START_TO="$2"
             shift 2
             ;;
         --recovery-to)
-            require_value "$1" $#
+            require_value "$1" $# || break
             RECOVERY_TO="$2"
             shift 2
             ;;
         --timeout)
-            require_value "$1" $#
+            require_value "$1" $# || break
             TIMEOUT="$2"
             shift 2
             ;;
         --settle)
-            require_value "$1" $#
+            require_value "$1" $# || break
             SETTLE="$2"
             shift 2
             ;;
         --bin-dir)
-            require_value "$1" $#
+            require_value "$1" $# || break
             BIN_DIR="$2"
+            shift 2
+            ;;
+        --result-name)
+            require_value "$1" $# || break
+            TESTNAME="$2"
             shift 2
             ;;
         -h|--help)
@@ -157,12 +163,27 @@ while [ $# -gt 0 ]; do
             exit 0
             ;;
         *)
-            log_warn "Unknown argument: $1"
-            usage
-            test_result_finish FAIL "Invalid or incomplete argument, see usage"
+            ARG_ERROR="Unknown argument: $1"
+            break
             ;;
     esac
 done
+
+if ! test_result_valid_name "$TESTNAME"; then
+    log_error "Invalid --result-name $TESTNAME, use letters, digits and '_', '.', ':' or '-'"
+    exit 1
+fi
+RES_FILE="./$TESTNAME.res"
+test_result_init "$TESTNAME" "$RES_FILE" || exit 1
+
+log_info "-----------------------------------------------------------------------------------------"
+log_info "------------------- Starting $TESTNAME Testcase ----------------------------"
+
+if [ -n "$ARG_ERROR" ]; then
+    log_fail "$ARG_ERROR"
+    usage
+    test_result_finish FAIL "Invalid or incomplete argument, see usage"
+fi
 
 check_count --cycles "$CYCLES" 1 1000
 check_count --boot-to "$BOOT_TO" 0 86400
