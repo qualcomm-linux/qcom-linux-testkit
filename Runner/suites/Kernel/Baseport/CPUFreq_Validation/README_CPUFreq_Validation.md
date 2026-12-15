@@ -20,7 +20,13 @@ silently ignored.
 Without discrete userspace control, it exercises advertised alternative governors
 and reports governor-control coverage only. It does not claim a frequency
 transition from an inventory check. No exercisable policies or controls is SKIP,
-never an all-skipped PASS. Root or equivalent sysfs write access is required.
+never an all-skipped PASS. However, no registered policy at all while a
+devicetree CPU node declares DVFS (operating-points-v2, operating-points,
+qcom,freq-domain, performance-domains or a "perf" power domain) is FAIL: the
+CPUFreq driver is missing from the kernel or failed to probe. As in the
+kernel CPU node iterator, CPU nodes with status "disabled" are considered and
+only "fail" or "fail-*" ones are ignored. Root or equivalent sysfs write
+access is required.
 
 This suite validates policy controls. Use Freq_Scaling for pinned workload coverage.
 
@@ -34,5 +40,10 @@ Evidence is retained in a unique directory under CWD/results/CPUFreq_Validation 
 to stdout. The LAVA result remains next to run.sh as CPUFreq_Validation.res. Both launch
 from Runner and direct suite-directory execution are supported. Base utilities
 sh, cat, grep, awk, date, mkdir and mktemp must come from the image.
+
+CPUFREQ_SYS_CPU_ROOT (default /sys/devices/system/cpu) and CPUFREQ_DT_ROOT
+(default the runtime devicetree) override the inspected trees. They exist for
+tests/cpufreq_runners.sh, which runs both CPUFreq suites against fake sysfs and
+devicetree fixtures, and are not meant for device runs.
 
 SPDX-License-Identifier: BSD-3-Clause(c) Qualcomm Technologies, Inc. and/or its subsidiaries.
