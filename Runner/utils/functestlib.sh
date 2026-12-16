@@ -1665,6 +1665,25 @@ get_monotonic_seconds() {
     printf '%s\n' "$gms_value"
 }
 
+# get_clock_ns
+# Print the current time in nanoseconds for short throughput measurements.
+# Uses date +%s%N when it gives nanoseconds, otherwise /proc/uptime with
+# centisecond resolution. Callers compare two readings from the same run.
+get_clock_ns() {
+    gcn_value=$(date +%s%N 2>/dev/null || true)
+    case "$gcn_value" in
+        ''|*[!0-9]*)
+            gcn_value=$(awk '{ printf "%.0f", $1 * 1000000000 }' /proc/uptime 2>/dev/null || true)
+            ;;
+    esac
+    case "$gcn_value" in
+        ''|*[!0-9]*)
+            return 1
+            ;;
+    esac
+    printf '%s\n' "$gcn_value"
+}
+
 # Print how far the wall clock moved beyond the monotonic duration of an
 # interval, in either direction. Malformed input reports 0, no step detected.
 #
@@ -13025,6 +13044,26 @@ kernel_config_is_enabled() {
             return 1
             ;;
     esac
+}
+
+# kernel_page_size
+# Print the kernel base page size in bytes, from getconf or, when getconf is
+# absent as on BusyBox images, from the KernelPageSize of this shell's mappings.
+# Returns 1 when neither source gives a positive value.
+# shellcheck disable=SC2317
+kernel_page_size() {
+    kps=$(getconf PAGESIZE 2>/dev/null || true)
+    case "$kps" in
+        ''|*[!0-9]*|0)
+            kps=$(awk '$1 == "KernelPageSize:" && $2 > 0 { print $2 * 1024; exit }' /proc/self/smaps 2>/dev/null || true)
+            ;;
+    esac
+    case "$kps" in
+        ''|*[!0-9]*|0)
+            return 1
+            ;;
+    esac
+    printf '%s\n' "$kps"
 }
 
 # kernel_count_lines
