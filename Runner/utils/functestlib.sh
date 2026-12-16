@@ -10418,8 +10418,8 @@ rmtfs_runtime_cleanup() {
 # Detects and returns the first available media node (e.g., /dev/media0).
 # Returns failure if no media nodes are present.
 detect_media_node() {
-    for node in /dev/media*; do
-        if [ -e "$node" ]; then
+    for node in /dev/media[0-9]*; do
+        if [ -c "$node" ]; then
             printf '%s\n' "$node"
             return 0
         fi
