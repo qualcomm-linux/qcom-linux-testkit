@@ -1,0 +1,19 @@
+metadata:
+  name: DCC-Config-Interface
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation: check that the Qualcomm DCC debugfs interface rejects malformed link-list instructions, empty-list enables and invalid triggers, round-trips a valid instruction, resets every list and restores the driver default lists."
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  LIST: "auto"
+  ADDRESS: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/DCC-Config-Interface
+    - ./run.sh ${LIST:+--list "${LIST}"} ${ADDRESS:+--address "${ADDRESS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh DCC-Config-Interface.res || true
