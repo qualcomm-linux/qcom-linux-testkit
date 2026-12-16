@@ -13244,6 +13244,132 @@ kernel_page_size() {
     printf '%s\n' "$kps"
 }
 
+# proc_stat_field <stat-file> <field-number>
+# Print field N (1-based, as numbered in proc(5)) of a saved /proc/<pid>/stat
+# line. The command name is skipped at its last ')' so names with spaces or
+# parentheses cannot shift the fields. Returns 1 when the field is absent.
+# shellcheck disable=SC2317
+proc_stat_field() {
+    awk -v n="$2" '
+        NR == 1 {
+            p = 0
+            for (i = length($0); i > 0; i--) {
+                if (substr($0, i, 1) == ")") {
+                    p = i
+                    break
+                }
+            }
+            if (p == 0 || n < 3) {
+                exit 1
+            }
+            c = split(substr($0, p + 2), f, " ")
+            if (n - 2 > c) {
+                exit 1
+            }
+            print f[n - 2]
+            found = 1
+        }
+        END {
+            exit !found
+        }
+    ' "$1"
+}
+
+# path_executable_file <name>
+# Print the first executable regular file named <name> in a PATH directory,
+# bypassing shell builtins and applets that command -v would report. Returns
+# 1 when PATH has none.
+path_executable_file() {
+    pef_path=$(printf '%s\n' "$PATH" | tr ':' '\n' | while IFS= read -r pef_dir; do
+        if [ -n "$pef_dir" ] && [ -f "$pef_dir/$1" ] && [ -x "$pef_dir/$1" ]; then
+            printf '%s\n' "$pef_dir/$1"
+            break
+        fi
+    done)
+    [ -n "$pef_path" ] || return 1
+    printf '%s\n' "$pef_path"
+}
+
+# elf_file_type <path>
+# Print the ELF object type of a file: exec (ET_EXEC), dyn (ET_DYN, PIE or
+# shared object) or other. Only little-endian files are decoded. Returns 1
+# when the file is not a readable little-endian ELF file.
+# shellcheck disable=SC2317
+elf_file_type() {
+    eft_magic=$(od -An -tx1 -N6 "$1" 2>/dev/null | tr -d ' \n')
+    case "$eft_magic" in
+        7f454c46??01) ;;
+        *) return 1 ;;
+    esac
+    eft_type=$(od -An -tx1 -j16 -N2 "$1" 2>/dev/null | tr -d ' \n')
+    case "$eft_type" in
+        0200) printf 'exec\n' ;;
+        0300) printf 'dyn\n' ;;
+        *) printf 'other\n' ;;
+    esac
+}
+
+# values_varying_bits
+# Read unsigned decimal values below 2^53 from stdin, one per line, and print
+# "<distinct-values> <varying-bit-positions> <lowest-varying-bit>": the number
+# of distinct values, the number of bit positions that are not identical in
+# all values, and the lowest such position (0-based, -1 when none varies).
+# shellcheck disable=SC2317
+values_varying_bits() {
+    awk '
+        $1 ~ /^[0-9]+$/ {
+            n++
+            v[n] = $1 + 0
+            if (!($1 in seen)) {
+                seen[$1] = 1
+                d++
+            }
+        }
+        END {
+            bits = 0
+            low = -1
+            pw = 1
+            for (k = 0; k < 53; k++) {
+                first = -1
+                for (i = 1; i <= n; i++) {
+                    b = int(v[i] / pw) % 2
+                    if (first < 0) {
+                        first = b
+                    } else if (b != first) {
+                        bits++
+                        if (low < 0) {
+                            low = k
+                        }
+                        break
+                    }
+                }
+                pw *= 2
+            }
+            printf "%d %d %d\n", d, bits, low
+        }
+    '
+}
+
+# hex_to_decimal
+# Convert hexadecimal values below 2^53 from stdin to decimal, one per line.
+# shellcheck disable=SC2317
+hex_to_decimal() {
+    awk '
+        {
+            h = tolower($1)
+            sub(/^0x/, "", h)
+            if (h !~ /^[0-9a-f]+$/) {
+                next
+            }
+            v = 0
+            for (i = 1; i <= length(h); i++) {
+                v = v * 16 + index("0123456789abcdef", substr(h, i, 1)) - 1
+            }
+            printf "%.0f\n", v
+        }
+    '
+}
+
 # kernel_count_lines
 # Count non-empty lines on stdin.
 # shellcheck disable=SC2317
