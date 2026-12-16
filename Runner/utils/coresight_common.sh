@@ -367,3 +367,162 @@ coresight_source_stream_check() {
     fi
     printf '%s bytes for the source trace ID %s, with an alignment synchronization packet\n' "$cssc_bytes" "$cssc_id_hex"
 }
+
+# Each TPDM integration_test write makes the driver (coresight-tpdm.c) issue
+# INTEGRATION_TEST_CYCLE (10) ATB transfers of 32 or 64 bits. The byte floor
+# assumes the narrower 32-bit transfer, so a route that delivers the test
+# data adds at least this many bytes per write over a control capture.
+CORESIGHT_TPDM_TEST_WRITES=5
+# shellcheck disable=SC2034 # Read by sourcing runners.
+CORESIGHT_TPDM_TEST_BYTES_PER_WRITE=40
+
+# coresight_tpdm_capture <sysfs-root> <dev-root> <tpdm> <sink> <outdir> [writes] [mode]
+# Enable an idle sink and TPDM source, write the TPDM integration_test control
+# [writes] times (default CORESIGHT_TPDM_TEST_WRITES) to emit test data, stop
+# the source and read the sink into <outdir>/trace.bin. [mode] is the value
+# written: 1 (default) for 64-bit or 2 for 32-bit ATB transfers, per
+# Documentation/ABI/testing/sysfs-bus-coresight-devices-tpdm. With 0 writes
+# the capture is a control run holding only what the route emits on its own.
+# Restores only the controls it changed. Logs stdout.
+# Return 0/1/4 = captured/failed/route busy.
+coresight_tpdm_capture() (
+    cs_root=$1
+    cs_devs=$2
+    cs_source=$3
+    cs_sink=$4
+    cs_out=$5
+    cs_writes=${6:-$CORESIGHT_TPDM_TEST_WRITES}
+    cs_mode=${7:-1}
+    for cs_flag in "$cs_source/enable_source" "$cs_sink/enable_sink"; do
+        cs_value=$(cat "$cs_flag" 2>/dev/null) || exit 1
+        if [ "$cs_value" != 0 ]; then
+            echo "Trace component already active: $cs_flag=$cs_value, leave existing tracing untouched"
+            exit 4
+        fi
+    done
+    cs_source_changed=0
+    cs_sink_changed=0
+    cs_tpdm_rc=0
+    trap 'cs_tpdm_rc=$?
+        trap - 0
+        if ! coresight_restore; then
+            echo "CoreSight restoration failed, source=$cs_source sink=$cs_sink" >&2
+            cs_tpdm_rc=1
+        fi
+        exit "$cs_tpdm_rc"' 0
+    trap 'exit 1' HUP INT TERM
+    echo "source=$cs_source sink=$cs_sink"
+    printf '%s|%s\n' "$cs_source" "$cs_sink" >"$cs_out/route.txt" || exit 1
+    cs_sink_changed=1
+    coresight_write "$cs_sink/enable_sink" 1 || exit 1
+    cs_source_changed=1
+    coresight_write "$cs_source/enable_source" 1 || exit 1
+    if [ -r "$cs_source/traceid" ]; then
+        cat "$cs_source/traceid" >"$cs_out/traceid.txt" 2>/dev/null || true
+    fi
+    echo "integration_test writes: $cs_writes (value $cs_mode)"
+    cs_iter=0
+    while [ "$cs_iter" -lt "$cs_writes" ]; do
+        if ! printf '%s\n' "$cs_mode" >"$cs_source/integration_test" 2>/dev/null; then
+            echo "TPDM integration_test write of $cs_mode was rejected by $cs_source"
+            exit 1
+        fi
+        cs_iter=$((cs_iter + 1))
+    done
+    coresight_write "$cs_source/enable_source" 0 || exit 1
+    cs_source_changed=0
+    run_with_managed_timeout 10 "$cs_out" coresight-read cat "$cs_devs/${cs_sink##*/}" >"$cs_out/trace.bin" || exit 1
+    [ -s "$cs_out/trace.bin" ] || [ "$cs_writes" -eq 0 ] || {
+        echo "Sink ${cs_sink##*/} returned no data after $cs_writes TPDM integration_test writes"
+        exit 1
+    }
+    echo "Captured $(wc -c <"$cs_out/trace.bin") bytes, raw trace retained at $cs_out/trace.bin"
+)
+
+# coresight_dt_node <device>
+# Print the device-tree node directory of the bus device that registered a
+# CoreSight device. Return 1 when the device has no device-tree node.
+coresight_dt_node() {
+    cdn_parent=$(readlink -f "$1/.." 2>/dev/null) || return 1
+    [ -e "$cdn_parent/of_node" ] || return 1
+    readlink -f "$cdn_parent/of_node" 2>/dev/null
+}
+
+# coresight_device_for_dt_node <sysfs-root> <dt-node-dir>
+# Print the CoreSight device whose parent bus device was created from the
+# given device-tree node. Return 1 when no registered device matches.
+coresight_device_for_dt_node() {
+    cdfdn_want=$(readlink -f "$2" 2>/dev/null) || return 1
+    for cdfdn_dev in "$1"/*; do
+        [ -d "$cdfdn_dev" ] || continue
+        if [ "$(coresight_dt_node "$cdfdn_dev")" = "$cdfdn_want" ]; then
+            printf '%s\n' "$cdfdn_dev"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# coresight_out_targets <device>
+# Print the CoreSight device names connected to the output ports of a device.
+coresight_out_targets() {
+    for cot_link in "$1"/connections/out:* "$1"/out:*; do
+        [ -e "$cot_link" ] || continue
+        cot_target=$(readlink -f "$cot_link" 2>/dev/null) || continue
+        printf '%s\n' "${cot_target##*/}"
+    done
+}
+
+# coresight_cpu_sources <sysfs-root> [name-glob]
+# Print "<name> <cpu>" for every CPU trace source (ETMv4 or ETE, a source with
+# a cpu attribute) whose CPU is online and schedulable, in CPU order. The
+# optional glob, for example 'ete*', restricts the names.
+coresight_cpu_sources() {
+    for ccs_dev in "$1"/${2:-*}; do
+        [ -r "$ccs_dev/enable_source" ] || continue
+        [ -r "$ccs_dev/cpu" ] || continue
+        ccs_cpu=$(cat "$ccs_dev/cpu" 2>/dev/null) || continue
+        is_unsigned_number "$ccs_cpu" || continue
+        taskset -c "$ccs_cpu" sh -c 'true' >/dev/null 2>&1 || continue
+        printf '%s %s\n' "${ccs_dev##*/}" "$ccs_cpu"
+    done | sort -k2,2n
+}
+
+# coresight_bus_absent_reason
+# For a system without a runtime CoreSight bus, print why and return 0 when
+# the live device tree has no enabled arm,coresight-* node (the SoC's device
+# tree describes no CoreSight, nothing to test), 1 when it has enabled
+# CoreSight nodes that the kernel did not register (a defect), 2 when no
+# device tree can be inspected.
+coresight_bus_absent_reason() {
+    if [ ! -d /proc/device-tree ] && [ ! -d /sys/firmware/devicetree/base ]; then
+        printf 'No runtime CoreSight bus and no device tree to inspect\n'
+        return 2
+    fi
+    cbar_nodes=$(dt_list_compatible_nodes 'arm,coresight-' fixed 2>/dev/null | awk 'NF' | wc -l | tr -d ' ')
+    if [ "${cbar_nodes:-0}" -eq 0 ]; then
+        printf 'No runtime CoreSight bus and the live device tree has no enabled arm,coresight-* node, this SoC exposes no CoreSight\n'
+        return 0
+    fi
+    printf 'The live device tree has %s enabled arm,coresight-* nodes but the kernel registered no CoreSight bus, CONFIG_CORESIGHT=%s\n' \
+        "$cbar_nodes" "$(kernel_config_state CONFIG_CORESIGHT 2>/dev/null || printf 'unknown')"
+    return 1
+}
+
+# coresight_source_arch <source-dir>
+# Print "ete" or "etmv4" from the source's TRCDEVARCH register (ARCHITECT
+# Arm, PRESENT set, ARCHID 0x5a13 for ETE or 0x4a13 for ETMv4), followed by
+# the register value. Print "other <value>" for another architecture and
+# return 1 when the register cannot be read.
+coresight_source_arch() {
+    csa_val=$(cat "$1/mgmt/trcdevarch" 2>/dev/null) || return 1
+    case "$csa_val" in
+        0x*|0X*) ;;
+        *) return 1 ;;
+    esac
+    case $((csa_val & 0xFFF0FFFF)) in
+        $((0x47705A13))) printf 'ete %s\n' "$csa_val" ;;
+        $((0x47704A13))) printf 'etmv4 %s\n' "$csa_val" ;;
+        *) printf 'other %s\n' "$csa_val" ;;
+    esac
+}
