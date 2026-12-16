@@ -13149,6 +13149,53 @@ kernel_capture_evidence() {
     return 0
 }
 
+# kernel_log_mark
+# Start a kernel log window for kernel_log_since. Writes a unique marker line
+# to /dev/kmsg and prints its token, so the window stays exact after the ring
+# buffer fills. Without a writable /dev/kmsg, prints the current kernel log
+# line count instead. Returns 1 when dmesg is unavailable or unreadable.
+# shellcheck disable=SC2317
+kernel_log_mark() {
+    command -v dmesg >/dev/null 2>&1 || return 1
+    klm_up=$(awk '{ print $1 }' /proc/uptime 2>/dev/null || true)
+    klm_token="testkit-log-mark-$$-$(date +%s 2>/dev/null || true)-${klm_up:-0}"
+    if [ -w /dev/kmsg ] && printf '%s\n' "$klm_token" >/dev/kmsg 2>/dev/null &&
+       dmesg 2>/dev/null | grep -qF "$klm_token"; then
+        printf '%s\n' "$klm_token"
+        return 0
+    fi
+    klm_out=$(dmesg 2>/dev/null) || return 1
+    printf '%s\n' "$klm_out" | awk 'END { print NR }'
+}
+
+# kernel_log_since <mark> <output-file>
+# Save kernel log lines logged after kernel_log_mark printed <mark>. For a
+# marker token, saves the lines after it, or the whole log when the marker has
+# already left the ring buffer, because every retained line is then newer.
+# For a numeric mark, saves the lines after that count, which is approximate
+# once the ring buffer has wrapped. Returns 1 when dmesg is unavailable or the
+# output cannot be written.
+# shellcheck disable=SC2317
+kernel_log_since() {
+    command -v dmesg >/dev/null 2>&1 || return 1
+    kls_out=$(dmesg 2>/dev/null) || return 1
+    printf '%s\n' "$kls_out" | awk -v m="${1:-0}" '
+        BEGIN { numeric = (m ~ /^[0-9]+$/) }
+        { line[NR] = $0 }
+        !numeric && index($0, m) { start = NR + 1 }
+        END {
+            if (numeric) {
+                start = (NR >= m) ? m + 1 : 1
+            } else if (!start) {
+                start = 1
+            }
+            for (i = start; i <= NR; i++) {
+                print line[i]
+            }
+        }
+    ' >"$2"
+}
+
 # kernel_log_has_pattern <extended-regex>
 # Return 0 on a match, 1 when the available log has no match, and 2 when
 # the kernel log was not captured.
