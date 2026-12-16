@@ -4888,6 +4888,34 @@ find_platform_device_for_dt_node() {
     return 1
 }
 
+# find_device_for_dt_node <dt-node-dir>
+# Prints the device directories, on any bus, whose of_node link resolves to
+# the DT node, bound devices first. A node can back more than one device, such
+# as a platform device and its genpd or child device. Returns 1 when no device
+# was created for the node and 3 when the node is omitted.
+find_device_for_dt_node() {
+    [ -n "${1:-}" ] || return 3
+    fdfd_target=$(readlink -f "$1" 2>/dev/null || true)
+    [ -n "$fdfd_target" ] || fdfd_target="$1"
+    fdfd_bound=""
+    fdfd_unbound=""
+    for fdfd_link in /sys/bus/*/devices/*/of_node; do
+        [ -e "$fdfd_link" ] || continue
+        [ "$(readlink -f "$fdfd_link" 2>/dev/null)" = "$fdfd_target" ] || continue
+        fdfd_dev=$(dirname "$fdfd_link")
+        if [ -e "$fdfd_dev/driver" ]; then
+            fdfd_bound="$fdfd_bound$fdfd_dev
+"
+        else
+            fdfd_unbound="$fdfd_unbound$fdfd_dev
+"
+        fi
+    done
+    fdfd_all=$(printf '%s%s' "$fdfd_bound" "$fdfd_unbound" | awk 'NF && !seen[$0]++')
+    [ -n "$fdfd_all" ] || return 1
+    printf '%s\n' "$fdfd_all"
+}
+
 # platform_device_driver_name <platform-device-dir>
 # Prints the bound platform-driver name. Returns 0 when bound, 1 when unbound,
 # and 3 when the device directory is omitted.
