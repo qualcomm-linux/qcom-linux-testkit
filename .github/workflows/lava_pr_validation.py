@@ -372,7 +372,13 @@ def update_validation_status(gh, context, status, summary, conclusion=None):
 
 
 def test_revision(gh, pr, sha):
-    """Pin GitHub's merge candidate only when it contains the exact base and head."""
+    """Pin GitHub's merge candidate of the PR head, preferring the current base.
+
+    GitHub rebuilds merge candidates lazily after the base branch moves, and can
+    leave one on an older base for hours. Once bounded retries do not reach the
+    current base, a candidate whose base is an ancestor of it is tested and its
+    real base is reported, the report then warns that the base has changed.
+    """
     if sha != pr["head"]["sha"]:
         # Keep explicit historical revisions available for debugging. They are
         # not evidence for integrating the current PR into the current base.
@@ -382,20 +388,32 @@ def test_revision(gh, pr, sha):
     base = gh.get(f"/repos/{REPOSITORY}/git/ref/heads/main")["object"]["sha"]
     if not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{40}", base):
         raise ValueError("Base branch revision must be a full commit SHA")
+    older = None
     for attempt in range(3):
         merge = pr.get("merge_commit_sha")
         if pr.get("mergeable") is False:
             raise ValueError("PR has merge conflicts, rebase or resolve them before hardware validation")
         if isinstance(merge, str) and re.fullmatch(r"[0-9a-f]{40}", merge):
             commit = gh.get(f"/repos/{REPOSITORY}/git/commits/{merge}")
-            if [parent["sha"] for parent in commit.get("parents", [])] == [base, sha]:
+            parents = [parent["sha"] for parent in commit.get("parents", [])]
+            if parents == [base, sha]:
                 return dict(tested_sha=merge, tested_repository=REPOSITORY,
                             base_sha=base, source_mode="base-plus-pr")
+            if len(parents) == 2 and parents[1] == sha and re.fullmatch(r"[0-9a-f]{40}", parents[0]):
+                older = (merge, parents[0])
         if attempt < 2:
             time.sleep(2)
             pr = gh.get(f"/repos/{REPOSITORY}/pulls/{pr['number']}")
             if pr["head"]["sha"] != sha:
                 break
+    else:
+        if older and pr["head"]["sha"] == sha:
+            merge, parent = older
+            # Only an older revision of the base branch, never another branch or a rewritten base.
+            status = gh.get(f"/repos/{REPOSITORY}/compare/{parent}...{base}", per_page=1).get("status")
+            if status in {"ahead", "identical"}:
+                return dict(tested_sha=merge, tested_repository=REPOSITORY,
+                            base_sha=parent, source_mode="base-plus-pr")
     raise ValueError("The exact base-plus-PR merge is not available yet. Retry after GitHub finishes "
                      "updating the PR, no hardware jobs were submitted")
 

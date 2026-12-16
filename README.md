@@ -197,8 +197,11 @@ idle. Runs for the same PR remain serialized. Short request, reporting and
 recovery jobs run separately, and LAVA schedules the selected board jobs.
 
 New current-head requests test the exact GitHub merge candidate, combining the
-PR's runners, YAML and shared libraries with its captured base branch. Conflicts
-must be resolved before submitting hardware jobs. The controller itself runs
+PR's runners, YAML and shared libraries with its captured base branch. GitHub
+rebuilds merge candidates lazily after `main` moves. When the candidate stays on
+an older `main` commit, that candidate is tested and the report shows its real
+base with a base-changed warning. Conflicts must be resolved before submitting
+hardware jobs. The controller itself runs
 from trusted `main`, PR controller changes are checked separately by the
 secret-free **LAVA controller checks** workflow without reserving hardware.
 This offline check does not replace device validation.

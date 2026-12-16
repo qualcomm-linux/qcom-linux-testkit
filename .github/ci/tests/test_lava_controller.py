@@ -117,6 +117,40 @@ class RevisionTests(OfflineTest):
             result = controller.test_revision(gh, stale, HEAD)
         self.assertEqual(result["base_sha"], BASE)
 
+    def test_merge_on_an_older_base_is_tested_with_its_real_base(self):
+        older = "f" * 40
+        gh = Mock()
+        gh.get.side_effect = lambda path, **params: (
+            {"object": {"sha": BASE}} if "/git/ref/" in path else
+            {"parents": [{"sha": older}, {"sha": HEAD}]} if "/git/commits/" in path else
+            {"status": "ahead"} if path.endswith(f"/compare/{older}...{BASE}") else pull_request())
+        with patch.object(controller.time, "sleep") as sleep:
+            result = controller.test_revision(gh, pull_request(), HEAD)
+        self.assertEqual(result, dict(tested_sha=MERGE, tested_repository=controller.REPOSITORY,
+                                     base_sha=older, source_mode="base-plus-pr"))
+        # The current base is still preferred while GitHub may finish rebuilding.
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_merge_on_a_base_outside_main_history_is_rejected(self):
+        older = "f" * 40
+        for status in ("diverged", "behind"):
+            with self.subTest(status=status), patch.object(controller.time, "sleep"):
+                gh = Mock()
+                gh.get.side_effect = lambda path, **params: (
+                    {"object": {"sha": BASE}} if "/git/ref/" in path else
+                    {"parents": [{"sha": older}, {"sha": HEAD}]} if "/git/commits/" in path else
+                    {"status": status} if "/compare/" in path else pull_request())
+                with self.assertRaisesRegex(ValueError, "not available"):
+                    controller.test_revision(gh, pull_request(), HEAD)
+
+    def test_older_base_merge_is_not_used_after_the_head_moves(self):
+        moved = pull_request()
+        moved["head"]["sha"] = "f" * 40
+        gh = Mock()
+        gh.get.side_effect = [{"object": {"sha": BASE}}, {"parents": [{"sha": "9" * 40}, {"sha": HEAD}]}, moved]
+        with patch.object(controller.time, "sleep"), self.assertRaisesRegex(ValueError, "not available"):
+            controller.test_revision(gh, pull_request(), HEAD)
+
     def test_historical_head_does_not_require_merge(self):
         gh = Mock()
         result = controller.test_revision(gh, pull_request(), "f" * 40)
