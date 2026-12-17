@@ -167,8 +167,11 @@ automatically. Uncheck `include_meta_qcom` to omit baseline tests. Advanced
 `selections` JSON remains available for parameters, tags or fresh-boot tests,
 but a suite must not appear in both inputs.
 
-The `distro` selector also accepts performance, catchall, RT, next-kernel,
-7.3 ES and U-Boot/FIT Yocto profiles. These use the exact selected profile's
+The `distro` selector also accepts performance, debug, catchall, RT,
+next-kernel, 7.3 ES and U-Boot/FIT Yocto profiles. The debug profiles build
+the kernel with `debug.config` and `qcom_debug.config` (for example DCC). meta-qcom
+publishes them only from its Extended Build, so an empty `nightly_run` selects
+the newest completed Extended Build for them. These use the exact selected profile's
 multimedia image directory, with matching main, LTS 6.18 or 7.3 ES targets and
 plans from meta-qcom. Targets use `devices_premerge` when declared, otherwise
 the matching test profile's `devices`. New machines use their pinned device

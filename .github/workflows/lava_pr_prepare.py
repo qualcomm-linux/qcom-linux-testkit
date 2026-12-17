@@ -37,6 +37,9 @@ PREMERGE_PROFILES = {
     "performance": "qcom-distro",
     "performance_linux-qcom-rt-6.18": "qcom-distro_linux-qcom-6.18",
     "performance_linux-qcom-7.3-es": "qcom-distro_linux-qcom-7.3-es",
+    "debug": "qcom-distro",
+    "debug_linux-qcom-6.18": "qcom-distro_linux-qcom-6.18",
+    "debug_linux-qcom-7.3-es": "qcom-distro_linux-qcom-7.3-es",
     "qcom-distro-catchall": "qcom-distro",
     "qcom-distro-catchall_linux-qcom-rt-6.18": "qcom-distro_linux-qcom-6.18",
     "qcom-distro-catchall_linux-qcom-6.18_u-boot-qcom": "qcom-distro_linux-qcom-6.18",
@@ -48,6 +51,9 @@ PREMERGE_PROFILES = {
     "qcom-distro_linux-qcom-rt-6.18": "qcom-distro_linux-qcom-6.18",
     "qcom-distro_u-boot-qcom": "qcom-distro",
 }
+# meta-qcom builds these profiles (profile: extended) only in its Extended
+# Build, never in the nightly, so automatic selection must not pin a nightly.
+EXTENDED_ONLY_PROFILES = ("debug",)
 IMAGE_DISTROS = {profile: profile for profile in PREMERGE_PROFILES} | {
     "meta-qcom-main": "qcom-distro",
     "meta-qcom-lts-6.18": "qcom-distro_linux-qcom-6.18",
@@ -811,7 +817,11 @@ def select_build(gh, config, targets, distro, override, image_name):
         runs = [producer_run(gh, endpoint, override)]
     else:
         runs = []
-        for workflow in config["artifact_workflows"]:
+        producers = config["artifact_workflows"]
+        if distro.split("_", 1)[0] in EXTENDED_ONLY_PROFILES:
+            producers = [name for name in producers if name == "extended-build.yml"]
+            workflows = {f".github/workflows/{name}" for name in producers}
+        for workflow in producers:
             runs.extend(gh.get(f"{endpoint}/workflows/{workflow}/runs",
                                branch=branch, status="completed", per_page=30)["workflow_runs"])
     eligible = [run for run in runs if run.get("status") == "completed" and
