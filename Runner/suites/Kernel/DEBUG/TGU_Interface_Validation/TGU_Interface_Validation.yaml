@@ -1,0 +1,16 @@
+metadata:
+  name: TGU_Interface_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of the Trigger Generation Unit sysfs interface: qcom-tgu binding, dataset layout, register store and read-back, invalid input rejection and reset_tgu defaults"
+  os:
+    - linux
+  scope:
+    - coresight
+    - functional
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TGU_Interface_Validation
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TGU_Interface_Validation.res || true
