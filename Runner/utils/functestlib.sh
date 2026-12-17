@@ -13529,6 +13529,179 @@ kernel_list_all_cpus() {
     done
 }
 
+# kernel_cmdline_param <name>
+# Print the value of the last <name>=<value> on the kernel command line, or an
+# empty line for a bare <name> flag. Returns 0 when the parameter is present,
+# 1 when it is absent and 2 when /proc/cmdline is unreadable.
+# shellcheck disable=SC2317
+kernel_cmdline_param() {
+    [ -r /proc/cmdline ] || return 2
+    awk -v name="$1" '
+        {
+            for (i = 1; i <= NF; i++) {
+                if ($i == name) {
+                    value = ""
+                    found = 1
+                } else if (index($i, name "=") == 1) {
+                    value = substr($i, length(name) + 2)
+                    found = 1
+                }
+            }
+        }
+        END {
+            if (!found) {
+                exit 1
+            }
+            print value
+        }
+    ' /proc/cmdline
+}
+
+# kernel_boot_log_capture <output-file>
+# Save the kernel log of the current boot with "[seconds.fraction]" monotonic
+# timestamps. Prefers journalctl -k -b -o short-monotonic, which keeps early
+# boot after the dmesg ring buffer wraps, then dmesg. Returns 0 when the saved
+# log reaches the boot banner, 2 when it is unavailable or no longer covers
+# early boot.
+# shellcheck disable=SC2317
+kernel_boot_log_capture() {
+    : >"$1" 2>/dev/null || return 2
+    kblc_banner='Booting Linux on physical CPU|Linux version '
+    if command -v journalctl >/dev/null 2>&1; then
+        journalctl -k -b -o short-monotonic --no-pager >"$1" 2>/dev/null || : >"$1"
+    fi
+    if ! grep -Eq "$kblc_banner" "$1" 2>/dev/null && command -v dmesg >/dev/null 2>&1; then
+        dmesg >"$1" 2>/dev/null || : >"$1"
+    fi
+    grep -Eq "$kblc_banner" "$1" 2>/dev/null || return 2
+    return 0
+}
+
+# kernel_log_first_seconds <log-file> <extended-regex>
+# Print the leading "[seconds.fraction]" timestamp of the first line matching
+# the regex. Returns 1 when no line matches or that line has no timestamp.
+# shellcheck disable=SC2317
+kernel_log_first_seconds() {
+    awk -v re="$2" '
+        $0 ~ re {
+            if (match($0, /^\[ *[0-9]+\.[0-9]+\]/)) {
+                t = substr($0, RSTART + 1, RLENGTH - 2)
+                gsub(/ /, "", t)
+                print t
+                found = 1
+            }
+            exit
+        }
+        END { exit !found }
+    ' "$1" 2>/dev/null
+}
+
+# kernel_seconds_delta_ms <start-seconds> <end-seconds>
+# Print end minus start in milliseconds with three decimals. Returns 1 for a
+# non-numeric value or a negative interval.
+# shellcheck disable=SC2317
+kernel_seconds_delta_ms() {
+    awk -v s="$1" -v e="$2" 'BEGIN {
+        if (s !~ /^[0-9]+(\.[0-9]+)?$/ || e !~ /^[0-9]+(\.[0-9]+)?$/ || e < s) {
+            exit 1
+        }
+        printf "%.3f\n", (e - s) * 1000
+    }'
+}
+
+# decimal_greater_than <a> <b>
+# Return 0 when the decimal number a is greater than b, 1 otherwise or when
+# either value is not a non-negative decimal number.
+# shellcheck disable=SC2317
+decimal_greater_than() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        if (a !~ /^[0-9]+(\.[0-9]+)?$/ || b !~ /^[0-9]+(\.[0-9]+)?$/) {
+            exit 1
+        }
+        exit !(a + 0 > b + 0)
+    }'
+}
+
+# arm64_boot_log_cpus <boot-log>
+# Print "<cpu> <mpidr> <midr> <seconds>" for the boot CPU ("Booting Linux on
+# physical CPU", logical CPU 0) and every "CPU<n>: Booted secondary processor"
+# line from arch/arm64, in log order. MPIDR has no leading zeros, MIDR is
+# 0x%08x, both lowercase. <seconds> is "-" for a line without a timestamp.
+# Returns 1 when the log has none of these lines.
+# shellcheck disable=SC2317
+arm64_boot_log_cpus() {
+    awk '
+        function stamp(t) {
+            if (match($0, /^\[ *[0-9]+\.[0-9]+\]/)) {
+                t = substr($0, RSTART + 1, RLENGTH - 2)
+                gsub(/ /, "", t)
+                return t
+            }
+            return "-"
+        }
+        function hexnorm(v, pad) {
+            v = tolower(v)
+            sub(/^0x/, "", v)
+            sub(/^0+/, "", v)
+            if (v == "") {
+                v = "0"
+            }
+            while (length(v) < pad) {
+                v = "0" v
+            }
+            return "0x" v
+        }
+        function emit(cpu, rest, f, n) {
+            gsub(/[][]/, " ", rest)
+            n = split(rest, f, " ")
+            if (n < 2) {
+                return
+            }
+            print cpu, hexnorm(f[1], 0), hexnorm(f[2], 8), stamp()
+            found = 1
+        }
+        /Booting Linux on physical CPU 0x[0-9a-fA-F]+ \[0x[0-9a-fA-F]+\]/ {
+            emit(0, substr($0, index($0, "physical CPU ") + 13))
+            next
+        }
+        match($0, /CPU[0-9]+: Booted secondary processor 0x[0-9a-fA-F]+ \[0x[0-9a-fA-F]+\]/) {
+            line = substr($0, RSTART, RLENGTH)
+            cpu = substr(line, 4, index(line, ":") - 4)
+            emit(cpu, substr(line, index(line, "processor ") + 10))
+        }
+        END { exit !found }
+    ' "$1" 2>/dev/null
+}
+
+# dt_cpu_node_hwid <cpu-node-dir>
+# Print the CPU node reg (the MPIDR hardware ID) as lowercase hex without
+# leading zeros, the form arm64_boot_log_cpus uses. Returns 1 without reg.
+# shellcheck disable=SC2317
+dt_cpu_node_hwid() {
+    dcnh_hex=$(dt_property_hex "$1" reg) || return 1
+    [ -n "$dcnh_hex" ] || return 1
+    dcnh_hex=$(printf '%s\n' "$dcnh_hex" | tr 'A-F' 'a-f' | sed 's/^0*//')
+    printf '0x%s\n' "${dcnh_hex:-0}"
+}
+
+# cpu_midr_el1 <cpu-number>
+# Print the low 32 bits of /sys/devices/system/cpu/cpu<N>/regs/identification/
+# midr_el1 as 0x%08x, the MIDR form of the arm64 boot messages. Returns 1 when
+# the register file is unavailable (it exists only for online CPUs).
+# shellcheck disable=SC2317
+cpu_midr_el1() {
+    cme_value=$(cat "/sys/devices/system/cpu/cpu$1/regs/identification/midr_el1" 2>/dev/null) || return 1
+    cme_value=$(printf '%s\n' "$cme_value" | tr -d '[:space:]' | tr 'A-F' 'a-f')
+    cme_value=${cme_value#0x}
+    case "$cme_value" in
+        ''|*[!0-9a-f]*) return 1 ;;
+    esac
+    while [ "${#cme_value}" -lt 8 ]; do
+        cme_value="0$cme_value"
+    done
+    printf '0x%s\n' "$(printf '%s\n' "$cme_value" | sed 's/.*\(........\)$/\1/')"
+}
+
 # watchdog_provider_node <sysfs-dir>
 # Print the character device for a watchdog provider that has a readable
 # identity. Return 1 when identity or the character device is missing.
