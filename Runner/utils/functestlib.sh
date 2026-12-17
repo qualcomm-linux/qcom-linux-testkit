@@ -14,6 +14,100 @@ log_error() { log "ERROR" "$@"; }
 log_skip()  { log "SKIP"  "$@"; }
 log_warn()  { log "WARN"  "$@"; }
 
+# get_version_from_output <log-file> [label]
+# Print the major.minor version from the first Version: line in a tool's
+# version output. Diagnostics go to stderr so callers can capture stdout.
+get_version_from_output() {
+    if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+        printf '%s\n' "[ERROR] get_version_from_output requires a log file and optional label" >&2
+        return 2
+    fi
+
+    gvfo_log="$1"
+    gvfo_label=version
+    if [ "$#" -eq 2 ]; then
+        gvfo_label="$2"
+        if [ -z "$gvfo_label" ]; then
+            gvfo_label=version
+        fi
+    fi
+
+    if [ ! -r "$gvfo_log" ]; then
+        printf '%s\n' "[ERROR] $gvfo_label output is not readable: $gvfo_log" >&2
+        return 1
+    fi
+
+    gvfo_version=$(awk '
+        /^[[:space:]]*Version:[[:space:]]*/ {
+            value = $0
+            sub(/^[^:]*:[[:space:]]*/, "", value)
+            if (match(value, /[0-9]+([.][0-9]+)+/)) {
+                version = substr(value, RSTART, RLENGTH)
+                split(version, parts, /[.]/)
+                print parts[1] "." parts[2]
+                exit
+            }
+        }
+    ' "$gvfo_log")
+
+    if [ -z "$gvfo_version" ]; then
+        printf '%s\n' "[ERROR] Could not parse a major.minor version from $gvfo_label output: $gvfo_log" >&2
+        return 1
+    fi
+
+    printf '%s\n' "$gvfo_version"
+}
+
+# version_at_least <version> <minimum>
+# Compare dotted numeric versions component by component. Missing trailing
+# components are treated as zero (for example, 2.4 equals 2.4.0).
+version_at_least() {
+    if [ "$#" -ne 2 ]; then
+        return 2
+    fi
+
+    printf '%s\n%s\n' "$1" "$2" | awk '
+        NR == 1 {
+            actual_version = $0
+            if (actual_version !~ /^[0-9]+([.][0-9]+)*$/) {
+                invalid = 1
+                next
+            }
+            actual_count = split(actual_version, actual, /[.]/)
+            next
+        }
+        NR == 2 {
+            minimum_version = $0
+            if (minimum_version !~ /^[0-9]+([.][0-9]+)*$/) {
+                invalid = 1
+                next
+            }
+            minimum_count = split(minimum_version, minimum, /[.]/)
+        }
+        END {
+            if (invalid || NR != 2) {
+                exit 2
+            }
+
+            count = actual_count > minimum_count ? actual_count : minimum_count
+            for (i = 1; i <= count; i++) {
+                actual_part = (i <= actual_count) ? actual[i] : "0"
+                minimum_part = (i <= minimum_count) ? minimum[i] : "0"
+                sub(/^0+/, "", actual_part)
+                sub(/^0+/, "", minimum_part)
+                if (actual_part == "") actual_part = "0"
+                if (minimum_part == "") minimum_part = "0"
+
+                if (length(actual_part) > length(minimum_part)) exit 0
+                if (length(actual_part) < length(minimum_part)) exit 1
+                if (("x" actual_part) > ("x" minimum_part)) exit 0
+                if (("x" actual_part) < ("x" minimum_part)) exit 1
+            }
+
+            exit 0
+        }
+    '
+}
 # test_result_valid_name <value>
 # Check that a testcase id or result file-name fragment is a single safe token.
 # The value ends up both in a file name and in a LAVA signal line, so a path
