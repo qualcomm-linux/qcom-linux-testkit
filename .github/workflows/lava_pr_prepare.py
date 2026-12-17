@@ -54,6 +54,19 @@ PREMERGE_PROFILES = {
 # meta-qcom builds these profiles (profile: extended) only in its Extended
 # Build, never in the nightly, so automatic selection must not pin a nightly.
 EXTENDED_ONLY_PROFILES = ("debug",)
+# Writable test workspace on OSTree and other QDL-flashed root filesystems.
+OSTREE_WORKSPACE = "/var/lib/lava-testkit"
+# Suite YAMLs whose test resets, reboots or crashes the board declare
+#   testkit: {reboot: {mode: warm|power-cycle|crashdump, minutes: <verify timeout>}}
+# and the PHASE and STATE_DIR params. The controller then always builds an
+# isolated job: the arm phase (PHASE=arm) in a test action whose timeout may be
+# skipped, then for warm a login boot without reset (the board reboots itself),
+# for power-cycle a login boot after a power reset, and a verify phase
+# (PHASE=verify) of the same YAML. A crashdump arm phase is the last action; the
+# board is left in crash-dump mode for the QDL ramdump capture at teardown and
+# the result is derived from the arm phase and LAVA's ramdump test case.
+# STATE_DIR is a persistent directory both phases can reach.
+REBOOT_MODES = ("warm", "power-cycle", "crashdump")
 IMAGE_DISTROS = {profile: profile for profile in PREMERGE_PROFILES} | {
     "meta-qcom-main": "qcom-distro",
     "meta-qcom-lts-6.18": "qcom-distro_linux-qcom-6.18",
@@ -424,7 +437,7 @@ def prepare_ostree_handoff(job):
         return
     # OSTree mounts the deployment as / and the flashed filesystem as /sysroot.
     # Keep the test workspace beneath writable /var, even on immutable roots.
-    workspace = "/var/lib/lava-testkit"
+    workspace = OSTREE_WORKSPACE
     job.setdefault("context", {})["lava_test_results_dir"] = workspace + "/lava-%s"
     paths = [workspace]
     if any(isinstance(overlay, dict) and
@@ -1179,6 +1192,84 @@ def invokes_helper(document, helper):
     return False
 
 
+def reboot_declaration(document, path):
+    """Return the validated reboot declaration of a suite YAML, or None."""
+    declaration = document.get("testkit")
+    if declaration is None:
+        return None
+    if not isinstance(declaration, dict) or set(declaration) != {"reboot"} or not isinstance(declaration["reboot"], dict):
+        raise ValueError(f"{path}: testkit must contain only a reboot mapping")
+    reboot = declaration["reboot"]
+    if set(reboot) - {"mode", "minutes"} or reboot.get("mode") not in REBOOT_MODES:
+        raise ValueError(f"{path}: testkit.reboot.mode must be one of {', '.join(REBOOT_MODES)}")
+    minutes = reboot.get("minutes")
+    if minutes is not None and (isinstance(minutes, bool) or not isinstance(minutes, int) or not 1 <= minutes <= 120):
+        raise ValueError(f"{path}: testkit.reboot.minutes must be 1..120")
+    if not {"PHASE", "STATE_DIR"} <= set(document.get("params") or {}):
+        raise ValueError(f"{path}: a reboot suite must declare the PHASE and STATE_DIR params")
+    return reboot
+
+
+def timeout_minutes(timeout, default):
+    """Convert a LAVA timeout mapping to whole minutes, rounding up."""
+    if not isinstance(timeout, dict):
+        return default
+    seconds = (timeout.get("seconds", 0) + 60 * timeout.get("minutes", 0) +
+               3600 * timeout.get("hours", 0) + 86400 * timeout.get("days", 0))
+    return -(-seconds // 60) if seconds else default
+
+
+def reboot_state_dir(job, name):
+    """Persistent directory shared by the phases, beside the LAVA test workspace."""
+    results = job.get("context", {}).get("lava_test_results_dir")
+    if not results:
+        # prepare_ostree_handoff() moves QDL login jobs to the OSTree workspace.
+        qdl = any(action.get("deploy", {}).get("to") == "qdl" for action in job["actions"])
+        login = any(action.get("boot", {}).get("method") == "minimal" and action["boot"].get("auto_login")
+                    for action in job["actions"])
+        results = OSTREE_WORKSPACE + "/lava-%s" if qdl and login else "/lava-%s"
+    return str(PurePosixPath(results).parent / "testkit-state" / name)
+
+
+def reboot_layout(destination, definition, reboot, arm_minutes, verify_minutes):
+    """Append the arm, reboot and verify actions; return the definitions and added minutes."""
+    mode = reboot["mode"]
+    name = definition["name"]
+    state = reboot_state_dir(destination, name)
+    arm = deepcopy(definition) | {"name": name + "-arm"}
+    arm["params"] = dict(definition.get("params", {}), PHASE="arm", STATE_DIR=state)
+    if mode != "crashdump":
+        # Expected names describe the verdict, which the verify phase publishes.
+        arm.pop("expected", None)
+    # The board resets during or after the arm phase. A skipped timeout lets the
+    # job continue to the reboot and verify actions instead of ending Incomplete.
+    destination["actions"].append({"test": {"timeout": {"minutes": arm_minutes, "skip": True},
+                                            "definitions": [arm]}})
+    added = arm_minutes
+    if mode == "crashdump":
+        boots = [action["boot"] for action in destination["actions"]
+                 if action.get("boot", {}).get("method") == "qdl"]
+        if not boots or not all(boot.get("ramdump") for boot in boots):
+            raise ValueError(f"{definition['path']}: crashdump suites need the target's QDL boot with ramdump enabled")
+        # The dump is taken during teardown, under its own ramdump_timeout window.
+        added += max(timeout_minutes({"seconds": boot.get("ramdump_timeout", 900)}, 15) for boot in boots)
+        return [arm], added
+    logins = [action["boot"] for action in destination["actions"]
+              if action.get("boot", {}).get("method") == "minimal" and action["boot"].get("auto_login")]
+    if not logins:
+        raise ValueError(f"{definition['path']}: {mode} reboot suites need a template login boot")
+    boot = deepcopy(logins[-1])
+    # warm: the arm phase reboots the board, LAVA waits for it to log in again.
+    # power-cycle: LAVA resets the board power before waiting for the login.
+    boot["reset"] = mode == "power-cycle"
+    destination["actions"].append({"boot": boot})
+    verify = deepcopy(definition) | {"name": name + "-verify"}
+    verify["params"] = dict(definition.get("params", {}), PHASE="verify", STATE_DIR=state)
+    destination["actions"].append({"test": {"timeout": {"minutes": verify_minutes}, "definitions": [verify]}})
+    added += timeout_minutes(boot.get("timeout"), 15) + verify_minutes
+    return [arm, verify], added
+
+
 def group_for(suite):
     groups = {"Connectivity/BT/": "pre-merge-bt", "Connectivity/Bluetooth/": "pre-merge-bt",
               "Multimedia/Audio/": "pre-merge-audio", "Multimedia/Graphics/": "pre-merge-display-gfx",
@@ -1204,6 +1295,8 @@ def append_tests(jobs, affected, documents, by_suite, selections, config, source
         for group, old in covered:
             if old["path"] not in documents:
                 raise ValueError(f"Missing selected baseline YAML in PR: {old['path']}")
+            if reboot_declaration(documents[old["path"]], old["path"]):
+                raise ValueError(f"{old['path']} resets the board and cannot run in a shared meta-qcom job")
         # A runner or associated asset change keeps every eligible configuration
         # of the selected suite, including existing parameter variants.
         if not explicit and covered and runtime_changed:
@@ -1251,6 +1344,10 @@ def append_tests(jobs, affected, documents, by_suite, selections, config, source
                 raise ValueError(f"YAML parameters must be scalar values for {path}")
             if "fresh_boot" in choice and not isinstance(choice["fresh_boot"], bool):
                 raise ValueError("fresh_boot must be a JSON boolean")
+            reboot = reboot_declaration(documents[path], path)
+            if reboot and ({"PHASE", "STATE_DIR"} & set(params) or choice.get("fresh_boot") is False):
+                raise ValueError(f"{path} resets the board: the controller sets PHASE and STATE_DIR "
+                                 "and always runs it in an isolated job")
             if "expected" in choice and (not isinstance(choice["expected"], list) or
                                          not all(isinstance(name, str) and name for name in choice["expected"])):
                 raise ValueError("expected must be a list of result names")
@@ -1277,7 +1374,7 @@ def append_tests(jobs, affected, documents, by_suite, selections, config, source
             # Do not collapse baseline instances, only avoid equivalent additions.
             equivalent = [old for old_group, old in baseline if old["path"] == path and old_group == group and
                           effective_params(old, documents) == effective_params(definition, documents)]
-            if equivalent and not choice.get("fresh_boot", False):
+            if equivalent and not choice.get("fresh_boot", False) and not reboot:
                 selected.update(id(old) for old in equivalent)
                 selected_names = [old["name"] for old in equivalent]
                 disposition = "covered by baseline" if include_meta_qcom else "selected from baseline"
@@ -1295,7 +1392,8 @@ def append_tests(jobs, affected, documents, by_suite, selections, config, source
                 minutes = int(choice.get("minutes", config["addition_minutes"]))
                 if not 1 <= minutes <= 120:
                     raise ValueError("Addition timeout must be 1..120 minutes")
-                fresh = choice.get("fresh_boot", False)
+                # The reboot declaration is the explicit isolation request.
+                fresh = choice.get("fresh_boot", False) or bool(reboot)
                 steps = " ".join(documents[path]["run"]["steps"]).lower()
                 risky = any(word in (path + " " + steps + json.dumps(effective_params(definition, documents))).lower()
                             for word in ("crash", "inject", "unbind", "reboot"))
@@ -1312,7 +1410,7 @@ def append_tests(jobs, affected, documents, by_suite, selections, config, source
                                 effective_params(definition, documents) ==
                                 effective_params({"path": path}, {path: trusted})):
                             risky = False
-                if risky and (not explicit or not fresh):
+                if risky and not reboot and (not explicit or not fresh):
                     raise ValueError(f"{path} needs an explicit fresh_boot selection")
                 destination = jobs[group]
                 if fresh:
@@ -1328,11 +1426,19 @@ def append_tests(jobs, affected, documents, by_suite, selections, config, source
                     if setup:
                         destination["actions"].append({"test": {"timeout": {"minutes": 10}, "definitions": setup}})
                     jobs[unique] = destination
-                destination["actions"].append({"test": {"timeout": {"minutes": minutes},
-                                                         "definitions": [definition]}})
-                selected.add(id(definition))
-                destination["timeouts"]["job"]["minutes"] += minutes
-                disposition = "added with fresh boot" if fresh else "appended"
+                if reboot:
+                    phases, added = reboot_layout(destination, definition, reboot, minutes,
+                                                  reboot.get("minutes") or config["addition_minutes"])
+                    selected.update(id(item) for item in phases)
+                    selected_names = [item["name"] for item in phases]
+                    destination["timeouts"]["job"]["minutes"] += added
+                    disposition = f"added with {reboot['mode']} reboot"
+                else:
+                    destination["actions"].append({"test": {"timeout": {"minutes": minutes},
+                                                             "definitions": [definition]}})
+                    selected.add(id(definition))
+                    destination["timeouts"]["job"]["minutes"] += minutes
+                    disposition = "added with fresh boot" if fresh else "appended"
             if tags:
                 destination = jobs[execution_group]
                 # Selection tags add requirements, never replace template tags.
@@ -1668,6 +1774,9 @@ def prepare(folder):
                 result_definitions.append(dict(name=item["name"], path=item["path"],
                                                params=item.get("params", {}), expected=item.get("expected", []),
                                                coverage=coverage))
+                reboot = reboot_declaration(documents[item["path"]], item["path"])
+                if reboot and item.get("params", {}).get("PHASE") in {"arm", "verify"}:
+                    result_definitions[-1]["reboot"] = dict(mode=reboot["mode"], phase=item["params"]["PHASE"])
             manifest["jobs"].append(dict(file=filename, key=key, target=target, group=group,
                                          **variant_fields,
                                          run_id=run_id, run_attempt=attempt,
