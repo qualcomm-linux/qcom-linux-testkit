@@ -40,35 +40,22 @@ if [ "$OSTREE_STATUS" -ne 0 ]; then
     test_result_finish FAIL "ostree --version failed with exit status $OSTREE_STATUS"
 fi
 
-OSTREE_VERSION=$(
-    awk '
-        /^[[:space:]]*Version:/ {
-            value = $0
-            sub(/^[^:]*:[[:space:]]*/, "", value)
-            gsub(/[^0-9.]/, "", value)
-            if (value ~ /^[0-9]+\.[0-9]+$/) {
-                print value
-                exit
-            }
-        }
-    ' "$OSTREE_LOG"
-)
-
-if [ -z "$OSTREE_VERSION" ]; then
+if ! OSTREE_VERSION=$(get_version_from_output "$OSTREE_LOG" "OSTree"); then
     test_result_finish FAIL "Could not parse a major.minor version from ostree --version output"
 fi
 
-OSTREE_YEAR=$(printf '%s\n' "$OSTREE_VERSION" | awk -F. 'NR == 1 { print $1 }')
-case "$OSTREE_YEAR" in
-    ''|*[!0-9]*)
-        test_result_finish FAIL "Parsed an invalid OSTree version: $OSTREE_VERSION"
+log_info "Detected OSTree version: $OSTREE_VERSION"
+version_at_least "$OSTREE_VERSION" "2024.0"
+VERSION_COMPARE_STATUS=$?
+case "$VERSION_COMPARE_STATUS" in
+    0)
+        ;;
+    1)
+        test_result_finish FAIL "OSTree version $OSTREE_VERSION is older than the required 2024.x baseline"
+        ;;
+    *)
+        test_result_finish FAIL "Could not compare OSTree version '$OSTREE_VERSION' against the 2024.0 baseline"
         ;;
 esac
-
-log_info "Detected OSTree version: $OSTREE_VERSION"
-if [ "$OSTREE_YEAR" -lt 2024 ]; then
-    test_result_finish FAIL "OSTree version $OSTREE_VERSION is older than the required 2024.x baseline"
-fi
-
 test_result_record PASS "OSTree version $OSTREE_VERSION is 2024.x or later"
 test_result_finish
