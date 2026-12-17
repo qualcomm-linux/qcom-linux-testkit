@@ -12728,6 +12728,68 @@ cpu_in_list() {
     expand_cpu_list "$list" | grep -qx "$cpu"
 }
 
+# cpu_list_missing <cpu-list> <reference-cpu-list>
+# Print, one per line, the CPUs of a Linux CPU list (comma or newline
+# separated) that the reference list does not contain. Returns 0 when every
+# CPU is contained, 1 otherwise.
+# shellcheck disable=SC2317
+cpu_list_missing() {
+    clm_ref=$(expand_cpu_list "$2")
+    clm_missing=$(expand_cpu_list "$1" | while IFS= read -r clm_cpu; do
+        printf '%s\n' "$clm_ref" | grep -qx "$clm_cpu" || printf '%s\n' "$clm_cpu"
+    done)
+    [ -n "$clm_missing" ] || return 0
+    printf '%s\n' "$clm_missing"
+    return 1
+}
+
+# cpu_list_common <cpu-list> <cpu-list>
+# Print, one per line, the CPUs present in both Linux CPU lists.
+# shellcheck disable=SC2317
+cpu_list_common() {
+    clc_b=$(expand_cpu_list "$2")
+    expand_cpu_list "$1" | while IFS= read -r clc_cpu; do
+        if printf '%s\n' "$clc_b" | grep -qx "$clc_cpu"; then
+            printf '%s\n' "$clc_cpu"
+        fi
+    done
+}
+
+# cpu_mask_to_list <hex-mask>
+# Print, one per line in ascending order, the CPUs set in a kernel hexadecimal
+# CPU mask such as /proc/irq/default_smp_affinity ("7f", "1,00000000").
+# Returns 1 for an empty mask or one with a non-hexadecimal character.
+# shellcheck disable=SC2317
+cpu_mask_to_list() {
+    printf '%s\n' "$1" | tr -d ',[:space:]' | awk '
+        { hex = hex tolower($0) }
+        END {
+            if (hex == "" || hex ~ /[^0-9a-f]/) exit 1
+            n = length(hex)
+            for (i = n; i >= 1; i--) {
+                v = index("0123456789abcdef", substr(hex, i, 1)) - 1
+                for (b = 0; b < 4; b++) {
+                    if (v % 2) print (n - i) * 4 + b
+                    v = int(v / 2)
+                }
+            }
+        }'
+}
+
+# percpu_kthread_missing <name-regex> <cpu-list> <comm-file>
+# Print, one per line, the CPUs of <cpu-list> that have no per-CPU kernel
+# thread named "<name-regex>/<cpu>" in <comm-file>, a list of task command
+# names such as /proc/[0-9]*/comm. Returns 0 when every CPU has its thread.
+# shellcheck disable=SC2317
+percpu_kthread_missing() {
+    pkm_missing=$(expand_cpu_list "$2" | while IFS= read -r pkm_cpu; do
+        grep -Eqx "($1)/$pkm_cpu" "$3" 2>/dev/null || printf '%s\n' "$pkm_cpu"
+    done)
+    [ -n "$pkm_missing" ] || return 0
+    printf '%s\n' "$pkm_missing"
+    return 1
+}
+
 # Return online CPUs, one CPU index per line.
 # shellcheck disable=SC2317
 get_online_cpus() {
@@ -13327,6 +13389,28 @@ kernel_record_attribute() {
 kernel_config_state() {
     kcs_line=$(kernel_config_value "$1") || return $?
     printf '%s\n' "${kcs_line#*=}"
+}
+
+# kernel_isolcpus_split <isolcpus-value>
+# Split an isolcpus= value such as "nohz,domain,2-3" into its housekeeping
+# flags and CPU list. Prints "<flags>|<cpu-list>", with flags comma separated
+# and empty when none were given (the kernel then isolates the domain).
+# shellcheck disable=SC2317
+kernel_isolcpus_split() {
+    kis_list="$1"
+    kis_flags=""
+    while :; do
+        case "$kis_list" in
+            [a-z_]*,*)
+                kis_flags="$kis_flags${kis_flags:+,}${kis_list%%,*}"
+                kis_list=${kis_list#*,}
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+    printf '%s|%s\n' "$kis_flags" "$kis_list"
 }
 
 # kernel_config_is_enabled <CONFIG_NAME>
