@@ -76,6 +76,15 @@ def record_failure(folder, stage, failure):
     return message
 
 
+# Reads are retried with 1, 2, 4 and 8 second pauses, about 15 s in total.
+READ_ATTEMPTS = 5
+# The collection step authenticates once. A transient outage at that moment
+# would otherwise mark every finished job as unavailable.
+COLLECT_LOGIN_ATTEMPTS = 3
+COLLECT_RETRY_SECONDS = 30
+TRANSIENT_STATUSES = {429, 500, 502, 503, 504}
+
+
 class APIError(RuntimeError):
     """Retain HTTP status so definition rejections do not hide service failures."""
 
@@ -97,7 +106,7 @@ class API:
         url = urljoin(self.base + "/", path)
         if (urlsplit(url).scheme, urlsplit(url).netloc) != (urlsplit(self.base).scheme, urlsplit(self.base).netloc):
             raise ValueError("API pagination or request escaped its origin")
-        attempts = 3 if method in {"GET", "HEAD"} else 1
+        attempts = READ_ATTEMPTS if method in {"GET", "HEAD"} else 1
         for attempt in range(attempts):
             try:
                 response = self.session.request(method, url, timeout=(15, 60), **kwargs)
@@ -105,10 +114,10 @@ class API:
                 if attempt + 1 == attempts:
                     raise RuntimeError(f"{method} {urlsplit(url).path}: connection failed or timed out") from None
             else:
-                if response.status_code not in {429, 500, 502, 503, 504} or attempt + 1 == attempts:
+                if response.status_code not in TRANSIENT_STATUSES or attempt + 1 == attempts:
                     break
                 response.close()
-            time.sleep(2 ** attempt)
+            time.sleep(min(2 ** attempt, 8))
         if not response.ok:
             # Do not print response bodies, headers or signed download URLs.
             message = f"{method} {urlsplit(url).path}: HTTP {response.status_code}"
@@ -614,10 +623,15 @@ def job_details(api, job):
     return job
 
 
+def request_identity(manifest):
+    """Bind saved progress and results to one immutable workflow request."""
+    return dict(run_id=manifest["run_id"], run_attempt=str(manifest.get("run_attempt", "1")),
+                sha=manifest.get("sha", ""), request_digest=digest(manifest))
+
+
 def execution_state(folder, manifest):
     """Accept saved job IDs only from this immutable workflow request."""
-    identity = dict(run_id=manifest["run_id"], run_attempt=str(manifest.get("run_attempt", "1")),
-                    sha=manifest.get("sha", ""), request_digest=digest(manifest))
+    identity = request_identity(manifest)
     path = folder / "execution.json"
     if path.is_file():
         state = json.loads(path.read_text(encoding="utf-8"))
@@ -631,6 +645,56 @@ def execution_state(folder, manifest):
         if "request_digest" in state:
             raise ValueError("Execution evidence does not match the immutable request")
     return identity | dict(jobs={}, error="", started=False)
+
+
+def collected_state(folder, manifest):
+    """Results collected for this request while its jobs finished, keyed by request entry."""
+    identity = request_identity(manifest)
+    try:
+        data = json.loads((folder / "collected.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+    if (not isinstance(data, dict) or not isinstance(data.get("jobs"), dict) or
+            any(data.get(name) != value for name, value in identity.items())):
+        data = identity | dict(jobs={})
+    return data
+
+
+def save_collected(folder, manifest, key, job, rows, observed):
+    """Keep the results of a finished job in case the collection step cannot reach LAVA."""
+    data = collected_state(folder, manifest)
+    data["jobs"][key] = dict(id=job["id"], rows=rows, observed=observed)
+    save_json(folder / "collected.json", data)
+
+
+def saved_collection(folder, manifest, key, job_id):
+    """Results saved for this request and LAVA job when it finished, or None."""
+    saved = collected_state(folder, manifest)["jobs"].get(key)
+    if (job_id is None or not isinstance(saved, dict) or saved.get("id") != job_id or
+            not isinstance(saved.get("rows"), list) or not isinstance(saved.get("observed"), list)):
+        return None
+    return saved["rows"], saved["observed"]
+
+
+def collection_api():
+    """Authenticate for collection, retrying connection failures and transient HTTP errors."""
+    error = ""
+    for attempt in range(COLLECT_LOGIN_ATTEMPTS):
+        try:
+            return lava(), ""
+        except APIError as failure:
+            error = str(failure)
+            if failure.status not in TRANSIENT_STATUSES:
+                break
+        except (requests.RequestException, RuntimeError) as failure:
+            error = str(failure)
+        except ValueError as failure:
+            return None, str(failure)
+        if attempt + 1 < COLLECT_LOGIN_ATTEMPTS:
+            print(f"LAVA unavailable for result collection ({error}), retrying in "
+                  f"{COLLECT_RETRY_SECONDS} s", flush=True)
+            time.sleep(COLLECT_RETRY_SECONDS)
+    return None, error
 
 
 def matching_jobs(api, entry, include_active=False, known_id=None):
@@ -1004,6 +1068,8 @@ def run_jobs(folder, manifest):
             if not matches:
                 raise RuntimeError(f"LAVA results missing for {result_target(entry)} {entry['group']}")
             rows, evidence = collect_results(api, matches[0], entry)
+            if matches[0]["state"] in TERMINAL:
+                save_collected(folder, manifest, entry["key"], matches[0], rows, evidence)
             issues = [row for row in rows if row["errors"] or row["counts"].get("fail")]
             if not rows or issues:
                 failures += 1
@@ -1290,16 +1356,10 @@ def collect_jobs(folder, manifest):
         raise ValueError("Cannot recover OSS jobs through Foundries, use the original OSS workflow revision")
     rows, evidence = [], []
     cleanup_complete = True
-    identity = dict(run_id=manifest["run_id"], run_attempt=str(manifest.get("run_attempt", "1")),
-                    sha=manifest["sha"], request_digest=digest(manifest))
+    identity = request_identity(manifest)
     state = execution_state(folder, manifest)
     save_json(folder / "results.json", identity | dict(rows=rows, evidence=evidence, cleanup_complete=False))
-    api_error = ""
-    try:
-        api = lava()
-    except (requests.RequestException, RuntimeError, ValueError) as error:
-        api = None
-        api_error = str(error)
+    api, api_error = collection_api()
     for entry in manifest["jobs"]:
         known = state["jobs"].get(entry["key"], {})
         terminal = known.get("state") in TERMINAL
@@ -1333,10 +1393,18 @@ def collect_jobs(folder, manifest):
             rows.extend(result)
             evidence.append({"job": job["id"], "results": raw})
         except (requests.RequestException, RuntimeError, ValueError) as error:
-            if not terminal:
-                cleanup_complete = False
-            rows.append(dict(target=result_target(entry), group=entry["group"], coverage="Job",
-                             name="Collection", counts={}, job=known.get("id"), errors=[str(error)]))
+            # A finished job's results were already collected while waiting for it.
+            saved = saved_collection(folder, manifest, entry["key"], known.get("id")) if terminal else None
+            if saved is not None:
+                print(f"{result_target(entry)} {entry['group']}: LAVA collection failed ({error}), "
+                      f"using the results collected when job {known['id']} finished", flush=True)
+                rows.extend(saved[0])
+                evidence.append({"job": known["id"], "results": saved[1]})
+            else:
+                if not terminal:
+                    cleanup_complete = False
+                rows.append(dict(target=result_target(entry), group=entry["group"], coverage="Job",
+                                 name="Collection", counts={}, job=known.get("id"), errors=[str(error)]))
         save_json(folder / "results.json", identity | dict(rows=rows, evidence=evidence, cleanup_complete=False))
     if state.get("error"):
         rows.append(dict(target="All", group="Controller", coverage="Workflow",
