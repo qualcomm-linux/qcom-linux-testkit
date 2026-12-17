@@ -367,3 +367,156 @@ coresight_source_stream_check() {
     fi
     printf '%s bytes for the source trace ID %s, with an alignment synchronization packet\n' "$cssc_bytes" "$cssc_id_hex"
 }
+
+# Qualcomm Trigger Generation Unit (TGU, drivers/hwtracing/qcom/tgu.c).
+# The dataset registers are exposed under step<N>_<kind>/reg<M>, plus
+# step<N>_condition_select/default. Stores only update a shadow table that
+# the driver programs into hardware when enable_tgu is set.
+TGU_DRIVER="qcom-tgu"
+TGU_CONDITION_DECODE_NOT="0x1000000"
+
+# tgu_dataset_files <tgu-device-dir>
+# Prints the dataset register paths relative to the device, one per line.
+# Returns 1 when the device exposes none.
+tgu_dataset_files() {
+    tdf_found=1
+    for tdf_file in "$1"/step*_*/*; do
+        [ -f "$tdf_file" ] || continue
+        printf '%s\n' "${tdf_file#"$1"/}"
+        tdf_found=0
+    done
+    return "$tdf_found"
+}
+
+# tgu_dataset_layout <tgu-device-dir>
+# Checks the dataset groups against the TGU sysfs ABI: steps numbered from 0,
+# every step with the same groups and register counts, numbered registers
+# contiguous from reg0 and within the hardware limits (8 steps, 18 priority,
+# 4 condition decode, 4 condition select plus default, 2 timer and 2 counter
+# registers), all four priority groups or none, and a condition select
+# default in every step. Prints "steps=N priority=R decode=D select=S
+# timer=T counter=C" followed by one "problem: ..." line per violation.
+# Returns 0 when the layout is valid and 1 otherwise.
+tgu_dataset_layout() {
+    tgu_dataset_files "$1" | awk -F/ '
+        function problem(msg) { print "problem: " msg; bad = 1 }
+        {
+            g = $1; f = $2
+            if (g !~ /^step[0-9]+_/) { problem("unexpected group " g); next }
+            s = substr(g, 5) + 0
+            k = g; sub(/^step[0-9]+_/, "", k)
+            if (!(s in steps)) { steps[s] = 1; nsteps++ }
+            if (s > maxs) maxs = s
+            if (!(k in kinds)) { kinds[k] = 1; kindlist[++nk] = k }
+            seen[s, k] = 1
+            if (f == "default") { def[s, k] = 1; next }
+            if (f !~ /^reg[0-9]+$/) { problem("unexpected attribute " $0); next }
+            r = substr(f, 4) + 0
+            n[s, k]++
+            if (r + 1 > top[s, k]) top[s, k] = r + 1
+        }
+        END {
+            if (!nsteps) { print "steps=0"; print "problem: no dataset groups exposed"; exit 1 }
+            limit["priority0"] = limit["priority1"] = limit["priority2"] = limit["priority3"] = 18
+            limit["condition_decode"] = 4; limit["condition_select"] = 4
+            limit["timer"] = 2; limit["counter"] = 2
+            if (maxs > 7) problem("step" maxs " exceeds the 8 steps the TGU supports")
+            for (s = 0; s <= maxs; s++)
+                if (!(s in steps)) problem("step" s " is missing below step" maxs)
+            npri = 0
+            for (i = 1; i <= nk; i++) {
+                k = kindlist[i]
+                if (!(k in limit)) { problem("unknown group kind " k); continue }
+                if (k ~ /^priority/) npri++
+                for (s = 0; s <= maxs; s++) {
+                    if (!(s in steps)) continue
+                    if (!((s, k) in seen)) { problem("step" s " lacks " k); continue }
+                    if (n[s, k] + 0 != top[s, k] + 0)
+                        problem("step" s "_" k " registers are not contiguous from reg0")
+                    if (top[s, k] > limit[k])
+                        problem("step" s "_" k " has " top[s, k] " registers, at most " limit[k])
+                    if (n[s, k] + 0 != n[0, k] + 0)
+                        problem("step" s "_" k " has " n[s, k] + 0 " registers, step0 has " n[0, k] + 0)
+                    if (k == "condition_select" && !((s, k) in def))
+                        problem("step" s "_condition_select has no default register")
+                }
+            }
+            if (npri && npri != 4) problem(npri " of the 4 priority groups are exposed")
+            if (!("condition_select" in kinds)) problem("no condition_select group is exposed")
+            printf "steps=%d priority=%d decode=%d select=%d timer=%d counter=%d\n", maxs + 1,
+                n[0, "priority0"], n[0, "condition_decode"], n[0, "condition_select"],
+                n[0, "timer"], n[0, "counter"]
+            exit bad
+        }'
+}
+
+# tgu_dataset_save <tgu-device-dir> <output-file>
+# Saves "relative-path value" for every dataset register. Returns 1 when a
+# register cannot be read or the output cannot be written.
+tgu_dataset_save() {
+    tds_dev="$1"
+    : >"$2" || return 1
+    tgu_dataset_files "$tds_dev" >"$2.files" || { rm -f "$2.files"; return 1; }
+    tds_rc=0
+    while IFS= read -r tds_rel; do
+        tds_val=$(cat "$tds_dev/$tds_rel" 2>/dev/null) || { tds_rc=1; continue; }
+        printf '%s %s\n' "$tds_rel" "$tds_val" >>"$2" || tds_rc=1
+    done <"$2.files"
+    rm -f "$2.files"
+    return "$tds_rc"
+}
+
+# tgu_dataset_restore <tgu-device-dir> <saved-file>
+# Writes back every value saved by tgu_dataset_save and verifies the
+# read-back. Prints each register that could not be restored. Returns 1 when
+# any register differs afterwards.
+tgu_dataset_restore() {
+    tdr_rc=0
+    while read -r tdr_rel tdr_val; do
+        [ -n "$tdr_rel" ] || continue
+        if ! (printf '%s\n' "$tdr_val" >"$1/$tdr_rel") 2>/dev/null ||
+           [ "$(cat "$1/$tdr_rel" 2>/dev/null)" != "$tdr_val" ]; then
+            printf '%s\n' "$tdr_rel"
+            tdr_rc=1
+        fi
+    done <"$2"
+    return "$tdr_rc"
+}
+
+# tgu_dataset_check_reset <tgu-device-dir>
+# Verifies that every dataset register holds the value reset_tgu sets: the
+# NOT condition (0x1000000) for condition decode registers and 0x0 for all
+# others. Prints each register that differs. Returns 1 on any difference.
+tgu_dataset_check_reset() {
+    tdc_rc=0
+    for tdc_rel in $(tgu_dataset_files "$1"); do
+        case "$tdc_rel" in
+            *_condition_decode/*) tdc_want="$TGU_CONDITION_DECODE_NOT" ;;
+            *) tdc_want="0x0" ;;
+        esac
+        tdc_got=$(cat "$1/$tdc_rel" 2>/dev/null || printf 'unreadable')
+        if [ "$tdc_got" != "$tdc_want" ]; then
+            printf '%s=%s expected %s\n' "$tdc_rel" "$tdc_got" "$tdc_want"
+            tdc_rc=1
+        fi
+    done
+    return "$tdc_rc"
+}
+
+# tgu_bound_device <dt-node>
+# Prints the device created for a qcom,tgu node. Returns 0 when it is bound
+# to qcom-tgu, 1 when it exists but is unbound or bound elsewhere, and 2 when
+# no device was created for the node.
+tgu_bound_device() {
+    tbd_any=""
+    for tbd_dev in $(find_device_for_dt_node "$1" 2>/dev/null); do
+        [ -n "$tbd_any" ] || tbd_any="$tbd_dev"
+        if [ "$(platform_device_driver_name "$tbd_dev" 2>/dev/null)" = "$TGU_DRIVER" ]; then
+            printf '%s\n' "$tbd_dev"
+            return 0
+        fi
+    done
+    [ -n "$tbd_any" ] || return 2
+    printf '%s\n' "$tbd_any"
+    return 1
+}
