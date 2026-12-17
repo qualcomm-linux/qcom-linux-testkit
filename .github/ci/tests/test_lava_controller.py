@@ -443,5 +443,76 @@ class SchedulingTests(OfflineTest):
         api.request.assert_called_once_with("HEAD", "/api/v0.2/remote-artifact-tokens/fixture/")
 
 
+
+class CollectionTests(OfflineTest):
+    def manifest(self):
+        return dict(submit_requested=True, lava_url=controller.LAVA, run_id="123", run_attempt="1", sha=HEAD,
+                    jobs=[dict(key="fixture", target="fixture-board", group="Example")])
+
+    def finished(self, manifest, job_id=7, state="Finished"):
+        identity = controller.request_identity(manifest)
+        controller.save_json(self.folder / "execution.json", identity | dict(
+            started=True, error="", jobs={"fixture": dict(id=job_id, state=state)}))
+
+    def test_reads_retry_transient_connection_failures_and_mutations_do_not(self):
+        api = controller.API("https://lava.example", "fixture")
+        response = Mock(ok=True, status_code=200)
+        failure = controller.requests.ConnectionError("name resolution failed")
+        with patch.object(api.session, "request", side_effect=[failure] * 4 + [response]) as request, \
+                patch.object(controller.time, "sleep") as sleep:
+            self.assertIs(api.request("GET", "/api/v0.2/system/whoami/"), response)
+        self.assertEqual(request.call_count, controller.READ_ATTEMPTS)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2, 4, 8])
+        with patch.object(api.session, "request", side_effect=failure) as request, \
+                patch.object(controller.time, "sleep"), self.assertRaisesRegex(RuntimeError, "connection failed"):
+            api.request("POST", "/api/v0.2/jobs/")
+        request.assert_called_once()
+
+    def test_collection_login_retries_transient_failures_only(self):
+        api = Mock(username="fixture-user")
+        with patch.object(controller, "lava", side_effect=[RuntimeError("GET /whoami/: connection failed"), api]), \
+                patch.object(controller.time, "sleep") as sleep:
+            self.assertEqual(controller.collection_api(), (api, ""))
+        sleep.assert_called_once_with(controller.COLLECT_RETRY_SECONDS)
+        for error in (ValueError("Grant this repository access"), controller.APIError("GET /whoami/: HTTP 401", 401)):
+            with self.subTest(error=str(error)), patch.object(controller, "lava", side_effect=error) as login, \
+                    patch.object(controller.time, "sleep") as sleep:
+                self.assertEqual(controller.collection_api(), (None, str(error)))
+            login.assert_called_once()
+            sleep.assert_not_called()
+
+    def test_collection_failure_keeps_results_collected_when_the_job_finished(self):
+        manifest = self.manifest()
+        self.finished(manifest)
+        rows = [dict(target="fixture-board", group="Example", coverage="Test", name="Example",
+                     counts={"pass": 3, "fail": 1}, job=7, errors=[])]
+        observed = [{"suite": "0_Example", "cases": [{"name": "Example", "result": "fail"}]}]
+        controller.save_collected(self.folder, manifest, "fixture", dict(id=7, state="Finished"), rows, observed)
+        with patch.object(controller, "collection_api", return_value=(None, "GET /whoami/: connection failed")):
+            controller.collect_jobs(self.folder, manifest)
+        results = json.loads((self.folder / "results.json").read_text())
+        self.assertEqual(results["rows"], rows)
+        self.assertEqual(results["evidence"], [{"job": 7, "results": observed}])
+        self.assertTrue(results["cleanup_complete"])
+
+    def test_saved_results_require_the_same_request_job_and_a_finished_job(self):
+        rows = [dict(target="fixture-board", group="Example", coverage="Test", name="Example",
+                     counts={"pass": 1}, job=7, errors=[])]
+        for case in ("other job", "other request", "running"):
+            with self.subTest(case=case):
+                manifest = self.manifest()
+                self.finished(manifest, job_id=8 if case == "other job" else 7,
+                              state="Running" if case == "running" else "Finished")
+                saved = manifest | dict(sha=BASE) if case == "other request" else manifest
+                controller.save_collected(self.folder, saved, "fixture", dict(id=7), rows, [])
+                with patch.object(controller, "collection_api", return_value=(None, "connection failed")):
+                    controller.collect_jobs(self.folder, manifest)
+                results = json.loads((self.folder / "results.json").read_text())
+                self.assertEqual([row["name"] for row in results["rows"]], ["Collection"])
+                self.assertEqual(results["rows"][0]["errors"], ["connection failed"])
+                self.assertEqual(results["cleanup_complete"], case != "running")
+                (self.folder / "collected.json").unlink()
+
+
 if __name__ == "__main__":
     unittest.main()

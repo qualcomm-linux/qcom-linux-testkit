@@ -285,6 +285,7 @@ jobs:
           name: lava-progress-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             lava-output/execution.json
+            lava-output/collected.json
             lava-output/target-matrix.json
             lava-output/controller-errors.json
             lava-output/scheduling.json
