@@ -1,0 +1,22 @@
+metadata:
+  name: Remoteproc_SSR_Notification_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Stop and start remote processors and check the sysmon SSCTL shutdown acknowledgement, the peer SSR event notifications and the SMP2P handshakes"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  SSR_NOTIFY_EXERCISE: "1"
+  SSR_NOTIFY_PROCESSORS: ""
+  SSR_NOTIFY_ROUNDS: "1"
+  SSR_NOTIFY_TIMEOUT: "60"
+  SSR_NOTIFY_RES_SUFFIX: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Remoteproc_SSR_Notification_Validation
+    - ./run.sh ${SSR_NOTIFY_EXERCISE:+--exercise "${SSR_NOTIFY_EXERCISE}"} ${SSR_NOTIFY_PROCESSORS:+--processors "${SSR_NOTIFY_PROCESSORS}"} ${SSR_NOTIFY_ROUNDS:+--rounds "${SSR_NOTIFY_ROUNDS}"} ${SSR_NOTIFY_TIMEOUT:+--timeout "${SSR_NOTIFY_TIMEOUT}"} ${SSR_NOTIFY_RES_SUFFIX:+--res-suffix "${SSR_NOTIFY_RES_SUFFIX}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Remoteproc_SSR_Notification_Validation${SSR_NOTIFY_RES_SUFFIX:+_${SSR_NOTIFY_RES_SUFFIX}}.res
