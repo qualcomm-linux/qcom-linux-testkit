@@ -65,14 +65,17 @@ audio_device_list="$(
     if [ ! -r "$f" ]; then
       continue
     fi
-    if grep -qx '01' "$f"; then
-      d=${f%/bInterfaceClass}
-      d=${d%:*}
+    # PCM-capable USB audio is advertised by AudioStreaming interfaces
+    # (class 01, subclass 02). MIDIStreaming (subclass 03) is not PCM audio.
+    intf_dir=${f%/bInterfaceClass}
+    if grep -qx '01' "$f" &&
+       [ -r "$intf_dir/bInterfaceSubClass" ] &&
+       grep -qx '02' "$intf_dir/bInterfaceSubClass"; then
+      d=${intf_dir%:*}
       printf '%s\n' "${d##*/}"
     fi
   done 2>/dev/null | sort -u
 )"
-
 audio_device_count="$(printf '%s\n' "$audio_device_list" | sed '/^$/d' | wc -l | tr -d '[:space:]')"
 log_info "Number of USB audio devices found: ${audio_device_count:-0}"
 
@@ -109,8 +112,11 @@ for dev in $(printf '%s\n' "$audio_device_list" | sed '/^$/d'); do
     # Determine driver from the UAC interface driver symlink
     driver="-"
     for intf in "$sys":*; do
-        # Only consider UAC interfaces (bInterfaceClass == 01)
-        if [ -r "$intf/bInterfaceClass" ] && grep -qx '01' "$intf/bInterfaceClass"; then
+        # Only consider AudioStreaming interfaces, not MIDIStreaming.
+        if [ -r "$intf/bInterfaceClass" ] &&
+           grep -qx '01' "$intf/bInterfaceClass" &&
+           [ -r "$intf/bInterfaceSubClass" ] &&
+           grep -qx '02' "$intf/bInterfaceSubClass"; then
             # Resolve driver symlink and extract driver name
             if [ -L "$intf/driver" ]; then
                 link="$(readlink "$intf/driver" 2>/dev/null)"
@@ -209,59 +215,45 @@ for dev in $(printf '%s\n' "$audio_device_list" | sed '/^$/d'); do
             log_info "UAC device $dev ($vidpid '$product_info') -> card$c: $ctrl_dev exists"
         fi
 
-        # Validate PCMs using /proc/asound/pcm, then verify corresponding /dev nodes
-        has_play_cap="$(awk -v c="$c" '
-            BEGIN { p = 0; cap = 0 }
+        # Validate every advertised (card, PCM device, direction) independently.
+        # /proc/asound/pcm uses entries such as "00-01: ... : playback 1".
+        pcm_streams="$(awk -v c="$c" '
             /^[0-9]+-[0-9]+:/ {
                 split($1, a, "-")
+                sub(/:$/, "", a[2])
                 if ((a[1] + 0) == c) {
-                    if ($0 ~ /playback[[:space:]]+[1-9]/) p = 1
-                    if ($0 ~ /capture[[:space:]]+[1-9]/) cap = 1
+                    if ($0 ~ /playback[[:space:]]+[1-9]/)
+                        printf "%d playback\n", a[2]
+                    if ($0 ~ /capture[[:space:]]+[1-9]/)
+                        printf "%d capture\n", a[2]
                 }
             }
-            END { printf "%d %d\n", p, cap }
-        ' /proc/asound/pcm 2>/dev/null || printf '0 0\n')"
-
-        has_play="$(printf '%s' "$has_play_cap" | awk '{print $1}')"
-        has_cap="$(printf '%s' "$has_play_cap" | awk '{print $2}')"
-
-        if [ "${has_play:-0}" -eq 1 ]; then
-            play_node_exists=0
-            for n in /dev/snd/pcmC"${c}"D*p; do
-                if [ ! -e "$n" ]; then
-                    continue
-                fi
-                log_info "  PCM device (playback): $n exists"
-                play_node_exists=1
-            done
-            if [ "$play_node_exists" -eq 0 ]; then
-                log_info "  PCM device (playback): nodes missing for card$c"
-                missing_nodes=1
-            fi
-        else
-            log_info "  No playback streams for card$c"
-        fi
-
-        if [ "${has_cap:-0}" -eq 1 ]; then
-            cap_node_exists=0
-            for n in /dev/snd/pcmC"${c}"D*c; do
-                if [ ! -e "$n" ]; then
-                    continue
-                fi
-                log_info "  PCM device (capture): $n exists"
-                cap_node_exists=1
-            done
-            if [ "$cap_node_exists" -eq 0 ]; then
-                log_info "  PCM device (capture): nodes missing for card$c"
-                missing_nodes=1
-            fi
-        else
-            log_info "  No capture streams for card$c"
-        fi
-
-        if [ "${has_play:-0}" -eq 0 ] && [ "${has_cap:-0}" -eq 0 ]; then
+        ' /proc/asound/pcm 2>/dev/null)"
+        if [ -z "$pcm_streams" ]; then
             log_info "  No PCM playback/capture streams found for card$c"
             missing_nodes=1
+        else
+            while IFS=' ' read -r pcm direction; do
+                [ -n "$pcm" ] || continue
+                case "$direction" in
+                    playback) suffix=p ;;
+                    capture) suffix=c ;;
+                    *)
+                        log_info "  Unexpected PCM direction $direction for card$c device$pcm"
+                        missing_nodes=1
+                        continue
+                        ;;
+                esac
+                pcm_node="/dev/snd/pcmC${c}D${pcm}${suffix}"
+                if [ -e "$pcm_node" ]; then
+                    log_info "  PCM device ($direction): $pcm_node exists"
+                else
+                    log_info "  PCM device ($direction): missing $pcm_node"
+                    missing_nodes=1
+                fi
+            done <<EOF_PCM_STREAMS
+$pcm_streams
+EOF_PCM_STREAMS
         fi
     done
 
