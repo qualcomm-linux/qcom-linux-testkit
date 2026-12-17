@@ -1,0 +1,20 @@
+metadata:
+  name: ASLR_Userspace_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate kernel.randomize_va_space and that fresh processes get randomized stack, vDSO, library, PIE and brk bases, with an ADDR_NO_RANDOMIZE control"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  SAMPLES: "16"  # Freshly executed processes to sample, 4 to 256
+  EXPECTED_LEVEL: "2"  # Required kernel.randomize_va_space value
+  MIN_ENTROPY_BITS: "8"  # Minimum varying address bits per randomized region
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/ASLR_Userspace_Validation
+    - ./run.sh --samples "${SAMPLES}" --expected-level "${EXPECTED_LEVEL}" --min-entropy-bits "${MIN_ENTROPY_BITS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ASLR_Userspace_Validation.res
