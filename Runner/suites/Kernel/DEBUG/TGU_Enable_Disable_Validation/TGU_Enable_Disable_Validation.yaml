@@ -1,0 +1,20 @@
+metadata:
+  name: TGU_Enable_Disable_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation: enable and disable each Trigger Generation Unit with the neutral reset dataset, verifying rejected transitions, runtime PM release, a single winner among concurrent enablers and repeated cycles"
+  os:
+    - linux
+  scope:
+    - coresight
+    - functional
+
+params:
+  CYCLES: 20 # enable/disable cycles per TGU
+  WRITERS: 4 # concurrent enable_tgu writers
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TGU_Enable_Disable_Validation
+    - ./run.sh --cycles "$CYCLES" --writers "$WRITERS" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TGU_Enable_Disable_Validation.res || true
