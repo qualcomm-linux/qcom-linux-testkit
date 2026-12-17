@@ -1665,6 +1665,25 @@ get_monotonic_seconds() {
     printf '%s\n' "$gms_value"
 }
 
+# get_clock_ns
+# Print the current time in nanoseconds for short throughput measurements.
+# Uses date +%s%N when it gives nanoseconds, otherwise /proc/uptime with
+# centisecond resolution. Callers compare two readings from the same run.
+get_clock_ns() {
+    gcn_value=$(date +%s%N 2>/dev/null || true)
+    case "$gcn_value" in
+        ''|*[!0-9]*)
+            gcn_value=$(awk '{ printf "%.0f", $1 * 1000000000 }' /proc/uptime 2>/dev/null || true)
+            ;;
+    esac
+    case "$gcn_value" in
+        ''|*[!0-9]*)
+            return 1
+            ;;
+    esac
+    printf '%s\n' "$gcn_value"
+}
+
 # Print how far the wall clock moved beyond the monotonic duration of an
 # interval, in either direction. Malformed input reports 0, no step detected.
 #
@@ -13205,6 +13224,26 @@ kernel_config_is_enabled() {
     esac
 }
 
+# kernel_page_size
+# Print the kernel base page size in bytes, from getconf or, when getconf is
+# absent as on BusyBox images, from the KernelPageSize of this shell's mappings.
+# Returns 1 when neither source gives a positive value.
+# shellcheck disable=SC2317
+kernel_page_size() {
+    kps=$(getconf PAGESIZE 2>/dev/null || true)
+    case "$kps" in
+        ''|*[!0-9]*|0)
+            kps=$(awk '$1 == "KernelPageSize:" && $2 > 0 { print $2 * 1024; exit }' /proc/self/smaps 2>/dev/null || true)
+            ;;
+    esac
+    case "$kps" in
+        ''|*[!0-9]*|0)
+            return 1
+            ;;
+    esac
+    printf '%s\n' "$kps"
+}
+
 # kernel_count_lines
 # Count non-empty lines on stdin.
 # shellcheck disable=SC2317
@@ -13325,6 +13364,53 @@ kernel_capture_evidence() {
         return 2
     fi
     return 0
+}
+
+# kernel_log_mark
+# Start a kernel log window for kernel_log_since. Writes a unique marker line
+# to /dev/kmsg and prints its token, so the window stays exact after the ring
+# buffer fills. Without a writable /dev/kmsg, prints the current kernel log
+# line count instead. Returns 1 when dmesg is unavailable or unreadable.
+# shellcheck disable=SC2317
+kernel_log_mark() {
+    command -v dmesg >/dev/null 2>&1 || return 1
+    klm_up=$(awk '{ print $1 }' /proc/uptime 2>/dev/null || true)
+    klm_token="testkit-log-mark-$$-$(date +%s 2>/dev/null || true)-${klm_up:-0}"
+    if [ -w /dev/kmsg ] && printf '%s\n' "$klm_token" >/dev/kmsg 2>/dev/null &&
+       dmesg 2>/dev/null | grep -qF "$klm_token"; then
+        printf '%s\n' "$klm_token"
+        return 0
+    fi
+    klm_out=$(dmesg 2>/dev/null) || return 1
+    printf '%s\n' "$klm_out" | awk 'END { print NR }'
+}
+
+# kernel_log_since <mark> <output-file>
+# Save kernel log lines logged after kernel_log_mark printed <mark>. For a
+# marker token, saves the lines after it, or the whole log when the marker has
+# already left the ring buffer, because every retained line is then newer.
+# For a numeric mark, saves the lines after that count, which is approximate
+# once the ring buffer has wrapped. Returns 1 when dmesg is unavailable or the
+# output cannot be written.
+# shellcheck disable=SC2317
+kernel_log_since() {
+    command -v dmesg >/dev/null 2>&1 || return 1
+    kls_out=$(dmesg 2>/dev/null) || return 1
+    printf '%s\n' "$kls_out" | awk -v m="${1:-0}" '
+        BEGIN { numeric = (m ~ /^[0-9]+$/) }
+        { line[NR] = $0 }
+        !numeric && index($0, m) { start = NR + 1 }
+        END {
+            if (numeric) {
+                start = (NR >= m) ? m + 1 : 1
+            } else if (!start) {
+                start = 1
+            }
+            for (i = start; i <= NR; i++) {
+                print line[i]
+            }
+        }
+    ' >"$2"
 }
 
 # kernel_log_has_pattern <extended-regex>
