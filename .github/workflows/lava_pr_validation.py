@@ -1205,6 +1205,46 @@ def timed_out_definitions(job, observed):
             for item, index in positions.items() if index >= position}
 
 
+def case_metadata(case):
+    try:
+        metadata = yaml.safe_load(case.get("metadata") or "{}")
+    except yaml.YAMLError:
+        return {}
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def reboot_arm_positions(job, names):
+    """Map reboot arm definition names to their test action positions in the saved job."""
+    try:
+        definition = yaml.safe_load(job.get("definition") or "")
+    except yaml.YAMLError:
+        return {}
+    actions = definition.get("actions", []) if isinstance(definition, dict) else []
+    positions = {}
+    for index, action in enumerate(actions if isinstance(actions, list) else [], 1):
+        test = action.get("test") if isinstance(action, dict) else None
+        for item in test.get("definitions", []) if isinstance(test, dict) else []:
+            if isinstance(item, dict) and item.get("name") in names:
+                positions[item["name"]] = index
+    return positions
+
+
+def crashdump_verdict(arm_cases, lava_cases):
+    """Derive a crash-dump suite result from its arm phase and LAVA's ramdump case."""
+    results = {case["result"].lower() for case in arm_cases}
+    ramdump = [case["result"].lower() for case in lava_cases if case["name"] == "ramdump"]
+    if "fail" in results:
+        return "fail", "The arm phase failed, so the crash dump was not validated"
+    if results <= {"skip"}:
+        return "skip", ""
+    if ramdump and all(result == "pass" for result in ramdump):
+        return "pass", ""
+    if ramdump:
+        return "fail", "The board entered crash-dump mode but LAVA's ramdump capture failed"
+    return "fail", ("LAVA recorded no ramdump: the board did not reach crash-dump mode "
+                    "after the arm phase, or the worker cannot publish dumps")
+
+
 def collect_results(api, job, entry):
     """Count functional results, retaining infrastructure and missing evidence."""
     observed = []
@@ -1213,6 +1253,14 @@ def collect_results(api, job, entry):
             f"/api/v0.2/jobs/{job['id']}/suites/{suite['id']}/tests/", limit=100))
         observed.append({"suite": suite["name"], "cases": cases})
     execution = timed_out_definitions(job, observed)
+    lava_cases = [case for suite in observed if suite["suite"] == "lava" for case in suite["cases"]]
+    # Reboot suites (lava_pr_prepare.REBOOT_MODES) run an arm phase whose test
+    # action may legitimately end in a skipped timeout when the board resets.
+    arm_names = {definition["name"] for definition in entry["definitions"]
+                 if definition.get("reboot", {}).get("phase") == "arm"}
+    arm_positions = reboot_arm_positions(job, arm_names) if arm_names else {}
+    job_error = next((str(case_metadata(case).get("error_msg", "")) for case in lava_cases
+                      if case["name"] == "job" and case["result"].lower() == "fail"), "")
     rows = []
     for definition in entry["definitions"]:
         # LAVA prefixes definition names with the test action ordinal.
@@ -1239,12 +1287,46 @@ def collect_results(api, job, entry):
         if status:
             errors = (["Execution interrupted by a fatal LAVA shell timeout"] if status == "INTERRUPTED" else
                       ["Not run after an earlier test action timed out"])
+        reboot = definition.get("reboot")
+        if reboot and reboot["phase"] == "arm":
+            # Publish the arm phase as <Suite>_Arm; the suite's own row is the verdict.
+            arm_cases = cases
+            cases = [case if case["name"].endswith("_Arm") else case | {"name": case["name"] + "_Arm"}
+                     for case in cases]
+            errors = [error for error in errors if error not in {"No results", "No executed PASS/FAIL validation"}]
+            if not cases:
+                errors.append("The arm phase published no result before the board reset")
+            if reboot["mode"] == "crashdump":
+                names = definition.get("expected") or sorted({case["name"] for case in arm_cases})
+                name = re.sub(r"-arm$", "", definition["name"])
+                if not arm_cases:
+                    rows.append(dict(target=result_target(entry), group=entry["group"],
+                                     coverage=definition["coverage"], name=name, display_name=Path(definition["path"]).stem,
+                                     definition_name=name, counts={}, job=job["id"], tests=[], execution_status=None,
+                                     errors=["No crash-dump verdict: the arm phase published no result"]))
+                else:
+                    result, reason = crashdump_verdict(arm_cases, lava_cases)
+                    verdicts = [dict(name=case_name, result=result) for case_name in names]
+                    rows.append(dict(target=result_target(entry), group=entry["group"],
+                                     coverage=definition["coverage"], name=name, counts={result: len(verdicts)},
+                                     errors=[], reason=reason, job=job["id"], tests=verdicts, execution_status=None))
+        elif reboot and reboot["phase"] == "verify" and not cases:
+            status = "INTERRUPTED"
+            errors = [f"The verify phase did not run: the board did not return to a login shell after the "
+                      f"{reboot['mode']} reset" + (f" ({job_error})" if job_error else "")]
         rows.append(dict(target=result_target(entry), group=entry["group"],
                          coverage=definition["coverage"], name=definition["name"],
                          counts=dict(counts), errors=errors, job=job["id"], tests=cases,
                          execution_status=status))
     infrastructure = [case for suite in observed if suite["suite"] == "lava"
                       for case in suite["cases"] if case["result"].lower() == "fail"]
+    if arm_positions:
+        # A reset during the arm phase ends its shell and test action, by design.
+        levels = {str(position) for position in arm_positions.values()}
+        runs = {name for name in arm_positions}
+        infrastructure = [case for case in infrastructure
+                          if str(case_metadata(case).get("level", "")).split(".", 1)[0] not in levels and
+                          re.sub(r"^\d+_", "", case["name"]) not in runs]
     if job["state"] != "Finished" or job["health"] != "Complete" or infrastructure:
         rows.append(dict(target=result_target(entry), group=entry["group"], coverage="Job",
                          name="Deploy/boot/execution", counts={}, job=job["id"],

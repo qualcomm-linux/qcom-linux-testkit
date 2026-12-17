@@ -651,5 +651,96 @@ class RebootPreparationTests(unittest.TestCase):
         self.assertEqual(preparation.reboot_state_dir(job, "x"), "/testkit-state/x")
 
 
+def lava_case(name, result, **metadata):
+    return {"name": name, "result": result, "metadata": yaml.safe_dump(metadata)}
+
+
+class RebootResultTests(unittest.TestCase):
+    def collect(self, mode, arm=(), verify=None, lava=(), health="Complete"):
+        definitions = [dict(name="pr-Reboot-abc-arm", path=REBOOT_YAML, coverage="PR addition", expected=[],
+                            reboot=dict(mode=mode, phase="arm"))]
+        actions = [{"deploy": {}}, {"boot": {}}, {"boot": {}},
+                   {"test": {"timeout": {"minutes": 5, "skip": True},
+                             "definitions": [{"name": "pr-Reboot-abc-arm"}]}}]
+        suites = {"lava": list(lava), "3_pr-Reboot-abc-arm": list(arm)}
+        if mode != "crashdump":
+            definitions.append(dict(name="pr-Reboot-abc-verify", path=REBOOT_YAML, coverage="PR addition",
+                                    expected=[], reboot=dict(mode=mode, phase="verify")))
+            actions += [{"boot": {}}, {"test": {"definitions": [{"name": "pr-Reboot-abc-verify"}]}}]
+            if verify is not None:
+                suites["5_pr-Reboot-abc-verify"] = list(verify)
+        api = Mock()
+        listing = [{"id": index, "name": name} for index, name in enumerate(suites)]
+
+        def pages(path, **kwargs):
+            if path.endswith("/suites/"):
+                return listing
+            return suites[listing[int(path.rstrip("/").split("/")[-2])]["name"]]
+
+        api.pages.side_effect = pages
+        job = dict(id=9, state="Finished", health=health, definition=yaml.safe_dump({"actions": actions}))
+        entry = dict(target="fixture-board", group="pre-merge-basic-pr-Reboot-abc", definitions=definitions)
+        rows, _ = controller.collect_results(api, job, entry)
+        return {row["name"]: row for row in rows}
+
+    def test_warm_verdict_comes_from_the_verify_phase(self):
+        reset = [lava_case("lava-test-shell", "fail", level="4.1"), lava_case("4_pr-Reboot-abc-arm", "fail")]
+        rows = self.collect("warm", arm=[lava_case("Reboot", "pass")], verify=[lava_case("Reboot", "fail")],
+                            lava=reset)
+        arm, verify = rows["pr-Reboot-abc-arm"], rows["pr-Reboot-abc-verify"]
+        self.assertEqual([case["name"] for case in arm["tests"]], ["Reboot_Arm"])
+        self.assertEqual(arm["errors"], [])
+        self.assertEqual(verify["counts"], {"fail": 1})
+        # The skipped arm timeout is not reported as an infrastructure failure.
+        self.assertNotIn("Deploy/boot/execution", rows)
+
+    def test_interrupted_arm_does_not_hide_the_verify_result(self):
+        rows = self.collect("power-cycle", verify=[lava_case("Reboot", "pass")])
+        self.assertEqual(rows["pr-Reboot-abc-arm"]["errors"], ["The arm phase published no result before the board reset"])
+        self.assertEqual(rows["pr-Reboot-abc-verify"]["counts"], {"pass": 1})
+
+    def test_missing_verify_phase_is_interrupted_with_the_reason(self):
+        rows = self.collect("warm", arm=[lava_case("Reboot", "pass")],
+                            lava=[lava_case("job", "fail", error_msg="auto-login-action timed out after 900 seconds")],
+                            health="Incomplete")
+        verify = rows["pr-Reboot-abc-verify"]
+        self.assertEqual(verify["execution_status"], "INTERRUPTED")
+        self.assertIn("did not return to a login shell after the warm reset", verify["errors"][0])
+        self.assertIn("auto-login-action timed out", verify["errors"][0])
+        self.assertIn("Deploy/boot/execution", rows)
+
+    def test_crashdump_verdict(self):
+        ramdump_pass, ramdump_fail = [lava_case("ramdump", "pass")], [lava_case("ramdump", "fail")]
+        for arm, lava, result, reason in (
+                ("pass", ramdump_pass, "pass", ""),
+                ("skip", (), "skip", ""),
+                ("fail", ramdump_pass, "fail", "arm phase failed"),
+                ("pass", ramdump_fail, "fail", "ramdump capture failed"),
+                ("pass", (), "fail", "recorded no ramdump")):
+            with self.subTest(arm=arm, lava=lava):
+                rows = self.collect("crashdump", arm=[lava_case("Reboot", arm)], lava=lava)
+                verdict = rows["pr-Reboot-abc"]
+                self.assertEqual(verdict["tests"], [{"name": "Reboot", "result": result}])
+                self.assertEqual(verdict["counts"], {result: 1})
+                self.assertIn(reason, verdict["reason"])
+                self.assertEqual([case["name"] for case in rows["pr-Reboot-abc-arm"]["tests"]], ["Reboot_Arm"])
+        rows = self.collect("crashdump")
+        self.assertIn("no crash-dump verdict", rows["pr-Reboot-abc"]["errors"][0].lower())
+
+    def test_legacy_rows_are_unchanged(self):
+        api = Mock()
+        api.pages.side_effect = lambda path, **kwargs: (
+            [{"id": 0, "name": "lava"}, {"id": 1, "name": "1_Example"}] if path.endswith("/suites/") else
+            [lava_case("Example", "pass")] if "/suites/1/" in path else [])
+        job = dict(id=9, state="Finished", health="Complete",
+                   definition=yaml.safe_dump({"actions": [{"test": {"definitions": [{"name": "Example"}]}}]}))
+        entry = dict(target="fixture-board", group="pre-merge-basic",
+                     definitions=[dict(name="Example", path=DEFINITION, coverage="PR addition", expected=[])])
+        rows, _ = controller.collect_results(api, job, entry)
+        self.assertEqual(rows, [dict(target="fixture-board", group="pre-merge-basic", coverage="PR addition",
+                                     name="Example", counts={"pass": 1}, errors=[], job=9,
+                                     tests=[lava_case("Example", "pass")], execution_status=None)])
+
+
 if __name__ == "__main__":
     unittest.main()
