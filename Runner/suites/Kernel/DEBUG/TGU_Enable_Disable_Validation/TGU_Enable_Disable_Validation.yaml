@@ -1,0 +1,18 @@
+metadata:
+  name: TGU_Enable_Disable_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation: enable and disable each Trigger Generation Unit once with the neutral reset dataset, verifying the rejected transitions and the runtime PM release"
+  os:
+    - linux
+  scope:
+    - coresight
+    - functional
+  level: functional
+  area: Kernel/DEBUG
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TGU_Enable_Disable_Validation
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TGU_Enable_Disable_Validation.res || true
