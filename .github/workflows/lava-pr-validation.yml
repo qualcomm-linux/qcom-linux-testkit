@@ -35,6 +35,9 @@ on:
           - performance
           - performance_linux-qcom-rt-6.18
           - performance_linux-qcom-7.3-es
+          - debug
+          - debug_linux-qcom-6.18
+          - debug_linux-qcom-7.3-es
           - qcom-distro-catchall
           - qcom-distro-catchall_linux-qcom-rt-6.18
           - qcom-distro-catchall_linux-qcom-6.18_u-boot-qcom

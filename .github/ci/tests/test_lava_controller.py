@@ -326,6 +326,48 @@ class PreparationTests(OfflineTest):
                 self.assertFalse(list(output.rglob("SHOULD_NOT_RUN")))
 
 
+class ImageSelectionTests(OfflineTest):
+    def select(self, distro, override=""):
+        repository = "example/meta-qcom"
+        config = dict(artifact_repository=repository, target_ref="master", artifact_prefix="https://bucket/",
+                      artifact_workflows=["nightly-build.yml", "extended-build.yml"])
+
+        def run(number, workflow, created):
+            return dict(id=number, run_attempt=1, status="completed", conclusion="success", event="schedule",
+                        head_branch="master", path=f".github/workflows/{workflow}", created_at=created,
+                        head_sha=HEAD, html_url=f"https://example/{number}",
+                        head_repository=dict(full_name=repository))
+
+        runs = {"nightly-build.yml": [run(2, "nightly-build.yml", "2026-12-17T00:00:00Z")],
+                "extended-build.yml": [run(1, "extended-build.yml", "2026-12-16T00:00:00Z")]}
+        steps = [dict(name=name, conclusion="success") for name in
+                 ("Kas build images", "Stage build artifacts for publishing", "Upload artifacts to S3 bucket")]
+        gh = Mock()
+        gh.get.side_effect = lambda url, **_: dict(workflow_runs=runs[url.rsplit("/", 2)[-2]])
+        gh.pages.side_effect = lambda url, *_args, **_kw: [
+            dict(name=f"build / x / board/{distro}", run_attempt=1, status="completed", conclusion="success",
+                 steps=steps, id=int(url.split("/runs/")[1].split("/")[0]), html_url="https://example/job")]
+        return preparation.select_build(gh, config, ["board"], distro, override, "qcom-multimedia-image")
+
+    def test_debug_profiles_select_the_extended_build(self):
+        for distro in ("debug", "debug_linux-qcom-6.18"):
+            build = self.select(distro)
+            self.assertEqual(build["id"], 1)
+            self.assertEqual(build["images"]["board"],
+                             f"https://bucket/1-1/{distro}/board/qcom-multimedia-image-board.rootfs.qcomflash.tar.gz")
+        self.assertEqual(self.select("qcom-distro-catchall")["id"], 2)
+
+    def test_debug_profiles_are_published_and_mapped_to_premerge_targets(self):
+        self.assertEqual(preparation.IMAGE_DISTROS["debug"], "debug")
+        self.assertEqual(preparation.PREMERGE_PROFILES["debug"], "qcom-distro")
+        self.assertEqual(preparation.PREMERGE_PROFILES["debug_linux-qcom-6.18"], "qcom-distro_linux-qcom-6.18")
+        workflow = yaml.safe_load((ROOT / ".github/workflows/lava-pr-validation.yml").read_text(encoding="utf-8"))
+        options = workflow[True]["workflow_dispatch"]["inputs"]["distro"]["options"]
+        for profile in preparation.PREMERGE_PROFILES:
+            if profile.startswith("debug"):
+                self.assertIn(profile, options)
+
+
 class ReportingTests(OfflineTest):
     def test_report_keeps_outcomes_and_warns_for_changed_base_and_head(self):
         gh = Mock()
