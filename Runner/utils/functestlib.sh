@@ -211,8 +211,13 @@ test_result_finalize() {
         TEST_RESULT_CLEANUP_DONE=1
         if ! "$TEST_RESULT_CLEANUP"; then
             test_result_record FAIL "Test-owned state restoration failed"
-            # A requested PASS/SKIP must not replace cleanup failure.
-            set -- FAIL "Test-owned state restoration failed"
+            # A requested PASS/SKIP must not replace cleanup failure. Keep a
+            # caller's FAIL reason, and do not repeat the line just logged.
+            if [ "${1:-}" = FAIL ] && [ -n "${2:-}" ]; then
+                set -- FAIL "$2"
+            else
+                set -- FAIL "${TEST_RESULT_NAME:-test} FAIL: test-owned state restoration failed"
+            fi
         fi
     fi
     test_result_status="${1:-}"
@@ -628,6 +633,53 @@ interrupt_counter_delta() {
             }
         }
     '
+}
+
+# interrupt_action_total <action-name> [chip]
+# Print the sum of every per-CPU count in /proc/interrupts over all lines whose
+# action list names <action-name> exactly. Action names can contain spaces,
+# such as "q6v5 ready", and one line can list several actions separated by
+# commas. With [chip], only lines whose chip column equals it are counted;
+# SMP2P prints the name of its own device there, such as smp2p-adsp, which
+# tells the interrupts of different remote processors apart. Returns 1 when
+# /proc/interrupts is unreadable, 2 when no line names the action and 3 for
+# an empty name.
+interrupt_action_total() {
+    [ -n "$1" ] || return 3
+    [ -r /proc/interrupts ] || return 1
+    awk -v want="$1" -v chip="${2:-}" '
+        NR == 1 { ncpu = NF; next }
+        {
+            if (chip != "") {
+                onchip = 0
+                for (i = ncpu + 2; i <= NF; i++) if ($i == chip) { onchip = 1; break }
+                if (!onchip) next
+            }
+            line = $0
+            rest = line
+            hit = 0
+            while ((pos = index(rest, want)) > 0) {
+                before = pos > 1 ? substr(rest, pos - 1, 1) : ""
+                after = substr(rest, pos + length(want), 1)
+                if ((before == " " || before == "," || before == "\t") &&
+                    (after == "" || after == ",")) {
+                    hit = 1
+                    break
+                }
+                rest = substr(rest, pos + length(want))
+            }
+            if (!hit) next
+            lines++
+            for (i = 2; i <= ncpu + 1 && i <= NF; i++) {
+                if ($i !~ /^[0-9]+$/) break
+                total += $i
+            }
+        }
+        END {
+            if (!lines) exit 2
+            print total + 0
+        }
+    ' /proc/interrupts
 }
 
 # Compare per-CPU interrupt counters from two /proc/interrupts lines.
@@ -1757,6 +1809,20 @@ get_monotonic_seconds() {
     fi
 
     printf '%s\n' "$gms_value"
+}
+
+# get_monotonic_ms
+# Print milliseconds since boot from /proc/uptime, which has 10 ms
+# resolution, falling back to get_monotonic_seconds multiplied by 1000.
+get_monotonic_ms() {
+    gmm_value=""
+    if [ -r /proc/uptime ]; then
+        gmm_value=$(awk '{ printf "%.0f", $1 * 1000 }' /proc/uptime 2>/dev/null)
+    fi
+    if ! is_unsigned_number "$gmm_value"; then
+        gmm_value=$(($(get_monotonic_seconds) * 1000))
+    fi
+    printf '%s\n' "$gmm_value"
 }
 
 # get_clock_ns
@@ -8591,6 +8657,21 @@ remoteproc_restore_running() (
     start_remoteproc "$rrr_path" "$2" "$3"
 )
 
+# remoteproc_state_summary
+# Print one line of name=state pairs for every remoteproc instance, for
+# example "adsp=running cdsp=running", or "none" without an instance.
+remoteproc_state_summary() {
+    rss_line=""
+    for rss_path in /sys/class/remoteproc/remoteproc*; do
+        [ -d "$rss_path" ] || continue
+        rss_name=""
+        [ -r "$rss_path/name" ] && IFS= read -r rss_name <"$rss_path/name"
+        rss_line="$rss_line ${rss_name:-${rss_path##*/}}=$(get_remoteproc_state "$rss_path")"
+    done
+    rss_line=${rss_line# }
+    printf '%s\n' "${rss_line:-none}"
+}
+
 # stop_remoteproc PATH [TIMEOUT] [POLL]
 # Stop a remote processor and wait until it is offline.
 # Returns: 0 once offline, 1 otherwise, with a warning when it is still running,
@@ -8658,6 +8739,86 @@ start_remoteproc() {
     fi
     wait_remoteproc_state "$path" running "$rproc_timeout" "$rproc_poll"
 }
+
+# remoteproc_debugfs_path <remoteproc-sysfs-path>
+# Print <debugfs>/remoteproc/<instance> for a remoteproc when debugfs is
+# mounted and the kernel created that directory. Does not mount debugfs.
+# Returns 0 when found, 1 otherwise.
+remoteproc_debugfs_path() {
+    rdp_root=$(socinfra_debugfs_root) || return 1
+    rdp_dir="$rdp_root/remoteproc/${1##*/}"
+    [ -d "$rdp_dir" ] || return 1
+    printf '%s\n' "$rdp_dir"
+}
+
+# remoteproc_parent_device <remoteproc-sysfs-path>
+# Print the name of the platform device that owns a remoteproc, which is the
+# device the remoteproc drivers and qcom_sysmon log against. Returns 1 when
+# the device link is missing.
+remoteproc_parent_device() {
+    [ -e "$1/device" ] || return 1
+    rpd_target=$(readlink -f "$1/device" 2>/dev/null) || return 1
+    [ -n "$rpd_target" ] || return 1
+    printf '%s\n' "${rpd_target##*/}"
+}
+
+# remoteproc_smp2p_device <remoteproc-sysfs-path>
+# Print the name of the qcom_smp2p device that carries the remote processor's
+# q6v5 interrupts, found through the device link that fw_devlink creates from
+# the processor's interrupts-extended. /proc/interrupts shows this name in
+# the chip column of each SMP2P interrupt. Returns 1 when no single SMP2P
+# supplier is linked, for example with fw_devlink=off.
+remoteproc_smp2p_device() {
+    rsd_parent=$(readlink -f "$1/device" 2>/dev/null) || return 1
+    [ -d "$rsd_parent" ] || return 1
+    rsd_found=""
+    for rsd_link in "$rsd_parent"/supplier:*; do
+        [ -e "$rsd_link" ] || continue
+        rsd_name=${rsd_link##*/supplier:}
+        rsd_name=${rsd_name#*:}
+        rsd_driver=$(readlink -f "/sys/bus/platform/devices/$rsd_name/driver" 2>/dev/null) || continue
+        [ "${rsd_driver##*/}" = qcom_smp2p ] || continue
+        [ -z "$rsd_found" ] || return 1
+        rsd_found=$rsd_name
+    done
+    [ -n "$rsd_found" ] || return 1
+    printf '%s\n' "$rsd_found"
+}
+
+# remoteproc_policy <remoteproc-sysfs-path> <recovery|coredump>
+# Print the recovery policy (enabled or disabled) or the coredump policy
+# (disabled, enabled or inline) from sysfs, falling back to debugfs on kernels
+# without the sysfs attribute. Returns 1 when neither is readable and 3 for
+# an unknown policy name.
+remoteproc_policy() {
+    case "$2" in
+        recovery|coredump) ;;
+        *) return 3 ;;
+    esac
+    rpol_file="$1/$2"
+    if [ ! -r "$rpol_file" ]; then
+        rpol_dir=$(remoteproc_debugfs_path "$1") || return 1
+        rpol_file="$rpol_dir/$2"
+        [ -r "$rpol_file" ] || return 1
+    fi
+    rpol_value=$(sed -n '1{s/[[:space:]]//g;p;}' "$rpol_file" 2>/dev/null)
+    [ -n "$rpol_value" ] || return 1
+    printf '%s\n' "$rpol_value"
+}
+
+# remoteproc_inject_crash <remoteproc-sysfs-path> [type]
+# Report a synthetic crash through the debugfs crash control, which calls
+# rproc_report_crash() and so runs the kernel crash handler and automatic
+# recovery. type is the enum rproc_crash_type value: 0 MMU fault, 1 watchdog
+# (default) or 2 fatal error. It does not raise a firmware interrupt.
+# Returns 0 when written, 1 when the write failed and 2 when the control is
+# unavailable.
+remoteproc_inject_crash() {
+    ric_dir=$(remoteproc_debugfs_path "$1") || return 2
+    [ -e "$ric_dir/crash" ] || return 2
+    ( printf '%s\n' "${2:-1}" >"$ric_dir/crash" ) 2>/dev/null
+}
+
 # Validate remoteproc running state with retries and logging
 validate_remoteproc_running() {
     fw_name="$1"
@@ -14141,7 +14302,9 @@ kernel_log_mark() {
     command -v dmesg >/dev/null 2>&1 || return 1
     klm_up=$(awk '{ print $1 }' /proc/uptime 2>/dev/null || true)
     klm_token="testkit-log-mark-$$-$(date +%s 2>/dev/null || true)-${klm_up:-0}"
-    if [ -w /dev/kmsg ] && printf '%s\n' "$klm_token" >/dev/kmsg 2>/dev/null &&
+    # The group keeps a failed /dev/kmsg open quiet in BusyBox ash too, which
+    # reports a redirection error before applying a later 2>/dev/null.
+    if [ -w /dev/kmsg ] && { printf '%s\n' "$klm_token" >/dev/kmsg; } 2>/dev/null &&
        dmesg 2>/dev/null | grep -qF "$klm_token"; then
         printf '%s\n' "$klm_token"
         return 0
@@ -14186,4 +14349,99 @@ kernel_log_has_pattern() {
     [ "${DMESG_ACCESS_STATUS:-unavailable}" = available ] || return 2
     [ -r "${KERNEL_DMESG_SNAPSHOT:-}" ] || return 2
     grep -Eiq "$1" "$KERNEL_DMESG_SNAPSHOT"
+}
+
+# kernel_log_device_message_counts <log-file> <message>
+# Print "<device> <count>" for every device that logged <message> exactly,
+# as dev_printk() writes it: "<driver> <device>: <message>", after optional
+# "[...]" timestamp or caller prefixes. Prints nothing when none did.
+# Returns 1 when the log is unreadable.
+kernel_log_device_message_counts() {
+    [ -r "$1" ] || return 1
+    awk -v want="$2" '
+        {
+            text = $0
+            sub(/^[[:space:]]+/, "", text)
+            while (text ~ /^\[[^]]*\]/) {
+                sub(/^\[[^]]*\][[:space:]]*/, "", text)
+            }
+            split(text, word, " ")
+            if (word[2] !~ /:$/) next
+            device = substr(word[2], 1, length(word[2]) - 1)
+            message = substr(text, length(word[1]) + length(word[2]) + 3)
+            sub(/[[:space:]]+$/, "", message)
+            if (message == want) count[device]++
+        }
+        END { for (device in count) print device, count[device] }
+    ' "$1" | sort
+}
+
+# kernel_log_select_lines <log-file> <extended-regex> [exclude-file]
+# Print the lines of <log-file> that match <extended-regex>, leaving out the
+# lines that <exclude-file> holds verbatim, for example the fault blocks a
+# caller already replayed. Returns 0 when a line was printed, otherwise 1.
+kernel_log_select_lines() {
+    [ -r "$1" ] || return 1
+    if [ -n "${3:-}" ] && [ -s "$3" ]; then
+        grep -E -- "$2" "$1" | grep -vxF -f "$3"
+    else
+        grep -E -- "$2" "$1"
+    fi
+}
+
+# kernel_dynamic_debug_control
+# Print the writable dynamic debug control file: /proc/dynamic_debug/control
+# or <debugfs>/dynamic_debug/control. Returns 1 when neither is usable.
+kernel_dynamic_debug_control() {
+    for kddc_file in /proc/dynamic_debug/control \
+        "$(socinfra_debugfs_root 2>/dev/null || true)/dynamic_debug/control"; do
+        case "$kddc_file" in
+            /dynamic_debug/control) continue ;;
+        esac
+        if [ -r "$kddc_file" ] && [ -w "$kddc_file" ]; then
+            printf '%s\n' "$kddc_file"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# kernel_dynamic_debug_enable <source-file> <saved-state-file>
+# Turn on printing (+p) for every dynamic debug site in <source-file>, a base
+# name such as qcom_sysmon.c, saving each site's line and whether it already
+# printed, for kernel_dynamic_debug_restore. Returns 0 when the sites were
+# enabled, 1 when the write failed and 2 when dynamic debug or the file's
+# sites are unavailable, for example when its module is not loaded.
+kernel_dynamic_debug_enable() {
+    kdde_control=$(kernel_dynamic_debug_control) || return 2
+    awk -v want="$1" '
+        {
+            split($1, loc, ":")
+            n = split(loc[1], parts, "/")
+            if (parts[n] != want || loc[2] !~ /^[0-9]+$/) next
+            flags = ""
+            for (i = 2; i <= NF; i++) {
+                if (substr($i, 1, 1) == "=") { flags = substr($i, 2); break }
+            }
+            print loc[2], (index(flags, "p") ? "p" : "_")
+        }
+    ' "$kdde_control" >"$2" 2>/dev/null || return 1
+    [ -s "$2" ] || return 2
+    ( printf 'file %s +p\n' "$1" >"$kdde_control" ) 2>/dev/null || return 1
+    return 0
+}
+
+# kernel_dynamic_debug_restore <source-file> <saved-state-file>
+# Remove +p again from the sites of <source-file> that did not print before
+# kernel_dynamic_debug_enable. Returns 0 when restored or nothing was saved,
+# 1 when a write failed.
+kernel_dynamic_debug_restore() {
+    [ -s "$2" ] || return 0
+    kddr_control=$(kernel_dynamic_debug_control) || return 1
+    kddr_rc=0
+    while read -r kddr_line kddr_flag; do
+        [ "$kddr_flag" = "_" ] || continue
+        ( printf 'file %s line %s -p\n' "$1" "$kddr_line" >"$kddr_control" ) 2>/dev/null || kddr_rc=1
+    done <"$2"
+    return "$kddr_rc"
 }
