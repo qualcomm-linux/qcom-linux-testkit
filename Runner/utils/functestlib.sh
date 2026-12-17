@@ -5103,6 +5103,184 @@ socinfra_debugfs_root() {
     return 1
 }
 
+# socinfo_require_driver
+# Establish that the Qualcomm socinfo driver applies and is bound. The smem
+# driver registers the "qcom-socinfo" platform device (drivers/soc/qcom/smem.c),
+# and drivers/soc/qcom/socinfo.c binds to it and registers the soc device.
+# A modular driver is loaded when needed; SOCINFO_MODULE_LOADED=1 then records
+# that this call loaded it. Sets SOCINFO_REASON and SOCINFO_PLATFORM_DEVICE.
+# Returns: 0 bound, 2 not applicable (no enabled qcom,smem DT node), 1 failure.
+# shellcheck disable=SC2034 # SOCINFO_* results are read by the socinfo runners.
+socinfo_require_driver() {
+    SOCINFO_REASON=""
+    SOCINFO_PLATFORM_DEVICE="/sys/bus/platform/devices/qcom-socinfo"
+    SOCINFO_MODULE_LOADED=${SOCINFO_MODULE_LOADED:-0}
+    if ! srd_smem=$(dt_list_compatible_nodes 'qcom,smem' fixed 2>/dev/null | head -n 1) ||
+       [ -z "$srd_smem" ]; then
+        SOCINFO_REASON="No enabled qcom,smem node in the runtime device tree, the Qualcomm socinfo interface does not apply"
+        return 2
+    fi
+    log_info "[socinfo] smem DT node: $srd_smem"
+    srd_cfg=$(kernel_config_state CONFIG_QCOM_SOCINFO 2>/dev/null || printf '%s\n' unknown)
+    log_info "[socinfo] CONFIG_QCOM_SOCINFO=$srd_cfg"
+    if [ ! -e "$SOCINFO_PLATFORM_DEVICE" ]; then
+        SOCINFO_REASON="The qcom-socinfo platform device is missing although qcom,smem is enabled, the smem driver did not probe or did not register socinfo (check CONFIG_QCOM_SMEM and smem probe errors)"
+        return 1
+    fi
+    if ! srd_drv=$(platform_device_driver_name "$SOCINFO_PLATFORM_DEVICE"); then
+        case "$srd_cfg" in
+            m|unknown)
+                if command -v modprobe >/dev/null 2>&1 && modprobe socinfo >/dev/null 2>&1; then
+                    SOCINFO_MODULE_LOADED=1
+                    log_info "[socinfo] Loaded the socinfo module"
+                fi
+                ;;
+        esac
+        if ! srd_drv=$(platform_device_driver_name "$SOCINFO_PLATFORM_DEVICE"); then
+            case "$srd_cfg" in
+                y) SOCINFO_REASON="CONFIG_QCOM_SOCINFO=y but qcom-socinfo is not bound to a driver, check the kernel log for socinfo probe errors" ;;
+                m) SOCINFO_REASON="CONFIG_QCOM_SOCINFO=m but the socinfo module could not be loaded or did not bind, install the matching kernel modules" ;;
+                unknown) SOCINFO_REASON="qcom-socinfo is not bound and modprobe socinfo failed, the kernel config is unreadable" ;;
+                *) SOCINFO_REASON="Qualcomm smem is present but CONFIG_QCOM_SOCINFO=$srd_cfg, enable CONFIG_QCOM_SOCINFO to expose the SoC identity" ;;
+            esac
+            return 1
+        fi
+    fi
+    if [ "$srd_drv" != "qcom-socinfo" ]; then
+        SOCINFO_REASON="qcom-socinfo is bound to an unexpected driver: $srd_drv"
+        return 1
+    fi
+    return 0
+}
+
+# socinfo_find_soc_device <soc-bus-devices-dir>
+# Print the soc device directory registered by the Qualcomm socinfo driver,
+# identified by the family string that socinfo.c sets ("Snapdragon"). Other
+# soc devices, such as the Arm SMCCC SOC_ID one ("jep106:..."), are ignored.
+# Returns 1 when no such device exists.
+socinfo_find_soc_device() {
+    for sfsd_dev in "$1"/soc*; do
+        [ -r "$sfsd_dev/family" ] || continue
+        sfsd_family=$(cat "$sfsd_dev/family" 2>/dev/null || true)
+        if [ "$sfsd_family" = "Snapdragon" ]; then
+            readlink -f "$sfsd_dev" 2>/dev/null || printf '%s\n' "$sfsd_dev"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# socinfo_read_value <file>
+# Print the single-line value of a sysfs or debugfs attribute.
+# Returns 1 when the file is unreadable, empty or has more than one line.
+socinfo_read_value() {
+    [ -r "$1" ] || return 1
+    srv_val=$(cat "$1" 2>/dev/null) || return 1
+    [ -n "$srv_val" ] || return 1
+    case "$srv_val" in
+        *"
+"*) return 1 ;;
+    esac
+    printf '%s\n' "$srv_val"
+}
+
+# socinfo_format_version <qcom_socinfo-debugfs-dir>
+# Print the socinfo format as "MAJOR MINOR" from info_fmt, which socinfo.c
+# exposes with debugfs_create_x32 as 0x%08x (major in the upper 16 bits).
+# Returns 1 when info_fmt is unreadable or malformed.
+socinfo_format_version() {
+    sfv_raw=$(socinfo_read_value "$1/info_fmt") || return 1
+    case "$sfv_raw" in
+        0x[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) ;;
+        *) return 1 ;;
+    esac
+    sfv_hex=${sfv_raw#0x}
+    sfv_major=$(printf '%s\n' "$sfv_hex" | cut -c1-4)
+    sfv_minor=$(printf '%s\n' "$sfv_hex" | cut -c5-8)
+    printf '%d %d\n' "0x$sfv_major" "0x$sfv_minor"
+}
+
+# socinfo_expected_debugfs_files <major> <minor>
+# Print the debugfs entries socinfo_debugfs_init() creates for a format,
+# following its version switch in drivers/soc/qcom/socinfo.c (formats 0.1 to
+# 0.23). pmic_model_array is omitted because its creation also depends on the
+# SMEM item size. Returns 2 for a format that switch does not handle, in which
+# case the driver creates only info_fmt and the image version directories.
+socinfo_expected_debugfs_files() {
+    [ "$1" -eq 0 ] || return 2
+    [ "$2" -ge 1 ] && [ "$2" -le 23 ] || return 2
+    sedf_min=$2
+    [ "$sedf_min" -ge 20 ] && printf '%s\n' raw_package_type
+    [ "$sedf_min" -ge 19 ] && printf '%s\n' num_func_clusters boot_cluster boot_core
+    [ "$sedf_min" -ge 17 ] && printf '%s\n' oem_variant
+    [ "$sedf_min" -ge 16 ] && printf '%s\n' feature_code pcode
+    [ "$sedf_min" -ge 15 ] && printf '%s\n' nmodem_supported
+    [ "$sedf_min" -ge 14 ] && printf '%s\n' num_clusters ncluster_array_offset num_subset_parts nsubset_parts_array_offset
+    [ "$sedf_min" -ge 13 ] && printf '%s\n' nproduct_id chip_id
+    [ "$sedf_min" -ge 12 ] && printf '%s\n' chip_family raw_device_family raw_device_number
+    [ "$sedf_min" -ge 9 ] && printf '%s\n' foundry_id
+    [ "$sedf_min" -ge 7 ] && printf '%s\n' pmic_model pmic_die_rev
+    [ "$sedf_min" -ge 6 ] && printf '%s\n' hardware_platform_subtype
+    [ "$sedf_min" -ge 5 ] && printf '%s\n' accessory_chip
+    [ "$sedf_min" -ge 4 ] && printf '%s\n' platform_version
+    [ "$sedf_min" -ge 3 ] && printf '%s\n' hardware_platform
+    [ "$sedf_min" -ge 2 ] && printf '%s\n' raw_version
+    printf '%s\n' build_id
+    return 0
+}
+
+# socinfo_debugfs_value_kind <entry>
+# Print how socinfo.c formats a debugfs entry: hex for debugfs_create_x32
+# entries, u32 for debugfs_create_u32 entries and text for seq_file entries.
+socinfo_debugfs_value_kind() {
+    case "$1" in
+        info_fmt|chip_family|raw_device_family|raw_device_number) printf '%s\n' hex ;;
+        build_id|chip_id|pmic_model|pmic_die_rev|pmic_model_array) printf '%s\n' text ;;
+        *) printf '%s\n' u32 ;;
+    esac
+}
+
+# socinfo_value_well_formed <hex|u32|text> <value>
+# Return 0 when a value matches its socinfo.c output format: 0x%08x for hex,
+# a decimal not above 4294967295 for u32, printable characters for text.
+socinfo_value_well_formed() {
+    case "$1" in
+        hex)
+            case "$2" in
+                0x[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) return 0 ;;
+            esac
+            return 1
+            ;;
+        u32)
+            is_unsigned_number "$2" || return 1
+            [ "${#2}" -le 10 ] || return 1
+            awk -v v="$2" 'BEGIN { exit !(v + 0 <= 4294967295) }'
+            ;;
+        text)
+            [ -n "$2" ] || return 1
+            ! printf '%s' "$2" | LC_ALL=C grep -q '[^[:print:]]'
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# socinfo_dt_msm_ids <dt-root>
+# Print every 32-bit cell of the root qcom,msm-id property, one decimal value
+# per line. Bootloaders use it to pick a DTB for the SoC id. Returns 1 when
+# the property is absent or not a whole number of cells.
+socinfo_dt_msm_ids() {
+    [ -r "$1/qcom,msm-id" ] || return 1
+    od -An -v -tu1 "$1/qcom,msm-id" 2>/dev/null | awk '
+        { for (i = 1; i <= NF; i++) b[n++] = $i }
+        END {
+            if (n == 0 || n % 4) exit 1
+            for (i = 0; i < n; i += 4) printf "%d\n", ((b[i] * 256 + b[i + 1]) * 256 + b[i + 2]) * 256 + b[i + 3]
+        }
+    '
+}
+
 # socinfra_check_clk_rates <debugfs_root> <clock_name_prefix> <report_file>
 # Reads <debugfs_root>/clk/<prefix>*/clk_rate and checks that every file holds
 # exactly one non-negative integer. The content is validated as read, so a value
