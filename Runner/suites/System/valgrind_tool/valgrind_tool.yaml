@@ -1,0 +1,18 @@
+metadata:
+  name: valgrind_tool
+  format: "Lava-Test Test Definition 1.0"
+  description: "Check whether the Valgrind launcher is ready to run on the DUT"
+  maintainer:
+    - "Qualcomm Linux Testkit"
+
+params: {}
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - RESULT_DIR=$(mktemp -d "${TMPDIR:-/tmp}/qcom-valgrind-tool.XXXXXX")
+    - cd "$RESULT_DIR"
+    - '"$REPO_PATH/Runner/suites/System/valgrind_tool/run.sh" || true'
+    - grep -Eq '^valgrind_tool (PASS|FAIL|SKIP)$' "$RESULT_DIR/valgrind_tool.res"
+    - cat "$RESULT_DIR/valgrind_tool.res"
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" "$RESULT_DIR/valgrind_tool.res" --expected-testcase-id valgrind_tool'
