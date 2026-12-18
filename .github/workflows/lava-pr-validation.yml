@@ -52,13 +52,14 @@ on:
           - ubuntu
           - centos
       image_type:
-        description: Yocto multimedia configuration. For Debian/Ubuntu/CentOS select base to use the native console/server image.
+        description: Yocto image. base/overlay/both select the multimedia images; container-orchestration selects qcom-container-orchestration-image. For Debian/Ubuntu/CentOS select base to use the native console/server image.
         default: base
         type: choice
         options:
           - base
           - overlay
           - both
+          - container-orchestration
       nightly_run:
         description: Image RUN_ID or RUN_ID-ATTEMPT. Empty uses the latest completed Yocto nightly's successful board builds, or the latest successful native-distro nightly. Reruns retain the images.
         type: string

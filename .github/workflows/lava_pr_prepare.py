@@ -820,6 +820,20 @@ def validate_target_templates(plans, targets):
         raise ValueError("Pre-merge targets cannot be silently omitted. " + ", ".join(gaps))
 
 
+YOCTO_IMAGES = {"base": "qcom-multimedia-image", "overlay": "qcom-multimedia-proprietary-image",
+                "container-orchestration": "qcom-container-orchestration-image"}
+
+
+def image_variants_for(image_type, native=False):
+    """Map a resolved image type to the {variant: image name} pairs it deploys."""
+    if native:
+        return {"native": "native"}
+    if image_type == "both":
+        return {variant: YOCTO_IMAGES[variant] for variant in ("base", "overlay")}
+    variant = {"multimedia": "base", "proprietary": "overlay"}.get(image_type, image_type)
+    return {variant: YOCTO_IMAGES[variant]}
+
+
 def select_build(gh, config, targets, distro, override, image_name):
     """Pin the newest completed producer and verify each board's image publication."""
     repository = config["artifact_repository"]
@@ -1512,10 +1526,11 @@ def prepare(folder):
         validate_target_templates(plans, targets)
     # Keep historical names in saved requests so older reruns select the same artifact.
     image_variants = {"base": "multimedia", "overlay": "proprietary",
-                      "multimedia": "multimedia", "proprietary": "proprietary", "both": "both"}
+                      "multimedia": "multimedia", "proprietary": "proprietary", "both": "both",
+                      "container-orchestration": "container-orchestration"}
     image_choice = os.environ.get("IMAGE_TYPE", "base")
     if image_choice not in image_variants:
-        raise ValueError("Choose the base or overlay multimedia image, or both")
+        raise ValueError("Choose the base or overlay multimedia image, both, or the container-orchestration image")
     image_type = image_variants[image_choice]
     if native:
         if image_type != "multimedia":
@@ -1525,12 +1540,7 @@ def prepare(folder):
                      previous["image_type"] != image_type or
                      previous["plans_revision"] != plans_revision):
         raise ValueError("Rerun inputs differ from the saved request, use a new manual validation run")
-    variants = {"base": "qcom-multimedia-image", "overlay": "qcom-multimedia-proprietary-image"}
-    if native:
-        variants = {"native": "native"}
-    elif image_type != "both":
-        variant = "base" if image_type == "multimedia" else "overlay"
-        variants = {variant: variants[variant]}
+    variants = image_variants_for(image_type, native)
     image_name = next(iter(variants.values()))
     validation = json.loads((folder / "context.json").read_text(encoding="utf-8"))
     requested = previous["sha"] if previous else os.environ.get("PR_REVISION", "") or pr["head"]["sha"]

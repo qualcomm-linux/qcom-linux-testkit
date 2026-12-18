@@ -1719,7 +1719,8 @@ def finish_jobs(folder, manifest, lifecycle=True):
     if image_type == "native":
         build_label = f"{build_label.title()} {manifest['build']['release']} ({manifest['build']['variant']})"
     variants = ("base", "overlay") if image_type == "both" else (
-        "overlay" if image_type in {"proprietary", "overlay"} else "base",)
+        "overlay" if image_type in {"proprietary", "overlay"} else
+        "container-orchestration" if image_type == "container-orchestration" else "base",)
     definitions = {(result_target(entry), entry["group"], definition["name"]):
                    (definition.get("path", definition["name"]), digest(definition.get("params", {})))
                    for entry in manifest.get("jobs", []) for definition in entry.get("definitions", [])}

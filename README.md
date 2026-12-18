@@ -197,6 +197,11 @@ images are reported without substituting another profile or an older build. Leav
 run/attempt that published the requested profile. The default remains
 `meta-qcom-main`, and Debian, Ubuntu and CentOS remain separate native images.
 
+The `image_type` selector picks the Yocto image: `base` (multimedia), `overlay`
+(proprietary multimedia), `both`, or `container-orchestration`, which deploys
+`qcom-container-orchestration-image` from the same producer run for suites that
+need its container stack.
+
 Approval by a repository writer or maintainer automatically requests one
 PR-only validation per new approval, using the latest `meta-qcom-main`
 base and overlay multimedia images and enabled targets. A second approval of
