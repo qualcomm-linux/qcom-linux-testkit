@@ -8386,8 +8386,15 @@ wait_remoteproc_boot_ready() (
 
     # Capture boot history before waiting so recovery or ring-buffer turnover
     # cannot erase evidence already available at entry.
-    scan_dmesg_errors "$br_out/initial" 'remoteproc|qcom.*pas|qcom_q6v5' 'not a crash|non-fatal' || true
+    br_initial_scan_log="$br_out/initial_dmesg_scan.log"
+    br_initial_scan_display="$br_out/initial_dmesg_scan_display.log"
+    br_scan_status=0
+    scan_dmesg_errors "$br_out/initial" 'remoteproc|qcom.*pas|qcom_q6v5' 'not a crash|non-fatal' \
+        >"$br_initial_scan_log" 2>&1 || br_scan_status=$?
     br_access="$DMESG_ACCESS_STATUS"
+    printf '[scan-status] status=%s access=%s\n' "$br_scan_status" "$br_access" >>"$br_initial_scan_log"
+    tr '<>' '[]' <"$br_initial_scan_log" >"$br_initial_scan_display"
+    log_file_with_label DSP-DMESG-SCAN-INITIAL "$br_initial_scan_display"
     while :; do
         br_state="$(get_remoteproc_state "$br_path")" || br_state="unknown"
         br_state="${br_state:-unknown}"
@@ -8426,8 +8433,16 @@ wait_remoteproc_boot_ready() (
     set -- "$br_out/initial/dmesg_snapshot.log"
     br_error_files="$br_out/initial/dmesg_errors.log"
     if [ "$br_state" != "$br_initial" ] || [ "$br_reason" != "ready" ]; then
-        scan_dmesg_errors "$br_out/final" 'remoteproc|qcom.*pas|qcom_q6v5' 'not a crash|non-fatal' || true
-        br_access="$br_access/$DMESG_ACCESS_STATUS"
+        br_final_scan_log="$br_out/final_dmesg_scan.log"
+        br_final_scan_display="$br_out/final_dmesg_scan_display.log"
+        br_scan_status=0
+        scan_dmesg_errors "$br_out/final" 'remoteproc|qcom.*pas|qcom_q6v5' 'not a crash|non-fatal' \
+            >"$br_final_scan_log" 2>&1 || br_scan_status=$?
+        br_final_access="$DMESG_ACCESS_STATUS"
+        printf '[scan-status] status=%s access=%s\n' "$br_scan_status" "$br_final_access" >>"$br_final_scan_log"
+        tr '<>' '[]' <"$br_final_scan_log" >"$br_final_scan_display"
+        log_file_with_label DSP-DMESG-SCAN-FINAL "$br_final_scan_display"
+        br_access="$br_access/$br_final_access"
         set -- "$@" "$br_out/final/dmesg_snapshot.log"
         br_error_files="$br_error_files
 $br_out/final/dmesg_errors.log"
@@ -8499,9 +8514,13 @@ DSP_ERROR_FILES
     if [ -r "$br_path/trace" ]; then
         cp "$br_path/trace" "$br_out/trace.log" 2>/dev/null || true
     fi
-    log_file_with_label DSP-BOOT "$br_out/readiness.log"
+    br_readiness_display="$br_out/readiness_display.log"
+    tr '<>' '[]' <"$br_out/readiness.log" >"$br_readiness_display"
+    log_file_with_label DSP-BOOT "$br_readiness_display"
     if [ -s "$br_out/fatal_errors.log" ]; then
-        log_file_with_label DSP-FATAL "$br_out/fatal_errors.log"
+        br_fatal_display="$br_out/fatal_errors_display.log"
+        tr '<>' '[]' <"$br_out/fatal_errors.log" >"$br_fatal_display"
+        log_file_with_label DSP-FATAL "$br_fatal_display"
     fi
     if [ "$br_access" != "available" ] && [ "$br_access" != "available/available" ]; then
         log_warn "$br_id: kernel crash history is incomplete, provide readable boot kernel logs"

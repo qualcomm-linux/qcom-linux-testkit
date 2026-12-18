@@ -1,0 +1,17 @@
+metadata:
+  name: checkCDSPfirmware
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate CDSP firmware and passive boot readiness with the shared remoteproc runner"
+  maintainer:
+    - "Qualcomm Linux Testkit"
+
+params:
+  BOOT_TO: "10"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/Kernel/Baseport/cdsp_remoteproc"
+    - rm -f cdsp_remoteproc.res
+    - ./run.sh --boot-to "$BOOT_TO" || true
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" cdsp_remoteproc.res --strict --expected-testcase-id cdsp_remoteproc'

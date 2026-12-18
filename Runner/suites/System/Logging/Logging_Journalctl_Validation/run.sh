@@ -6,11 +6,11 @@
 # - verifies required logging tools are available
 # - verifies systemd-journald service is active
 # - prints journald service status to stdout
-# - detects an active /var/log sink file
+# - detects an optional /var/log sink file
 # - prints available log files under /var/log
 # - emits a custom test message through logger
 # - verifies the message in journalctl and prints the matched line
-# - verifies the message in the detected log file and prints the matched line
+# - verifies the message in a detected /var/log sink, when available
 # - validates journal storage mode sanity
 # - validates journal boot list sanity
 # - validates unit-scoped journal queries
@@ -59,12 +59,17 @@ else
 fi
 
 RES_FILE="./$TESTNAME.res"
-rm -f "$RES_FILE"
+test_result_init "$TESTNAME" "$RES_FILE" || exit 1
+runner_install_bounded_timeout_cleanup
+RUN_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") || \
+    test_result_finish FAIL "Could not create a unique diagnostics directory"
+LOGGING_OUTPUT_DIR="$RUN_DIR"
+export LOGGING_OUTPUT_DIR
+# shellcheck disable=SC2034 # Read by test_result_finalize from functestlib.sh.
+TEST_RESULT_CLEANUP=logging_cleanup_owned_files
 
 if ! CHECK_DEPS_NO_EXIT=1 check_dependencies journalctl systemctl logger grep sed awk tail; then
-    log_skip "$TESTNAME SKIP: missing dependencies"
-    echo "$TESTNAME SKIP" > "$RES_FILE"
-    exit 0
+    test_result_finish SKIP "$TESTNAME SKIP: missing dependencies"
 fi
 
 log_info "--------------------------------------------------------------------------"
@@ -86,65 +91,43 @@ done
 log_info "----- End systemd-journald service snapshot -----"
 
 if ! check_systemd_services systemd-journald.service; then
-    log_fail "$TESTNAME : FAIL"
-    echo "$TESTNAME FAIL" > "$RES_FILE"
-    exit 0
-fi
-
-if ! logging_detect_log_file; then
-    log_fail "$TESTNAME : FAIL"
-    echo "$TESTNAME FAIL" > "$RES_FILE"
-    exit 0
+    test_result_finish FAIL "$TESTNAME : FAIL"
 fi
 
 if ! logging_emit_test_message; then
-    log_fail "$TESTNAME : FAIL"
-    echo "$TESTNAME FAIL" > "$RES_FILE"
-    exit 0
+    test_result_finish FAIL "$TESTNAME : FAIL"
 fi
 
 if ! logging_verify_test_message_in_journalctl "$RETRY_COUNT" "$RETRY_SLEEP_SECS"; then
-    log_fail "$TESTNAME : FAIL"
-    echo "$TESTNAME FAIL" > "$RES_FILE"
-    exit 0
+    test_result_finish FAIL "$TESTNAME : FAIL"
 fi
 
-if ! logging_verify_test_message_in_log_file "$RETRY_COUNT" "$RETRY_SLEEP_SECS"; then
-    log_fail "$TESTNAME : FAIL"
-    echo "$TESTNAME FAIL" > "$RES_FILE"
-    exit 0
+if logging_detect_log_file optional; then
+    if ! logging_verify_test_message_in_log_file "$RETRY_COUNT" "$RETRY_SLEEP_SECS"; then
+        test_result_finish FAIL "$TESTNAME : FAIL"
+    fi
+else
+    log_info "Skipping /var/log file-sink verification; journald validation remains applicable"
 fi
 
 if ! logging_check_journal_storage_mode; then
-    log_fail "$TESTNAME : FAIL"
-    echo "$TESTNAME FAIL" > "$RES_FILE"
-    exit 0
+    test_result_finish FAIL "$TESTNAME : FAIL"
 fi
 
 if ! logging_check_boot_list_sanity; then
-    log_fail "$TESTNAME : FAIL"
-    echo "$TESTNAME FAIL" > "$RES_FILE"
-    exit 0
+    test_result_finish FAIL "$TESTNAME : FAIL"
 fi
 
 if ! logging_check_unit_scoped_query systemd-journald.service; then
-    log_fail "$TESTNAME : FAIL"
-    echo "$TESTNAME FAIL" > "$RES_FILE"
-    exit 0
+    test_result_finish FAIL "$TESTNAME : FAIL"
 fi
 
 if ! logging_emit_priority_test_message; then
-    log_fail "$TESTNAME : FAIL"
-    echo "$TESTNAME FAIL" > "$RES_FILE"
-    exit 0
+    test_result_finish FAIL "$TESTNAME : FAIL"
 fi
 
 if ! logging_verify_priority_message_in_journalctl "$RETRY_COUNT" "$RETRY_SLEEP_SECS"; then
-    log_fail "$TESTNAME : FAIL"
-    echo "$TESTNAME FAIL" > "$RES_FILE"
-    exit 0
+    test_result_finish FAIL "$TESTNAME : FAIL"
 fi
 
-log_pass "$TESTNAME : PASS"
-echo "$TESTNAME PASS" > "$RES_FILE"
-exit 0
+test_result_finish PASS "$TESTNAME : PASS"
