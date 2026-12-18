@@ -167,6 +167,21 @@ automatically. Uncheck `include_meta_qcom` to omit baseline tests. Advanced
 `selections` JSON remains available for parameters, tags or fresh-boot tests,
 but a suite must not appear in both inputs.
 
+A suite whose test resets, reboots or crashes the board declares it in its YAML
+with `testkit: {reboot: {mode: warm|power-cycle|crashdump, minutes: N}}` and
+the `PHASE` and `STATE_DIR` params. The controller always runs it in its own
+job. The arm phase (`PHASE=arm`) records its state in `STATE_DIR` and triggers
+the event, in a test action whose timeout is skipped if the reset interrupts it.
+For `warm`, LAVA then waits for the board to reboot itself and log in again;
+for `power-cycle`, LAVA resets the board power first. The verify phase
+(`PHASE=verify`, timeout `minutes`) then checks the evidence and gives the
+suite's result. For `crashdump`, the arm phase is the last action, LAVA's QDL
+boot captures the crash dump during teardown, and the suite PASSes only when the
+arm phase passed and LAVA recorded a successful `ramdump`. The report also
+lists the arm phase as `<test>_Arm`. `STATE_DIR` is a persistent directory
+beside the LAVA test workspace, and selections cannot override `PHASE`,
+`STATE_DIR` or the isolated job.
+
 The `distro` selector also accepts performance, debug, catchall, RT,
 next-kernel, 7.3 ES and U-Boot/FIT Yocto profiles. The debug profiles build
 the kernel with `debug.config` and `qcom_debug.config` (for example DCC). meta-qcom

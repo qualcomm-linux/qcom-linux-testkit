@@ -514,5 +514,233 @@ class CollectionTests(OfflineTest):
                 (self.folder / "collected.json").unlink()
 
 
+REBOOT_SUITE = "Runner/suites/Kernel/Reboot"
+REBOOT_YAML = f"{REBOOT_SUITE}/Reboot.yaml"
+SOURCE_URL = "https://github.com/example/testkit/archive/" + MERGE + ".tar.gz"
+
+
+def template_jobs():
+    """A rendered meta-qcom style job: QDL flash, login boot and a baseline test."""
+    return {"pre-merge-basic": {"device_type": "fixture-board", "timeouts": {"job": {"minutes": 60}}, "actions": [
+        {"deploy": {"to": "qdl", "qcomflash": {"url": "https://example.invalid/image.tar.gz"}}},
+        {"boot": {"method": "qdl", "ramdump": True, "ramdump_timeout": 1800, "timeout": {"minutes": 15}}},
+        {"boot": {"method": "minimal", "prompts": ["root@fixture"], "timeout": {"minutes": 15},
+                  "auto_login": {"login_prompt": "login:", "username": "root", "login_commands": ["true"]}}},
+        {"test": {"timeout": {"minutes": 10}, "definitions": [
+            {"name": "Baseline", "path": DEFINITION, "repository": SOURCE_URL, "from": "url"}]}}]}}
+
+
+def suite_documents(mode=None, params=("PHASE", "STATE_DIR")):
+    document = {"metadata": {"name": "Reboot", "format": "Lava-Test Test Definition 1.0"},
+                "params": {name: None for name in params} | {"PHASE": "arm"},
+                "run": {"steps": ["./run.sh --phase \"${PHASE}\" --state-dir \"${STATE_DIR}\""]}}
+    if mode:
+        document["testkit"] = {"reboot": {"mode": mode, "minutes": 7}}
+    return {REBOOT_YAML: document, DEFINITION: {"metadata": {"name": "Example"}, "run": {"steps": ["./run.sh"]}}}
+
+
+class RebootPreparationTests(unittest.TestCase):
+    config = {"groups": ["pre-merge-basic"], "addition_minutes": 20, "passive_definitions": []}
+
+    def append(self, documents, selections=None, path=REBOOT_YAML, suite=REBOOT_SUITE):
+        jobs = template_jobs()
+        manifest = preparation.append_tests(jobs, {suite: [f"{suite}/run.sh", path]}, documents,
+                                            {suite: [path]}, selections or {}, self.config, SOURCE_URL,
+                                            include_meta_qcom=False)
+        return jobs, manifest
+
+    def test_warm_and_power_cycle_layouts(self):
+        for mode in ("warm", "power-cycle"):
+            with self.subTest(mode=mode):
+                jobs, manifest = self.append(suite_documents(mode))
+                self.assertEqual(len(jobs), 1)
+                job = next(iter(jobs.values()))
+                kinds = [next(iter(action)) for action in job["actions"]]
+                self.assertEqual(kinds, ["deploy", "boot", "boot", "test", "boot", "test"])
+                arm, boot, verify = job["actions"][3]["test"], job["actions"][4]["boot"], job["actions"][5]["test"]
+                self.assertEqual(arm["timeout"], {"minutes": 20, "skip": True})
+                self.assertEqual(verify["timeout"], {"minutes": 7})
+                self.assertEqual(boot["reset"], mode == "power-cycle")
+                # The reboot login keeps the template's prompts and login commands.
+                template = template_jobs()["pre-merge-basic"]["actions"][2]["boot"]
+                self.assertEqual({key: value for key, value in boot.items() if key != "reset"}, template)
+                (armed,), (checked,) = arm["definitions"], verify["definitions"]
+                self.assertTrue(armed["name"].endswith("-arm") and checked["name"].endswith("-verify"))
+                self.assertEqual(armed["name"][:-4], checked["name"][:-7])
+                state = f"{preparation.OSTREE_WORKSPACE}/testkit-state/{armed['name'][:-4]}"
+                self.assertEqual(armed["params"], {"PHASE": "arm", "STATE_DIR": state})
+                self.assertEqual(checked["params"], {"PHASE": "verify", "STATE_DIR": state})
+                self.assertEqual(job["timeouts"]["job"]["minutes"], 60 + 20 + 15 + 7)
+                self.assertEqual(manifest[0]["definitions"], [armed["name"], checked["name"]])
+                self.assertEqual(manifest[0]["disposition"], f"added with {mode} reboot")
+
+    def test_crashdump_layout_ends_with_the_arm_phase(self):
+        jobs, manifest = self.append(suite_documents("crashdump"),
+                                     {REBOOT_SUITE: {"path": REBOOT_YAML, "group": "pre-merge-basic",
+                                                     "expected": ["Reboot"]}})
+        job = next(iter(jobs.values()))
+        self.assertEqual([next(iter(action)) for action in job["actions"]], ["deploy", "boot", "boot", "test"])
+        (armed,) = job["actions"][3]["test"]["definitions"]
+        self.assertEqual(armed["params"]["PHASE"], "arm")
+        self.assertEqual(armed["expected"], ["Reboot"])
+        # Arm timeout plus the 30 minute ramdump_timeout window.
+        self.assertEqual(job["timeouts"]["job"]["minutes"], 60 + 20 + 30)
+        self.assertEqual(manifest[0]["definitions"], [armed["name"]])
+
+    def test_crashdump_requires_a_ramdump_boot(self):
+        jobs = template_jobs()
+        jobs["pre-merge-basic"]["actions"][1]["boot"].pop("ramdump")
+        with self.assertRaisesRegex(ValueError, "ramdump enabled"):
+            preparation.append_tests(jobs, {REBOOT_SUITE: [REBOOT_YAML]}, suite_documents("crashdump"),
+                                     {REBOOT_SUITE: [REBOOT_YAML]}, {}, self.config, SOURCE_URL,
+                                     include_meta_qcom=False)
+
+    def test_reboot_declarations_are_validated(self):
+        for document, message in (
+                (suite_documents("sleep"), "mode must be one of"),
+                (suite_documents("warm", params=("PHASE",)), "PHASE and STATE_DIR"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                self.append(document)
+        for choice in ({"params": {"PHASE": "verify"}}, {"fresh_boot": False}):
+            with self.subTest(choice=choice), self.assertRaisesRegex(ValueError, "always runs it in an isolated job"):
+                self.append(suite_documents("warm"),
+                            {REBOOT_SUITE: {"path": REBOOT_YAML, "group": "pre-merge-basic"} | choice})
+
+    def test_reboot_suite_is_never_reused_from_a_shared_baseline_job(self):
+        jobs = template_jobs()
+        jobs["pre-merge-basic"]["actions"][3]["test"]["definitions"][0]["path"] = REBOOT_YAML
+        with self.assertRaisesRegex(ValueError, "cannot run in a shared meta-qcom job"):
+            preparation.append_tests(jobs, {REBOOT_SUITE: [f"{REBOOT_SUITE}/run.sh"]}, suite_documents("warm"),
+                                     {REBOOT_SUITE: [REBOOT_YAML]}, {}, self.config, SOURCE_URL,
+                                     include_meta_qcom=False)
+
+    def test_legacy_suites_are_unchanged(self):
+        documents = suite_documents()
+        plain = {path.replace("Reboot", "Plain"): document for path, document in documents.items()}
+        suite, path = REBOOT_SUITE.replace("Reboot", "Plain"), REBOOT_YAML.replace("Reboot", "Plain")
+        jobs, manifest = self.append(plain, path=path, suite=suite)
+        job = jobs["pre-merge-basic"]
+        expected = template_jobs()["pre-merge-basic"]
+        name = job["actions"][3]["test"]["definitions"][0]["name"]
+        expected["actions"][3] = {"test": {"timeout": {"minutes": 20}, "definitions": [
+            {"path": path, "params": {}, "name": name, "repository": SOURCE_URL,
+             "from": "url", "strip-components": 1}]}}
+        expected["timeouts"]["job"]["minutes"] = 80
+        self.assertEqual(job, expected)
+        self.assertEqual(manifest[0]["disposition"], "appended")
+        # A risky name still needs an explicit isolated selection.
+        risky = {path.replace("Reboot", "Crash"): document for path, document in documents.items()}
+        crash = REBOOT_SUITE.replace("Reboot", "Crash")
+        with self.assertRaisesRegex(ValueError, "explicit fresh_boot"):
+            self.append(risky, path=REBOOT_YAML.replace("Reboot", "Crash"), suite=crash)
+        jobs, manifest = self.append(risky, {crash: {"path": f"{crash}/Crash.yaml", "group": "pre-merge-basic",
+                                                     "fresh_boot": True}},
+                                     path=f"{crash}/Crash.yaml", suite=crash)
+        self.assertEqual(manifest[0]["disposition"], "added with fresh boot")
+        fresh = next(iter(jobs.values()))
+        self.assertEqual([next(iter(action)) for action in fresh["actions"]], ["deploy", "boot", "boot", "test"])
+        self.assertNotIn("skip", fresh["actions"][3]["test"]["timeout"])
+
+    def test_state_directory_follows_the_job_workspace(self):
+        job = template_jobs()["pre-merge-basic"]
+        self.assertEqual(preparation.reboot_state_dir(job, "x"), "/var/lib/lava-testkit/testkit-state/x")
+        job["context"] = {"lava_test_results_dir": "/home/lava-%s"}
+        self.assertEqual(preparation.reboot_state_dir(job, "x"), "/home/testkit-state/x")
+        job = {"actions": [{"boot": {"method": "minimal"}}]}
+        self.assertEqual(preparation.reboot_state_dir(job, "x"), "/testkit-state/x")
+
+
+def lava_case(name, result, **metadata):
+    return {"name": name, "result": result, "metadata": yaml.safe_dump(metadata)}
+
+
+class RebootResultTests(unittest.TestCase):
+    def collect(self, mode, arm=(), verify=None, lava=(), health="Complete"):
+        definitions = [dict(name="pr-Reboot-abc-arm", path=REBOOT_YAML, coverage="PR addition", expected=[],
+                            reboot=dict(mode=mode, phase="arm"))]
+        actions = [{"deploy": {}}, {"boot": {}}, {"boot": {}},
+                   {"test": {"timeout": {"minutes": 5, "skip": True},
+                             "definitions": [{"name": "pr-Reboot-abc-arm"}]}}]
+        suites = {"lava": list(lava), "3_pr-Reboot-abc-arm": list(arm)}
+        if mode != "crashdump":
+            definitions.append(dict(name="pr-Reboot-abc-verify", path=REBOOT_YAML, coverage="PR addition",
+                                    expected=[], reboot=dict(mode=mode, phase="verify")))
+            actions += [{"boot": {}}, {"test": {"definitions": [{"name": "pr-Reboot-abc-verify"}]}}]
+            if verify is not None:
+                suites["5_pr-Reboot-abc-verify"] = list(verify)
+        api = Mock()
+        listing = [{"id": index, "name": name} for index, name in enumerate(suites)]
+
+        def pages(path, **kwargs):
+            if path.endswith("/suites/"):
+                return listing
+            return suites[listing[int(path.rstrip("/").split("/")[-2])]["name"]]
+
+        api.pages.side_effect = pages
+        job = dict(id=9, state="Finished", health=health, definition=yaml.safe_dump({"actions": actions}))
+        entry = dict(target="fixture-board", group="pre-merge-basic-pr-Reboot-abc", definitions=definitions)
+        rows, _ = controller.collect_results(api, job, entry)
+        return {row["name"]: row for row in rows}
+
+    def test_warm_verdict_comes_from_the_verify_phase(self):
+        reset = [lava_case("lava-test-shell", "fail", level="4.1"), lava_case("4_pr-Reboot-abc-arm", "fail")]
+        rows = self.collect("warm", arm=[lava_case("Reboot", "pass")], verify=[lava_case("Reboot", "fail")],
+                            lava=reset)
+        arm, verify = rows["pr-Reboot-abc-arm"], rows["pr-Reboot-abc-verify"]
+        self.assertEqual([case["name"] for case in arm["tests"]], ["Reboot_Arm"])
+        self.assertEqual(arm["errors"], [])
+        self.assertEqual(verify["counts"], {"fail": 1})
+        # The skipped arm timeout is not reported as an infrastructure failure.
+        self.assertNotIn("Deploy/boot/execution", rows)
+
+    def test_interrupted_arm_does_not_hide_the_verify_result(self):
+        rows = self.collect("power-cycle", verify=[lava_case("Reboot", "pass")])
+        self.assertEqual(rows["pr-Reboot-abc-arm"]["errors"], ["The arm phase published no result before the board reset"])
+        self.assertEqual(rows["pr-Reboot-abc-verify"]["counts"], {"pass": 1})
+
+    def test_missing_verify_phase_is_interrupted_with_the_reason(self):
+        rows = self.collect("warm", arm=[lava_case("Reboot", "pass")],
+                            lava=[lava_case("job", "fail", error_msg="auto-login-action timed out after 900 seconds")],
+                            health="Incomplete")
+        verify = rows["pr-Reboot-abc-verify"]
+        self.assertEqual(verify["execution_status"], "INTERRUPTED")
+        self.assertIn("did not return to a login shell after the warm reset", verify["errors"][0])
+        self.assertIn("auto-login-action timed out", verify["errors"][0])
+        self.assertIn("Deploy/boot/execution", rows)
+
+    def test_crashdump_verdict(self):
+        ramdump_pass, ramdump_fail = [lava_case("ramdump", "pass")], [lava_case("ramdump", "fail")]
+        for arm, lava, result, reason in (
+                ("pass", ramdump_pass, "pass", ""),
+                ("skip", (), "skip", ""),
+                ("fail", ramdump_pass, "fail", "arm phase failed"),
+                ("pass", ramdump_fail, "fail", "ramdump capture failed"),
+                ("pass", (), "fail", "recorded no ramdump")):
+            with self.subTest(arm=arm, lava=lava):
+                rows = self.collect("crashdump", arm=[lava_case("Reboot", arm)], lava=lava)
+                verdict = rows["pr-Reboot-abc"]
+                self.assertEqual(verdict["tests"], [{"name": "Reboot", "result": result}])
+                self.assertEqual(verdict["counts"], {result: 1})
+                self.assertIn(reason, verdict["reason"])
+                self.assertEqual([case["name"] for case in rows["pr-Reboot-abc-arm"]["tests"]], ["Reboot_Arm"])
+        rows = self.collect("crashdump")
+        self.assertIn("no crash-dump verdict", rows["pr-Reboot-abc"]["errors"][0].lower())
+
+    def test_legacy_rows_are_unchanged(self):
+        api = Mock()
+        api.pages.side_effect = lambda path, **kwargs: (
+            [{"id": 0, "name": "lava"}, {"id": 1, "name": "1_Example"}] if path.endswith("/suites/") else
+            [lava_case("Example", "pass")] if "/suites/1/" in path else [])
+        job = dict(id=9, state="Finished", health="Complete",
+                   definition=yaml.safe_dump({"actions": [{"test": {"definitions": [{"name": "Example"}]}}]}))
+        entry = dict(target="fixture-board", group="pre-merge-basic",
+                     definitions=[dict(name="Example", path=DEFINITION, coverage="PR addition", expected=[])])
+        rows, _ = controller.collect_results(api, job, entry)
+        self.assertEqual(rows, [dict(target="fixture-board", group="pre-merge-basic", coverage="PR addition",
+                                     name="Example", counts={"pass": 1}, errors=[], job=9,
+                                     tests=[lava_case("Example", "pass")], execution_status=None)])
+
+
 if __name__ == "__main__":
     unittest.main()
