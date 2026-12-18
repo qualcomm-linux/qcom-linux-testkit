@@ -227,6 +227,10 @@ run_logged() {
 # Record a failed check and finish the testcase, running cleanup.
 fail_check() {
     test_result_record FAIL "$1"
+    # Errors inside the daemons show only in their journals.
+    if command -v journalctl >/dev/null 2>&1; then
+        run_logged journal 30 journalctl --no-pager -n 40 -u containerd -u "$SERVICE_NAME"
+    fi
     test_result_finish
 }
 
@@ -241,7 +245,9 @@ cleanup() {
     if [ "$CTR_CONTAINER_CREATED" -eq 1 ]; then
         # The task may never have started, so a failure here is ignored.
         run_logged cleanup-task-rm 30 ctr --address "$CTR_ADDRESS" -n "$CTR_NAMESPACE" task rm -f "$CTR_CONTAINER"
-        if run_logged cleanup-container-rm 30 ctr --address "$CTR_ADDRESS" -n "$CTR_NAMESPACE" container rm "$CTR_CONTAINER"; then
+        # ctr run can fail before it creates the container.
+        if run_logged cleanup-container-rm 30 ctr --address "$CTR_ADDRESS" -n "$CTR_NAMESPACE" container rm "$CTR_CONTAINER" ||
+            grep -q 'not found' "$PWD/cleanup-container-rm.log"; then
             CTR_CONTAINER_CREATED=0
         else
             log_fail "Could not remove container $CTR_CONTAINER"
