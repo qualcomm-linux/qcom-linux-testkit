@@ -37,6 +37,337 @@ camera_rdi_media_parent() {
   return 1
 }
 
+# camera_rdi_camss_media_nodes
+# Print each /dev/mediaN character device whose bound parent driver is
+# qcom-camss, one per line. When sysfs exposes no media device at all, fall
+# back to every /dev/mediaN character device. Stray /dev/media* paths that are
+# not character devices are never printed. Return 1 when nothing is printed.
+camera_rdi_camss_media_nodes() {
+  crcm_seen=" "
+  crcm_sysfs=0
+  crcm_found=0
+
+  for crcm_sys in /sys/bus/media/devices/media* /sys/class/media/media*; do
+    [ -d "$crcm_sys" ] || continue
+    crcm_name=${crcm_sys##*/}
+    case "$crcm_seen" in
+      *" $crcm_name "*) continue ;;
+    esac
+    crcm_seen="$crcm_seen$crcm_name "
+    crcm_sysfs=1
+
+    crcm_parent=$(camera_rdi_media_parent "$crcm_sys") || continue
+    crcm_driver=$(readlink -f "$crcm_parent/driver" 2>/dev/null || true)
+    [ "${crcm_driver##*/}" = qcom-camss ] || continue
+    [ -c "/dev/$crcm_name" ] || continue
+
+    printf '/dev/%s\n' "$crcm_name"
+    crcm_found=1
+  done
+
+  if [ "$crcm_sysfs" -eq 0 ]; then
+    for crcm_dev in /dev/media[0-9]*; do
+      [ -c "$crcm_dev" ] || continue
+      printf '%s\n' "$crcm_dev"
+      crcm_found=1
+    done
+  fi
+
+  [ "$crcm_found" -eq 1 ]
+}
+
+# camera_rdi_media_of_node(media_devnode)
+# Print the resolved DT node of the device owning a /dev/mediaN node.
+# Return 1 when sysfs or the DT node is unavailable.
+camera_rdi_media_of_node() {
+  crmo_name=${1##*/}
+  for crmo_sys in "/sys/bus/media/devices/$crmo_name" "/sys/class/media/$crmo_name"; do
+    [ -d "$crmo_sys" ] || continue
+    crmo_parent=$(camera_rdi_media_parent "$crmo_sys") || continue
+    crmo_of=$(readlink -f "$crmo_parent/of_node" 2>/dev/null) || continue
+    [ -d "$crmo_of" ] || continue
+    printf '%s\n' "$crmo_of"
+    return 0
+  done
+  return 1
+}
+
+# camera_rdi_dt_device_map
+# Print "<dt-path> <sysfs-device>" for every device on every bus that was
+# instantiated from a DT node. dt-path is relative to the DT root. One
+# listing replaces a per-device lookup.
+camera_rdi_dt_device_map() {
+  # shellcheck disable=SC2012
+  ls -ld /sys/bus/*/devices/*/of_node 2>/dev/null | awk '
+    $(NF - 1) == "->" {
+      target = $NF
+      if (sub(/^.*\/devicetree\/base/, "", target) == 0)
+        next
+      dev = $(NF - 2)
+      sub(/\/of_node$/, "", dev)
+      print target, dev
+    }'
+}
+
+# camera_rdi_dt_device(device_map, dt_path)
+# Print the sysfs device created from dt_path, using camera_rdi_dt_device_map
+# output. A node can back several devices, such as a power-domain device next
+# to the real one, so a device with a bound driver is preferred.
+# Return 1 when no device was created for the node.
+camera_rdi_dt_device() {
+  crdd_first=""
+  for crdd_dev in $(printf '%s\n' "$1" | awk -v want="$2" '$1 == want { print $2 }'); do
+    if [ -L "$crdd_dev/driver" ]; then
+      printf '%s\n' "$crdd_dev"
+      return 0
+    fi
+    [ -n "$crdd_first" ] || crdd_first=$crdd_dev
+  done
+  [ -n "$crdd_first" ] || return 1
+  printf '%s\n' "$crdd_first"
+}
+
+# camera_rdi_dt_device_driver(sysfs_device)
+# Print the bound driver name of a device, or "unbound".
+camera_rdi_dt_device_driver() {
+  crddd_driver=""
+  if [ -L "$1/driver" ]; then
+    crddd_driver=$(readlink -f "$1/driver" 2>/dev/null || true)
+    crddd_driver=${crddd_driver##*/}
+  fi
+  printf '%s\n' "${crddd_driver:-unbound}"
+}
+
+# camera_rdi_dt_device_blockers(sysfs_device)
+# Explain why a device has no bound driver, using only sysfs and the module
+# alias table. Print key=value lines:
+#   waiting_for_supplier=<0|1>
+#   supplier=<device>:<driver|unbound> link=<devlink status>
+#   module=<name>:<loaded|not-loaded>   or   module=none
+# module lines need a readable modules.alias. Always returns 0.
+camera_rdi_dt_device_blockers() {
+  crdb_dev=$1
+
+  if [ -r "$crdb_dev/waiting_for_supplier" ]; then
+    printf 'waiting_for_supplier=%s\n' "$(cat "$crdb_dev/waiting_for_supplier" 2>/dev/null)"
+  fi
+
+  for crdb_link in "$crdb_dev"/supplier:*; do
+    [ -e "$crdb_link" ] || continue
+    crdb_sup=$(readlink -f "$crdb_link/supplier" 2>/dev/null || true)
+    [ -n "$crdb_sup" ] || continue
+    crdb_status=$(cat "$crdb_link/status" 2>/dev/null || true)
+    printf 'supplier=%s:%s link=%s\n' "${crdb_sup##*/}" \
+      "$(camera_rdi_dt_device_driver "$crdb_sup")" "$(printf '%s' "${crdb_status:-unknown}" | tr ' ' '_')"
+  done
+
+  crdb_alias=$(cat "$crdb_dev/modalias" 2>/dev/null || true)
+  crdb_table="/lib/modules/$(uname -r 2>/dev/null)/modules.alias"
+  [ -n "$crdb_alias" ] && [ -r "$crdb_table" ] || return 0
+
+  crdb_mods=""
+  # Match every alias glob of the same bus type, so a modalias carrying
+  # several compatibles is resolved like modprobe would.
+  while read -r crdb_kw crdb_pattern crdb_mod; do
+    [ "$crdb_kw" = alias ] || continue
+    # shellcheck disable=SC2254
+    case "$crdb_alias" in
+      $crdb_pattern)
+        case " $crdb_mods " in
+          *" $crdb_mod "*) ;;
+          *) crdb_mods="$crdb_mods $crdb_mod" ;;
+        esac
+        ;;
+    esac
+  done <<EOF_ALIAS
+$(grep "^alias ${crdb_alias%%:*}:" "$crdb_table" 2>/dev/null)
+EOF_ALIAS
+
+  if [ -z "$crdb_mods" ]; then
+    printf 'module=none\n'
+    return 0
+  fi
+  for crdb_mod in $crdb_mods; do
+    if [ -d "/sys/module/$(printf '%s' "$crdb_mod" | tr '-' '_')" ]; then
+      printf 'module=%s:loaded\n' "$crdb_mod"
+    else
+      printf 'module=%s:not-loaded\n' "$crdb_mod"
+    fi
+  done
+  return 0
+}
+
+# camera_rdi_dt_graph_owner(endpoint_dir)
+# Print the DT node owning a graph endpoint: endpoint -> port -> [ports] -> node.
+camera_rdi_dt_graph_owner() {
+  crdgo_node=$(dirname "$(dirname "$1")")
+  [ "${crdgo_node##*/}" != ports ] || crdgo_node=$(dirname "$crdgo_node")
+  printf '%s\n' "$crdgo_node"
+}
+
+# camera_rdi_dt_graph_ports(dt_node)
+# Print each graph port directory of a DT node.
+camera_rdi_dt_graph_ports() {
+  for crdgp_port in "$1"/port "$1"/port@* "$1"/ports/port "$1"/ports/port@*; do
+    [ -d "$crdgp_port" ] && printf '%s\n' "$crdgp_port"
+  done
+  return 0
+}
+
+# camera_rdi_sensor_inventory(camss_dt_node...)
+# Walk the DT media graph outward from CAMSS ports through remote-endpoint
+# links, the same graph V4L2 async binding uses. No SoC, bus, sensor or
+# module names are assumed. A node with #phy-cells or with ports beyond the
+# one it was reached through is a link (PHY, bridge, deserializer) and the
+# walk continues past it. Nodes at the far end are sensors.
+# Print one line per node:
+#   <state> <device|-> <driver|-> <parent|-> <dt-node> <compatible|->
+# state is bound, unbound (device exists, no driver bound), no-device
+# (nothing instantiated the node, parent is "<device>:<driver>" for the
+# nearest bound ancestor, else the nearest unbound one) or disabled. Links
+# carry a "link:" prefix on the same states.
+# Return 1 when the DT is unavailable or CAMSS has no linked endpoint.
+camera_rdi_sensor_inventory() {
+  crsi_root=$(dt_runtime_root) || return 1
+  crsi_nl='
+'
+  crsi_map=$(camera_rdi_dt_device_map)
+
+  # Endpoint phandle -> endpoint directory, for following remote-endpoint.
+  crsi_ephs=""
+  crsi_handles=$(find "$crsi_root" -name phandle 2>/dev/null)
+  for crsi_ph in $crsi_handles; do
+    crsi_ep=${crsi_ph%/phandle}
+    case "${crsi_ep##*/}" in
+      endpoint|endpoint@*) ;;
+      *) continue ;;
+    esac
+    crsi_val=$(dt_property_hex "$crsi_ep" phandle 2>/dev/null) || continue
+    crsi_ephs="$crsi_ephs$crsi_val $crsi_ep$crsi_nl"
+  done
+
+  crsi_visited=" "
+  crsi_queue=""
+  for crsi_camss in "$@"; do
+    crsi_camss=$(readlink -f "$crsi_camss" 2>/dev/null) || continue
+    [ -d "$crsi_camss" ] || continue
+    crsi_visited="$crsi_visited$crsi_camss "
+    for crsi_port in $(camera_rdi_dt_graph_ports "$crsi_camss"); do
+      crsi_queue="$crsi_queue$crsi_port$crsi_nl"
+    done
+  done
+
+  # Queue entries are local ports whose endpoints lead outward.
+  crsi_found=0
+  crsi_steps=0
+  while [ -n "$crsi_queue" ] && [ "$crsi_steps" -lt 512 ]; do
+    crsi_steps=$((crsi_steps + 1))
+    crsi_port=${crsi_queue%%"$crsi_nl"*}
+    crsi_queue=${crsi_queue#*"$crsi_nl"}
+
+    for crsi_ep in "$crsi_port"/endpoint "$crsi_port"/endpoint@*; do
+      [ -r "$crsi_ep/remote-endpoint" ] || continue
+      crsi_val=$(dt_property_hex "$crsi_ep" remote-endpoint 2>/dev/null) || continue
+      crsi_rep=$(printf '%s' "$crsi_ephs" | awk -v want="$crsi_val" '$1 == want { print $2; exit }')
+      [ -n "$crsi_rep" ] || continue
+      crsi_node=$(camera_rdi_dt_graph_owner "$crsi_rep")
+      case "$crsi_visited" in
+        *" $crsi_node "*) continue ;;
+      esac
+      crsi_visited="$crsi_visited$crsi_node "
+      crsi_arrival=$(dirname "$crsi_rep")
+
+      crsi_onward=""
+      for crsi_other in $(camera_rdi_dt_graph_ports "$crsi_node"); do
+        [ "$crsi_other" = "$crsi_arrival" ] || crsi_onward="$crsi_onward$crsi_other$crsi_nl"
+      done
+
+      crsi_compat=$(dt_property_text "$crsi_node" compatible 2>/dev/null || true)
+      crsi_state=disabled
+      crsi_name=-
+      crsi_driver=-
+      crsi_parent=-
+      if dt_node_enabled "$crsi_node"; then
+        if crsi_dev=$(camera_rdi_dt_device "$crsi_map" "${crsi_node#"$crsi_root"}"); then
+          crsi_name=${crsi_dev##*/}
+          crsi_driver=$(camera_rdi_dt_device_driver "$crsi_dev")
+          crsi_state=bound
+          [ "$crsi_driver" != unbound ] || { crsi_state=unbound; crsi_driver=-; }
+        else
+          crsi_state=no-device
+          crsi_unbound=""
+          crsi_up=$(dirname "$crsi_node")
+          while [ "$crsi_up" != "$crsi_root" ] && [ "$crsi_up" != / ]; do
+            if crsi_pdev=$(camera_rdi_dt_device "$crsi_map" "${crsi_up#"$crsi_root"}"); then
+              crsi_pdrv=$(camera_rdi_dt_device_driver "$crsi_pdev")
+              if [ "$crsi_pdrv" != unbound ]; then
+                crsi_parent="${crsi_pdev##*/}:$crsi_pdrv"
+                break
+              fi
+              [ -n "$crsi_unbound" ] || crsi_unbound="${crsi_pdev##*/}:unbound"
+            fi
+            crsi_up=$(dirname "$crsi_up")
+          done
+          [ "$crsi_parent" != - ] || crsi_parent=${crsi_unbound:--}
+        fi
+      fi
+
+      if [ -e "$crsi_node/#phy-cells" ] || [ -n "$crsi_onward" ]; then
+        [ "$crsi_state" = disabled ] || crsi_queue="$crsi_queue$crsi_onward"
+        crsi_state="link:$crsi_state"
+      fi
+
+      printf '%s %s %s %s %s %s\n' "$crsi_state" "$crsi_name" "$crsi_driver" \
+        "$crsi_parent" "${crsi_node#"$crsi_root"}" "${crsi_compat:--}"
+      crsi_found=1
+    done
+  done
+
+  [ "$crsi_found" -eq 1 ]
+}
+
+# camera_rdi_log_async_state
+# Log the kernel's pending V4L2 async subdevices and deferred probes when
+# debugfs is already readable. debugfs is never mounted here. Return 0 when
+# at least one async subdevice is still pending, 1 otherwise or when the
+# state is unavailable.
+camera_rdi_log_async_state() {
+  crlas_pending=/sys/kernel/debug/v4l2-async/pending_async_subdevices
+  crlas_deferred=/sys/kernel/debug/devices_deferred
+  crlas_count=0
+
+  if [ -r "$crlas_pending" ]; then
+    while IFS= read -r crlas_line; do
+      [ -n "$crlas_line" ] || continue
+      log_info "[ASYNC] $crlas_line"
+      case "$crlas_line" in
+        " "*|"	"*) crlas_count=$((crlas_count + 1)) ;;
+      esac
+    done <"$crlas_pending"
+    log_info "[ASYNC] pending_subdevices=$crlas_count"
+  else
+    log_info "[ASYNC] $crlas_pending unavailable, mount debugfs for async binding evidence"
+  fi
+
+  if [ -r "$crlas_deferred" ]; then
+    while IFS= read -r crlas_line; do
+      [ -n "$crlas_line" ] && log_info "[DEFERRED] $crlas_line"
+    done <"$crlas_deferred"
+  fi
+
+  [ "$crlas_count" -gt 0 ]
+}
+
+# camera_rdi_subdev_nodes_missing(topology_file)
+# Return 0 when the media-ctl -p topology has V4L2 subdev entities but none
+# exposes a device node, the state CAMSS stays in until its async notifier
+# completes.
+camera_rdi_subdev_nodes_missing() {
+  [ -r "$1" ] || return 1
+  grep -q 'type V4L2 subdev' "$1" 2>/dev/null || return 1
+  ! grep -q 'device node name /dev/v4l-subdev' "$1" 2>/dev/null
+}
+
 camera_rdi_trim() {
   printf '%s' "${1:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
 }
