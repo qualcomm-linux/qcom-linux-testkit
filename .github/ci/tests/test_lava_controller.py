@@ -357,6 +357,19 @@ class ImageSelectionTests(OfflineTest):
                              f"https://bucket/1-1/{distro}/board/qcom-multimedia-image-board.rootfs.qcomflash.tar.gz")
         self.assertEqual(self.select("qcom-distro-catchall")["id"], 2)
 
+    def test_image_types_map_to_published_yocto_images(self):
+        self.assertEqual(preparation.image_variants_for("multimedia"), {"base": "qcom-multimedia-image"})
+        self.assertEqual(preparation.image_variants_for("proprietary"),
+                         {"overlay": "qcom-multimedia-proprietary-image"})
+        self.assertEqual(preparation.image_variants_for("both"),
+                         {"base": "qcom-multimedia-image", "overlay": "qcom-multimedia-proprietary-image"})
+        self.assertEqual(preparation.image_variants_for("container-orchestration"),
+                         {"container-orchestration": "qcom-container-orchestration-image"})
+        self.assertEqual(preparation.image_variants_for("multimedia", native=True), {"native": "native"})
+        workflow = yaml.safe_load((ROOT / ".github/workflows/lava-pr-validation.yml").read_text(encoding="utf-8"))
+        options = workflow[True]["workflow_dispatch"]["inputs"]["image_type"]["options"]
+        self.assertIn("container-orchestration", options)
+
     def test_debug_profiles_are_published_and_mapped_to_premerge_targets(self):
         self.assertEqual(preparation.IMAGE_DISTROS["debug"], "debug")
         self.assertEqual(preparation.PREMERGE_PROFILES["debug"], "qcom-distro")
