@@ -1267,6 +1267,32 @@ EOF
     return 2
 }
 
+# fastrpc_dt_has_domain_remoteproc DOMAIN_ID
+# Tell whether the runtime device tree enables a remoteproc for a FastRPC
+# domain, matching any of its firmware aliases, e.g. cdsp or cdsp0 for CDSP.
+# Input: numeric domain ID. Output: none.
+# Returns: 0 when one is enabled, 1 when none is, 2 when the device tree could
+# not be scanned, 3 for an unknown domain. Side effects: read-only DT probes.
+fastrpc_dt_has_domain_remoteproc() {
+    fdhdr_aliases="$(fastrpc_domain_field "$1" 5)"
+    [ -n "$fdhdr_aliases" ] || return 3
+    fdhdr_rc=1
+    for fdhdr_alias in $fdhdr_aliases; do
+        dt_has_remoteproc_fw "$fdhdr_alias"
+        case $? in
+            0)
+                return 0
+                ;;
+            1)
+                ;;
+            *)
+                fdhdr_rc=2
+                ;;
+        esac
+    done
+    return "$fdhdr_rc"
+}
+
 # fastrpc_domain_ready DOMAIN_ID
 # Validate domain readiness from parsed healthcheck data or remoteproc fallback evidence.
 # Input: numeric domain ID and optional FASTRPC_HEALTHCHECK_TSV. Output: no stdout contract.
