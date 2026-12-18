@@ -1,0 +1,21 @@
+metadata:
+  name: qcci-test
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate the QMI framework (Basic, Data and Indication tests) with qcci_test"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  # Test type: 1 = Basic, 2 = Data, 3 = Indication
+  TEST_TYPE: "1"
+  # Service index: 0 = first detected service, 1 = second, and so on
+  SERVICE_INDEX: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/IPC/qcci_test
+    - ./run.sh -t "${TEST_TYPE}" -s "${SERVICE_INDEX}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh qcci_test.res
