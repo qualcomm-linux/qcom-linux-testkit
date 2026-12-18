@@ -5498,6 +5498,185 @@ dt_property_text() {
 }
 
 ###############################################################################
+# dt_property_u32_cells <node-dir> <property>
+# Prints the big-endian 32-bit cells of a device-tree property as decimal
+# values on one space-separated line; an empty property prints an empty line.
+# Returns 0 when readable, 1 when absent or unreadable, 2 when the length is
+# not a whole number of cells and 3 when an argument is omitted.
+###############################################################################
+dt_property_u32_cells() {
+    [ -n "$1" ] && [ -n "$2" ] || return 3
+    dtpuc_hex=$(dt_property_hex "$1" "$2") || return 1
+    printf '%s\n' "$dtpuc_hex" | awk '
+        function hexval(h,   i, v) {
+            v = 0
+            for (i = 1; i <= length(h); i++)
+                v = v * 16 + index("0123456789abcdef", substr(h, i, 1)) - 1
+            return v
+        }
+        {
+            if (length($0) % 8) exit 2
+            out = ""
+            sep = ""
+            for (i = 1; i <= length($0); i += 8) {
+                out = out sep sprintf("%.0f", hexval(substr($0, i, 8)))
+                sep = " "
+            }
+            print out
+        }
+    '
+}
+
+###############################################################################
+# dt_property_number <node-dir> <property>
+# Prints a property of one or more big-endian cells (such as a reserved-memory
+# size or alignment) as one decimal number, exact below 2^53. Returns as
+# dt_property_u32_cells, and 2 for an empty property.
+###############################################################################
+dt_property_number() {
+    dtpn_cells=$(dt_property_u32_cells "$1" "$2") || return $?
+    [ -n "$dtpn_cells" ] || return 2
+    printf '%s\n' "$dtpn_cells" | awk '{ v = 0; for (i = 1; i <= NF; i++) v = v * 4294967296 + $i; printf "%.0f\n", v }'
+}
+
+###############################################################################
+# dt_reg_cells <node-dir>
+# Prints "<address-cells> <size-cells>" used to decode the node's reg, the
+# way of_n_addr_cells() and of_n_size_cells() resolve them: the nearest
+# ancestor that defines the property, else 1. Returns 3 for a missing node.
+###############################################################################
+dt_reg_cells() {
+    [ -d "$1" ] || return 3
+    drc_root=$(dt_runtime_root) || return 1
+    drc_dir=$(readlink -f "$1" 2>/dev/null || printf '%s\n' "$1")
+    drc_na=""
+    drc_ns=""
+    while [ "$drc_dir" != "$drc_root" ] && [ "${#drc_dir}" -gt "${#drc_root}" ]; do
+        drc_dir=${drc_dir%/*}
+        if [ -z "$drc_na" ] && [ -r "$drc_dir/#address-cells" ]; then
+            drc_na=$(dt_property_u32_cells "$drc_dir" '#address-cells' | awk '{ print $1 }')
+        fi
+        if [ -z "$drc_ns" ] && [ -r "$drc_dir/#size-cells" ]; then
+            drc_ns=$(dt_property_u32_cells "$drc_dir" '#size-cells' | awk '{ print $1 }')
+        fi
+        [ -n "$drc_na" ] && [ -n "$drc_ns" ] && break
+    done
+    printf '%s %s\n' "${drc_na:-1}" "${drc_ns:-1}"
+}
+
+###############################################################################
+# dt_reg_ranges <node-dir> [property]
+# Decodes an address/size list property (default reg; alloc-ranges and
+# similar use the same layout) with the node's dt_reg_cells and prints one
+# "<start> <size>" line per entry in decimal. Values are exact below 2^53,
+# which covers the physical address space of current arm64 SoCs. Returns 1
+# when the property is absent, 2 when its length does not match the cell
+# counts and 3 for a missing node.
+###############################################################################
+dt_reg_ranges() {
+    drr_cells=$(dt_reg_cells "$1") || return $?
+    drr_vals=$(dt_property_u32_cells "$1" "${2:-reg}") || return $?
+    printf '%s\n' "$drr_vals" | awk -v na="${drr_cells% *}" -v ns="${drr_cells#* }" '
+        {
+            n = split($0, c, " ")
+            t = na + ns
+            if (t < 1 || n % t) exit 2
+            for (i = 1; i <= n; i += t) {
+                a = 0
+                for (j = 0; j < na; j++) a = a * 4294967296 + c[i + j]
+                z = 0
+                for (j = 0; j < ns; j++) z = z * 4294967296 + c[i + na + j]
+                printf "%.0f %.0f\n", a, z
+            }
+        }
+    '
+}
+
+###############################################################################
+# dt_translate_reg_ranges <node-dir>
+# Prints each reg entry of a node translated to a CPU physical address as
+# "<start> <size>" in decimal, walking the parent ranges like the kernel's
+# default bus translator. Returns 1 when a level cannot be translated (no
+# ranges, no matching range, or a PCI or ISA bus that needs its own
+# translator), 2 for malformed properties and 3 for a missing node.
+###############################################################################
+dt_translate_reg_ranges() {
+    [ -d "$1" ] || return 3
+    dtrr_root=$(dt_runtime_root) || return 1
+    dtrr_child=$(readlink -f "$1" 2>/dev/null || printf '%s\n' "$1")
+    dtrr_cur=$(dt_reg_ranges "$dtrr_child") || return $?
+    while :; do
+        dtrr_bus=${dtrr_child%/*}
+        [ "$dtrr_bus" = "$dtrr_root" ] && break
+        [ "${#dtrr_bus}" -gt "${#dtrr_root}" ] || return 1
+        case " $(dt_property_text "$dtrr_bus" device_type 2>/dev/null) " in
+            *" pci "*|*" pciex "*|*" isa "*) return 1 ;;
+        esac
+        [ -e "$dtrr_bus/ranges" ] || return 1
+        dtrr_ranges=$(dt_property_u32_cells "$dtrr_bus" ranges) || return 2
+        if [ -n "$dtrr_ranges" ]; then
+            dtrr_cna=$(dt_reg_cells "$dtrr_child")
+            dtrr_pna=$(dt_reg_cells "$dtrr_bus")
+            dtrr_cur=$(printf '%s\n' "$dtrr_cur" | awk -v r="$dtrr_ranges" \
+                -v na="${dtrr_cna% *}" -v ns="${dtrr_cna#* }" -v pna="${dtrr_pna% *}" '
+                BEGIN {
+                    n = split(r, c, " ")
+                    t = na + pna + ns
+                    if (t < 1 || n % t) exit 2
+                    k = 0
+                    for (i = 1; i <= n; i += t) {
+                        cp = 0; pp = 0; sz = 0
+                        for (j = 0; j < na; j++) cp = cp * 4294967296 + c[i + j]
+                        for (j = 0; j < pna; j++) pp = pp * 4294967296 + c[i + na + j]
+                        for (j = 0; j < ns; j++) sz = sz * 4294967296 + c[i + na + pna + j]
+                        k++; rc[k] = cp; rp[k] = pp; rs[k] = sz
+                    }
+                }
+                {
+                    hit = 0
+                    for (i = 1; i <= k; i++) {
+                        if ($1 >= rc[i] && $1 < rc[i] + rs[i]) {
+                            printf "%.0f %s\n", $1 - rc[i] + rp[i], $2
+                            hit = 1
+                            break
+                        }
+                    }
+                    if (!hit) exit 1
+                }
+            ') || return $?
+        fi
+        dtrr_child=$dtrr_bus
+    done
+    printf '%s\n' "$dtrr_cur"
+}
+
+###############################################################################
+# dt_child_named_reg_ranges <node-dir> <reg-name>
+# Prints, one "address size" pair per line, the CPU-translated reg entry named
+# <reg-name> in each enabled direct child of <node-dir>. Some drivers map
+# their child nodes' registers under the parent device, for example the
+# multi-bus SPMI PMIC arbiter, which maps every bus's "cnfg" and "intr" reg.
+# Returns 0 when at least one entry was printed, 1 when none was found and 3
+# when an argument is omitted or the node is missing.
+###############################################################################
+dt_child_named_reg_ranges() {
+    [ -d "$1" ] && [ -n "$2" ] || return 3
+    dcnr_found=1
+    for dcnr_child in "$1"/*; do
+        [ -r "$dcnr_child/reg-names" ] || continue
+        dt_node_enabled "$dcnr_child" || continue
+        dcnr_idx=$(dt_property_text "$dcnr_child" reg-names 2>/dev/null |
+            awk -v n="$2" '{ for (i = 1; i <= NF; i++) if ($i == n) { print i; exit } }')
+        [ -n "$dcnr_idx" ] || continue
+        dcnr_range=$(dt_translate_reg_ranges "$dcnr_child" 2>/dev/null | awk -v i="$dcnr_idx" 'NR == i') || continue
+        [ -n "$dcnr_range" ] || continue
+        printf '%s\n' "$dcnr_range"
+        dcnr_found=0
+    done
+    return "$dcnr_found"
+}
+
+###############################################################################
 # dt_runtime_root
 # Prints the resolved runtime device-tree root, preferring sysfs over procfs.
 ###############################################################################

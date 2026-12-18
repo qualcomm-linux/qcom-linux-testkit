@@ -1,0 +1,15 @@
+metadata:
+  name: Reserved_Memory_Map_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate that the device-tree reserved-memory regions are reserved by the kernel at their DT address and size, do not overlap, and are placed correctly in /proc/iomem"
+  os:
+    - linux
+  scope:
+    - functional
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Reserved_Memory_Map_Validation
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Reserved_Memory_Map_Validation.res || true
