@@ -1,0 +1,19 @@
+metadata:
+  name: qrtr-lookup-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate that QRTR services are registered for the subsystems, using qrtr-lookup"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  # Subsystem name to look for, for example adsp, audio, cdsp, wpss, mpss
+  REMOTE_PROC: "adsp"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/IPC/qrtr_lookup_validation
+    - ./run.sh -t "${REMOTE_PROC}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh qrtr_lookup_validation.res
