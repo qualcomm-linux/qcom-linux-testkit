@@ -140,6 +140,47 @@ test_create_run_directory() {
     printf '%s\n' "$tcrd_run"
 }
 
+# test_resolve_executable <command-name> <optional-explicit-file>
+# Resolve an external command without installing packages. Only an explicit,
+# readable nonempty regular file may have its owner execute bit repaired.
+# Output: selected absolute path on stdout, diagnostics on stderr.
+# Returns: 0 when usable, 1 when discovery is absent, 2 for an invalid override.
+# Side effects: chmod u+x on the explicit file only when execution is missing.
+test_resolve_executable() {
+    tre_name=$1
+    tre_explicit=${2:-}
+    if [ -n "$tre_explicit" ]; then
+        tre_path=$tre_explicit
+        if [ ! -f "$tre_path" ]; then
+            tre_path=$(command -v "$tre_explicit" 2>/dev/null || true)
+        fi
+        if [ ! -f "$tre_path" ] || [ ! -r "$tre_path" ] || [ ! -s "$tre_path" ]; then
+            log_error "Invalid executable override=$tre_explicit, provide a readable nonempty regular file" >&2
+            return 2
+        fi
+        if [ ! -x "$tre_path" ]; then
+            if ! chmod u+x "$tre_path" || [ ! -x "$tre_path" ]; then
+                log_error "Cannot make executable override=$tre_explicit usable, check ownership and mount permissions" >&2
+                return 2
+            fi
+        fi
+    else
+        tre_path=$(command -v "$tre_name" 2>/dev/null || true)
+        if [ ! -f "$tre_path" ] || [ ! -r "$tre_path" ] || [ ! -s "$tre_path" ] || [ ! -x "$tre_path" ]; then
+            return 1
+        fi
+    fi
+    case "$tre_path" in
+        /*)
+            ;;
+        *)
+            tre_path="$PWD/$tre_path"
+            ;;
+    esac
+    printf '%s\n' "$tre_path"
+    return 0
+}
+
 # test_result_init <test-name> <result-file>
 # Initializes shared testcase result state and removes any stale result file.
 test_result_init() {
@@ -13884,6 +13925,410 @@ kernel_cpu_list_valid() {
             esac
         done
 }
+
+# kernel_idle_classify_log <capture-directory>
+# Classify an existing scan_dmesg_errors capture for residency observation.
+# Preserve raw evidence, separating the unused boot PC-mode rejection from
+# blocking errors only with a later successful OSI setup and active PSCI driver.
+# Return 0 for no blocking errors, 1 for errors, 2 for unavailable evidence.
+kernel_idle_classify_log() (
+    kicl_dir="$1"
+    [ "${DMESG_ACCESS_STATUS:-unavailable}" = available ] || exit 2
+    [ -s "$kicl_dir/dmesg_snapshot.log" ] || exit 2
+    [ -r "$kicl_dir/dmesg_errors.log" ] || exit 2
+    kicl_driver=$(kernel_attribute_value /sys/devices/system/cpu/cpuidle/current_driver) || kicl_driver=unknown
+    printf '%s\n' "$kicl_driver" >"$kicl_dir/idle_driver.log" || exit 2
+    : >"$kicl_dir/idle_warnings.log" || exit 2
+    : >"$kicl_dir/idle_errors.log" || exit 2
+
+    # psci_1_0_init() attempts PC mode without aborting initialization on error.
+    # psci_cpuidle_domain_probe() announces OSI only after SET_SUSPEND_MODE
+    # succeeds. Do not excuse an OSI rejection, a later PC rejection, repeated
+    # mode failures, or a fault block just because OSI once initialized.
+    if ! awk -v driver="$kicl_driver" \
+        -v warnings="$kicl_dir/idle_warnings.log" \
+        -v errors="$kicl_dir/idle_errors.log" '
+        function message(line) {
+            sub(/^([[][^]]+[]][[:space:]]*)+/, "", line)
+            return line
+        }
+        FILENAME==ARGV[1] {
+            text=message($0)
+            if (text=="psci: OSI mode supported.") supported=FNR
+            if (text=="psci: [Firmware Bug]: failed to set PC mode: -3") {
+                denied=FNR
+                denied_line=$0
+                denied_count++
+                supported_before=(supported>0 && supported<denied)
+            }
+            if (text ~ /^psci: .*failed to set .* mode:/) failures++
+            if (text ~ /^CPUidle PSCI: Initialized CPU PM domain topology using .* mode$/) {
+                initialized=FNR
+                osi=(text=="CPUidle PSCI: Initialized CPU PM domain topology using OSI mode")
+            }
+            next
+        }
+        {
+            if (driver=="psci_idle" && supported_before && denied_count==1 &&
+                failures==1 && initialized>denied && osi && $0==denied_line) {
+                print >warnings
+            } else {
+                print >errors
+            }
+        }
+    ' "$kicl_dir/dmesg_snapshot.log" "$kicl_dir/dmesg_errors.log"; then
+        exit 2
+    fi
+    log_info "CPU idle driver=$kicl_driver, retained kernel evidence=$kicl_dir"
+    if [ -s "$kicl_dir/idle_warnings.log" ]; then
+        log_file_with_label CPU-idle-firmware-warning "$kicl_dir/idle_warnings.log"
+        log_warn "Boot PC-mode request was denied, later OSI initialization succeeded with the PSCI driver active. Residency is validated separately, this does not certify PC-mode firmware support"
+    fi
+    if [ -s "$kicl_dir/idle_errors.log" ]; then
+        log_file_with_label CPU-idle-errors "$kicl_dir/idle_errors.log"
+        exit 1
+    fi
+    exit 0
+)
+
+# kernel_cpu_power_domains <pm-genpd-root> <output-file>
+# Retain CPU-attached domains and all parents discovered through sub_domains.
+# Return 0 for a nonempty inventory, 2 for none, 1 for an I/O error. No stdout.
+kernel_cpu_power_domains() (
+    kpd_root="$1"
+    kpd_output="$2"
+    : >"$kpd_output" || exit 1
+    for kpd_domain in "$kpd_root"/*; do
+        [ -d "$kpd_domain" ] || continue
+        if [ -r "$kpd_domain/devices" ] && grep -Eq '(^|[/:])cpu[0-9]+$' "$kpd_domain/devices"; then
+            printf '%s\n' "${kpd_domain##*/}" >>"$kpd_output" || exit 1
+        fi
+    done
+    kpd_added=1
+    while [ "$kpd_added" -eq 1 ]; do
+        kpd_added=0
+        for kpd_domain in "$kpd_root"/*; do
+            [ -r "$kpd_domain/sub_domains" ] || continue
+            if grep -Fxq "${kpd_domain##*/}" "$kpd_output"; then
+                continue
+            fi
+            while IFS= read -r kpd_child; do
+                if grep -Fxq "$kpd_child" "$kpd_output"; then
+                    printf '%s\n' "${kpd_domain##*/}" >>"$kpd_output" || exit 1
+                    kpd_added=1
+                    break
+                fi
+            done <"$kpd_domain/sub_domains"
+        done
+    done
+    [ -s "$kpd_output" ] || exit 2
+)
+
+# kernel_genpd_state_deltas <before-idle-states> <after-idle-states>
+# Compare validated debugfs tables, printing per-state entry/rejection deltas.
+# Return 1 on changed inventory/schema or any regressed accounting counter.
+kernel_genpd_state_deltas() {
+    awk '
+        FNR==1 {next}
+        FILENAME==ARGV[1] {
+            columns[$1]=NF
+            for (field=2; field<=NF; field++) baseline[$1,field]=$field
+            next
+        }
+        {
+            if (!($1 in columns) || NF!=columns[$1]) bad=1
+            for (field=2; field<=NF; field++)
+                if ($field<baseline[$1,field]) bad=1
+            seen[$1]=1
+            printf "state=%s usage_delta=%.0f rejected_delta=%.0f\n",$1,$3-baseline[$1,3],$4-baseline[$1,4]
+        }
+        END {for (state in columns) if (!(state in seen)) bad=1; exit bad}
+    ' "$1" "$2"
+}
+
+# kernel_genpd_residency_verdict <id> <before-totals> <after-totals> [minimum]
+# Read validated rows: id total_idle_ms read_start_seconds read_end_seconds.
+# Print one PASS/FAIL/SKIP and reason, including read/rounding uncertainty.
+# Without a minimum, FAIL denotes invalid accounting, not absent residency.
+# Return awk I/O status, the caller owns result publication and retry policy.
+kernel_genpd_residency_verdict() {
+    awk -v id="$1" -v minimum="${4:-}" '
+        $1!=id {next}
+        FILENAME==ARGV[1] {start=$2; read_start=$3; read_end=$4; starts++; next}
+        {
+            ends++
+            shortest=($3-read_end)*1000-10
+            longest=($4-read_start)*1000+10
+            delta=$2-start
+        }
+        END {
+            if (starts!=1 || ends!=1 || shortest<=0 || longest<shortest) {
+                print "FAIL Invalid per-domain observation interval, inspect retained read timestamps"
+                exit
+            }
+            if (delta<0) {
+                print "FAIL total_idle_time regressed, inspect retained counters"
+                exit
+            }
+            if (delta-1>longest+0.000001) {
+                printf "FAIL idle_delta_ms=%.0f exceeds maximum_elapsed_ms=%.3f, inspect counter accounting",delta,longest
+                exit
+            }
+            low=100*(delta>0 ? delta-1 : 0)/longest
+            high=100*(delta+1)/shortest
+            reason="residency advanced"
+            if (minimum!="" && (delta==0 || high<minimum)) {
+                state="FAIL"
+                reason="residency below requested minimum"
+            } else if (minimum!="" && low<minimum) {
+                state="SKIP"
+                reason="minimum overlaps timing uncertainty, use a longer observation budget"
+            } else if (delta>0) state="PASS"
+            else {
+                state="SKIP"
+                reason="no residency observed, inspect idle policy and attached-device activity"
+            }
+            printf "%s measured_idle_percent=%.3f (lower bound) upper_bound_percent=%.3f idle_delta_ms=%.0f elapsed_ms=[%.3f,%.3f], %s",state,low,high,delta,shortest,longest,reason
+        }
+    ' "$2" "$3"
+}
+
+# kernel_cpu_activity_deltas <before-proc-stat> <after-proc-stat>
+# Print CPU-id, status, scheduler-idle-percent, idle-ticks, total-ticks, reason.
+# Compare the first eight accounting fields, excluding duplicated guest time.
+# I/O wait may decrease on Linux, report an unusable window rather than clamp it.
+# Per-CPU FAIL denotes malformed/regressed evidence, SKIP denotes no valid window.
+# Return awk I/O status, no policy changes or result publication.
+kernel_cpu_activity_deltas() {
+    awk '
+        $1 !~ /^cpu[0-9]+$/ {next}
+        {
+            phase=(FILENAME==ARGV[1] ? 1 : 2)
+            id=substr($1,4)
+            cpus[id]=1
+            if (seen[phase,id]++ || NF<9) bad[id]=1
+            for (field=2; field<=9; field++) {
+                if ($field !~ /^[0-9]+$/) bad[id]=1
+                value[phase,id,field]=$field
+            }
+        }
+        END {
+            for (id in cpus) {
+                state="PASS"; reason="scheduler-accounting"; total=0; idle=0
+                if (!seen[1,id] || !seen[2,id]) {
+                    state="SKIP"; reason="CPU-inventory-changed"
+                } else {
+                    for (field=2; field<=9; field++) {
+                        delta=value[2,id,field]-value[1,id,field]
+                        if (delta<0) {
+                            if (field==6) {state="SKIP"; reason="iowait-decreased"}
+                            else bad[id]=1
+                        }
+                        total+=delta
+                        if (field==5) idle=delta
+                    }
+                    if (total<=0) {state="SKIP"; reason="accounting-did-not-advance"}
+                }
+                if (bad[id]) {state="FAIL"; reason="malformed-or-regressed-CPU-accounting"}
+                percent=(state=="PASS" ? sprintf("%.6f",100*idle/total) : "unavailable")
+                printf "%s %s %s %.0f %.0f %s\n",id,state,percent,idle,total,reason
+            }
+        }
+    ' "$1" "$2"
+}
+
+# kernel_irq_activity_deltas <before-interrupts> <after-interrupts>
+# Print changed IRQ/softirq counters with CPU identities and raw counter pairs.
+# Optional diagnostic only, inventory/read/format changes are reported as unknown.
+# No result publication or runtime mutation, return awk I/O status.
+kernel_irq_activity_deltas() {
+    awk '
+        FNR==1 {
+            phase=(FILENAME==ARGV[1] ? 1 : 2)
+            columns[phase]=NF
+            for (field=1; field<=NF; field++) {
+                if ($field !~ /^CPU[0-9]+$/) bad=1
+                if (seen_cpu[phase,$field]++) bad=1
+                cpu[phase,field]=$field
+            }
+            next
+        }
+        {
+            # Architecture footers need not have one counter per CPU.
+            # Retain these raw, do not assign a global counter to a CPU or
+            # discard useful per-CPU IRQ evidence because of an unknown row.
+            if ($1 !~ /:$/ || NF<columns[phase]+1 || $1 ~ /^(Err|ERR|MIS):$/) {
+                printf "Unparsed interrupt row phase=%d: %s\n",phase,$0
+                unparsed=1
+                next
+            }
+            label=$1
+            if (rows[phase,label]++) bad=1
+            for (field=1; field<=columns[phase]; field++) {
+                if ($(field+1) !~ /^[0-9]+$/) {bad=1; continue}
+                key=label SUBSEP cpu[phase,field]
+                values[phase,key]=$(field+1)
+                keys[key]=1
+                present[phase,key]=1
+            }
+            if (phase==2) {
+                description[label]=""
+                for (field=columns[phase]+2; field<=NF; field++)
+                    description[label]=description[label] " " $field
+            }
+        }
+        END {
+            if (bad || !columns[1] || !columns[2]) {
+                print "Interrupt activity unavailable, missing or malformed snapshots"
+                exit
+            }
+            changes=0
+            for (key in keys) {
+                split(key,parts,SUBSEP)
+                if (!present[1,key] || !present[2,key]) {
+                    printf "IRQ=%s CPU=%s inventory changed, delta unavailable\n",parts[1],parts[2]
+                    changes++
+                } else {
+                    delta=values[2,key]-values[1,key]
+                    if (delta!=0) {
+                        printf "IRQ=%s %s before=%.0f after=%.0f delta=%.0f%s%s\n", \
+                            parts[1],parts[2],values[1,key],values[2,key],delta, \
+                            (delta<0 ? " counter-regressed" : ""),description[parts[1]]
+                        changes++
+                    }
+                }
+            }
+            if (!changes) print "No changed parsed per-CPU interrupt counters in the captured context window"
+            if (unparsed) print "Unparsed rows are retained above, no per-CPU delta is asserted for them"
+        }
+    ' "$1" "$2"
+}
+
+# kernel_genpd_activity_snapshot <output-directory> <pm-genpd-root> <domains-file>
+# Retain read-only activity and runtime-PM context outside the quiet measurement.
+# Resolve attachment names through sysfs buses, or legacy /devices paths.
+# Optional unavailable data is explicit in context.log and never implies health.
+# No stdout, returns 1 only when the retained context cannot be written.
+kernel_genpd_activity_snapshot() (
+    kgas_output="$1"
+    kgas_root="$2"
+    kgas_domains="$3"
+    mkdir -p "$kgas_output" || exit 1
+    exec >"$kgas_output/context.log" || exit 1
+    printf 'Diagnostic snapshot, not synchronized with residency reads\n'
+    uname -a
+    printf 'Kernel command line: '
+    cat /proc/cmdline 2>/dev/null || printf 'unavailable\n'
+    for kgas_file in /proc/uptime /proc/stat /proc/interrupts /proc/softirqs /proc/loadavg; do
+        kgas_name=${kgas_file##*/}
+        if cat "$kgas_file" >"$kgas_output/$kgas_name.log" 2>/dev/null; then
+            printf 'Captured %s in %s\n' "$kgas_file" "$kgas_output/$kgas_name.log"
+        else
+            printf 'Unavailable %s\n' "$kgas_file"
+        fi
+    done
+    if command -v ps >/dev/null 2>&1; then
+        if ! ps -e -o pid,comm,time >"$kgas_output/processes.log" 2>"$kgas_output/processes-error.log"; then
+            ps >"$kgas_output/processes.log" 2>>"$kgas_output/processes-error.log" || printf 'Process snapshot unavailable\n'
+        fi
+    else
+        printf 'Process snapshot unavailable, ps not installed\n'
+    fi
+    for kgas_file in /sys/devices/system/cpu/cpuidle/current_driver \
+        /sys/devices/system/cpu/cpuidle/current_governor_ro \
+        /sys/devices/system/cpu/cpu[0-9]*/power/pm_qos_resume_latency_us \
+        /sys/devices/system/cpu/cpu[0-9]*/cpuidle/state[0-9]*/disable; do
+        [ -e "$kgas_file" ] || continue
+        kgas_value=$(kernel_attribute_value "$kgas_file") || kgas_value=unavailable
+        [ -n "$kgas_value" ] || kgas_value=unavailable
+        printf '%s=%s\n' "$kgas_file" "$kgas_value"
+    done
+    while IFS= read -r kgas_domain; do
+        printf '\nDomain=%s\n' "$kgas_domain"
+        for kgas_attribute in status idle_states_desc; do
+            printf '%s:\n' "$kgas_attribute"
+            cat "$kgas_root/$kgas_domain/$kgas_attribute" 2>/dev/null || printf 'unavailable\n'
+        done
+        if [ ! -r "$kgas_root/$kgas_domain/devices" ]; then
+            printf 'Attached-device inventory unavailable\n'
+            continue
+        fi
+        while IFS= read -r kgas_device; do
+            kgas_found=0
+            case "$kgas_device" in
+                /devices/*)
+                    kgas_pattern="/sys$kgas_device"
+                    ;;
+                ''|*/*)
+                    printf 'Unresolved attachment=%s\n' "$kgas_device"
+                    continue
+                    ;;
+                *)
+                    kgas_pattern=""
+                    ;;
+            esac
+            for kgas_candidate in ${kgas_pattern:+"$kgas_pattern"} /sys/bus/*/devices/"$kgas_device"; do
+                [ -d "$kgas_candidate" ] || continue
+                kgas_path=$(cd "$kgas_candidate" && pwd -P) || continue
+                kgas_found=1
+                printf 'Attachment=%s path=%s\n' "$kgas_device" "$kgas_path"
+                for kgas_link in driver of_node; do
+                    kgas_value=$(cd "$kgas_path/$kgas_link" 2>/dev/null && pwd -P) || kgas_value=unavailable
+                    printf '%s=%s\n' "$kgas_link" "$kgas_value"
+                done
+                for kgas_attribute in control runtime_status runtime_usage autosuspend_delay_ms \
+                    runtime_active_time runtime_suspended_time \
+                    pm_qos_resume_latency_us pm_qos_latency_tolerance_us pm_qos_no_power_off; do
+                    kgas_value=$(kernel_attribute_value "$kgas_path/power/$kgas_attribute") || kgas_value=unavailable
+                    [ -n "$kgas_value" ] || kgas_value=unavailable
+                    printf '%s=%s\n' "$kgas_attribute" "$kgas_value"
+                done
+            done
+            if [ "$kgas_found" -eq 0 ]; then
+                printf 'Unresolved attachment=%s, runtime-PM state unknown\n' "$kgas_device"
+            fi
+        done <"$kgas_root/$kgas_domain/devices"
+    done <"$kgas_domains"
+)
+
+# kernel_cpuidle_snapshot <output-file>
+# Capture enabled and disabled state counters for the online CPU mask.
+# Columns: CPU, state, disabled, usage, time_us, rejected (- if unavailable).
+# Return 0 for a complete snapshot, 2 for no states, 1 for invalid/read errors.
+# No policy changes or kernel-log reads are performed.
+kernel_cpuidle_snapshot() (
+    kcs_output="$1"
+    kcs_online=$(cat /sys/devices/system/cpu/online 2>/dev/null) || exit 1
+    kernel_cpu_list_valid "$kcs_online" || exit 1
+    : >"$kcs_output" || exit 1
+    for kcs_cpu in $(expand_cpu_list "$kcs_online"); do
+        for kcs_state in /sys/devices/system/cpu/cpu"$kcs_cpu"/cpuidle/state[0-9]*; do
+            [ -d "$kcs_state" ] || continue
+            kcs_disabled=0
+            if [ -e "$kcs_state/disable" ]; then
+                kcs_disabled=$(kernel_attribute_value "$kcs_state/disable") || exit 1
+            fi
+            case "$kcs_disabled" in
+                0|1)
+                    ;;
+                *)
+                    exit 1
+                    ;;
+            esac
+            kcs_usage=$(kernel_attribute_value "$kcs_state/usage") || exit 1
+            kcs_time=$(kernel_attribute_value "$kcs_state/time") || exit 1
+            is_unsigned_number "$kcs_usage" && is_unsigned_number "$kcs_time" || exit 1
+            kcs_rejected=-
+            if [ -e "$kcs_state/rejected" ]; then
+                kcs_rejected=$(kernel_attribute_value "$kcs_state/rejected") || exit 1
+                is_unsigned_number "$kcs_rejected" || exit 1
+            fi
+            printf '%s %s %s %s %s %s\n' "$kcs_cpu" "${kcs_state##*/}" \
+                "$kcs_disabled" "$kcs_usage" "$kcs_time" "$kcs_rejected" >>"$kcs_output" || exit 1
+        done
+    done
+    [ -s "$kcs_output" ] || exit 2
+)
 
 # kernel_list_all_cpus
 # Print cpuN for every CPU directory, including CPUs that are offline.
