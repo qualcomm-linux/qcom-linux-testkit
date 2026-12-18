@@ -4032,6 +4032,32 @@ run_with_bounded_timeout_capture() {
     return "$rbtc_status"
 }
 
+# bounded_timeout_log_wait_state LABEL FILE
+# Replay where a timed out command was waiting, from the process state retained
+# in FILE by run_with_bounded_timeout_capture(): its State line, wchan, syscall
+# and kernel stack, e.g. to name the driver blocking a sysfs write in a console
+# log. The lines are kept in FILE.wait and replayed with LAVA records escaped.
+# Returns: 0. A missing or empty FILE replays nothing.
+bounded_timeout_log_wait_state() {
+    btlws_label="$1"
+    btlws_file="$2"
+
+    [ -s "$btlws_file" ] || return 0
+    awk '
+        /^--- / {
+            keep = ($0 ~ /\/(wchan|syscall|stack) ---$/)
+            if (keep) {
+                print
+            }
+            next
+        }
+        keep || /^State:/ {
+            print
+        }
+    ' "$btlws_file" >"$btlws_file.wait" 2>/dev/null || return 0
+    log_file_with_label_escaped "$btlws_label" "$btlws_file.wait" 80
+}
+
 # Purpose: Run a command with a timeout and capture stdout and stderr.
 # Arguments:
 #   $1 - Timeout in seconds.
@@ -4094,6 +4120,52 @@ log_file_with_label() {
     if [ "$lfwl_max_lines" -gt 0 ] &&
        [ "$lfwl_total" -gt "$lfwl_emitted" ]; then
         log_info "[$lfwl_label] omitted=$((lfwl_total - lfwl_emitted)) total=$lfwl_total artifact=$lfwl_file"
+    fi
+
+    return 0
+}
+
+# log_file_with_label_escaped LABEL FILE [MAX_LINES]
+# Replay a file like log_file_with_label(), for captured output such as kernel
+# logs or test tool output. LAVA acts on its protocol records, e.g.
+# <LAVA_SIGNAL_TESTCASE ...>, anywhere in the console output, so a space is
+# inserted after the "<" of every "<LAVA_" in the replayed lines, and a
+# captured record is not acted on again. FILE itself is left unchanged.
+# Returns: 0 after replaying the file. An unreadable file is treated as empty.
+log_file_with_label_escaped() {
+    lfwle_label="$1"
+    lfwle_file="$2"
+    lfwle_max_lines="${3:-0}"
+
+    [ -r "$lfwle_file" ] || return 0
+    case "$lfwle_max_lines" in
+        ''|*[!0-9]*)
+            lfwle_max_lines=0
+            ;;
+    esac
+
+    lfwle_total=$(awk 'END { print NR }' "$lfwle_file" 2>/dev/null)
+    case "$lfwle_total" in
+        ''|*[!0-9]*)
+            lfwle_total=0
+            ;;
+    esac
+
+    awk -v max="$lfwle_max_lines" '
+        max > 0 && NR > max {
+            exit
+        }
+        {
+            gsub(/<LAVA_/, "< LAVA_")
+            print
+        }
+    ' "$lfwle_file" 2>/dev/null | while IFS= read -r lfwle_line; do
+        log_info "[$lfwle_label] $lfwle_line"
+    done
+
+    if [ "$lfwle_max_lines" -gt 0 ] &&
+       [ "$lfwle_total" -gt "$lfwle_max_lines" ]; then
+        log_info "[$lfwle_label] omitted=$((lfwle_total - lfwle_max_lines)) total=$lfwle_total artifact=$lfwle_file"
     fi
 
     return 0
@@ -4674,15 +4746,16 @@ get_remoteproc_by_firmware() {
 #   Return:
 #     0 = DT describes this remoteproc firmware
 #     1 = DT does not describe it
+#     2 = unknown: no runtime DT, or it could not be scanned
 #     3 = misuse (no argument)
 # ------------------------------------------------------------------------------
 dt_has_remoteproc_fw() (
     dtfw_name="${1:-}"
     [ -n "$dtfw_name" ] || return 3
-    dtfw_root=$(dt_runtime_root) || return 1
-    dtfw_files=$(mktemp "$PWD/.remoteproc-dt.XXXXXX") || return 1
+    dtfw_root=$(dt_runtime_root) || return 2
+    dtfw_files=$(mktemp "$PWD/.remoteproc-dt.XXXXXX") || return 2
     trap 'rm -f "$dtfw_files"' 0
-    find "$dtfw_root" -type d >"$dtfw_files" || return 1
+    find "$dtfw_root" -type d >"$dtfw_files" || return 2
     while IFS= read -r dtfw_node; do
         dtfw_text="${dtfw_node##*/}"
         for dtfw_property in firmware-name qcom,firmware-name; do
@@ -8501,7 +8574,7 @@ DSP_ERROR_FILES
     fi
     log_file_with_label DSP-BOOT "$br_out/readiness.log"
     if [ -s "$br_out/fatal_errors.log" ]; then
-        log_file_with_label DSP-FATAL "$br_out/fatal_errors.log"
+        log_file_with_label_escaped DSP-FATAL "$br_out/fatal_errors.log"
     fi
     if [ "$br_access" != "available" ] && [ "$br_access" != "available/available" ]; then
         log_warn "$br_id: kernel crash history is incomplete, provide readable boot kernel logs"
@@ -8518,7 +8591,11 @@ remoteproc_restore_running() (
     start_remoteproc "$rrr_path" "$2" "$3"
 )
 
-# Stop remoteproc
+# stop_remoteproc PATH [TIMEOUT] [POLL]
+# Stop a remote processor and wait until it is offline.
+# Returns: 0 once offline, 1 otherwise, with a warning when it is still running,
+# as the kernel only stops a remote processor on the release of its last
+# reference.
 stop_remoteproc() {
     rproc_path="$1"
     rproc_timeout="${2:-6}"
@@ -8539,9 +8616,19 @@ stop_remoteproc() {
  
     rproc_evidence=$(mktemp "$PWD/remoteproc-stop.XXXXXX") || return 1
     # shellcheck disable=SC2016 # Positional arguments belong to the child shell.
-    run_with_bounded_timeout_capture "$rproc_timeout" "$rproc_evidence" \
-        sh -c 'printf "%s\n" "$2" >"$1"' sh "$statef" stop || return 1
-    wait_remoteproc_state "$path" offline "$rproc_timeout" "$rproc_poll"
+    if ! run_with_bounded_timeout_capture "$rproc_timeout" "$rproc_evidence" \
+        sh -c 'printf "%s\n" "$2" >"$1"' sh "$statef" stop; then
+        bounded_timeout_log_wait_state REMOTEPROC-STOP "$rproc_evidence"
+        return 1
+    fi
+    if wait_remoteproc_state "$path" offline "$rproc_timeout" "$rproc_poll"; then
+        return 0
+    fi
+    if [ "$(get_remoteproc_state "$path")" = running ]; then
+        log_warn "stop_remoteproc: $path is still running: another user holds it," \
+            "e.g. after a \"start\" was written to it while it was already running"
+    fi
+    return 1
 }
  
 # Start remoteproc
@@ -8564,8 +8651,11 @@ start_remoteproc() {
  
     rproc_evidence=$(mktemp "$PWD/remoteproc-start.XXXXXX") || return 1
     # shellcheck disable=SC2016 # Positional arguments belong to the child shell.
-    run_with_bounded_timeout_capture "$rproc_timeout" "$rproc_evidence" \
-        sh -c 'printf "%s\n" "$2" >"$1"' sh "$statef" start || return 1
+    if ! run_with_bounded_timeout_capture "$rproc_timeout" "$rproc_evidence" \
+        sh -c 'printf "%s\n" "$2" >"$1"' sh "$statef" start; then
+        bounded_timeout_log_wait_state REMOTEPROC-START "$rproc_evidence"
+        return 1
+    fi
     wait_remoteproc_state "$path" running "$rproc_timeout" "$rproc_poll"
 }
 # Validate remoteproc running state with retries and logging
@@ -10007,15 +10097,90 @@ scan_dmesg_errors() {
         else
             log_info "Kernel-log scan found non-benign module errors in $DMESG_ERRORS (history: $DMESG_HISTORY)"
         fi
-        while IFS= read -r line; do
-            log_info "[dmesg] $line"
-        done < "$DMESG_ERRORS"
+        log_file_with_label_escaped dmesg "$DMESG_ERRORS"
         return 0
     fi
     if [ "$DMESG_ACCESS_PROVIDER" = "dmesg" ]; then
         log_info "No relevant, non-benign errors for modules [$module_regex] in recent dmesg."
     else
         log_info "No relevant, non-benign errors for modules [$module_regex] in the captured kernel log."
+    fi
+    return 1
+}
+
+# kernel_fault_scan BASELINE_SNAPSHOT SNAPSHOT OUTPUT
+# Report kernel-wide fault signatures logged after a baseline kernel-log capture.
+# Inputs: two dmesg_snapshot.log files written by scan_dmesg_errors, BASELINE
+# taken before the operation under test and SNAPSHOT after it, and an output
+# path. SNAPSHOT lines newer than the last timestamped BASELINE line are matched
+# against faults that drivers do not tag with their own name: oopses, BUG and
+# WARNING splats, panics, lockups, RCU stalls, lockdep and refcount reports,
+# KASAN reports, SErrors, SMMU context faults and remote processor NoC errors.
+# Outputs: matching lines in OUTPUT.
+# Returns: 0 when faults are found, 1 when none are, and 2 when no fault is
+# found but the evidence is unavailable: a snapshot is unreadable or carries no
+# printk timestamps, or SNAPSHOT does not overlap BASELINE, so lines logged in
+# between may be missing.
+kernel_fault_scan() {
+    kfs_base="$1"
+    kfs_snap="$2"
+    kfs_out="$3"
+
+    if [ ! -r "$kfs_base" ] || [ ! -r "$kfs_snap" ]; then
+        return 2
+    fi
+    if ! : >"$kfs_out"; then
+        return 2
+    fi
+    if ! awk -v base="$kfs_base" '
+        function stamp(line) {
+            if (match(line, /^\[[[:space:]]*[0-9]+\.[0-9]+\]/)) {
+                return substr(line, 2, RLENGTH - 2) + 0
+            }
+            return -1
+        }
+        BEGIN {
+            last = -1
+            while ((getline line < base) > 0) {
+                t = stamp(line)
+                if (t >= 0) {
+                    last = t
+                }
+            }
+            if (last < 0) {
+                exit 2
+            }
+            first = -1
+            newest = -1
+        }
+        {
+            t = stamp($0)
+            if (t >= 0) {
+                if (first < 0) {
+                    first = t
+                }
+                newest = t
+            }
+            if (t <= last) {
+                next
+            }
+            if ($0 ~ /Internal error: |Unable to handle kernel |Kernel panic - |BUG: |WARNING: CPU: [0-9]+ PID: |soft lockup - |hard LOCKUP|rcu: .*(stall|self-detected)|possible (circular|recursive) locking|refcount_t: |KASAN: |SError Interrupt|Unhandled context fault|NOC ERROR/) {
+                print
+                found = 1
+            }
+        }
+        END {
+            # Without a fault, SNAPSHOT must still hold the last BASELINE
+            # line, or the kernel log was cleared or wrapped in between
+            if (!found && (last < 0 || first < 0 || first > last || newest < last)) {
+                exit 2
+            }
+        }
+    ' "$kfs_snap" >"$kfs_out"; then
+        return 2
+    fi
+    if [ -s "$kfs_out" ]; then
+        return 0
     fi
     return 1
 }
