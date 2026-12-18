@@ -18,8 +18,12 @@ Checks that FastRPC recovers from repeated restarts of a DSP:
    cycle where the kernel log does not allow this check also fails.
 5. Repeat for the requested number of cycles, stopping at the first failure.
 
-Only the ADSP is supported for now. A transaction is one `fastrpc_test` run on
-the DSP in a signed protection domain, as in the `fastrpc_test` suite, and
+The DSP is the ADSP or the CDSP, selected with `--domain-name adsp|cdsp`. The
+test restarts the remoteproc of exactly that FastRPC domain: on SoCs with two
+CDSPs, `cdsp` is the one named `cdsp` or `cdsp0`, not `cdsp1`. Some SoCs have
+only one of them, e.g. Shikra has a CDSP and no ADSP, and the other DSP's
+definitions then report SKIP. A transaction is one `fastrpc_test` run on the
+DSP in a signed protection domain, as in the `fastrpc_test` suite, and
 succeeds when `fastrpc_test` exits 0 and reports success.
 
 This test restarts a DSP, which stops the services it provides, e.g. audio, so
@@ -34,12 +38,13 @@ timestamps that still holds the end of the snapshot taken before each restart.
 cd Runner/suites/Multimedia/FastRPC_SSR_Stress
 ./run.sh
 ./run.sh --cycles 50 --settle 2
+./run.sh --domain-name cdsp --result-name FastRPC_SSR_Stress_CDSP
 CYCLES=20 RECOVERY_TO=60 ./run.sh
 ```
 
 | Option | Variable | Default | |
 |---|---|---|---|
-| `--domain-name NAME` | `DOMAIN_NAME` | `adsp` | DSP to restart |
+| `--domain-name NAME` | `DOMAIN_NAME` | `adsp` | DSP to restart, `adsp` or `cdsp` |
 | `--cycles N` | `CYCLES` | 10 | restart cycles, at most 1000 |
 | `--boot-to SEC` | `BOOT_TO` | 30 | boot readiness deadline before the baseline |
 | `--stop-to SEC` | `STOP_TO` | 10 | remoteproc stop timeout |
@@ -53,13 +58,15 @@ CYCLES=20 RECOVERY_TO=60 ./run.sh
 Command-line options win over variables. The LAVA definitions pass each of
 their parameters on to `run.sh` as the matching option.
 
-There are two LAVA definitions:
+There are four LAVA definitions, two for each DSP:
 
-- `FastRPC_SSR_Stress.yaml` waits 5s between cycles, to let the drivers settle
-  after each recovery, and reports `FastRPC_SSR_Stress`.
-- `FastRPC_SSR_Stress_NoSettle.yaml` does not wait between cycles, stopping the
-  DSP again right after it recovered, to expose races, and reports
-  `FastRPC_SSR_Stress_NoSettle`.
+- `FastRPC_SSR_Stress.yaml` (ADSP) and `FastRPC_SSR_Stress_CDSP.yaml` wait 5s
+  between cycles, to let the drivers settle after each recovery, and report
+  `FastRPC_SSR_Stress` and `FastRPC_SSR_Stress_CDSP`.
+- `FastRPC_SSR_Stress_NoSettle.yaml` (ADSP) and
+  `FastRPC_SSR_Stress_CDSP_NoSettle.yaml` do not wait between cycles, stopping
+  the DSP again right after it recovered, to expose races, and report
+  `FastRPC_SSR_Stress_NoSettle` and `FastRPC_SSR_Stress_CDSP_NoSettle`.
 
 Each cycle is recorded as a result: its stop and start times, the time from the
 restart to the first successful transaction and the number of attempts, or the

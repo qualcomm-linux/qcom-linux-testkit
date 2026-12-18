@@ -14,7 +14,7 @@ metadata:
     - stress
 
 params:
-  DOMAIN_NAME: adsp # DSP to restart, only adsp for now
+  DOMAIN_NAME: adsp # DSP to restart, adsp or cdsp
   CYCLES: 10 # restart cycles
   BOOT_TO: 30 # boot readiness deadline before the baseline (s)
   STOP_TO: 10 # remoteproc stop timeout (s)

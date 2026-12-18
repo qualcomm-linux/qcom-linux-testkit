@@ -50,7 +50,7 @@ test_path=$(find_test_case_by_name "$SUITE_NAME")
 cd "$test_path" || exit 1
 
 # --- Tunables (override via env or CLI) ----------------------------------------
-DOMAIN_NAME="${DOMAIN_NAME:-adsp}" # DSP to restart, only adsp for now
+DOMAIN_NAME="${DOMAIN_NAME:-adsp}" # DSP to restart: adsp or cdsp
 CYCLES="${CYCLES:-10}" # restart cycles
 BOOT_TO="${BOOT_TO:-30}" # boot readiness deadline before the baseline (s)
 STOP_TO="${STOP_TO:-10}" # remoteproc stop timeout (s)
@@ -64,7 +64,7 @@ BIN_DIR="${BIN_DIR:-/usr/bin}" # directory containing fastrpc_test
 usage() {
     cat >&2 <<EOF
 Usage: $0 [options]
-  --domain-name NAME  DSP to restart (default: $DOMAIN_NAME, only adsp for now)
+  --domain-name NAME  DSP to restart, adsp or cdsp (default: $DOMAIN_NAME)
   --cycles N          Restart cycles (default: $CYCLES, at most 1000)
   --boot-to SEC       Boot readiness deadline before the baseline (default: $BOOT_TO)
   --stop-to SEC       Remoteproc stop timeout (default: $STOP_TO)
@@ -193,33 +193,38 @@ check_count --recovery-to "$RECOVERY_TO" 1 86400
 check_count --timeout "$TIMEOUT" 1 86400
 check_count --settle "$SETTLE" 0 86400
 
-# FastRPC domain ID and remoteproc firmware of the selected DSP
 case "$DOMAIN_NAME" in
-    adsp)
-        FRPC_DOMAIN=0
-        RPROC_FW=adsp
+    adsp|cdsp)
         ;;
     *)
-        test_result_finish FAIL "Unsupported --domain-name $DOMAIN_NAME, only adsp for now"
+        test_result_finish FAIL "Unsupported --domain-name $DOMAIN_NAME, use adsp or cdsp"
         ;;
 esac
 
 log_info "Tunables: DOMAIN_NAME=$DOMAIN_NAME CYCLES=$CYCLES BOOT_TO=$BOOT_TO STOP_TO=$STOP_TO START_TO=$START_TO RECOVERY_TO=$RECOVERY_TO TIMEOUT=$TIMEOUT SETTLE=$SETTLE BIN_DIR=$BIN_DIR"
 
-if ! CHECK_DEPS_NO_EXIT=1 check_dependencies awk grep sleep basename mkdir mktemp date cat find; then
+if ! CHECK_DEPS_NO_EXIT=1 check_dependencies awk grep sleep basename mkdir mktemp date cat find tr; then
     test_result_finish SKIP "FastRPC SSR stress requires image-provided shell tools"
 fi
 if [ ! -x "$BIN_DIR/fastrpc_test" ]; then
     test_result_finish SKIP "fastrpc_test is unavailable, expected $BIN_DIR/fastrpc_test"
 fi
 
+# FastRPC domain ID of the selected DSP, e.g. 3 for cdsp
+FRPC_DOMAIN=$(name_to_domain "$DOMAIN_NAME")
+if [ -z "$FRPC_DOMAIN" ]; then
+    test_result_finish FAIL "Cannot map --domain-name $DOMAIN_NAME to a FastRPC domain ID, check that the image's tr and awk work"
+fi
+
 OUT_DIR=$(test_create_run_directory "$INVOCATION_CWD/results/$TESTNAME") ||
     test_result_finish FAIL "Cannot create diagnostics under CWD=$INVOCATION_CWD"
 log_info "Diagnostics: $OUT_DIR"
 
-entry=$(get_remoteproc_by_firmware "$RPROC_FW" "" all | head -n 1) || entry=""
+# The remoteproc of exactly this domain, e.g. CDSP and not CDSP1, as
+# "state|path|firmware|name", preferring a running one
+entry=$(fastrpc_remoteproc_domain_state "$FRPC_DOMAIN") || entry=""
 if [ -z "$entry" ]; then
-    dt_has_remoteproc_fw "$RPROC_FW"
+    fastrpc_dt_has_domain_remoteproc "$FRPC_DOMAIN"
     case $? in
         0)
             ;;
@@ -235,8 +240,8 @@ if [ -z "$entry" ]; then
     log_file_with_label_escaped DSP-PROBE "$OUT_DIR/probe/dmesg_errors.log" 50
     test_result_finish FAIL "$DOMAIN_NAME is enabled in DT but no remoteproc is registered, see $OUT_DIR/probe"
 fi
-rpath=${entry%%|*}
-rstate=$(printf '%s\n' "$entry" | awk -F'|' '{print $2}')
+rstate=${entry%%|*}
+rpath=$(printf '%s\n' "$entry" | awk -F'|' '{print $2}')
 inst_id=$(basename "$rpath")
 log_info "$DOMAIN_NAME: $inst_id state=$rstate"
 
