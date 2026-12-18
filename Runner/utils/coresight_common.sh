@@ -133,7 +133,8 @@ coresight_write() (
 )
 
 # coresight_restore
-# Restore only source/sink controls owned by this capture. Return 1 on failure.
+# Restore only source/sink controls owned by this capture, then any cpuidle
+# states it held. Return 1 on failure.
 coresight_restore() {
     cs_restore_rc=0
     if [ "$cs_source_changed" = 1 ]; then
@@ -141,6 +142,9 @@ coresight_restore() {
     fi
     if [ "$cs_sink_changed" = 1 ]; then
         coresight_write "$cs_sink/enable_sink" 0 || cs_restore_rc=1
+    fi
+    if [ -n "${cs_idle_file:-}" ]; then
+        cpuidle_restore "$cs_idle_file" || cs_restore_rc=1
     fi
     return "$cs_restore_rc"
 }
@@ -177,17 +181,30 @@ coresight_capture() (
     cs_cpu=${cs_tail##*|}
     cs_source_changed=0
     cs_sink_changed=0
+    cs_idle_file=""
     trap 'cs_rc=$?
         trap - 0
         managed_timeout_cancel_bounded 2 || cs_rc=1
         if ! coresight_restore; then
-            echo "CoreSight restoration failed, source=$cs_source sink=$cs_sink" >&2
+            echo "CoreSight restoration failed, source=$cs_source sink=$cs_sink cpuidle=${cs_idle_file:-none}" >&2
             cs_rc=1
         fi
         exit "$cs_rc"' 0
     trap 'exit 1' HUP INT TERM
     echo "source=$cs_source sink=$cs_sink cpu=$cs_cpu"
     printf '%s\n' "$cs_pair" >"$cs_out/route.txt" || exit 1
+    # A power-down idle state can power off the trace unit or its cluster's
+    # QDSS logic while tracing, and the CPU PM notifier then refuses idle entry.
+    cs_idle_file="$cs_out/cpuidle-restore.txt"
+    cpuidle_hold_shallow "$cs_cpu" "$cs_idle_file"
+    case $? in
+        0) echo "CPU $cs_cpu held out of power-down idle while tracing: $(tr '\n' ';' <"$cs_idle_file")" ;;
+        2) echo "CPU $cs_cpu has no cpuidle state deeper than WFI, tracing with default idle" ;;
+        *)
+            echo "Could not hold CPU $cs_cpu out of power-down idle (needs root and cpuidle sysfs), see $cs_idle_file"
+            exit 1
+            ;;
+    esac
     cs_sink_changed=1
     coresight_write "$cs_sink/enable_sink" 1 || exit 1
     cs_source_changed=1
