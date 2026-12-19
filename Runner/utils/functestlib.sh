@@ -8407,6 +8407,273 @@ smp2p_tracepoints_available() {
     [ "$found" -eq 1 ]
 }
 
+###############################################################################
+# tracefs_root
+# Prints the tracefs mount point that has an events directory, preferring
+# /sys/kernel/tracing over the debugfs alias. When /sys/kernel/tracing exists
+# but tracefs is not mounted there, mounts it. Returns 1 when tracefs is
+# unavailable.
+###############################################################################
+tracefs_root() {
+    for tfr_candidate in /sys/kernel/tracing /sys/kernel/debug/tracing; do
+        if [ -d "$tfr_candidate/events" ]; then
+            printf '%s\n' "$tfr_candidate"
+            return 0
+        fi
+    done
+    [ -d /sys/kernel/tracing ] || return 1
+    mount -t tracefs nodev /sys/kernel/tracing 2>/dev/null || return 1
+    [ -d /sys/kernel/tracing/events ] || return 1
+    printf '%s\n' /sys/kernel/tracing
+}
+
+###############################################################################
+# tracefs_instance_create <name>
+# Creates a private trace instance with its own ring buffer and event
+# switches, so a test records events without touching the global trace buffer
+# or another tool's instance. Prints the instance directory. Returns 1 when
+# tracefs has no instances directory, the name is taken or mkdir fails, and 3
+# when the name is omitted.
+###############################################################################
+tracefs_instance_create() {
+    [ -n "${1:-}" ] || return 3
+    tic_root=$(tracefs_root) || return 1
+    [ -d "$tic_root/instances" ] || return 1
+    [ ! -e "$tic_root/instances/$1" ] || return 1
+    mkdir "$tic_root/instances/$1" 2>/dev/null || return 1
+    printf '%s\n' "$tic_root/instances/$1"
+}
+
+###############################################################################
+# tracefs_instance_enable_events <instance-dir> <system/event>...
+# Enables each event in the instance. On failure prints the first event that
+# is missing or cannot be enabled and returns 1.
+###############################################################################
+tracefs_instance_enable_events() {
+    ties_dir=$1
+    shift
+    for ties_event in "$@"; do
+        if [ ! -w "$ties_dir/events/$ties_event/enable" ] ||
+            ! printf '1\n' >"$ties_dir/events/$ties_event/enable" 2>/dev/null; then
+            printf '%s\n' "$ties_event"
+            return 1
+        fi
+    done
+    return 0
+}
+
+###############################################################################
+# tracefs_instance_remove <instance-dir>
+# Stops tracing, disables every event of the instance and removes it. Returns
+# 0 when the instance is gone, 1 when it remains.
+###############################################################################
+tracefs_instance_remove() {
+    [ -d "${1:-}" ] || return 0
+    printf '0\n' >"$1/tracing_on" 2>/dev/null || true
+    printf '0\n' >"$1/events/enable" 2>/dev/null || true
+    rmdir "$1" 2>/dev/null || [ ! -d "$1" ]
+}
+
+###############################################################################
+# tracefs_instance_overruns <instance-dir>
+# Prints the number of events the instance's per-CPU ring buffers dropped.
+# Returns 1 when no per-CPU stats are readable.
+###############################################################################
+tracefs_instance_overruns() {
+    tio_found=1
+    tio_total=0
+    for tio_stats in "$1"/per_cpu/cpu*/stats; do
+        [ -r "$tio_stats" ] || continue
+        tio_found=0
+        tio_n=$(awk '$1 == "overrun:" { print $2; exit }' "$tio_stats")
+        tio_total=$((tio_total + ${tio_n:-0}))
+    done
+    [ "$tio_found" -eq 0 ] || return 1
+    printf '%s\n' "$tio_total"
+}
+
+###############################################################################
+# qcom_scm_device
+# Prints the device directory bound to the qcom_scm platform driver. Returns 1
+# when no device is bound.
+###############################################################################
+qcom_scm_device() {
+    for qsd_link in /sys/bus/platform/drivers/qcom_scm/*; do
+        [ -L "$qsd_link" ] || continue
+        [ -e "$qsd_link/of_node" ] || continue
+        readlink -f "$qsd_link"
+        return 0
+    done
+    return 1
+}
+
+###############################################################################
+# qcom_scm_trace_calls <trace-file>
+# Summarizes the qcom_scm tracepoints in a text trace, one record per line:
+#   CALL <cpu> <smc_id> <owner> <svc>:<cmd> <ret> <status>
+#     a completed call (scm_smc_done): ret is the kernel's call result and
+#     status the firmware's result register (res_to_callee), 0 or its hex value
+#   PENDING <smc_id> <owner> <svc>:<cmd>
+#     a request (scm_smc_request) with no later scm_smc_done for its smc_id
+#   UNRESUMED <smc_call_ctx>
+#     a scm_waitq_sleep with no later scm_waitq_resume for its call context
+#   WAITQ <sleeps> <resumes>
+# The smc_id is the SMCCC function ID: owner in bits 29:24, the Qualcomm
+# service in bits 15:8 and the command in bits 7:0; svc and cmd are printed as
+# two hex digits. A request whose smc_id is 1 (QCOM_SCM_INTERRUPTED) resumes
+# an earlier call and is not a new call. Returns 1 when the file is unreadable.
+###############################################################################
+qcom_scm_trace_calls() {
+    [ -r "${1:-}" ] || return 1
+    awk '
+        function hex(s,    i, d, v) {
+            s = tolower(s)
+            sub(/^0x/, "", s)
+            v = 0
+            for (i = 1; i <= length(s); i++) {
+                d = index("0123456789abcdef", substr(s, i, 1)) - 1
+                if (d < 0)
+                    return -1
+                v = v * 16 + d
+            }
+            return v
+        }
+        function field(name,    m) {
+            if (!match($0, name "[-0-9a-fA-Fx]+"))
+                return ""
+            m = substr($0, RSTART + length(name), RLENGTH - length(name))
+            return m
+        }
+        function fn(id,    v) {
+            v = hex(id)
+            return sprintf("%d %02x:%02x", int(v / 16777216) % 64, int(v / 256) % 256, v % 256)
+        }
+        {
+            cpu = ""
+            if (match($0, /\[[0-9]+\]/))
+                cpu = substr($0, RSTART + 1, RLENGTH - 2) + 0
+        }
+        / scm_smc_request: / {
+            id = field("smc_id:")
+            if (id == "" || hex(id) == 1)
+                next
+            req[id] = NR
+            next
+        }
+        / scm_smc_done: / {
+            id = field("smc_id:")
+            if (id == "")
+                next
+            done[id] = NR
+            st = tolower(field("res_to_callee:"))
+            rest = st
+            sub(/^0x0*/, "", rest)
+            if (rest == "")
+                st = "0"
+            printf "CALL %s %s %s %d %s\n", cpu, id, fn(id), field("ret:"), st
+            next
+        }
+        / scm_waitq_sleep: / {
+            sleeps++
+            sleep_at[field("smc_call_ctx:")] = NR
+            next
+        }
+        / scm_waitq_resume: / {
+            resumes++
+            resume_at[field("smc_call_ctx:")] = NR
+            next
+        }
+        END {
+            for (id in req)
+                if (!(id in done) || done[id] < req[id])
+                    printf "PENDING %s %s\n", id, fn(id)
+            for (c in sleep_at)
+                if (!(c in resume_at) || resume_at[c] < sleep_at[c])
+                    printf "UNRESUMED %s\n", c
+            printf "WAITQ %d %d\n", sleeps, resumes
+        }
+    ' "$1"
+}
+
+###############################################################################
+# qcom_scm_download_mode_rewrite
+# Writes the current qcom_scm download_mode back unchanged. The driver then
+# reprograms the boot firmware's download mode through SCM calls, so this is a
+# userspace trigger for SCM calls that leaves the crash dump policy as it was.
+# Prints the mode. Returns 1 when the parameter is missing, unreadable or
+# rejects the write, and 2 when it reads back changed.
+###############################################################################
+qcom_scm_download_mode_rewrite() {
+    qsdr_param="${QCOM_SCM_PARAM_DIR:-/sys/module/qcom_scm/parameters}/download_mode"
+    qsdr_mode=$(cat "$qsdr_param" 2>/dev/null) || return 1
+    case "$qsdr_mode" in
+        ''|unknown*) return 1 ;;
+    esac
+    printf '%s\n' "$qsdr_mode" >"$qsdr_param" 2>/dev/null || return 1
+    [ "$(cat "$qsdr_param" 2>/dev/null)" = "$qsdr_mode" ] || return 2
+    printf '%s\n' "$qsdr_mode"
+}
+
+###############################################################################
+# qcom_scm_download_mode_calls <scm-dt-node>
+# Prints, one "svc:cmd" per line in two-digit hex, the SCM calls every
+# download_mode write makes in qcom_scm_set_download_mode(): an IO read and an
+# IO write of the TCSR register that qcom,dload-mode names, otherwise the
+# availability query for the boot service's set-download-mode call.
+###############################################################################
+qcom_scm_download_mode_calls() {
+    if [ -e "${1:-}/qcom,dload-mode" ]; then
+        printf '05:01\n05:02\n'
+    else
+        printf '06:01\n'
+    fi
+}
+
+###############################################################################
+# qcom_scm_log_errors <kernel-log> <output-file>
+# Saves the qcom_scm, QSEECOM and uefisecapp error lines of <kernel-log>, such
+# as probe failures, failed or unavailable download mode setting and call
+# timeouts, to <output-file>. A uefisecapp client whose probe fails with -16
+# lost the efivars registration to another provider (EFI runtime services or
+# the other TrustZone uefisecapp), which still serves EFI variables; those
+# lines go to <output-file>.efivars-busy instead. Returns 0 when it found an
+# error and 1 otherwise.
+###############################################################################
+qcom_scm_log_errors() {
+    grep -iE 'qcom_scm|qcom-scm|qseecom|qcuefi|uefisecapp' "$1" 2>/dev/null |
+        grep -iE 'fail|error|err:|unable|invalid|timeout|no available mechanism' >"$2.all" || true
+    grep -iE 'uefisecapp.*failed with error -16' "$2.all" >"$2.efivars-busy" || true
+    grep -viE 'uefisecapp.*failed with error -16' "$2.all" >"$2" || true
+    rm -f "$2.all"
+    [ -s "$2" ]
+}
+
+###############################################################################
+# qcom_uefisecapp_efivar
+# Prints an EFI variable file whose reads go to the TrustZone uefisecapp
+# through qcom_qseecom, for SCM calls on the QSEECOM path. The variable is not
+# read here, so a failing read stays visible to the caller. Returns 1 when the
+# qcom_qseecom_uefisecapp driver is not bound and 2 when it is bound but
+# efivarfs lists no variable.
+###############################################################################
+qcom_uefisecapp_efivar() {
+    qve_bound=1
+    # Bound devices are links with a subsystem; the module link has none.
+    for qve_link in /sys/bus/auxiliary/drivers/qcom_qseecom_uefisecapp/*; do
+        if [ -L "$qve_link" ] && [ -e "$qve_link/subsystem" ]; then
+            qve_bound=0
+            break
+        fi
+    done
+    [ "$qve_bound" -eq 0 ] || return 1
+    for qve_var in /sys/firmware/efi/efivars/*; do
+        [ -f "$qve_var" ] || continue
+        printf '%s\n' "$qve_var"
+        return 0
+    done
+    return 2
+}
+
 # Find the remoteproc path for a given firmware substring (e.g., "adsp", "cdsp", "gdsp").
 # Logic:
 #   - grep -n over /sys/class/remoteproc/remoteproc*/firmware (one line per remoteproc)
