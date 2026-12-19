@@ -1,0 +1,191 @@
+#!/bin/sh
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+SCRIPT_DIR="$(
+    CDPATH='' cd "$(dirname "$0")" && pwd -P
+)" || exit 1
+
+INIT_ENV=""
+SEARCH="$SCRIPT_DIR"
+while [ "$SEARCH" != "/" ]; do
+    if [ -f "$SEARCH/init_env" ]; then
+        INIT_ENV="$SEARCH/init_env"
+        break
+    fi
+    SEARCH=$(dirname "$SEARCH") || exit 1
+done
+
+if [ -z "$INIT_ENV" ]; then
+    printf '[ERROR] Could not find init_env (starting at %s)\n' "$SCRIPT_DIR" >&2
+    exit 1
+fi
+
+if [ -z "${__INIT_ENV_LOADED:-}" ]; then
+    # shellcheck disable=SC1090
+    . "$INIT_ENV" || exit 1
+    __INIT_ENV_LOADED=1
+fi
+
+# shellcheck disable=SC1090
+. "$INIT_ENV" || exit 1
+# shellcheck disable=SC1091
+. "$TOOLS/functestlib.sh" || exit 1
+
+TESTNAME="CheckBusyBoxUtilitiesFunctionality"
+RES_FILE="$PWD/${TESTNAME}.res"
+LAVA_CASE_ID="$TESTNAME"
+KERNEL_REGEX="busybox|busybox.nosuid"
+
+test_result_init "$LAVA_CASE_ID" "$RES_FILE" || exit 1
+runner_install_bounded_timeout_cleanup
+
+RUN_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") ||
+    test_result_finish FAIL "Could not create a unique diagnostics directory"
+
+capture_kernel_diagnostics() {
+    scan_dmesg_errors "$RUN_DIR/kernel" "$KERNEL_REGEX" "" || true
+    if [ "${DMESG_ACCESS_STATUS:-unavailable}" != "available" ]; then
+        log_warn "Kernel-log diagnostics unavailable (status=${DMESG_ACCESS_STATUS:-unavailable}); see $RUN_DIR/kernel/dmesg_access.log"
+    fi
+}
+
+TMP_FILE=""
+cleanup_temp_file() {
+    if [ -n "${TMP_FILE:-}" ] &&
+       { [ -e "$TMP_FILE" ] || [ -L "$TMP_FILE" ]; }; then
+        rm -f "$TMP_FILE" >/dev/null 2>&1 ||
+            log_warn "Could not remove test-owned temporary file: $TMP_FILE"
+    fi
+    TMP_FILE=""
+}
+
+fail_test() {
+    cleanup_temp_file
+    capture_kernel_diagnostics
+    test_result_finish FAIL "$1"
+}
+
+runner_test_cleanup() {
+    runner_test_exit_status=$?
+    cleanup_temp_file
+    (exit "$runner_test_exit_status")
+    runner_bounded_timeout_cleanup
+}
+
+trap 'runner_test_cleanup' EXIT
+trap 'cleanup_temp_file; exit 129' HUP
+trap 'cleanup_temp_file; exit 130' INT
+trap 'cleanup_temp_file; exit 143' TERM
+
+if ! command -v readlink >/dev/null 2>&1; then
+    fail_test "readlink command not found on the DUT"
+fi
+if ! command -v grep >/dev/null 2>&1; then
+    fail_test "grep command not found on the DUT"
+fi
+if ! command -v mktemp >/dev/null 2>&1; then
+    fail_test "mktemp command not found on the DUT"
+fi
+
+find_busybox_applet() {
+    applet_name="$1"
+    APPLET_PATH=""
+
+    for candidate in "/bin/$applet_name" "/usr/bin/$applet_name"; do
+        [ -L "$candidate" ] || continue
+        link_target=$(readlink "$candidate" 2>/dev/null) || continue
+        target_name=${link_target##*/}
+
+        case "$target_name" in
+            busybox|busybox.nosuid|busybox.*)
+                if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+                    APPLET_PATH="$candidate"
+                    return 0
+                fi
+                ;;
+        esac
+    done
+    return 1
+}
+
+log_info "Starting $TESTNAME"
+log_info "Checking BusyBox applet links and command behavior on the DUT"
+
+for utility in rm date uname ping echo; do
+    if ! find_busybox_applet "$utility"; then
+        fail_test "No executable BusyBox symlink was found for $utility in /bin or /usr/bin"
+    fi
+    case "$utility" in
+        rm) RM_PATH="$APPLET_PATH" ;;
+        date) DATE_PATH="$APPLET_PATH" ;;
+        uname) UNAME_PATH="$APPLET_PATH" ;;
+        ping) PING_PATH="$APPLET_PATH" ;;
+        echo) ECHO_PATH="$APPLET_PATH" ;;
+    esac
+    log_info "Found BusyBox applet link for $utility at $APPLET_PATH"
+done
+
+DATE_LOG="$RUN_DIR/date.log"
+if ! "$DATE_PATH" > "$DATE_LOG" 2>&1; then
+    log_file_with_label_escaped BUSYBOX-DATE "$DATE_LOG"
+    fail_test "BusyBox date exited unsuccessfully"
+fi
+if [ ! -s "$DATE_LOG" ]; then
+    fail_test "BusyBox date returned no output"
+fi
+log_file_with_label_escaped BUSYBOX-DATE "$DATE_LOG"
+
+UNAME_LOG="$RUN_DIR/uname.log"
+if ! "$UNAME_PATH" -s > "$UNAME_LOG" 2>&1; then
+    log_file_with_label_escaped BUSYBOX-UNAME "$UNAME_LOG"
+    fail_test "BusyBox uname -s exited unsuccessfully"
+fi
+if ! grep -Eq '^Linux$' "$UNAME_LOG"; then
+    log_file_with_label_escaped BUSYBOX-UNAME "$UNAME_LOG"
+    fail_test "BusyBox uname -s did not report Linux"
+fi
+log_file_with_label_escaped BUSYBOX-UNAME "$UNAME_LOG"
+
+ECHO_VALUE="busybox-echo-check"
+ECHO_LOG="$RUN_DIR/echo.log"
+if ! "$ECHO_PATH" "$ECHO_VALUE" > "$ECHO_LOG" 2>&1; then
+    log_file_with_label_escaped BUSYBOX-ECHO "$ECHO_LOG"
+    fail_test "BusyBox echo exited unsuccessfully"
+fi
+if ! grep -Fqx "$ECHO_VALUE" "$ECHO_LOG"; then
+    log_file_with_label_escaped BUSYBOX-ECHO "$ECHO_LOG"
+    fail_test "BusyBox echo returned unexpected output"
+fi
+log_file_with_label_escaped BUSYBOX-ECHO "$ECHO_LOG"
+
+TMP_FILE=$(mktemp "$RUN_DIR/rm-test.XXXXXX") ||
+    fail_test "Could not create the temporary file for the BusyBox rm test"
+if ! printf '%s\n' "temporary file for BusyBox rm test" > "$TMP_FILE"; then
+    fail_test "Could not write the temporary file for the BusyBox rm test"
+fi
+if ! "$RM_PATH" -f "$TMP_FILE"; then
+    fail_test "BusyBox rm exited unsuccessfully"
+fi
+if [ -e "$TMP_FILE" ] || [ -L "$TMP_FILE" ]; then
+    fail_test "BusyBox rm returned success but did not remove its temporary file"
+fi
+TMP_FILE=""
+log_info "BusyBox rm removed its temporary file"
+
+PING_LOG="$RUN_DIR/ping.log"
+BOUNDED_TIMEOUT_EXPIRED=0
+run_with_bounded_timeout 5 "$PING_PATH" -c 1 127.0.0.1 > "$PING_LOG" 2>&1
+PING_STATUS=$?
+PING_TIMED_OUT=${BOUNDED_TIMEOUT_EXPIRED:-0}
+log_file_with_label_escaped BUSYBOX-PING "$PING_LOG"
+if [ "$PING_TIMED_OUT" -eq 1 ]; then
+    fail_test "BusyBox ping to loopback exceeded its 5-second deadline"
+fi
+if [ "$PING_STATUS" -ne 0 ]; then
+    fail_test "BusyBox ping to loopback failed (status=$PING_STATUS)"
+fi
+
+capture_kernel_diagnostics
+test_result_record PASS "BusyBox rm, date, uname, ping, and echo links and behavior passed"
+test_result_finish
