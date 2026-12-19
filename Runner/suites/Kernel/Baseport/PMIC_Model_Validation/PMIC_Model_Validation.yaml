@@ -1,0 +1,19 @@
+metadata:
+  name: pmic-model-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate that the socinfo PMIC model, die revision and PMIC list in debugfs are readable, well-formed and consistent"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  PMIC_ALLOWED_MODELS: ""
+  SHOW_PMIC_IDENTIFIERS: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/PMIC_Model_Validation
+    - PMIC_ALLOWED_MODELS="${PMIC_ALLOWED_MODELS}" SHOW_PMIC_IDENTIFIERS="${SHOW_PMIC_IDENTIFIERS}" ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh PMIC_Model_Validation.res --strict --expected-testcase-id PMIC_Model_Validation
