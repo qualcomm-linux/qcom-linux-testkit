@@ -242,6 +242,38 @@ rt_log_kernel_rt_status() {
     return 1
 }
 
+# rt_kernel_identity <out-file>
+# Collect the PREEMPT_RT identity of the running kernel without trusting the
+# release name. Sets RT_ID_CONFIG to the CONFIG_PREEMPT_RT state (y, n,
+# absent or unavailable), RT_ID_UTS to 1 when uname -v carries the PREEMPT_RT
+# tag that init/Makefile adds to UTS_VERSION, and RT_ID_SYSFS to the value of
+# /sys/kernel/realtime, which only kernels with the out-of-tree RT patch set
+# provide (absent otherwise). Writes the evidence to <out-file>.
+rt_kernel_identity() {
+    RT_ID_CONFIG=unavailable
+    if kernel_config_source >/dev/null 2>&1; then
+        RT_ID_CONFIG=$(kernel_config_state CONFIG_PREEMPT_RT 2>/dev/null) || RT_ID_CONFIG=absent
+    fi
+    rki_uts=$(uname -v 2>/dev/null || true)
+    RT_ID_UTS=0
+    case " $rki_uts " in
+        *" PREEMPT_RT "*) RT_ID_UTS=1 ;;
+    esac
+    RT_ID_SYSFS=absent
+    if [ -r /sys/kernel/realtime ]; then
+        RT_ID_SYSFS=$(tr -d '[:space:]' </sys/kernel/realtime 2>/dev/null)
+    fi
+    {
+        printf 'uname_r=%s\n' "$(uname -r 2>/dev/null)"
+        printf 'uname_v=%s\n' "$rki_uts"
+        printf 'CONFIG_PREEMPT_RT=%s\n' "$RT_ID_CONFIG"
+        printf 'uts_preempt_rt=%s\n' "$RT_ID_UTS"
+        printf 'sys_kernel_realtime=%s\n' "$RT_ID_SYSFS"
+    } >"$1"
+    # shellcheck disable=SC2034 # Consumed by the calling suite.
+    RT_ID_UTS_TEXT="$rki_uts"
+}
+
 # rt_validate_cpu_masks
 # Validate optional RT_CPUS/BG_CPUS against inherited allowed CPUs and ensure
 # disjoint explicit masks. No affinity mutation, return 1 for invalid selection.
