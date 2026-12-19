@@ -1,0 +1,22 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+metadata:
+  name: CheckWatchdogRunning
+  format: "Lava-Test Test Definition 1.0"
+  description: "Verify an msm_watchdog process with effective UID 0 is running"
+  maintainer:
+    - "Qualcomm Linux Testkit"
+
+params: {}
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/CheckWatchdogRunning"
+    - rm -f CheckWatchdogRunning.res
+    - chmod +x ./run.sh
+    - ./run.sh || true
+    - grep -Eq '^CheckWatchdogRunning (PASS|FAIL|SKIP)$' CheckWatchdogRunning.res
+    - cat CheckWatchdogRunning.res
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" CheckWatchdogRunning.res --strict --expected-testcase-id CheckWatchdogRunning'
