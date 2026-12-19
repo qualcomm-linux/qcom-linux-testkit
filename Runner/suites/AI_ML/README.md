@@ -14,6 +14,182 @@ Models are external test assets. Provision the required `.tflite` file on the
 device and pass its path through `--model` or `TFLITE_MODEL`. This is the
 required Yocto workflow.
 
+For LAVA, set `TFLITE_MODEL` in the selected definition's `params` to the
+absolute path provisioned on the DUT during the same job. Put `params` beside
+`path` and `repository`, not inside `repository` or at the job root. For example:
+
+Under the job's existing `test.definitions` list, a CPU entry looks like this.
+Replace the revision with the full PR head SHA and the model path with the
+actual provisioned file:
+
+```yaml
+- repository: https://github.com/qualcomm-linux/qcom-linux-testkit.git
+  from: git
+  revision: REPLACE_WITH_FULL_PR_HEAD_SHA
+  path: Runner/suites/AI_ML/TFLite_Benchmark_CPU/AI_ML_Tflite_Benchmark_CPU_3_thread_inception_v3_quant.tflite.yaml
+  name: tflite-cpu-inception
+  params:
+    TFLITE_MODEL: /opt/test-models/inception_v3_quantized.tflite
+    TFLITE_TIMEOUT: "180"
+    TFLITE_CONFIGURATION: auto
+```
+
+The definitions forward timeout, configuration, model, executable and delegate
+controls as CLI arguments. Null or empty optional overrides are omitted. The
+legacy `TFLITE_FETCH_MODEL` switch remains supported without enabling downloads
+by default.
+Leaving the model empty still produces SKIP, installing the benchmark package
+does not supply a model. GPU/HTP also require Config 2 runtime libraries,
+selecting an overlay or supplying a model does not replace those prerequisites.
+
+### Parameter mapping
+
+Use definition parameter names in LAVA, not raw `benchmark_model` flags:
+
+| Definition parameter | Runner argument | Benchmark effect |
+| --- | --- | --- |
+| `TFLITE_MODEL` | `--model PATH` | `--graph=PATH`, a readable DUT file |
+| `TFLITE_BENCHMARK_BINARY` | `--benchmark PATH_OR_NAME` | Optional executable override, otherwise discover the installed tool |
+| `TFLITE_TIMEOUT` | `--timeout SECONDS` | Runner wall-clock limit, default 120, maximum 600, not the benchmark's `--max_secs` |
+| `TFLITE_CONFIGURATION` | `--configuration MODE` | `auto`, `config1`/`base`, or `config2`/`overlay` applicability policy |
+| `TFLITE_DELEGATE_LIBRARY` | `--delegate PATH_OR_NAME` | HTP only, `--external_delegate_path`, otherwise discover the installed delegate |
+| `TFLITE_DELEGATE_OPTIONS` | `--delegate-options OPTIONS` | HTP only, one `--external_delegate_options` argument |
+| `QNN_NET_RUN_BINARY` | `--qnn-net-run PATH_OR_NAME` | QNN readiness only, executable override for `--version` |
+| `QNN_VERSION_TIMEOUT` | `--timeout SECONDS` | QNN readiness only, default 10 |
+
+The three benchmark definitions retain their fixed profiles: three CPU threads
+or one GPU/HTP thread, 100 runs and operator profiling. Do not supply undeclared
+`NUM_THREADS`, `NUM_RUNS` or `OPTIONS` parameters. A one-run smoke command is not
+equivalent to these performance tests. Set the enclosing LAVA test timeout long
+enough for prerequisite checks, the requested runner timeout and result upload.
+
+The default HTP options are `backend_type:htp;`. If the installed QNN runtime
+needs explicit backend or DSP skeleton paths, override the entire string,
+retaining `backend_type:htp`. Use paths from that image's runtime package,
+not another board's layout. For example, in the HTP definition's `params`:
+
+```yaml
+TFLITE_MODEL: /opt/test-models/yolov8_det_w8a8.tflite
+TFLITE_CONFIGURATION: config2
+TFLITE_DELEGATE_LIBRARY: null
+TFLITE_DELEGATE_OPTIONS: 'backend_type:htp;library_path:/PATH/TO/libQnnHtp.so;skel_library_dir:/PATH/TO/SKELETON_DIRECTORY'
+```
+
+Replace the placeholder paths before submission, or leave the optional override
+null to keep the existing default. Options are semicolon-separated `key:value`
+pairs, not a shell command or comma-separated list. The YAML passes the complete
+value as one quoted argument, including spaces in paths. TensorFlow's external
+delegate provider parses these pairs and passes them to the installed delegate.
+Library and skeleton options depend on that delegate's supported interface.
+
+## Supply models for LAVA
+
+The Hugging Face model cards are the starting point, not DUT model paths:
+
+| Definition | Required asset | Source |
+| --- | --- | --- |
+| CPU, three threads | Inception V3 quantized TFLite graph | [Qualcomm Inception-v3 model card](https://huggingface.co/qualcomm/Inception-v3), select TFLITE, w8a8 |
+| GPU, one thread | The same Inception V3 quantized TFLite graph | Same source, full GPU delegation must still pass on the installed runtime |
+| QNN HTP, one thread | Exported YOLOv8 detection quantized TFLite graph | [Qualcomm YOLOv8-Detection model card](https://huggingface.co/qualcomm/YOLOv8-Detection), follow its export instructions |
+| QNN version | No model | Image-provided `qnn-net-run` |
+
+The YOLOv8 card explicitly says pre-exported assets cannot be distributed.
+Obtain an authorized export, selecting the TFLite runtime and the required
+quantization. A PyTorch checkpoint, ONNX model, QNN DLC or model-card URL is
+not a substitute for a `.tflite` graph. Do not silently replace YOLOv8 with
+another model under the YOLOv8-named result.
+
+Download/extract models on the provisioning host, not from the Yocto test
+runner. For the existing Inception release used by these suites:
+
+```sh
+mkdir -p test-models/inception-v3
+curl --fail --location --connect-timeout 30 --max-time 300 \
+    --output test-models/inception-v3.zip \
+    https://qaihub-public-assets.s3.us-west-2.amazonaws.com/qai-hub-models/models/inception_v3/releases/v0.63.0/inception_v3-tflite-w8a8.zip
+unzip -n test-models/inception-v3.zip -d test-models/inception-v3
+find test-models/inception-v3 -type f -name '*.tflite' -print
+```
+
+Select the actual extracted file, record its SHA256 with `sha256sum`, and
+retain the source release, precision and export/runtime details. Newer exports
+are not automatically compatible with an older image runtime. Upload the
+selected raw `.tflite` files to a lab-accessible artifact store. Keep credentials
+out of repository YAML, using a LAVA remote-artifact token owned by the job
+submitter when the store requires authentication.
+
+In a custom LAVA job, inject the files into the rootfs that the job will flash,
+then point each benchmark definition at its destination. For a QDL job with
+`rootfs_image` on a dispatcher supporting `qcomflash.overlays` (the extension
+used by this workflow's media staging), merge this fragment into its existing
+`deploy.qcomflash` block,
+preserving the build URL, authentication and other deployment settings. Replace
+all placeholders. Convert an existing `apply-overlay: true` to `overlays.lava:
+true`, retaining any other overlays:
+
+```yaml
+format: ext4
+overlays:
+  lava: true
+  inception-model:
+    url: https://ARTIFACT_HOST/PATH/inception_v3_quantized.tflite
+    sha256sum: REPLACE_WITH_RAW_MODEL_SHA256
+    format: file
+    path: /opt/test-models/inception_v3_quantized.tflite
+  yolov8-model:
+    url: https://ARTIFACT_HOST/PATH/yolov8_det_w8a8.tflite
+    sha256sum: REPLACE_WITH_RAW_MODEL_SHA256
+    format: file
+    path: /opt/test-models/yolov8_det_w8a8.tflite
+```
+
+This fragment assumes the flashed filesystem is the booted root. OSTree and
+other immutable layouts need a writable destination visible from the booted
+deployment, plus the corresponding mount/handoff in the same job. Do not reuse
+files left on a device by an earlier job, flashing can erase them and the
+scheduler may assign a different device. Validate the complete job before
+submitting it. This is not a portable fragment for every upstream LAVA version.
+If the dispatcher does not support it, provision the models through the image
+build or the lab's supported deployment method instead. No DUT download utility
+is needed for dispatcher-side injection.
+
+For the PR validation workflow, leave `test_names` empty when supplying these
+explicit `selections`, select `image_type: overlay` and `include_meta_qcom:
+false` for PR-only validation:
+
+```json
+{
+  "Runner/suites/AI_ML/TFLite_Benchmark_CPU": {
+    "path": "Runner/suites/AI_ML/TFLite_Benchmark_CPU/AI_ML_Tflite_Benchmark_CPU_3_thread_inception_v3_quant.tflite.yaml",
+    "group": "pre-merge-basic",
+    "params": {"TFLITE_MODEL": "/opt/test-models/inception_v3_quantized.tflite", "TFLITE_CONFIGURATION": "config2"}
+  },
+  "Runner/suites/AI_ML/TFLite_Benchmark_GPU": {
+    "path": "Runner/suites/AI_ML/TFLite_Benchmark_GPU/AI_ML_Tflite_Benchmark_GPU_1_thread_inception_v3_quant.tflite.yaml",
+    "group": "pre-merge-basic",
+    "params": {"TFLITE_MODEL": "/opt/test-models/inception_v3_quantized.tflite", "TFLITE_CONFIGURATION": "config2"}
+  },
+  "Runner/suites/AI_ML/TFLite_Benchmark_QNNHTP": {
+    "path": "Runner/suites/AI_ML/TFLite_Benchmark_QNNHTP/AI_ML_Tflite_Benchmark_QNNHTP_1_thread_yolov8_det_quantized.tflite.yaml",
+    "group": "pre-merge-basic",
+    "params": {"TFLITE_MODEL": "/opt/test-models/yolov8_det_w8a8.tflite", "TFLITE_CONFIGURATION": "config2"}
+  },
+  "Runner/suites/AI_ML/QNN_Net_Run_Version": {
+    "path": "Runner/suites/AI_ML/QNN_Net_Run_Version/AI_ML_QNN_Net_Run_Version.yaml",
+    "group": "pre-merge-basic",
+    "params": {}
+  }
+}
+```
+
+These selections configure paths only. The workflow currently stages audio/video
+assets, not AI/ML models. They work only when the selected image already contains
+these model files. Otherwise use a custom job with same-job model injection as
+above until workflow model staging is implemented. Do not rerun with only these
+paths against an image without models. For base validation select only CPU with
+`TFLITE_CONFIGURATION: config1`. Keep the existing names/result IDs for plan
+compatibility and supply the named models for the named validation.
+
 On supported desktop distributions, the Inception CPU and GPU suites can
 explicitly download the official Qualcomm AI Hub Models TFLite `w8a8` asset
 with `--fetch-model`. The default release is `0.63.0`, the latest public tag
@@ -80,7 +256,7 @@ cd ../TFLite_Benchmark_GPU
 
 # Config 2 QNN HTP inference
 cd ../TFLite_Benchmark_QNNHTP
-./run.sh --auto --model /tmp/yolox.tflite
+./run.sh --auto --model /tmp/yolov8_det_w8a8.tflite
 ```
 
 Additional model coverage can be run by replacing `--model` with any readable

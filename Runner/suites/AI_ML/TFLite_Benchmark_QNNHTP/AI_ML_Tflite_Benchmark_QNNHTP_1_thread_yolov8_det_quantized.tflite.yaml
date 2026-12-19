@@ -9,18 +9,21 @@ metadata:
 
 params:
   TFLITE_TIMEOUT: "120"
-  TFLITE_BENCHMARK_BINARY: ""
-  TFLITE_MODEL: ""
+  TFLITE_BENCHMARK_BINARY: null
+  # Absolute DUT path to your exported YOLOv8 quantized TFLite graph, not a URL.
+  # See ../README.md, the official model card does not offer pre-exported assets.
+  TFLITE_MODEL: null
+  # Retained for compatibility, this profile cannot fetch a model.
   TFLITE_FETCH_MODEL: "0"
   TFLITE_AI_HUB_VERSION: "0.63.0"
   TFLITE_MODEL_FETCH_TIMEOUT: "300"
   TFLITE_CONFIGURATION: "auto"
-  TFLITE_DELEGATE_LIBRARY: ""
-  TFLITE_DELEGATE_OPTIONS: ""
+  TFLITE_DELEGATE_LIBRARY: null
+  TFLITE_DELEGATE_OPTIONS: null
 
 run:
   steps:
     - REPO_PATH=$PWD
     - cd Runner/suites/AI_ML/TFLite_Benchmark_QNNHTP
-    - ./run.sh || true
-    - $REPO_PATH/Runner/utils/send-to-lava.sh AI_ML_Tflite_Benchmark_QNNHTP_1_thread_yolov8_det_quantized.tflite.res
+    - TFLITE_FETCH_MODEL="${TFLITE_FETCH_MODEL:-0}" ./run.sh --timeout "${TFLITE_TIMEOUT:-120}" --configuration "${TFLITE_CONFIGURATION:-auto}" ${TFLITE_MODEL:+--model "$TFLITE_MODEL"} ${TFLITE_BENCHMARK_BINARY:+--benchmark "$TFLITE_BENCHMARK_BINARY"} --ai-hub-version "${TFLITE_AI_HUB_VERSION:-0.63.0}" --fetch-timeout "${TFLITE_MODEL_FETCH_TIMEOUT:-300}" ${TFLITE_DELEGATE_LIBRARY:+--delegate "$TFLITE_DELEGATE_LIBRARY"} ${TFLITE_DELEGATE_OPTIONS:+--delegate-options "$TFLITE_DELEGATE_OPTIONS"} || true
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" AI_ML_Tflite_Benchmark_QNNHTP_1_thread_yolov8_det_quantized.tflite.res'
