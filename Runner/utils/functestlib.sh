@@ -5592,6 +5592,59 @@ socinfo_dt_msm_ids() {
     '
 }
 
+# debugfs_root_mount_owned
+# Print a mounted debugfs root. When none is mounted, mount debugfs on
+# /sys/kernel/debug and set DEBUGFS_MOUNTED_BY_TEST=1 so the caller's cleanup
+# can call debugfs_release_owned_mount. Returns 1 when debugfs is unavailable.
+# Call without command substitution to keep the ownership flag, the root is
+# returned in DEBUGFS_ROOT.
+# shellcheck disable=SC2317
+debugfs_root_mount_owned() {
+    DEBUGFS_ROOT=""
+    if DEBUGFS_ROOT=$(socinfra_debugfs_root); then
+        return 0
+    fi
+    [ -d /sys/kernel/debug ] || return 1
+    command -v mount >/dev/null 2>&1 || return 1
+    mount -t debugfs debugfs /sys/kernel/debug >/dev/null 2>&1 || return 1
+    # shellcheck disable=SC2034 # Read by debugfs_release_owned_mount.
+    DEBUGFS_MOUNTED_BY_TEST=1
+    # shellcheck disable=SC2034 # Read by the caller.
+    DEBUGFS_ROOT=/sys/kernel/debug
+    return 0
+}
+
+# debugfs_release_owned_mount
+# Unmount debugfs only when debugfs_root_mount_owned mounted it.
+# Returns 1 when the owned mount could not be removed.
+# shellcheck disable=SC2317
+debugfs_release_owned_mount() {
+    [ "${DEBUGFS_MOUNTED_BY_TEST:-0}" -eq 1 ] || return 0
+    umount /sys/kernel/debug 2>/dev/null || return 1
+    DEBUGFS_MOUNTED_BY_TEST=0
+    return 0
+}
+
+# arch_timer_rate_hz
+# Print the Arm generic timer frequency in Hz. Uses the clock-frequency of the
+# arm,armv8-timer DT node when firmware sets one, else the kernel boot log line
+# "arch_timer: cp15 timer(s) running at 19.20MHz". Returns 1 when neither is
+# available.
+# shellcheck disable=SC2317
+arch_timer_rate_hz() {
+    atr_node=$(dt_list_compatible_nodes arm,armv8-timer 2>/dev/null | head -n 1)
+    if [ -n "$atr_node" ] &&
+       atr_hex=$(dt_property_hex "$atr_node" clock-frequency 2>/dev/null) &&
+       [ "${#atr_hex}" -eq 8 ] && [ "$((0x$atr_hex))" -gt 0 ]; then
+        printf '%s\n' "$((0x$atr_hex))"
+        return 0
+    fi
+    command -v dmesg >/dev/null 2>&1 || return 1
+    dmesg 2>/dev/null |
+        sed -n 's/.*arch_timer: .*running at \([0-9][0-9]*\.[0-9]*\)MHz.*/\1/p' |
+        awk 'NR == 1 { printf "%.0f\n", $1 * 1000000; found = 1 } END { exit !found }'
+}
+
 # socinfra_check_clk_rates <debugfs_root> <clock_name_prefix> <report_file>
 # Reads <debugfs_root>/clk/<prefix>*/clk_rate and checks that every file holds
 # exactly one non-negative integer. The content is validated as read, so a value
@@ -13116,6 +13169,22 @@ read_first_line() {
     if [ -r "$file" ]; then
         sed -n '1p' "$file" 2>/dev/null
     fi
+}
+
+# online_cpu_count
+# Print the number of online CPUs from /sys/devices/system/cpu/online, else
+# from /proc/cpuinfo, and 1 when neither is readable.
+online_cpu_count() {
+    occ_list=$(cat /sys/devices/system/cpu/online 2>/dev/null || true)
+    if [ -n "$occ_list" ]; then
+        occ_n=$(expand_cpu_list "$occ_list" | wc -l | tr -d ' ')
+    else
+        occ_n=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || true)
+    fi
+    case "$occ_n" in
+        ''|*[!0-9]*|0) occ_n=1 ;;
+    esac
+    printf '%s\n' "$occ_n"
 }
 
 # Expand Linux CPU list format.
