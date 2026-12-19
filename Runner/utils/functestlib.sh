@@ -5116,6 +5116,43 @@ platform_device_driver_name() {
     basename "$pddn_driver_path"
 }
 
+# sysfs_write_rejected <attribute> <value>
+# Returns 0 when the kernel rejects writing <value> to <attribute>, 1 when the
+# write is accepted and 3 when the attribute is missing. The write runs in a
+# subshell, so the failed redirection cannot end the caller.
+sysfs_write_rejected() {
+    [ -e "${1:-}" ] || return 3
+    if (printf '%s\n' "$2" >"$1") 2>/dev/null; then
+        return 1
+    fi
+    return 0
+}
+
+# device_wait_runtime_status <device-dir> <status> <timeout-seconds>
+# Waits until <device-dir>/power/runtime_status reads <status>, polling every
+# 0.1 s where sleep accepts fractions. Prints the last status read. Returns 0
+# on a match, 1 on timeout and 3 when the device exposes no runtime status.
+device_wait_runtime_status() {
+    dwrs_file="${1:-}/power/runtime_status"
+    [ -r "$dwrs_file" ] || return 3
+    dwrs_left=$(( ${3:-5} * 10 ))
+    dwrs_step=0.1
+    sleep "$dwrs_step" 2>/dev/null || dwrs_step=1
+    [ "$dwrs_step" = 1 ] && dwrs_left=${3:-5}
+    while :; do
+        dwrs_now=$(cat "$dwrs_file" 2>/dev/null || true)
+        if [ "$dwrs_now" = "$2" ]; then
+            printf '%s\n' "$dwrs_now"
+            return 0
+        fi
+        [ "$dwrs_left" -gt 0 ] || break
+        sleep "$dwrs_step"
+        dwrs_left=$((dwrs_left - 1))
+    done
+    printf '%s\n' "${dwrs_now:-unreadable}"
+    return 1
+}
+
 # iommu_validate_runtime_devices <result-directory> [all|registered]
 # Validate enabled DT DMA contexts against their exact runtime bus devices.
 # Container parents need no group when the DT assigns DMA to child contexts.
