@@ -1,0 +1,78 @@
+{
+  "ExecutionMode": "Sequential",
+  "TestCases": [
+    {
+      "Name": "Test 1",
+      "TestConfigs": {
+        "VideoDevice": "/dev/video1",
+        "Domain": "Encoder",
+        "InputPath": "/usr/v4l2/input/spincalendar_720p_30000_nv12_ubwc.yuv",
+        "NumFrames": 300,
+        "CodecName": "HEVC",
+        "PixelFormat": "QC08C",
+        "Width": 1280,
+        "Height": 720,
+        "Outputpath": "../Video_V4L2_config1/H265_Encoder_QC08C_RandomIntraRefresh_1280x720.265",
+        "UseMinBufferCtrl": false,
+        "InputBufferCount": 32,
+        "OutputBufferCount": 32,
+        "OperatingRate": 15,
+        "FrameRate": 15,
+        "StaticControls": [
+          {
+            "Id": "Profile",
+            "Vtype": "String",
+            "Value": "MAIN"
+          },
+          {
+            "Id": "Level",
+            "Vtype": "String",
+            "Value": "5.0"
+          },
+          {
+            "Id": "FrameRC",
+            "Vtype": "Int",
+            "Value": 1
+          },
+          {
+            "Id": "BitRate",
+            "Vtype": "Int",
+            "Value": 470400
+          },
+          {
+            "Id": "BitRateMode",
+            "Vtype": "String",
+            "Value": "CBR"
+          },
+          {
+            "Id": "PrefixHeaderMode",
+            "Vtype": "String",
+            "Value": "JOINED"
+          },
+          {
+            "Id": "Tier",
+            "Vtype": "String",
+            "Value": "HIGH"
+          },
+          {
+            "Id": "IntraRefreshPeriod",
+            "Vtype": "Int",
+            "Value": 6
+          },
+          {
+            "Id": "IntraRefreshType",
+            "Vtype": "String",
+            "Value": "RANDOM"
+          },
+          {
+            "Id": "GOPSize",
+            "Vtype": "Int",
+            "Value": 149
+          }
+        ],
+        "DynamicControls": [],
+        "MemoryType": "MMAP"
+      }
+    }
+  ]
+}

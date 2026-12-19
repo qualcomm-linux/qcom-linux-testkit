@@ -54,7 +54,9 @@ run:
       echo "DEBUG: TARGET='${TARGET:-}' DEVTYPE='${DEVTYPE:-}' -> TL='$TL' PLAT='$PLAT'"
 
       # Common args (local clips; no Wi-Fi/TAR_URL needed)
-      ARGS_COMMON="--clips-tar $CLIPS_TAR --app /data/vendor/iris_test_app/iris_v4l2_test $PLAT --retry-on-fail 2 --loglevel 15"
+      # CLIPS_DEST must match the absolute InputPath prefix in the JSON configs
+      # (/usr/v4l2/input/...) so the archive is extracted to the right place.
+      ARGS_COMMON="--clips-tar $CLIPS_TAR --clips-dest /usr/v4l2/input --app /data/vendor/iris_test_app/iris_v4l2_test $PLAT --retry-on-fail 2 --loglevel 15"
 
       # --- BASE (upstream) only ---
       ARGS_BASE="--stack base $ARGS_COMMON"

@@ -9,6 +9,7 @@ metadata:
     on Qualcomm Linux platforms using iris_v4l2_test.
     Input clip must be pre-staged to /usr/v4l2/input/ on the device.
     Clip: 1080p24_ParkScene_nv12_ubwc.yuv (QC08C/UBWC NV12, 1920x1080).
+    Covers: PR03290 (H.264 Encoder), PR41684 (Input Pixel Formats (Encoder)), PR13445 (Multi-Slice Based Encode).
   os:
     - linux
   scope:

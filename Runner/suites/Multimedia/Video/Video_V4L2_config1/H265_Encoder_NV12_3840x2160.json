@@ -1,0 +1,68 @@
+{
+  "ExecutionMode": "Sequential",
+  "TestCases": [
+    {
+      "Name": "Test 1",
+      "TestConfigs": {
+        "VideoDevice": "/dev/video1",
+        "Domain": "Encoder",
+        "InputPath": "/usr/v4l2/input/in_to_tree_2160p50_nv12_80.yuv",
+        "NumFrames": 30,
+        "CodecName": "HEVC",
+        "PixelFormat": "NV12",
+        "Width": 3840,
+        "Height": 2160,
+        "Outputpath": "../Video_V4L2_config1/H265_Encoder_NV12_3840x2160.265",
+        "UseMinBufferCtrl": false,
+        "InputBufferCount": 32,
+        "OutputBufferCount": 32,
+        "OperatingRate": 30,
+        "FrameRate": 30,
+        "StaticControls": [
+          {
+            "Id": "Profile",
+            "Vtype": "String",
+            "Value": "MAIN"
+          },
+          {
+            "Id": "Level",
+            "Vtype": "String",
+            "Value": "5.0"
+          },
+          {
+            "Id": "FrameRC",
+            "Vtype": "Int",
+            "Value": 1
+          },
+          {
+            "Id": "BitRate",
+            "Vtype": "Int",
+            "Value": 25000000
+          },
+          {
+            "Id": "BitRateMode",
+            "Vtype": "String",
+            "Value": "VBR"
+          },
+          {
+            "Id": "PrefixHeaderMode",
+            "Vtype": "String",
+            "Value": "JOINED"
+          },
+          {
+            "Id": "Tier",
+            "Vtype": "String",
+            "Value": "HIGH"
+          },
+          {
+            "Id": "GOPSize",
+            "Vtype": "Int",
+            "Value": 29
+          }
+        ],
+        "DynamicControls": [],
+        "MemoryType": "MMAP"
+      }
+    }
+  ]
+}
