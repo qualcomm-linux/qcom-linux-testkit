@@ -1,0 +1,18 @@
+metadata:
+  name: Remoteproc_Firmware_Layout_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate that each remote processor image fits its reserved-memory carveout under the Qualcomm MDT loader rules, relocatable or fixed, with its split segments and hash segment, and that it booted from that carveout"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  PROCESSORS: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Remoteproc_Firmware_Layout_Validation
+    - ./run.sh ${PROCESSORS:+--processors "$PROCESSORS"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Remoteproc_Firmware_Layout_Validation.res || true

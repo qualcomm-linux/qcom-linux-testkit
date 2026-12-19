@@ -1,0 +1,18 @@
+metadata:
+  name: Modem_Remoteproc_Boot_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate that each enabled modem remote processor booted through remoteproc, is running with no crash since boot and opened rpmsg channels on its GLINK or SMD edge, without stopping or restarting it"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  BOOT_TO: 30
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Modem_Remoteproc_Boot_Validation
+    - ./run.sh --boot-to "$BOOT_TO" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Modem_Remoteproc_Boot_Validation.res || true
