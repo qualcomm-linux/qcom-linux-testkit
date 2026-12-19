@@ -1,0 +1,26 @@
+metadata:
+  name: Warm_Reboot_Cycle_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Request an orderly reboot and require Linux to boot again, the previous boot to end in the kernel restart path and no crash record in pstore"
+  os:
+    - linux
+  scope:
+    - functional
+
+testkit:
+  reboot:
+    mode: warm
+    minutes: 10
+
+params:
+  PHASE: "arm"
+  STATE_DIR: null
+  DELAY: "15"
+  FALLBACK_REBOOT: "1"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Warm_Reboot_Cycle_Validation
+    - ./run.sh --phase "${PHASE}" ${STATE_DIR:+--state-dir "${STATE_DIR}"} --delay "${DELAY}" --fallback-reboot "${FALLBACK_REBOOT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Warm_Reboot_Cycle_Validation.res || true

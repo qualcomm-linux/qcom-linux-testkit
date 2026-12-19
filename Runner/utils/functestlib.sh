@@ -5344,6 +5344,40 @@ kernel_modules_for_modalias() {
     printf '%s\n' "$kmfm_modules"
 }
 
+# device_probe_deferred_reason <device-name>
+# Prints the reason that <debugfs>/devices_deferred records for a device whose
+# probe is deferred, such as a missing supplier. Returns 1 when the device is
+# not listed or debugfs is unavailable, and 3 for an empty name.
+device_probe_deferred_reason() {
+    [ -n "$1" ] || return 3
+    dpdr_root=$(socinfra_debugfs_root 2>/dev/null) || return 1
+    [ -r "$dpdr_root/devices_deferred" ] || return 1
+    awk -F '\t' -v d="$1" '$1 == d { print ($2 != "" ? $2 : "no reason recorded"); f = 1; exit } END { exit !f }' \
+        "$dpdr_root/devices_deferred"
+}
+
+# device_unbound_reason <device-dir>
+# Prints why a device has no bound driver: its deferred-probe reason, a
+# module that matches its modalias but is not bound, or no module for its
+# modalias. Always returns 0.
+device_unbound_reason() {
+    if dur_why=$(device_probe_deferred_reason "${1##*/}"); then
+        printf 'probe deferred: %s\n' "$dur_why"
+        return 0
+    fi
+    dur_alias=$(cat "$1/modalias" 2>/dev/null) || dur_alias=""
+    if [ -z "$dur_alias" ]; then
+        printf 'the device reports no modalias\n'
+        return 0
+    fi
+    dur_mods=$(kernel_modules_for_modalias "$dur_alias" 2>/dev/null)
+    case $? in
+        0) printf 'module %s matches modalias %s but is not bound\n' "$(printf '%s' "$dur_mods" | tr '\n' ' ' | sed 's/ $//')" "$dur_alias" ;;
+        1) printf 'modprobe resolves no module for modalias %s, so the driver is likely not built\n' "$dur_alias" ;;
+        *) printf 'modalias %s (module resolution unavailable)\n' "$dur_alias" ;;
+    esac
+}
+
 # kernel_module_runtime_origin <module-name>
 # Prints builtin, loaded, or the module file reported by the running image.
 # Returns 1 when the optional runtime metadata is unavailable.
@@ -13106,6 +13140,19 @@ is_unsigned_number() {
             return 0
             ;;
     esac
+}
+
+# sysfs_attr_write <file> <value> <error-file>
+# Write one value to a sysfs attribute. Returns the write status. On failure
+# <error-file> holds the kernel's errno string (such as "Invalid argument")
+# without the shell's script, line and printf prefix; it is empty on success.
+sysfs_attr_write() {
+    if saw_err=$( (printf '%s\n' "$2" >"$1") 2>&1); then
+        : >"$3"
+        return 0
+    fi
+    printf '%s\n' "$saw_err" | sed '$!d; s/.*: //' >"$3"
+    return 1
 }
 
 # Read the first line from a sysfs/procfs file.

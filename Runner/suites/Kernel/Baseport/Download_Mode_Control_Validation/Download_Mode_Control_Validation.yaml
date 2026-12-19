@@ -1,0 +1,18 @@
+metadata:
+  name: Download_Mode_Control_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of runtime control of the qcom_scm crash dump download mode and minidump destination without crashing the target"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  MODES: "off,full"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Download_Mode_Control_Validation
+    - ./run.sh --modes "${MODES}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Download_Mode_Control_Validation.res || true
