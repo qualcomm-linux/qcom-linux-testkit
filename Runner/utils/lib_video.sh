@@ -882,6 +882,70 @@ video_detect_platform() {
 }
 
 # -----------------------------------------------------------------------------
+# video_config_unsupported_reason <cfg_json> [platform]
+# Returns a human-readable reason string when <cfg_json> requires hardware
+# features that are not present on <platform> (shikra or agatti), or an empty
+# string when the config is fully supported.  Callers should SKIP the test
+# when the return value is non-empty.
+#
+# Features gated on Shikra/Agatti:
+#   - QC08C (UBWC 8-bit) pixel format
+#   - QC10C (HDR10/UBWC 10-bit) pixel format
+#   - AV1 codec
+#   - Rotate/Flip controls
+#   - 4K (Width >= 3840)
+# -----------------------------------------------------------------------------
+video_config_unsupported_reason() {
+    _vcur_cfg="${1:-}"
+    _vcur_plat="${2:-}"
+
+    # Auto-detect platform when not supplied
+    if [ -z "$_vcur_plat" ]; then
+        _vcur_plat="$(video_detect_platform)"
+    fi
+
+    # Only shikra and agatti have known feature gaps; all other platforms pass
+    case "$_vcur_plat" in
+        shikra|agatti) ;;
+        *) return 0 ;;
+    esac
+
+    [ -f "$_vcur_cfg" ] || return 0
+
+    # QC08C (UBWC 8-bit) — not supported on Shikra/Agatti
+    if grep -qE '"PixelFormat"[[:space:]]*:[[:space:]]*"QC08C"' "$_vcur_cfg" 2>/dev/null; then
+        printf '%s\n' "QC08C pixel format not supported on $_vcur_plat"
+        return 0
+    fi
+
+    # QC10C (HDR10/UBWC 10-bit) — not supported on Shikra/Agatti
+    if grep -qE '"PixelFormat"[[:space:]]*:[[:space:]]*"QC10C"' "$_vcur_cfg" 2>/dev/null; then
+        printf '%s\n' "QC10C/HDR10 pixel format not supported on $_vcur_plat"
+        return 0
+    fi
+
+    # AV1 codec — not supported on Shikra/Agatti
+    if grep -qE '"CodecName"[[:space:]]*:[[:space:]]*"AV1"' "$_vcur_cfg" 2>/dev/null; then
+        printf '%s\n' "AV1 codec not supported on $_vcur_plat"
+        return 0
+    fi
+
+    # Rotate/Flip controls — not supported on Shikra/Agatti
+    if grep -qE '"Rotate"|"HFlip"|"VFlip"' "$_vcur_cfg" 2>/dev/null; then
+        printf '%s\n' "Rotate/Flip control not supported on $_vcur_plat"
+        return 0
+    fi
+
+    # 4K (Width >= 3840) — not supported on Shikra/Agatti
+    if grep -qE '"Width"[[:space:]]*:[[:space:]]*3[89][0-9][0-9]|"Width"[[:space:]]*:[[:space:]]*[4-9][0-9][0-9][0-9]' "$_vcur_cfg" 2>/dev/null; then
+        printf '%s\n' "4K (Width>=3840) not supported on $_vcur_plat"
+        return 0
+    fi
+
+    return 0
+}
+
+# -----------------------------------------------------------------------------
 # Validation helpers
 # -----------------------------------------------------------------------------
 video_validate_upstream_loaded() {

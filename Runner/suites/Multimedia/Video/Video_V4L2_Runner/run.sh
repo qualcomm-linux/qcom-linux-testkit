@@ -1443,6 +1443,20 @@ while IFS= read -r cfg; do
         continue
     fi
 
+    # --- Platform feature-support SKIP for Shikra/Agatti ---
+    # video_config_unsupported_reason() is defined in lib_video.sh; covers
+    # QC08C, QC10C/HDR, AV1 codec, Rotate/Flip controls, and 4K (Width>=3840).
+    # Uses video_detect_platform() — consistent with the stack-selection above.
+    # Uses 'continue' (not 'exit 0') so send-to-lava.sh in the YAML still runs.
+    _plat_unsup="$(video_config_unsupported_reason "$cfg")"
+    if [ -n "$_plat_unsup" ]; then
+        log_skip "[$id] SKIP - $_plat_unsup"
+        printf '%s\n' "$id SKIP $_plat_unsup" >> "$LOG_DIR/summary.txt"
+        printf '%s\n' "$mode,$id,SKIP,$_plat_unsup,0,0,0" >> "$LOG_DIR/results.csv"
+        skip=$((skip + 1))
+        continue
+    fi
+
     # -----------------------------------------------------------------------
     # Stage the effective config once per test case, before the repeat loop.
     # Both normal runs and retries use the same staged path so they cannot

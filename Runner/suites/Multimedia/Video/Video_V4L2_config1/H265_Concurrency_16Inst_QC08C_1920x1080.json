@@ -1,0 +1,645 @@
+{
+  "ExecutionMode": "Concurrent",
+  "TestCases": [
+    {
+      "Name": "Test_1",
+      "TestConfigs": {
+        "Domain": "Decoder",
+        "InputPath": "/usr/v4l2/input/Allegro_HEVC_Main_HT50_FUNNY_00_1920x1080@60Hz_2.8.bin",
+        "NumFrames": 10,
+        "CodecName": "HEVC",
+        "PixelFormat": "QC08C",
+        "Width": 1920,
+        "Height": 1080,
+        "Outputpath": "../Video_V4L2_config1/H265_Concurrency_16Inst_QC08C_1920x1080_1.yuv",
+        "InputBufferCount": 4,
+        "OutputBufferCount": 4,
+        "UseMinBufferCtrl": false,
+        "MemoryType": "MMAP"
+      }
+    },
+    {
+      "Name": "Test_2",
+      "TestConfigs": {
+        "Domain": "Decoder",
+        "InputPath": "/usr/v4l2/input/Allegro_HEVC_Main_HT50_FUNNY_00_1920x1080@60Hz_2.8.bin",
+        "NumFrames": 10,
+        "CodecName": "HEVC",
+        "PixelFormat": "QC08C",
+        "Width": 1920,
+        "Height": 1080,
+        "Outputpath": "../Video_V4L2_config1/H265_Concurrency_16Inst_QC08C_1920x1080_2.yuv",
+        "InputBufferCount": 4,
+        "OutputBufferCount": 4,
+        "UseMinBufferCtrl": false,
+        "MemoryType": "MMAP"
+      }
+    },
+    {
+      "Name": "Test_3",
+      "TestConfigs": {
+        "Domain": "Decoder",
+        "InputPath": "/usr/v4l2/input/Allegro_HEVC_Main_HT50_FUNNY_00_1920x1080@60Hz_2.8.bin",
+        "NumFrames": 10,
+        "CodecName": "HEVC",
+        "PixelFormat": "QC08C",
+        "Width": 1920,
+        "Height": 1080,
+        "Outputpath": "../Video_V4L2_config1/H265_Concurrency_16Inst_QC08C_1920x1080_3.yuv",
+        "InputBufferCount": 4,
+        "OutputBufferCount": 4,
+        "UseMinBufferCtrl": false,
+        "MemoryType": "MMAP"
+      }
+    },
+    {
+      "Name": "Test_4",
+      "TestConfigs": {
+        "Domain": "Decoder",
+        "InputPath": "/usr/v4l2/input/Allegro_HEVC_Main_HT50_FUNNY_00_1920x1080@60Hz_2.8.bin",
+        "NumFrames": 10,
+        "CodecName": "HEVC",
+        "PixelFormat": "QC08C",
+        "Width": 1920,
+        "Height": 1080,
+        "Outputpath": "../Video_V4L2_config1/H265_Concurrency_16Inst_QC08C_1920x1080_4.yuv",
+        "InputBufferCount": 4,
+        "OutputBufferCount": 4,
+        "UseMinBufferCtrl": false,
+        "MemoryType": "MMAP"
+      }
+    },
+    {
+      "Name": "Test_5",
+      "TestConfigs": {
+        "Domain": "Decoder",
+        "InputPath": "/usr/v4l2/input/Allegro_HEVC_Main_HT50_INTRA_08_1920x1080@60Hz_3.1.bin",
+        "NumFrames": 10,
+        "CodecName": "HEVC",
+        "PixelFormat": "QC08C",
+        "Width": 1920,
+        "Height": 1080,
+        "Outputpath": "../Video_V4L2_config1/H265_Concurrency_16Inst_QC08C_1920x1080_5.yuv",
+        "InputBufferCount": 4,
+        "OutputBufferCount": 4,
+        "UseMinBufferCtrl": false,
+        "MemoryType": "MMAP"
+      }
+    },
+    {
+      "Name": "Test_6",
+      "TestConfigs": {
+        "Domain": "Decoder",
+        "InputPath": "/usr/v4l2/input/Allegro_HEVC_Main_HT50_INTRA_08_1920x1080@60Hz_3.1.bin",
+        "NumFrames": 10,
+        "CodecName": "HEVC",
+        "PixelFormat": "QC08C",
+        "Width": 1920,
+        "Height": 1080,
+        "Outputpath": "../Video_V4L2_config1/H265_Concurrency_16Inst_QC08C_1920x1080_6.yuv",
+        "InputBufferCount": 4,
+        "OutputBufferCount": 4,
+        "UseMinBufferCtrl": false,
+        "MemoryType": "MMAP"
+      }
+    },
+    {
+      "Name": "Test_7",
+      "TestConfigs": {
+        "Domain": "Decoder",
+        "InputPath": "/usr/v4l2/input/Allegro_HEVC_Main_HT50_INTRA_08_1920x1080@60Hz_3.1.bin",
+        "NumFrames": 10,
+        "CodecName": "HEVC",
+        "PixelFormat": "QC08C",
+        "Width": 1920,
+        "Height": 1080,
+        "Outputpath": "../Video_V4L2_config1/H265_Concurrency_16Inst_QC08C_1920x1080_7.yuv",
+        "InputBufferCount": 4,
+        "OutputBufferCount": 4,
+        "UseMinBufferCtrl": false,
+        "MemoryType": "MMAP"
+      }
+    },
+    {
+      "Name": "Test_8",
+      "TestConfigs": {
+        "Domain": "Decoder",
+        "InputPath": "/usr/v4l2/input/Allegro_HEVC_Main_HT50_INTRA_08_1920x1080@60Hz_3.1.bin",
+        "NumFrames": 10,
+        "CodecName": "HEVC",
+        "PixelFormat": "QC08C",
+        "Width": 1920,
+        "Height": 1080,
+        "Outputpath": "../Video_V4L2_config1/H265_Concurrency_16Inst_QC08C_1920x1080_8.yuv",
+        "InputBufferCount": 4,
+        "OutputBufferCount": 4,
+        "UseMinBufferCtrl": false,
+        "MemoryType": "MMAP"
+      }
+    },
+    {
+      "Name": "Test_9",
+      "TestConfigs": {
+        "VideoDevice": "/dev/video1",
+        "Domain": "Encoder",
+        "InputPath": "/usr/v4l2/input/1080p24_ParkScene_nv12_ubwc.yuv",
+        "NumFrames": 50,
+        "CodecName": "HEVC",
+        "PixelFormat": "QC08C",
+        "Width": 1920,
+        "Height": 1080,
+        "Outputpath": "../Video_V4L2_config1/H265_Concurrency_16Inst_QC08C_1920x1080_9.265",
+        "UseMinBufferCtrl": false,
+        "InputBufferCount": 4,
+        "OutputBufferCount": 4,
+        "OperatingRate": 10,
+        "FrameRate": 10,
+        "StaticControls": [
+          {
+            "Id": "Profile",
+            "Vtype": "String",
+            "Value": "MAIN"
+          },
+          {
+            "Id": "Level",
+            "Vtype": "String",
+            "Value": "5.0"
+          },
+          {
+            "Id": "FrameRC",
+            "Vtype": "Int",
+            "Value": 1
+          },
+          {
+            "Id": "BitRate",
+            "Vtype": "Int",
+            "Value": 1680000
+          },
+          {
+            "Id": "BitRateMode",
+            "Vtype": "String",
+            "Value": "CBR"
+          },
+          {
+            "Id": "PrefixHeaderMode",
+            "Vtype": "String",
+            "Value": "JOINED"
+          },
+          {
+            "Id": "Tier",
+            "Vtype": "String",
+            "Value": "HIGH"
+          },
+          {
+            "Id": "GOPSize",
+            "Vtype": "Int",
+            "Value": 19
+          }
+        ],
+        "DynamicControls": [],
+        "MemoryType": "MMAP"
+      }
+    },
+    {
+      "Name": "Test_10",
+      "TestConfigs": {
+        "VideoDevice": "/dev/video1",
+        "Domain": "Encoder",
+        "InputPath": "/usr/v4l2/input/1080p24_ParkScene_nv12_ubwc.yuv",
+        "NumFrames": 50,
+        "CodecName": "HEVC",
+        "PixelFormat": "QC08C",
+        "Width": 1920,
+        "Height": 1080,
+        "Outputpath": "../Video_V4L2_config1/H265_Concurrency_16Inst_QC08C_1920x1080_10.265",
+        "UseMinBufferCtrl": false,
+        "InputBufferCount": 4,
+        "OutputBufferCount": 4,
+        "OperatingRate": 10,
+        "FrameRate": 10,
+        "StaticControls": [
+          {
+            "Id": "Profile",
+            "Vtype": "String",
+            "Value": "MAIN"
+          },
+          {
+            "Id": "Level",
+            "Vtype": "String",
+            "Value": "5.0"
+          },
+          {
+            "Id": "FrameRC",
+            "Vtype": "Int",
+            "Value": 1
+          },
+          {
+            "Id": "BitRate",
+            "Vtype": "Int",
+            "Value": 1680000
+          },
+          {
+            "Id": "BitRateMode",
+            "Vtype": "String",
+            "Value": "CBR"
+          },
+          {
+            "Id": "PrefixHeaderMode",
+            "Vtype": "String",
+            "Value": "JOINED"
+          },
+          {
+            "Id": "Tier",
+            "Vtype": "String",
+            "Value": "HIGH"
+          },
+          {
+            "Id": "GOPSize",
+            "Vtype": "Int",
+            "Value": 19
+          }
+        ],
+        "DynamicControls": [],
+        "MemoryType": "MMAP"
+      }
+    },
+    {
+      "Name": "Test_11",
+      "TestConfigs": {
+        "VideoDevice": "/dev/video1",
+        "Domain": "Encoder",
+        "InputPath": "/usr/v4l2/input/1080p24_ParkScene_nv12_ubwc.yuv",
+        "NumFrames": 50,
+        "CodecName": "HEVC",
+        "PixelFormat": "QC08C",
+        "Width": 1920,
+        "Height": 1080,
+        "Outputpath": "../Video_V4L2_config1/H265_Concurrency_16Inst_QC08C_1920x1080_11.265",
+        "UseMinBufferCtrl": false,
+        "InputBufferCount": 4,
+        "OutputBufferCount": 4,
+        "OperatingRate": 10,
+        "FrameRate": 10,
+        "StaticControls": [
+          {
+            "Id": "Profile",
+            "Vtype": "String",
+            "Value": "MAIN"
+          },
+          {
+            "Id": "Level",
+            "Vtype": "String",
+            "Value": "5.0"
+          },
+          {
+            "Id": "FrameRC",
+            "Vtype": "Int",
+            "Value": 1
+          },
+          {
+            "Id": "BitRate",
+            "Vtype": "Int",
+            "Value": 1680000
+          },
+          {
+            "Id": "BitRateMode",
+            "Vtype": "String",
+            "Value": "CBR"
+          },
+          {
+            "Id": "PrefixHeaderMode",
+            "Vtype": "String",
+            "Value": "JOINED"
+          },
+          {
+            "Id": "Tier",
+            "Vtype": "String",
+            "Value": "HIGH"
+          },
+          {
+            "Id": "GOPSize",
+            "Vtype": "Int",
+            "Value": 19
+          }
+        ],
+        "DynamicControls": [],
+        "MemoryType": "MMAP"
+      }
+    },
+    {
+      "Name": "Test_12",
+      "TestConfigs": {
+        "VideoDevice": "/dev/video1",
+        "Domain": "Encoder",
+        "InputPath": "/usr/v4l2/input/1080p24_ParkScene_nv12_ubwc.yuv",
+        "NumFrames": 50,
+        "CodecName": "HEVC",
+        "PixelFormat": "QC08C",
+        "Width": 1920,
+        "Height": 1080,
+        "Outputpath": "../Video_V4L2_config1/H265_Concurrency_16Inst_QC08C_1920x1080_12.265",
+        "UseMinBufferCtrl": false,
+        "InputBufferCount": 4,
+        "OutputBufferCount": 4,
+        "OperatingRate": 10,
+        "FrameRate": 10,
+        "StaticControls": [
+          {
+            "Id": "Profile",
+            "Vtype": "String",
+            "Value": "MAIN"
+          },
+          {
+            "Id": "Level",
+            "Vtype": "String",
+            "Value": "5.0"
+          },
+          {
+            "Id": "FrameRC",
+            "Vtype": "Int",
+            "Value": 1
+          },
+          {
+            "Id": "BitRate",
+            "Vtype": "Int",
+            "Value": 1680000
+          },
+          {
+            "Id": "BitRateMode",
+            "Vtype": "String",
+            "Value": "CBR"
+          },
+          {
+            "Id": "PrefixHeaderMode",
+            "Vtype": "String",
+            "Value": "JOINED"
+          },
+          {
+            "Id": "Tier",
+            "Vtype": "String",
+            "Value": "HIGH"
+          },
+          {
+            "Id": "GOPSize",
+            "Vtype": "Int",
+            "Value": 19
+          }
+        ],
+        "DynamicControls": [],
+        "MemoryType": "MMAP"
+      }
+    },
+    {
+      "Name": "Test_13",
+      "TestConfigs": {
+        "VideoDevice": "/dev/video1",
+        "Domain": "Encoder",
+        "InputPath": "/usr/v4l2/input/1080p24_ParkScene_nv12_ubwc.yuv",
+        "NumFrames": 50,
+        "CodecName": "HEVC",
+        "PixelFormat": "QC08C",
+        "Width": 1920,
+        "Height": 1080,
+        "Outputpath": "../Video_V4L2_config1/H265_Concurrency_16Inst_QC08C_1920x1080_13.265",
+        "UseMinBufferCtrl": false,
+        "InputBufferCount": 4,
+        "OutputBufferCount": 4,
+        "OperatingRate": 10,
+        "FrameRate": 10,
+        "StaticControls": [
+          {
+            "Id": "Profile",
+            "Vtype": "String",
+            "Value": "MAIN"
+          },
+          {
+            "Id": "Level",
+            "Vtype": "String",
+            "Value": "5.0"
+          },
+          {
+            "Id": "FrameRC",
+            "Vtype": "Int",
+            "Value": 1
+          },
+          {
+            "Id": "BitRate",
+            "Vtype": "Int",
+            "Value": 1680000
+          },
+          {
+            "Id": "BitRateMode",
+            "Vtype": "String",
+            "Value": "CBR"
+          },
+          {
+            "Id": "PrefixHeaderMode",
+            "Vtype": "String",
+            "Value": "JOINED"
+          },
+          {
+            "Id": "Tier",
+            "Vtype": "String",
+            "Value": "HIGH"
+          },
+          {
+            "Id": "GOPSize",
+            "Vtype": "Int",
+            "Value": 19
+          }
+        ],
+        "DynamicControls": [],
+        "MemoryType": "MMAP"
+      }
+    },
+    {
+      "Name": "Test_14",
+      "TestConfigs": {
+        "VideoDevice": "/dev/video1",
+        "Domain": "Encoder",
+        "InputPath": "/usr/v4l2/input/1080p24_ParkScene_nv12_ubwc.yuv",
+        "NumFrames": 50,
+        "CodecName": "HEVC",
+        "PixelFormat": "QC08C",
+        "Width": 1920,
+        "Height": 1080,
+        "Outputpath": "../Video_V4L2_config1/H265_Concurrency_16Inst_QC08C_1920x1080_14.265",
+        "UseMinBufferCtrl": false,
+        "InputBufferCount": 4,
+        "OutputBufferCount": 4,
+        "OperatingRate": 10,
+        "FrameRate": 10,
+        "StaticControls": [
+          {
+            "Id": "Profile",
+            "Vtype": "String",
+            "Value": "MAIN"
+          },
+          {
+            "Id": "Level",
+            "Vtype": "String",
+            "Value": "5.0"
+          },
+          {
+            "Id": "FrameRC",
+            "Vtype": "Int",
+            "Value": 1
+          },
+          {
+            "Id": "BitRate",
+            "Vtype": "Int",
+            "Value": 1680000
+          },
+          {
+            "Id": "BitRateMode",
+            "Vtype": "String",
+            "Value": "CBR"
+          },
+          {
+            "Id": "PrefixHeaderMode",
+            "Vtype": "String",
+            "Value": "JOINED"
+          },
+          {
+            "Id": "Tier",
+            "Vtype": "String",
+            "Value": "HIGH"
+          },
+          {
+            "Id": "GOPSize",
+            "Vtype": "Int",
+            "Value": 19
+          }
+        ],
+        "DynamicControls": [],
+        "MemoryType": "MMAP"
+      }
+    },
+    {
+      "Name": "Test_15",
+      "TestConfigs": {
+        "VideoDevice": "/dev/video1",
+        "Domain": "Encoder",
+        "InputPath": "/usr/v4l2/input/1080p24_ParkScene_nv12_ubwc.yuv",
+        "NumFrames": 50,
+        "CodecName": "HEVC",
+        "PixelFormat": "QC08C",
+        "Width": 1920,
+        "Height": 1080,
+        "Outputpath": "../Video_V4L2_config1/H265_Concurrency_16Inst_QC08C_1920x1080_15.265",
+        "UseMinBufferCtrl": false,
+        "InputBufferCount": 4,
+        "OutputBufferCount": 4,
+        "OperatingRate": 10,
+        "FrameRate": 10,
+        "StaticControls": [
+          {
+            "Id": "Profile",
+            "Vtype": "String",
+            "Value": "MAIN"
+          },
+          {
+            "Id": "Level",
+            "Vtype": "String",
+            "Value": "5.0"
+          },
+          {
+            "Id": "FrameRC",
+            "Vtype": "Int",
+            "Value": 1
+          },
+          {
+            "Id": "BitRate",
+            "Vtype": "Int",
+            "Value": 1680000
+          },
+          {
+            "Id": "BitRateMode",
+            "Vtype": "String",
+            "Value": "CBR"
+          },
+          {
+            "Id": "PrefixHeaderMode",
+            "Vtype": "String",
+            "Value": "JOINED"
+          },
+          {
+            "Id": "Tier",
+            "Vtype": "String",
+            "Value": "HIGH"
+          },
+          {
+            "Id": "GOPSize",
+            "Vtype": "Int",
+            "Value": 19
+          }
+        ],
+        "DynamicControls": [],
+        "MemoryType": "MMAP"
+      }
+    },
+    {
+      "Name": "Test_16",
+      "TestConfigs": {
+        "VideoDevice": "/dev/video1",
+        "Domain": "Encoder",
+        "InputPath": "/usr/v4l2/input/1080p24_ParkScene_nv12_ubwc.yuv",
+        "NumFrames": 50,
+        "CodecName": "HEVC",
+        "PixelFormat": "QC08C",
+        "Width": 1920,
+        "Height": 1080,
+        "Outputpath": "../Video_V4L2_config1/H265_Concurrency_16Inst_QC08C_1920x1080_16.265",
+        "UseMinBufferCtrl": false,
+        "InputBufferCount": 4,
+        "OutputBufferCount": 4,
+        "OperatingRate": 10,
+        "FrameRate": 10,
+        "StaticControls": [
+          {
+            "Id": "Profile",
+            "Vtype": "String",
+            "Value": "MAIN"
+          },
+          {
+            "Id": "Level",
+            "Vtype": "String",
+            "Value": "5.0"
+          },
+          {
+            "Id": "FrameRC",
+            "Vtype": "Int",
+            "Value": 1
+          },
+          {
+            "Id": "BitRate",
+            "Vtype": "Int",
+            "Value": 1680000
+          },
+          {
+            "Id": "BitRateMode",
+            "Vtype": "String",
+            "Value": "CBR"
+          },
+          {
+            "Id": "PrefixHeaderMode",
+            "Vtype": "String",
+            "Value": "JOINED"
+          },
+          {
+            "Id": "Tier",
+            "Vtype": "String",
+            "Value": "HIGH"
+          },
+          {
+            "Id": "GOPSize",
+            "Vtype": "Int",
+            "Value": 19
+          }
+        ],
+        "DynamicControls": [],
+        "MemoryType": "MMAP"
+      }
+    }
+  ]
+}

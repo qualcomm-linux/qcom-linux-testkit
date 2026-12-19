@@ -7,6 +7,7 @@ metadata:
     Linux platforms using iris_v4l2_test.
     Input clip must be pre-staged to /usr/v4l2/input/ on the device.
     Clip: AVC_High_352_288_60Iframe.264 (H264 AVC High profile, 352x288).
+    Covers: PR03154 (H.264 Non-secure Playback), PR41683 (Output Pixel Formats (Decoder)).
   os:
     - linux
   scope:
