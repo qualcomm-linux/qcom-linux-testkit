@@ -1,0 +1,19 @@
+metadata:
+  name: LSE_Atomics_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate Armv8.1 LSE atomics on every CPU, kernel boot capability and a verified stress-ng atomic workload"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  STRESS_SECONDS: "10"
+  WORKERS: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/LSE_Atomics_Validation
+    - ./run.sh --stress-seconds "${STRESS_SECONDS}" --workers "${WORKERS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh LSE_Atomics_Validation.res || true
