@@ -15,23 +15,23 @@ run:
         
         # ========== AudioPlayback Test Cases (5 configs) ==========
         
-        # Playback Test 1: playback_config1 (8KHz, 8-bit, 1ch)
+        # Playback Test 1: playback_config1 (16KHz, 16-bit, 2ch)
         - $PWD/suites/Multimedia/Audio/AudioPlayback/run.sh --clip-name "playback_config1" --res-suffix "Config1" --audio-clips-path /home/AudioClips/ --no-extract-assets || true
         - $PWD/utils/send-to-lava.sh $PWD/suites/Multimedia/Audio/AudioPlayback/AudioPlayback_Config1.res || true
         
-        # Playback Test 2: playback_config3 (16KHz, 16-bit, 2ch)
+        # Playback Test 2: playback_config3 (22.05KHz, 8-bit, 1ch)
         - $PWD/suites/Multimedia/Audio/AudioPlayback/run.sh --clip-name "playback_config3" --res-suffix "Config3" --audio-clips-path /home/AudioClips/ --no-extract-assets || true
         - $PWD/utils/send-to-lava.sh $PWD/suites/Multimedia/Audio/AudioPlayback/AudioPlayback_Config3.res || true
         
-        # Playback Test 3: playback_config5 (24KHz, 24-bit, 6ch)
+        # Playback Test 3: playback_config5 (24KHz, 32-bit, 1ch)
         - $PWD/suites/Multimedia/Audio/AudioPlayback/run.sh --clip-name "playback_config5" --res-suffix "Config5" --audio-clips-path /home/AudioClips/ --no-extract-assets || true
         - $PWD/utils/send-to-lava.sh $PWD/suites/Multimedia/Audio/AudioPlayback/AudioPlayback_Config5.res || true
         
-        # Playback Test 4: playback_config8 (32KHz, 16-bit, 2ch)
+        # Playback Test 4: playback_config8 (44.1KHz, 16-bit, 1ch)
         - $PWD/suites/Multimedia/Audio/AudioPlayback/run.sh --clip-name "playback_config8" --res-suffix "Config8" --audio-clips-path /home/AudioClips/ --no-extract-assets || true
         - $PWD/utils/send-to-lava.sh $PWD/suites/Multimedia/Audio/AudioPlayback/AudioPlayback_Config8.res || true
         
-        # Playback Test 5: playback_config10 (48KHz, 8-bit, 2ch)
+        # Playback Test 5: playback_config10 (8KHz, 8-bit, 1ch)
         - $PWD/suites/Multimedia/Audio/AudioPlayback/run.sh --clip-name "playback_config10" --res-suffix "Config10" --audio-clips-path /home/AudioClips/ --no-extract-assets || true
         - $PWD/utils/send-to-lava.sh $PWD/suites/Multimedia/Audio/AudioPlayback/AudioPlayback_Config10.res || true
         

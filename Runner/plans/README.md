@@ -38,6 +38,10 @@ Audio playback and recording publish separate IDs such as
 that previously matched only `AudioPlayback` or `AudioRecord` need to include
 these configuration suffixes. The existing route and duration selections are
 preserved. Audio stack discovery selects the installed base or overlay runtime.
+The recording steps use `record_config1`, `record_config2`, `record_config3`,
+`record_config7` and `record_config8`; `record_config8` records 48 KHz, 1ch.
+The AudioRecord README lists the rate and channel count of every record
+configuration.
 
 LAVA supplies `/Lava_binaries/AudioClips.tar.gz` and
 `/Lava_binaries/video_clips_iris.tar.gz`. Audio runners receive the extracted

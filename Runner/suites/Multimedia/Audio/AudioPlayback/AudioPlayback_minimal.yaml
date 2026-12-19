@@ -10,7 +10,7 @@ metadata:
     - functional
 
 params:
-  CLIPS_PATH: "/home/AudioClips"
+  AUDIO_CLIPS_BASE_DIR: "/home/AudioClips"
   BACKEND: "alsa"
   SINK: "speakers"
   LOOPS: "1"
@@ -20,5 +20,5 @@ run:
   steps:
     - REPO_PATH=$PWD
     - cd Runner/suites/Multimedia/Audio/AudioPlayback/
-    - ./run.sh --backend "${BACKEND}" --sink "${SINK}" --audio-clips-path "${CLIPS_PATH}" --loops "${LOOPS}" --timeout "${TIMEOUT}" --audio-bootstrap false || true
-    - ./send-to-lava.sh AudioPlayback.res
+    - ./run.sh --backend "${BACKEND}" --sink "${SINK}" --audio-clips-path "${AUDIO_CLIPS_BASE_DIR}" --loops "${LOOPS}" --timeout "${TIMEOUT}" --audio-bootstrap false || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh AudioPlayback.res
