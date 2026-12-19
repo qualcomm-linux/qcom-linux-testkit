@@ -1,0 +1,25 @@
+metadata:
+  name: lmcu-remoteproc
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate the LMCU (lpaicp) remoteproc with the shared DSP remoteproc runner"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  BOOT_TO: "10"
+  STOP_TO: "10"
+  START_TO: "10"
+  POLL_I: "1"
+  SSR: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/lmcu_remoteproc
+    - rm -f lmcu_remoteproc.res
+    - SSR_ARG=""
+    - if [ "${SSR:-0}" = "1" ]; then SSR_ARG="--ssr"; fi
+    - ../cdsp_remoteproc/run.sh --firmware lpaicp --testname lmcu_remoteproc --boot-to "${BOOT_TO:-10}" --stop-to "${STOP_TO:-10}" --start-to "${START_TO:-10}" --poll-i "${POLL_I:-1}" $SSR_ARG || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh lmcu_remoteproc.res --strict --expected-testcase-id lmcu_remoteproc
