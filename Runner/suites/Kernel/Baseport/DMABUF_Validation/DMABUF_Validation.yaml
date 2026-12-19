@@ -1,0 +1,15 @@
+metadata:
+  name: DMABUF_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "DMA-BUF kernel configuration and DMA heap device presence validation"
+  os:
+    - linux
+  scope:
+    - functional
+
+run:
+  steps:
+    - REPO_PATH="$PWD"
+    - cd "$REPO_PATH/Runner/suites/Kernel/Baseport/DMABUF_Validation"
+    - ./run.sh
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" DMABUF_Validation.res --strict --expected-testcase-id DMABUF_Validation'
