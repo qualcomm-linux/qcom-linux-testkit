@@ -5233,6 +5233,103 @@ iommu_validate_runtime_devices() (
     [ "$ivrd_count" -gt 0 ] || exit 2
 )
 
+# iommu_device_group <device-dir>
+# Print "<group-id> <domain-type>" for the IOMMU group of a sysfs device. The
+# type comes from /sys/kernel/iommu_groups/<id>/type (DMA, DMA-FQ, identity,
+# blocked, unmanaged), or is "unknown" when the kernel does not report it.
+# Returns 0 with a group, 1 when the device has no IOMMU group, 3 for bad input.
+iommu_device_group() {
+    [ -d "${1:-}" ] || return 3
+    [ -e "$1/iommu_group" ] || return 1
+    idg_group=$(readlink -f "$1/iommu_group") || return 1
+    [ -d "$idg_group" ] || return 1
+    idg_type=$(cat "$idg_group/type" 2>/dev/null || true)
+    printf '%s %s\n' "${idg_group##*/}" "${idg_type:-unknown}"
+}
+
+# iommu_dt_stream_ids <dt-node>
+# Print "<stream-id> <mask>" as 0x-prefixed 32-bit hex for each iommus entry
+# of a runtime DT node. Each entry's length comes from the provider's
+# #iommu-cells, found through its phandle; a one-cell specifier prints mask
+# 0x00000000. Returns 0 when at least one entry is printed, 1 when the node has
+# no iommus or an entry's provider or length cannot be resolved, 3 for bad input.
+iommu_dt_stream_ids() {
+    [ -d "${1:-}" ] || return 3
+    idsi_hex=$(dt_property_hex "$1" iommus) || return 1
+    [ -n "$idsi_hex" ] || return 1
+    idsi_root=$(dt_runtime_root) || return 1
+    # IOMMU providers sit near the DT root, a bounded depth keeps this cheap.
+    idsi_providers=$(find "$idsi_root" -maxdepth 3 -name '#iommu-cells' 2>/dev/null |
+        while IFS= read -r idsi_file; do
+            idsi_node=${idsi_file%/*}
+            idsi_phandle=$(dt_property_hex "$idsi_node" phandle) || continue
+            idsi_cells=$(dt_property_hex "$idsi_node" '#iommu-cells') || continue
+            printf '%s %d\n' "$idsi_phandle" "0x$idsi_cells"
+        done)
+    [ -n "$idsi_providers" ] || return 1
+    printf '%s\n' "$idsi_hex" | awk -v providers="$idsi_providers" '
+        BEGIN {
+            n = split(providers, line, "\n")
+            for (i = 1; i <= n; i++) {
+                split(line[i], f, " ")
+                cells[f[1]] = f[2] + 0
+            }
+        }
+        {
+            len = length($0)
+            if (len == 0 || len % 8) exit 1
+            pos = 1
+            found = 0
+            while (pos <= len) {
+                ph = substr($0, pos, 8)
+                pos += 8
+                if (!(ph in cells)) exit 1
+                c = cells[ph]
+                if (c < 1 || pos + 8 * c - 1 > len) exit 1
+                mask = (c >= 2) ? substr($0, pos + 8, 8) : "00000000"
+                printf "0x%s 0x%s\n", substr($0, pos, 8), mask
+                pos += 8 * c
+                found = 1
+            }
+            exit !found
+        }
+    '
+}
+
+# smmu_context_fault_lines <kernel-log-file> [<stream-id> <mask>]
+# Print the arm-smmu context fault lines ("Unhandled context fault" and the
+# matching "FSR = ..., SID=" line) in a saved kernel log. With a stream ID,
+# print only faults whose reported cbfrsynra/SID (bits 15:0) matches it under
+# the mask. Returns 0 when a line is printed, 1 when none, 3 for bad input.
+smmu_context_fault_lines() {
+    [ -r "${1:-}" ] || return 3
+    scfl_found=1
+    scfl_lines=$(grep -E 'Unhandled context fault|FSR *= .*SID=0x' "$1" 2>/dev/null) || return 1
+    scfl_tmp=$(printf '%s\n' "$scfl_lines" | awk '
+        {
+            v = ""
+            if (match($0, /cbfrsynra=0x[0-9a-fA-F]+/)) {
+                v = substr($0, RSTART + 10, RLENGTH - 10)
+            } else if (match($0, /SID=0x[0-9a-fA-F]+/)) {
+                v = substr($0, RSTART + 4, RLENGTH - 4)
+            }
+            print (v == "" ? "-" : v) "|" $0
+        }')
+    while IFS= read -r scfl_entry; do
+        [ -n "$scfl_entry" ] || continue
+        scfl_value=${scfl_entry%%|*}
+        if [ -n "${2:-}" ]; then
+            [ "$scfl_value" != "-" ] || continue
+            [ $(( (scfl_value ^ $2) & ~${3:-0} & 0xffff )) -eq 0 ] || continue
+        fi
+        printf '%s\n' "${scfl_entry#*|}"
+        scfl_found=0
+    done <<EOF
+$scfl_tmp
+EOF
+    return "$scfl_found"
+}
+
 # kernel_modules_for_modalias <modalias>
 # Prints kernel module candidates resolved from the running image's alias
 # database. Returns 0 when candidates are found, 1 when no alias matches, 2

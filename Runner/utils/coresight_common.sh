@@ -25,6 +25,19 @@ cs_find_sinks() {
     ls "$CS_BASE" 2>/dev/null | grep -E "tmc.et[fr]|tmc-et[fr]"
 }
 
+# coresight_etr_devices <sysfs-root>
+# Print each TMC-ETR device directory, identified by the ETR-only
+# buf_modes_available attribute. Returns 1 when none is registered.
+coresight_etr_devices() {
+    cs_etr_found=1
+    for cs_etr_mode in "$1"/*/buf_modes_available; do
+        [ -e "$cs_etr_mode" ] || continue
+        printf '%s\n' "${cs_etr_mode%/buf_modes_available}"
+        cs_etr_found=0
+    done
+    return "$cs_etr_found"
+}
+
 # Helper to enable sinks
 cs_enable_sink() {
     _sname="$1"
@@ -60,50 +73,66 @@ cs_check_base() {
     return 0
 }
 
-# coresight_find_sink <device> <dev-root> <visited-paths>
+# coresight_find_sink <device> <dev-root> <visited-paths> [sink]
 # Traverse only output connections, resolving sysfs links. Print first readable
-# sink path, return 1 if no connected character-device sink is usable.
+# sink path, return 1 if no connected character-device sink is usable. With
+# [sink], a resolved sink path, accept only that sink and pass through others,
+# such as an ETF acting as a link ahead of an ETR.
 coresight_find_sink() (
     cs_node=$(CDPATH='' cd "$1" && pwd -P) || exit 1
     cs_devs=$2
     cs_visited=${3:-}
+    cs_want=${4:-}
     case "|$cs_visited|" in
         *"|$cs_node|"*)
             exit 1
             ;;
     esac
-    if [ -r "$cs_node/enable_sink" ] && [ -c "$cs_devs/${cs_node##*/}" ]; then
+    if [ -r "$cs_node/enable_sink" ] && [ -c "$cs_devs/${cs_node##*/}" ] &&
+       { [ -z "$cs_want" ] || [ "$cs_node" = "$cs_want" ]; }; then
         printf '%s\n' "$cs_node"
         exit 0
     fi
     for cs_link in "$cs_node"/connections/out:* "$cs_node"/out:*; do
         [ -d "$cs_link" ] || continue
-        if coresight_find_sink "$cs_link" "$cs_devs" "$cs_visited|$cs_node"; then
+        if coresight_find_sink "$cs_link" "$cs_devs" "$cs_visited|$cs_node" "$cs_want"; then
             exit 0
         fi
     done
     exit 1
 )
 
-# coresight_find_pair <sysfs-root> <dev-root>
+# coresight_find_pair <sysfs-root> <dev-root> [source-names] [sink]
 # Print source|sink|cpu for a schedulable CPU source and connected readable sink.
-# Return 4 when no usable route exists. No mutation and diagnostics on stderr.
+# Optional space-separated source names restrict the candidates, the default
+# is every CoreSight device. With [sink], a sink directory, only routes ending
+# at that sink are accepted. Return 4 when no usable route exists. No mutation
+# and diagnostics on stderr.
 coresight_find_pair() (
     cs_root=$1
     cs_devs=$2
+    cs_want=""
+    if [ -n "${4:-}" ]; then
+        cs_want=$(CDPATH='' cd "$4" && pwd -P) || exit 1
+    fi
     CS_BASE="$cs_root"
-    for cs_source_name in $(cs_find_sources ''); do
+    cs_names=${3:-$(cs_find_sources '')}
+    for cs_source_name in $cs_names; do
         cs_candidate_source="$cs_root/$cs_source_name"
         [ -r "$cs_candidate_source/enable_source" ] || continue
         [ -r "$cs_candidate_source/cpu" ] || continue
         cs_cpu=$(cat "$cs_candidate_source/cpu") || exit 1
         is_unsigned_number "$cs_cpu" || exit 1
         taskset -c "$cs_cpu" sh -c 'true' >/dev/null 2>&1 || continue
-        cs_candidate_sink=$(coresight_find_sink "$cs_candidate_source" "$cs_devs" "") || continue
+        cs_candidate_sink=$(coresight_find_sink "$cs_candidate_source" "$cs_devs" "" "$cs_want") || continue
         printf '%s|%s|%s\n' "$cs_candidate_source" "$cs_candidate_sink" "$cs_cpu"
         exit 0
     done
-    echo "No schedulable CPU trace source connected to a character-device sink" >&2
+    if [ -n "$cs_want" ]; then
+        echo "No schedulable CPU trace source is connected to ${cs_want##*/}" >&2
+    else
+        echo "No schedulable CPU trace source connected to a character-device sink" >&2
+    fi
     exit 4
 )
 
@@ -142,13 +171,18 @@ coresight_restore() {
     return "$cs_restore_rc"
 }
 
-# coresight_capture <sysfs-root> <dev-root> <outdir>
+# coresight_capture <sysfs-root> <dev-root> <outdir> [source-names] [sink]
 # Capture a bounded CPU workload and fresh trace, restoring owned controls.
+# Optional source names restrict route selection as in coresight_find_pair,
+# and with [sink] the route must end at that sink.
+# Writes route.txt, trace.bin and, when the source exports it, traceid.txt.
 # Logs stdout. Return 0/1/4 = PASS/FAIL/SKIP. Active tracing is left untouched.
 coresight_capture() (
     cs_root=$1
     cs_devs=$2
     cs_out=$3
+    cs_only=${4:-}
+    cs_target=${5:-}
     for cs_flag in "$cs_root"/*/enable_source "$cs_root"/*/enable_sink; do
         [ -e "$cs_flag" ] || continue
         cs_value=$(cat "$cs_flag") || exit 1
@@ -164,7 +198,7 @@ coresight_capture() (
                 ;;
         esac
     done
-    cs_pair=$(coresight_find_pair "$cs_root" "$cs_devs") || exit $?
+    cs_pair=$(coresight_find_pair "$cs_root" "$cs_devs" "$cs_only" "$cs_target") || exit $?
     cs_source=${cs_pair%%|*}
     cs_tail=${cs_pair#*|}
     cs_sink=${cs_tail%%|*}
@@ -186,6 +220,10 @@ coresight_capture() (
     coresight_write "$cs_sink/enable_sink" 1 || exit 1
     cs_source_changed=1
     coresight_write "$cs_source/enable_source" 1 || exit 1
+    # The trace ID read while enabled identifies this source's frames.
+    if [ -r "$cs_source/mgmt/trctraceid" ]; then
+        cat "$cs_source/mgmt/trctraceid" >"$cs_out/traceid.txt" 2>/dev/null || true
+    fi
     # A finite instruction workload avoids leaving CPU burners after signals.
     # shellcheck disable=SC2016
     run_with_managed_timeout 10 "$cs_out" coresight-workload taskset -c "$cs_cpu" sh -c '
@@ -202,3 +240,130 @@ coresight_capture() (
     [ -s "$cs_out/trace.bin" ] || exit 1
     echo "Captured $(wc -c <"$cs_out/trace.bin") bytes, raw trace retained at $cs_out/trace.bin"
 )
+
+# coresight_frame_id_bytes <trace-file>
+# Decode CoreSight formatter frames (16 bytes: ID or data in even bytes, data
+# in odd bytes, auxiliary bits in byte 15) and print "<trace-id> <data-bytes>"
+# for every non-null trace ID seen. Prints nothing for an empty or unframed
+# capture. Uses od and awk only.
+coresight_frame_id_bytes() {
+    od -An -v -tu1 "$1" 2>/dev/null | awk '
+        BEGIN { p2[0] = 1; for (i = 1; i < 8; i++) p2[i] = p2[i - 1] * 2 }
+        { for (i = 1; i <= NF; i++) buf[n++] = $i }
+        END {
+            cur = 0
+            for (f = 0; f + 16 <= n; f += 16) {
+                aux = buf[f + 15]
+                for (i = 0; i < 8; i++) {
+                    b = buf[f + 2 * i]
+                    abit = int(aux / p2[i]) % 2
+                    if (b % 2 == 1) {
+                        nid = int(b / 2)
+                        if (i < 7) {
+                            if (abit) {
+                                cnt[cur]++
+                                cur = nid
+                            } else {
+                                cur = nid
+                                cnt[cur]++
+                            }
+                        } else {
+                            cur = nid
+                        }
+                    } else {
+                        cnt[cur]++
+                        if (i < 7) {
+                            cnt[cur]++
+                        }
+                    }
+                }
+            }
+            for (id in cnt) {
+                if (id != 0 && id != 127) {
+                    print id, cnt[id]
+                }
+            }
+        }
+    '
+}
+
+# coresight_frame_stream <trace-file> <trace-id>
+# Print the de-formatted data bytes of one trace ID, one decimal byte per line,
+# in capture order. The formatter rules match coresight_frame_id_bytes.
+coresight_frame_stream() {
+    od -An -v -tu1 "$1" 2>/dev/null | awk -v want="$2" '
+        BEGIN { p2[0] = 1; for (i = 1; i < 8; i++) p2[i] = p2[i - 1] * 2 }
+        { for (i = 1; i <= NF; i++) buf[n++] = $i }
+        END {
+            cur = 0
+            for (f = 0; f + 16 <= n; f += 16) {
+                aux = buf[f + 15]
+                for (i = 0; i < 8; i++) {
+                    b = buf[f + 2 * i]
+                    abit = int(aux / p2[i]) % 2
+                    if (b % 2 == 1) {
+                        nid = int(b / 2)
+                        if (i < 7) {
+                            if (abit) {
+                                if (cur == want) print buf[f + 2 * i + 1]
+                                cur = nid
+                            } else {
+                                cur = nid
+                                if (cur == want) print buf[f + 2 * i + 1]
+                            }
+                        } else {
+                            cur = nid
+                        }
+                    } else if (cur == want) {
+                        print b + abit
+                        if (i < 7) print buf[f + 2 * i + 1]
+                    }
+                }
+            }
+        }
+    '
+}
+
+# coresight_stream_has_async <byte-stream-file>
+# Return 0 when an ETMv4/ETE alignment synchronization packet (eleven 0x00
+# bytes followed by 0x80) is present in a de-formatted byte stream.
+coresight_stream_has_async() {
+    awk '
+        $1 == 0 { z++; next }
+        $1 == 128 && z >= 11 { found = 1; exit }
+        { z = 0 }
+        END { exit !found }
+    ' "$1"
+}
+
+# coresight_source_stream_check <capture-dir>
+# Check that a coresight_capture directory holds trace from the enabled source
+# itself, not only formatter padding: data for the trace ID saved in
+# traceid.txt, containing an ETMv4/ETE alignment synchronization packet.
+# Writes trace-ids.txt and source-stream.txt there and prints a one-line
+# description. Returns 0 when both hold, 1 otherwise.
+coresight_source_stream_check() {
+    cssc_dir=$1
+    cssc_id_hex=$(cat "$cssc_dir/traceid.txt" 2>/dev/null) || cssc_id_hex=""
+    coresight_frame_id_bytes "$cssc_dir/trace.bin" >"$cssc_dir/trace-ids.txt"
+    cssc_ids=$(tr '\n' ';' <"$cssc_dir/trace-ids.txt")
+    case "$cssc_id_hex" in
+        0x[0-9a-fA-F]*|[0-9]*) ;;
+        *)
+            printf 'the source reported no trace ID through mgmt/trctraceid (trace IDs and bytes in the capture: %s)\n' "${cssc_ids:-none}"
+            return 1
+            ;;
+    esac
+    cssc_id=$((cssc_id_hex))
+    coresight_frame_stream "$cssc_dir/trace.bin" "$cssc_id" >"$cssc_dir/source-stream.txt"
+    cssc_bytes=$(wc -l <"$cssc_dir/source-stream.txt" | tr -d ' ')
+    if [ "$cssc_bytes" -eq 0 ]; then
+        printf 'no data for the source trace ID %s (trace IDs and bytes in the capture: %s)\n' "$cssc_id_hex" "${cssc_ids:-none}"
+        return 1
+    fi
+    if ! coresight_stream_has_async "$cssc_dir/source-stream.txt"; then
+        printf '%s bytes for the source trace ID %s, but no alignment synchronization packet\n' "$cssc_bytes" "$cssc_id_hex"
+        return 1
+    fi
+    printf '%s bytes for the source trace ID %s, with an alignment synchronization packet\n' "$cssc_bytes" "$cssc_id_hex"
+}
