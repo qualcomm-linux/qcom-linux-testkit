@@ -747,15 +747,13 @@ pkg_cleanup_failed_dkms_package() {
     case "$cleanup_provider" in
         apt)
             if command -v "$PKG_APT_GET" >/dev/null 2>&1; then
-                pkg_run_cmd_retry "apt-purge-failed-dkms-$cleanup_pkg" \
-                    env DEBIAN_FRONTEND=noninteractive \
-                    "$PKG_APT_GET" purge -y \
+                pkg_apt_run_transaction_retry "apt-purge-failed-dkms-$cleanup_pkg" \
+                    purge -y \
                     -o "DPkg::Lock::Timeout=${PKG_APT_LOCK_TIMEOUT}" \
                     "$cleanup_pkg" || true
 
-                pkg_run_cmd_retry "apt-fix-after-failed-dkms-$cleanup_pkg" \
-                    env DEBIAN_FRONTEND=noninteractive \
-                    "$PKG_APT_GET" -f install -y \
+                pkg_apt_run_transaction_retry "apt-fix-after-failed-dkms-$cleanup_pkg" \
+                    -f install -y \
                     -o "DPkg::Lock::Timeout=${PKG_APT_LOCK_TIMEOUT}" || true
             fi
             ;;
@@ -1347,6 +1345,157 @@ pkg_apt_tool_check() {
     return 0
 }
 
+# Print the installed packages that own the running kernel, one per line.
+#
+# Owners come from dpkg-query -S for /boot/vmlinuz-<release> and the
+# /lib/modules/<release> tree, plus the standard Debian/Ubuntu kernel package
+# names for that release.
+pkg_apt_running_kernel_packages() {
+    parkp_kernel="$(uname -r 2>/dev/null || true)"
+    [ -n "$parkp_kernel" ] || return 1
+
+    {
+        for parkp_path in \
+            "/boot/vmlinuz-$parkp_kernel" \
+            "/boot/vmlinux-$parkp_kernel" \
+            "/lib/modules/$parkp_kernel" \
+            "/usr/lib/modules/$parkp_kernel"; do
+            [ -e "$parkp_path" ] || continue
+
+            dpkg-query -S "$parkp_path" 2>/dev/null |
+                sed -n -e '/^diversion /d' -e 's/: \/.*$//p' |
+                tr ',' '\n'
+        done
+
+        for parkp_prefix in \
+            linux-image \
+            linux-image-unsigned \
+            linux-signed-image \
+            linux-modules \
+            linux-modules-extra; do
+            printf '%s\n' "$parkp_prefix-$parkp_kernel"
+        done
+    } |
+        sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/:.*$//' -e '/^$/d' |
+        sort -u
+}
+
+# Simulate an apt-get transaction and refuse it when it would remove the
+# running kernel.
+#
+# Args:
+#   $1     - command label used in logs
+#   $2..$N - apt-get arguments of the real transaction, without apt-get itself
+#
+# The same arguments run first with -s. Planned Inst/Remv/Purg/Conf lines are
+# logged with an [APT-PLAN:<label>] prefix. Removing unrelated packages, for
+# example Conflicts-based overlay replacements, remains allowed.
+#
+# Return:
+#   0 - the simulation succeeded and keeps the running kernel
+#   1 - the simulation failed, so the transaction must not be attempted
+#   3 - the plan removes a package that owns the running kernel
+pkg_apt_check_transaction_keeps_kernel() {
+    pactkk_label="$1"
+    shift
+
+    pactkk_plan="$(env DEBIAN_FRONTEND=noninteractive "$PKG_APT_GET" -s "$@" 2>&1)"
+    pactkk_rc=$?
+
+    printf '%s\n' "$pactkk_plan" |
+        awk -v prefix="[APT-PLAN:$pactkk_label] " '/^(Inst|Remv|Purg|Conf) / { print prefix $0 }'
+
+    if [ "$pactkk_rc" -ne 0 ]; then
+        printf '%s\n' "$pactkk_plan" |
+            tail -n 20 |
+            awk -v prefix="[APT-SIM:$pactkk_label] " '{ print prefix $0 }'
+        pkg_log_fail "APT simulation failed [$pactkk_label], rc=$pactkk_rc, the transaction was not attempted"
+        return 1
+    fi
+
+    pactkk_removed="$(
+        printf '%s\n' "$pactkk_plan" |
+            awk '$1 == "Remv" || $1 == "Purg" { name = $2; sub(/:.*/, "", name); print name }' |
+            sort -u |
+            tr '\n' ' ' |
+            sed 's/[[:space:]]*$//'
+    )"
+
+    if [ -z "$pactkk_removed" ]; then
+        return 0
+    fi
+
+    pactkk_kernel_packages="$(pkg_apt_running_kernel_packages || true)"
+    pactkk_blocked=""
+
+    for pactkk_pkg in $pactkk_removed; do
+        if printf '%s\n' "$pactkk_kernel_packages" | grep -Fqx "$pactkk_pkg"; then
+            pactkk_blocked="${pactkk_blocked}${pactkk_blocked:+ }$pactkk_pkg"
+        fi
+    done
+
+    if [ -z "$pactkk_blocked" ]; then
+        pkg_log_info "APT plan removes packages [$pactkk_label], packages=$pactkk_removed"
+        return 0
+    fi
+
+    pactkk_verb=""
+    pactkk_requested=""
+    pactkk_skip_next=0
+
+    for pactkk_arg in "$@"; do
+        if [ "$pactkk_skip_next" -eq 1 ]; then
+            pactkk_skip_next=0
+            continue
+        fi
+
+        case "$pactkk_arg" in
+            -o|-c|-t|--option|--config-file|--target-release)
+                pactkk_skip_next=1
+                ;;
+            -*)
+                ;;
+            *)
+                if [ -z "$pactkk_verb" ]; then
+                    pactkk_verb="$pactkk_arg"
+                else
+                    pactkk_requested="${pactkk_requested}${pactkk_requested:+ }$pactkk_arg"
+                fi
+                ;;
+        esac
+    done
+
+    pkg_log_fail "Refusing apt transaction [$pactkk_label], it would remove the running kernel $(uname -r 2>/dev/null || echo unknown), kernel_packages=$pactkk_blocked"
+    pkg_log_fail "Refused apt request, action=${pactkk_verb:-unknown} packages=${pactkk_requested:-none} planned_removals=$pactkk_removed"
+    pkg_log_fail "Check the Depends, Conflicts and Breaks of the requested packages with apt-cache show, and fix the package source, pinning or package set before rerunning"
+    return 3
+}
+
+# Run an apt-get transaction with bounded retries after a simulation confirms
+# that it keeps the running kernel.
+#
+# Args:
+#   $1     - command label
+#   $2..$N - apt-get arguments, without apt-get itself
+#
+# Return: 0 on success, 1 when the simulation or the transaction fails, 3 when
+# the transaction was refused because it would remove the running kernel.
+pkg_apt_run_transaction_retry() {
+    patr_label="$1"
+    shift
+
+    pkg_apt_check_transaction_keeps_kernel "$patr_label" "$@"
+    patr_rc=$?
+
+    if [ "$patr_rc" -ne 0 ]; then
+        return "$patr_rc"
+    fi
+
+    pkg_run_cmd_retry "$patr_label" \
+        env DEBIAN_FRONTEND=noninteractive \
+        "$PKG_APT_GET" "$@"
+}
+
 # Run apt update once per test session. Optional arguments are passed to apt-get.
 pkg_apt_update() {
     pkg_apt_tool_check || return 1
@@ -1397,9 +1546,8 @@ pkg_apt_upgrade() {
 
     pkg_apt_update || return 1
 
-    pkg_run_cmd_retry "apt-upgrade" \
-        env DEBIAN_FRONTEND=noninteractive \
-        "$PKG_APT_GET" upgrade -y \
+    pkg_apt_run_transaction_retry "apt-upgrade" \
+        upgrade -y \
         -o "DPkg::Lock::Timeout=${PKG_APT_LOCK_TIMEOUT}"
 
     apt_upgrade_rc=$?
@@ -1417,9 +1565,8 @@ pkg_apt_fix_broken_if_enabled() {
         return 0
     fi
 
-    pkg_run_cmd_retry "apt-fix-broken" \
-        env DEBIAN_FRONTEND=noninteractive \
-        "$PKG_APT_GET" -f install -y \
+    pkg_apt_run_transaction_retry "apt-fix-broken" \
+        -f install -y \
         -o "DPkg::Lock::Timeout=${PKG_APT_LOCK_TIMEOUT}" || true
 
     return 0
@@ -1511,17 +1658,15 @@ pkg_apt_install_package() {
 
     if [ "$apt_install_is_dkms" -eq 1 ]; then
         if pkg_bool_true "$PKG_APT_FIX_MISSING"; then
-            pkg_run_cmd_retry "apt-install-$apt_install_pkg" \
-                env DEBIAN_FRONTEND=noninteractive \
-                "$PKG_APT_GET" install -y \
+            pkg_apt_run_transaction_retry "apt-install-$apt_install_pkg" \
+                install -y \
                 --install-recommends \
                 --fix-missing \
                 -o "DPkg::Lock::Timeout=${PKG_APT_LOCK_TIMEOUT}" \
                 "$apt_install_pkg"
         else
-            pkg_run_cmd_retry "apt-install-$apt_install_pkg" \
-                env DEBIAN_FRONTEND=noninteractive \
-                "$PKG_APT_GET" install -y \
+            pkg_apt_run_transaction_retry "apt-install-$apt_install_pkg" \
+                install -y \
                 --install-recommends \
                 -o "DPkg::Lock::Timeout=${PKG_APT_LOCK_TIMEOUT}" \
                 "$apt_install_pkg"
@@ -1532,32 +1677,28 @@ pkg_apt_install_package() {
 
     if pkg_bool_true "$PKG_APT_INSTALL_RECOMMENDS"; then
         if pkg_bool_true "$PKG_APT_FIX_MISSING"; then
-            pkg_run_cmd_retry "apt-install-$apt_install_pkg" \
-                env DEBIAN_FRONTEND=noninteractive \
-                "$PKG_APT_GET" install -y \
+            pkg_apt_run_transaction_retry "apt-install-$apt_install_pkg" \
+                install -y \
                 --fix-missing \
                 -o "DPkg::Lock::Timeout=${PKG_APT_LOCK_TIMEOUT}" \
                 "$apt_install_pkg"
         else
-            pkg_run_cmd_retry "apt-install-$apt_install_pkg" \
-                env DEBIAN_FRONTEND=noninteractive \
-                "$PKG_APT_GET" install -y \
+            pkg_apt_run_transaction_retry "apt-install-$apt_install_pkg" \
+                install -y \
                 -o "DPkg::Lock::Timeout=${PKG_APT_LOCK_TIMEOUT}" \
                 "$apt_install_pkg"
         fi
     else
         if pkg_bool_true "$PKG_APT_FIX_MISSING"; then
-            pkg_run_cmd_retry "apt-install-$apt_install_pkg" \
-                env DEBIAN_FRONTEND=noninteractive \
-                "$PKG_APT_GET" install -y \
+            pkg_apt_run_transaction_retry "apt-install-$apt_install_pkg" \
+                install -y \
                 --no-install-recommends \
                 --fix-missing \
                 -o "DPkg::Lock::Timeout=${PKG_APT_LOCK_TIMEOUT}" \
                 "$apt_install_pkg"
         else
-            pkg_run_cmd_retry "apt-install-$apt_install_pkg" \
-                env DEBIAN_FRONTEND=noninteractive \
-                "$PKG_APT_GET" install -y \
+            pkg_apt_run_transaction_retry "apt-install-$apt_install_pkg" \
+                install -y \
                 --no-install-recommends \
                 -o "DPkg::Lock::Timeout=${PKG_APT_LOCK_TIMEOUT}" \
                 "$apt_install_pkg"
@@ -1612,32 +1753,28 @@ pkg_apt_install_package_list() {
 
     if pkg_bool_true "$PKG_APT_INSTALL_RECOMMENDS"; then
         if pkg_bool_true "$PKG_APT_FIX_MISSING"; then
-            pkg_run_cmd_retry "apt-install-package-set-$apt_list_label" \
-                env DEBIAN_FRONTEND=noninteractive \
-                "$PKG_APT_GET" install -y \
+            pkg_apt_run_transaction_retry "apt-install-package-set-$apt_list_label" \
+                install -y \
                 --fix-missing \
                 -o "DPkg::Lock::Timeout=${PKG_APT_LOCK_TIMEOUT}" \
                 "$@"
         else
-            pkg_run_cmd_retry "apt-install-package-set-$apt_list_label" \
-                env DEBIAN_FRONTEND=noninteractive \
-                "$PKG_APT_GET" install -y \
+            pkg_apt_run_transaction_retry "apt-install-package-set-$apt_list_label" \
+                install -y \
                 -o "DPkg::Lock::Timeout=${PKG_APT_LOCK_TIMEOUT}" \
                 "$@"
         fi
     else
         if pkg_bool_true "$PKG_APT_FIX_MISSING"; then
-            pkg_run_cmd_retry "apt-install-package-set-$apt_list_label" \
-                env DEBIAN_FRONTEND=noninteractive \
-                "$PKG_APT_GET" install -y \
+            pkg_apt_run_transaction_retry "apt-install-package-set-$apt_list_label" \
+                install -y \
                 --no-install-recommends \
                 --fix-missing \
                 -o "DPkg::Lock::Timeout=${PKG_APT_LOCK_TIMEOUT}" \
                 "$@"
         else
-            pkg_run_cmd_retry "apt-install-package-set-$apt_list_label" \
-                env DEBIAN_FRONTEND=noninteractive \
-                "$PKG_APT_GET" install -y \
+            pkg_apt_run_transaction_retry "apt-install-package-set-$apt_list_label" \
+                install -y \
                 --no-install-recommends \
                 -o "DPkg::Lock::Timeout=${PKG_APT_LOCK_TIMEOUT}" \
                 "$@"
@@ -2067,6 +2204,12 @@ pkg_install_package() {
             ;;
     esac
  
+    # A transaction refused by the running-kernel guard changed nothing, so
+    # there is no failed DKMS state to clean up.
+    if [ "$install_rc" -eq 3 ]; then
+        return 1
+    fi
+
     if [ "$install_rc" -ne 0 ]; then
         pkg_cleanup_failed_dkms_package "$install_pkg" || true
         return "$install_rc"
@@ -2124,9 +2267,8 @@ pkg_upgrade_installed_package() {
             fi
  
             pkg_log_info "Checking package-specific upgrade, $upgrade_pkg"
-            pkg_run_cmd_retry "apt-only-upgrade-$upgrade_pkg" \
-                env DEBIAN_FRONTEND=noninteractive \
-                "$PKG_APT_GET" install -y \
+            pkg_apt_run_transaction_retry "apt-only-upgrade-$upgrade_pkg" \
+                install -y \
                 --only-upgrade \
                 --no-install-recommends \
                 -o "DPkg::Lock::Timeout=${PKG_APT_LOCK_TIMEOUT}" \
@@ -2241,9 +2383,19 @@ pkg_ensure_package_set() {
 
                 # Package names come from the trusted repository package map.
                 # shellcheck disable=SC2086
-                if ! pkg_apt_install_package_list \
+                pkg_apt_install_package_list \
                     "$set_name" \
-                    $set_missing_packages; then
+                    $set_missing_packages
+                set_batch_rc=$?
+
+                # Individual installs cannot avoid a kernel removal that the
+                # batch plan already showed, so stop with that evidence.
+                if [ "$set_batch_rc" -eq 3 ]; then
+                    pkg_log_fail "Failed to ensure package set, set=$set_name, apt would remove the running kernel"
+                    return 1
+                fi
+
+                if [ "$set_batch_rc" -ne 0 ]; then
                     pkg_log_warn "Batch package-set installation failed; falling back to individual recovery, set=$set_name"
 
                     for set_pkg in $set_missing_packages; do
@@ -2335,9 +2487,8 @@ pkg_remove_package_list() {
         apt)
             # Intentional splitting: package names are read from the trusted map.
             # shellcheck disable=SC2086
-            pkg_run_cmd_retry "apt-purge-package-set" \
-                env DEBIAN_FRONTEND=noninteractive \
-                "$PKG_APT_GET" purge -y \
+            pkg_apt_run_transaction_retry "apt-purge-package-set" \
+                purge -y \
                 -o "DPkg::Lock::Timeout=${PKG_APT_LOCK_TIMEOUT}" \
                 $prpl_installed || return 1
             ;;
