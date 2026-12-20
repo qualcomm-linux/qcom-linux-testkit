@@ -5,7 +5,7 @@
 
 from contextlib import redirect_stdout
 import io
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import json
 import os
 import sys
@@ -828,6 +828,82 @@ class RebootResultTests(unittest.TestCase):
         self.assertEqual(rows, [dict(target="fixture-board", group="pre-merge-basic", coverage="PR addition",
                                      name="Example", counts={"pass": 1}, errors=[], job=9,
                                      tests=[lava_case("Example", "pass")], execution_status=None)])
+
+
+VIDEO_SUITES = ("Runner/suites/Multimedia/Video/Video_Runtime_PM_Validation",
+                "Runner/suites/Multimedia/Video/Video_Driver_Rebind_Validation")
+VIDEO_CLIPS = "/home/testkit-media/video_clips_iris.tar.gz"
+QLI_MEDIA = "https://qli-prod-artifacts.qualcomm.com/qli-prd-kernel-gh-artifacts/test/"
+
+
+def lifecycle_documents(steps=None):
+    """The two lifecycle YAMLs as PR #707 adds them, keyed by definition path."""
+    documents = {}
+    for suite in VIDEO_SUITES:
+        name = PurePosixPath(suite).name
+        documents[f"{suite}/{name}.yaml"] = {
+            "metadata": {"name": name, "format": "Lava-Test Test Definition 1.0"},
+            "params": {"STREAMS": VIDEO_CLIPS, "CODEC": "h264", "APP": None,
+                       "APP_FALLBACK_DIR": "/home/testkit-media/tools/Lava_binaries"},
+            "run": {"steps": steps or [
+                f"cd {suite}",
+                './run.sh ${STREAMS:+--streams "${STREAMS}"} ${APP:+--app "${APP}"} '
+                '${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} || true']}}
+    return documents | {DEFINITION: {"metadata": {"name": "Example"}, "run": {"steps": ["./run.sh"]}}}
+
+
+class MediaStagingTests(unittest.TestCase):
+    def stage(self, documents, params=None, paths=None):
+        job = template_jobs()["pre-merge-basic"]
+        job["actions"][0]["deploy"]["rootfs_image"] = "image/rootfs.img"
+        definitions = job["actions"][-1]["test"]["definitions"]
+        for path in paths if paths is not None else [path for path in documents if path != DEFINITION]:
+            definitions.append({"name": PurePosixPath(path).stem, "path": path, "repository": SOURCE_URL,
+                                "from": "url", "params": dict(params or {})})
+        bundles = {"video": dict(url=QLI_MEDIA + "test-media-assets/video_clips_iris.tar.gz", sha256sum="1" * 64),
+                   "test_binaries": dict(url=QLI_MEDIA + "Test_binaries.tar.gz", sha256sum="2" * 64,
+                                         directory="/home/testkit-media/tools/bin")}
+        resolve = Mock(side_effect=bundles.__getitem__)
+        with redirect_stdout(io.StringIO()):
+            preparation.stage_media(job, documents, resolve, "fixture-token-name")
+        return job, {item["name"]: item.get("params", {}) for item in definitions}, resolve
+
+    def test_lifecycle_defaults_stage_clips_and_tool_fallback(self):
+        job, params, resolve = self.stage(lifecycle_documents())
+        self.assertEqual(sorted(call.args[0] for call in resolve.call_args_list), ["test_binaries", "video"])
+        overlays = job["actions"][0]["deploy"]["qcomflash"]["overlays"]
+        self.assertEqual(overlays["testkit-video"]["path"], VIDEO_CLIPS)
+        self.assertEqual(overlays["testkit-video"]["format"], "file")
+        self.assertEqual(overlays["testkit-video"]["headers"], {"QLIAuthorization": "fixture-token-name"})
+        self.assertEqual(overlays["testkit-test_binaries"]["path"], "/home/testkit-media/tools")
+        for suite in VIDEO_SUITES:
+            self.assertEqual(params[PurePosixPath(suite).name],
+                             {"STREAMS": VIDEO_CLIPS, "APP_FALLBACK_DIR": "/home/testkit-media/tools/bin"})
+        self.assertEqual(params["Baseline"], {})
+
+    def test_lifecycle_overrides_are_kept(self):
+        for override, staged in (({"STREAMS": "/data/clips"}, ["test_binaries"]),
+                                 ({"APP": "/opt/iris_v4l2_test"}, ["video"]),
+                                 ({"APP_FALLBACK_DIR": "/opt/tools"}, ["video"]),
+                                 ({"STREAMS": "/data/clips", "APP": "/opt/iris_v4l2_test"}, [])):
+            with self.subTest(override=override):
+                job, params, resolve = self.stage(lifecycle_documents(), override)
+                self.assertEqual(sorted({call.args[0] for call in resolve.call_args_list}), staged)
+                for suite in VIDEO_SUITES:
+                    for key, value in override.items():
+                        self.assertEqual(params[PurePosixPath(suite).name][key], value)
+                if not staged:
+                    self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+
+    def test_lifecycle_yaml_must_consume_the_staged_parameter(self):
+        with self.assertRaisesRegex(ValueError, "does not consume STREAMS"):
+            self.stage(lifecycle_documents(steps=['./run.sh ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"}']))
+
+    def test_jobs_without_media_suites_are_unchanged(self):
+        job, params, resolve = self.stage(lifecycle_documents(), paths=[])
+        resolve.assert_not_called()
+        self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+        self.assertEqual(params, {"Baseline": {}})
 
 
 if __name__ == "__main__":
