@@ -1,0 +1,27 @@
+metadata:
+  name: Remoteproc_SSR_Stability_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Restart every running remote processor except modem by graceful stop/start for ITERATIONS rounds or DURATION seconds, checking on every restart that its QRTR servers and PDR notifiers are deleted and registered again, its RPMsg channels come back, peers keep their servers and no sysmon error or kernel fault is logged, with file handle, slab and task growth checked across the run and the first failing iteration reported"
+  os:
+    - linux
+  scope:
+    - functional
+    - stress
+
+params:
+  SSR_STAB_MODE: "stop-start"
+  SSR_STAB_PROCESSORS: null
+  SSR_STAB_ITERATIONS: "5"
+  SSR_STAB_DURATION: "240"
+  SSR_STAB_TIMEOUT: "60"
+  SSR_STAB_MAX_FILE_GROWTH: "64"
+  SSR_STAB_MAX_SLAB_GROWTH_KB: "4096"
+  SSR_STAB_MAX_TASK_GROWTH: "16"
+  SSR_STAB_RES_SUFFIX: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Stress/Remoteproc_SSR_Stability_Validation
+    - ./run.sh ${SSR_STAB_MODE:+--mode "${SSR_STAB_MODE}"} ${SSR_STAB_PROCESSORS:+--processors "${SSR_STAB_PROCESSORS}"} ${SSR_STAB_ITERATIONS:+--iterations "${SSR_STAB_ITERATIONS}"} ${SSR_STAB_DURATION:+--duration "${SSR_STAB_DURATION}"} ${SSR_STAB_TIMEOUT:+--timeout "${SSR_STAB_TIMEOUT}"} ${SSR_STAB_MAX_FILE_GROWTH:+--max-file-growth "${SSR_STAB_MAX_FILE_GROWTH}"} ${SSR_STAB_MAX_SLAB_GROWTH_KB:+--max-slab-growth-kb "${SSR_STAB_MAX_SLAB_GROWTH_KB}"} ${SSR_STAB_MAX_TASK_GROWTH:+--max-task-growth "${SSR_STAB_MAX_TASK_GROWTH}"} ${SSR_STAB_RES_SUFFIX:+--res-suffix "${SSR_STAB_RES_SUFFIX}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Remoteproc_SSR_Stability_Validation${SSR_STAB_RES_SUFFIX:+_${SSR_STAB_RES_SUFFIX}}.res
