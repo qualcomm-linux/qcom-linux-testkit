@@ -33,6 +33,7 @@
   },
   "postprocess_image": "ghcr.io/mwasilew/docker-mkbootimage:master",
   "groups": ["pre-merge-basic", "pre-merge-audio", "pre-merge-bt", "pre-merge-camera", "pre-merge-display-gfx", "pre-merge-gstr-video"],
+  "flash_variants": {"pre-merge-camera": {"rb3gen2-core-kit": "vision-kit"}},
   "targets": {
     "glymur-crd": "glymur-crd",
     "rb3gen2-core-kit": "qcs6490-rb3gen2",

@@ -328,6 +328,75 @@ class PreparationTests(OfflineTest):
                     self.assertEqual(definitions[0]["revision"], self.head)
                 self.assertFalse(list(output.rglob("SHOULD_NOT_RUN")))
 
+    def test_prepare_flashes_the_camera_variant_only_for_camera_jobs(self):
+        root = FlashVariantTests.ROOT
+        files = {"conf/machine/rb3gen2-core-kit.conf": FlashVariantTests.MACHINE,
+                 "classes-recipe/image_types_qcom.bbclass": FlashVariantTests.IMAGE_CLASS}
+        for saved in (None, {}, {"rb3gen2-core-kit": {}}):
+            with self.subTest(saved=saved):
+                output = self.folder / f"variant-{saved}"
+                output.mkdir()
+                controller.save_json(output / "context.json", self.pins)
+                controller.save_json(output / "target-matrix.json", {
+                    "selected": ["rb3gen2-core-kit"], "plans_revision": PLAN,
+                })
+                url = f"https://github.com/{controller.REPOSITORY}/archive/{self.merge}.tar.gz"
+
+                def render(plans, target, context, config, **kwargs):
+                    context.update(expected_device_type="qcs6490-rb3gen2", excluded_definitions=[])
+                    jobs = {}
+                    for group in ("pre-merge-basic", "pre-merge-camera"):
+                        job = qdl_job(root) | {"device_type": "qcs6490-rb3gen2",
+                                               "timeouts": {"job": {"minutes": 10}}}
+                        job["actions"][-1]["test"]["definitions"] = [
+                            {"name": "Example", "path": DEFINITION, "from": "url", "repository": url,
+                             "strip-components": 1}]
+                        jobs[group] = job
+                    return jobs, []
+
+                gh = Mock()
+                gh.get.return_value = self.pr | {"base": {"sha": self.merge, "ref": "main"}}
+                build = dict(id=456, sha="f" * 40, prefix="https://example.invalid/images/",
+                             url="https://example.invalid/run",
+                             images={"rb3gen2-core-kit": "https://example.invalid/image.tar.gz"})
+                previous = None
+                if saved is not None:
+                    # Saved requests keep their resolution, older ones flash the root.
+                    previous = dict(pr=42, sha=self.head, lava_url=controller.LAVA, selection_policy="direct-suites",
+                                    distro="qcom-distro", image_type="multimedia", plans_revision=PLAN,
+                                    repository="example/testkit", merge_base=self.base, changes=[],
+                                    test_names="", media_assets={}, media_urls={}, audio_url="",
+                                    build=build | ({"flash_variants": saved} if saved else {}),
+                                    **{key: self.pins[key] for key in ("tested_sha", "tested_repository",
+                                                                        "base_sha", "source_mode",
+                                                                        "controller_sha")})
+                stdout = io.StringIO()
+                with patch.dict(os.environ, {"PR_REVISION": self.head, "LAVA_PLANS_PATH": "/fixture-plans",
+                                             "GITHUB_RUN_ATTEMPT": "2"}), \
+                        patch.object(preparation, "github", return_value=gh), \
+                        patch.object(preparation, "previous_request", return_value=previous), \
+                        patch.object(preparation, "artifact_token_name", return_value="fixture-token-name"), \
+                        patch.object(preparation, "validate_target_templates"), \
+                        patch.object(preparation, "select_build", return_value=build), \
+                        patch.object(preparation, "check_download"), \
+                        patch.object(preparation, "producer_file",
+                                     side_effect=lambda gh, repository, revision, path: files[path]) as read, \
+                        patch.object(preparation, "render_baseline", side_effect=render), \
+                        redirect_stdout(stdout):
+                    preparation.prepare(output)
+                manifest = json.loads((output / "manifest.json").read_text())
+                paths = {row["group"]: yaml.safe_load((output / row["file"]).read_text())["actions"][1]["boot"]["path"]
+                         for row in manifest["jobs"]}
+                camera = f"{root}/variants/vision-kit" if saved is None else root
+                self.assertEqual(paths, {"pre-merge-basic": root, "pre-merge-camera": camera})
+                if saved is None:
+                    self.assertEqual(manifest["build"]["flash_variants"], {"rb3gen2-core-kit": {
+                        "pre-merge-camera": {"name": "vision-kit", "programmer": ""}}})
+                    self.assertIn("Flash variant: rb3gen2-core-kit pre-merge-camera uses variants/vision-kit",
+                                  stdout.getvalue())
+                else:
+                    read.assert_not_called()
+
 
 class ImageSelectionTests(OfflineTest):
     def select(self, distro, override=""):
@@ -904,6 +973,129 @@ class MediaStagingTests(unittest.TestCase):
         resolve.assert_not_called()
         self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
         self.assertEqual(params, {"Baseline": {}})
+
+
+def qdl_job(root, stages=("",)):
+    """A meta-qcom QDL job, with a QDL boot per flash stage below the bundle root."""
+    boots = [{"boot": {"method": "qdl", "firehose_program": "prog_firehose_ddr.elf",
+                       "rawprogram": "rawprogram0.xml rawprogram1.xml", "patch": "patch0.xml patch1.xml",
+                       "path": f"{root}/{stage}" if stage else root, "storage": "spinor" if stage else "ufs"}}
+             for stage in stages]
+    return {"actions": [{"deploy": {"to": "qdl", "rootfs_image": f"{root}/rootfs.img",
+                                    "qcomflash": {"url": "https://example.invalid/image.tar.gz"}}},
+                        *boots, {"boot": {"method": "minimal"}}, {"test": {"definitions": []}}]}
+
+
+class FlashVariantTests(unittest.TestCase):
+    ROOT = "qcom-multimedia-image-rb3gen2-core-kit"
+    MACHINE = ('QCOM_FLASH_VARIANTS ?= "core-kit vision-kit industrial-kit industrial-mezz-kit"\n'
+               'QCOM_FLASH_VARIANT_CDT[vision-kit] = "cdt_vision_kit"\n')
+    IMAGE_CLASS = 'create_qcomflash_variants() {\n        vdir="variants/$name"\n}\n'
+
+    def setUp(self):
+        self.config = json.loads((ROOT / ".github/ci/lava-pr-validation.json").read_text(encoding="utf-8"))
+
+    def resolve(self, target="rb3gen2-core-kit", machine=None, image_class=None, build=None):
+        # None keeps the fixture file, False removes it from the commit.
+        files = {f"conf/machine/{target}.conf": self.MACHINE if machine is None else machine or None,
+                 "classes-recipe/image_types_qcom.bbclass":
+                     self.IMAGE_CLASS if image_class is None else image_class or None}
+
+        def read(gh, repository, revision, path):
+            self.assertEqual(repository, "qualcomm-linux/meta-qcom")
+            self.reads.append((revision, path))
+            if files.get(path) is None:
+                raise controller.APIError("Not Found", 404)
+            return files[path]
+
+        self.reads = []
+        output = io.StringIO()
+        with patch.object(preparation, "producer_file", side_effect=read), redirect_stdout(output):
+            resolved = preparation.resolve_flash_variants(
+                Mock(), self.config, {"sha": "f" * 40} if build is None else build, target)
+        return resolved, output.getvalue()
+
+    def apply(self, job, group="pre-merge-camera", variant=None):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            applied = preparation.apply_flash_variant(job, "rb3gen2-core-kit", group,
+                                                      variant or {"name": "vision-kit", "programmer": ""})
+        return applied, output.getvalue()
+
+    def test_camera_on_rb3gen2_flashes_the_listed_vision_kit_variant(self):
+        resolved, _ = self.resolve()
+        self.assertEqual(resolved, {"pre-merge-camera": {"name": "vision-kit", "programmer": ""}})
+        job = qdl_job(self.ROOT)
+        applied, output = self.apply(job, variant=resolved["pre-merge-camera"])
+        self.assertTrue(applied)
+        self.assertIn("Flash variant: rb3gen2-core-kit pre-merge-camera uses variants/vision-kit", output)
+        boot = job["actions"][1]["boot"]
+        self.assertEqual(boot["path"], f"{self.ROOT}/variants/vision-kit")
+        # Variant XMLs keep the root names and its programmer copy, and the
+        # rootfs, where media and the LAVA overlay are applied, stays shared.
+        expected = qdl_job(self.ROOT)
+        expected["actions"][1]["boot"]["path"] = boot["path"]
+        self.assertEqual(job, expected)
+
+    def test_fallback_images_are_checked_at_their_own_commit(self):
+        build = {"sha": "f" * 40, "fallbacks": {"rb3gen2-core-kit": {"sha": "9" * 40}}}
+        resolved, _ = self.resolve(build=build)
+        self.assertIn("pre-merge-camera", resolved)
+        self.assertEqual({revision for revision, _ in self.reads}, {"9" * 40})
+
+    def test_root_is_kept_when_the_image_commit_lacks_the_variant(self):
+        for case, machine, image_class in (
+                ("older machine", 'QCOM_CDT_FILE = "cdt_core_kit"\n', None),
+                ("other boards", 'QCOM_FLASH_VARIANTS ?= "core-kit industrial-kit"\n', None),
+                ("unresolved append", self.MACHINE + 'QCOM_FLASH_VARIANTS:remove = "vision-kit"\n', None),
+                ("older image class", None, "create_qcomflash_pkg() {\n}\n"),
+                ("missing machine", False, None),
+                ("missing image class", None, False)):
+            with self.subTest(case=case):
+                resolved, output = self.resolve(machine=machine, image_class=image_class)
+                self.assertEqual(resolved, {})
+                self.assertIn("Flash variant: rb3gen2-core-kit pre-merge-camera keeps the bundle root", output)
+        resolved, output = self.resolve(build={})
+        self.assertEqual((resolved, self.reads), ({}, []))
+        self.assertIn("image commit unknown", output)
+
+    def test_producer_service_errors_are_not_hidden(self):
+        with patch.object(preparation, "producer_file", side_effect=controller.APIError("Bad gateway", 502)), \
+                self.assertRaises(controller.APIError):
+            preparation.resolve_flash_variants(Mock(), self.config, {"sha": "f" * 40}, "rb3gen2-core-kit")
+
+    def test_other_targets_and_groups_are_unchanged(self):
+        with patch.object(preparation, "producer_file") as read:
+            self.assertEqual(preparation.resolve_flash_variants(Mock(), self.config, {"sha": "f" * 40},
+                                                                "iq-9075-evk"), {})
+        read.assert_not_called()
+        resolved, _ = self.resolve()
+        self.assertEqual(set(resolved), {"pre-merge-camera"})
+
+    def test_root_is_kept_for_variant_less_layouts(self):
+        for case, job, variant in (
+                ("fastboot", {"actions": [{"deploy": {"to": "fastboot", "images": {}}},
+                                          {"boot": {"method": "fastboot"}}]}, None),
+                ("several root stages", qdl_job(self.ROOT, stages=("", "")), None),
+                ("programmer differs", qdl_job(self.ROOT), {"name": "vision-kit", "programmer": "other.elf"})):
+            with self.subTest(case=case):
+                original = yaml.safe_dump(job)
+                applied, output = self.apply(job, variant=variant)
+                self.assertFalse(applied)
+                self.assertIn("keeps the bundle root", output)
+                self.assertEqual(yaml.safe_dump(job), original)
+        # A subdirectory stage such as spinor is flashed as before.
+        job = qdl_job(self.ROOT, stages=("sail_nor", ""))
+        self.assertTrue(self.apply(job)[0])
+        self.assertEqual([action["boot"]["path"] for action in job["actions"][1:3]],
+                         [f"{self.ROOT}/sail_nor", f"{self.ROOT}/variants/vision-kit"])
+
+    def test_invalid_configuration_is_rejected(self):
+        for group, name in (("pre-merge-unknown", "vision-kit"), ("pre-merge-camera", "../vision-kit")):
+            with self.subTest(group=group, name=name):
+                config = dict(self.config, flash_variants={group: {"rb3gen2-core-kit": name}})
+                with self.assertRaisesRegex(ValueError, "Invalid flash variant"):
+                    preparation.resolve_flash_variants(Mock(), config, {"sha": "f" * 40}, "rb3gen2-core-kit")
 
 
 if __name__ == "__main__":
