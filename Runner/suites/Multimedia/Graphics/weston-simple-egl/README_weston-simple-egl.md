@@ -34,6 +34,8 @@ Yocto images must provide the required client and Weston runtime. Debian and Ubu
   their selectable base and overlay package flows.
 - `./run.sh --base` selects the upstream MSM/freedreno stack and ensures the OS-specific Mesa package set.
 - `./run.sh --overlay` selects the Qualcomm KGSL/Adreno stack. A ready runtime is reused without package changes. Otherwise, the focused EGL/GLES package set is recovered and DKMS changes can require a reboot before validation continues.
+- When the running kernel ships `msm_kgsl` in-tree, for example Ubuntu `7.0.0-1019-qcom` and later, `kgsl-dkms` is not installed. The first `--overlay` run writes `/etc/modprobe.d/qcom-testkit-kgsl.conf` (`options msm skip_gpu=1`), refreshes the initramfs when it loads `msm`, and reports SKIP asking for one reboot. Rerun after the reboot to validate KGSL. An existing `msm skip_gpu` setting is not overridden, and `--base` removes the Testkit file.
+- Package recovery simulates every apt transaction first and reports FAIL, without changing packages, when apt would remove the running kernel.
 - Debian uses the `adreno-*` packages from `qli-staging`. Ubuntu uses the `qcom-adreno-*` packages and existing image APT sources, never Debian `qli` or `qli-staging`. CentOS uses the `adreno-*` RPMs from the configured Qualcomm RPM repositories.
 - The MSM GBM package is resolved from the distro package map: `libgbm-msm1` on Debian, `libgbm-msm` on Ubuntu, and `gbm-msm-backend` on CentOS. Set `GPU_OVERLAY_GBM_PACKAGE` only when an explicit override is required.
 - Desktop automatic mode runs `weston-simple-egl -b` when the client advertises that option. This is an unsynchronized EGL throughput benchmark with a minimum functional FPS gate, not a display-refresh measurement.
