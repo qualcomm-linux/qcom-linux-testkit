@@ -119,6 +119,7 @@ ddr_stats_parse() {
 # Compare two normalized snapshots. Every entry of the first snapshot must
 # still be present with non-decreasing count and duration. Writes one line per
 # entry of the second snapshot: "<type> <key> <count-delta> <duration-delta>".
+# Snapshots may also carry "sleep" lines from qcom_sleep_stats_append.
 # Sets DDR_STATS_FREQ_TICKS (sum of frequency duration deltas),
 # DDR_STATS_LPM_COUNT (sum of LPM count deltas) and DDR_STATS_REASON.
 # Returns 0 when monotonic, 1 when an entry vanished or went backwards.
@@ -147,7 +148,7 @@ ddr_stats_compare() {
             printf "%s %s %.0f %.0f\n", $1, $2, dc, dd > out
             if ($1 == "freq") {
                 ft += dd
-            } else {
+            } else if ($1 == "lpm") {
                 lc += dc
             }
         }
@@ -313,6 +314,41 @@ ddr_stats_icc_ddr_votes_median() {
     ' "$1" >"$2"
     [ -s "$2" ] || return 1
     DDR_STATS_ICC_SNAPSHOTS=$(awk '{ c[$1]++ } END { for (n in c) if (!m || c[n] < m) m = c[n]; print m + 0 }' "$1")
+}
+
+# ddr_stats_icc_ddr_consumers <output>
+# Write the consumer rows of the DDR (ebi) nodes of the interconnect summary,
+# "<node> <consumer> <avg> <peak>" in kBps sorted by peak, highest first, so
+# a test can name the client that holds the DDR vote. Returns 1 when the
+# summary is unreadable or lists no consumer of an ebi node.
+ddr_stats_icc_ddr_consumers() {
+    : >"$1"
+    dsic_dir=$(interconnect_debugfs_dir) || return 1
+    awk '
+        /^[^[:space:]-]/ {
+            node = ($1 ~ /(^|_)ebi([.@_]|$)/) ? $1 : ""
+            next
+        }
+        node != "" && /^[[:space:]]+[^[:space:]]/ && NF >= 3 && $NF ~ /^[0-9]+$/ && $(NF - 1) ~ /^[0-9]+$/ {
+            print node, $1, $(NF - 1), $NF
+        }' "$dsic_dir/interconnect_summary" 2>/dev/null | sort -k4,4nr >"$1"
+    [ -s "$1" ]
+}
+
+# ddr_stats_icc_unsynced_providers
+# Print the platform devices of the Qualcomm interconnect providers whose
+# state_synced reads 0, space separated. Until sync_state runs, a provider
+# keeps its nodes at the boot-time bandwidth whatever the consumers vote.
+# Returns 1 when none is unsynced or state_synced is not exposed.
+ddr_stats_icc_unsynced_providers() {
+    dsiu_out=""
+    dsiu_nodes=$(dt_list_qcom_icc_provider_nodes 2>/dev/null) || return 1
+    for dsiu_node in $dsiu_nodes; do
+        dsiu_dev=$(find_platform_device_for_dt_node "$dsiu_node" 2>/dev/null) || continue
+        [ "$(read_first_line "$dsiu_dev/state_synced")" = 0 ] && dsiu_out="$dsiu_out ${dsiu_dev##*/}"
+    done
+    [ -n "$dsiu_out" ] || return 1
+    printf '%s\n' "${dsiu_out# }"
 }
 
 # ddr_stats_vote_note <before-votes> <during-votes> [label]
@@ -588,6 +624,7 @@ ddr_stats_load_stop() {
 # qcom_stats driver when it is not bound (DDR_STATS_MODULE_LOADED=1) and mounts
 # debugfs when needed (through debugfs_root_mount_owned). Call
 # ddr_stats_release from cleanup. Sets DDR_STATS_FILE, DDR_STATS_DIR,
+# DDR_STATS_DEVICE (the sysfs platform device of the stats node),
 # DDR_STATS_REASON and DDR_STATS_FREQSYNC (1 when the node has qcom,qmp, so
 # every read refreshes the durations, else 0). Without qcom,qmp it sets
 # DDR_STATS_QMP_HINT to the device-tree change that would enable freqsync,
@@ -601,6 +638,7 @@ ddr_stats_locate() {
     DDR_STATS_QMP_HINT=""
     DDR_STATS_QMP_MISSING=0
     DDR_STATS_DIR=""
+    DDR_STATS_DEVICE=""
     DDR_STATS_REASON=""
     dsl_nodes="$1/qcom-stats-nodes.log"
     if ! ddr_stats_dt_nodes "$dsl_nodes"; then
@@ -625,6 +663,7 @@ ddr_stats_locate() {
         DDR_STATS_REASON="qcom,rpmh-stats node $dsl_node has no platform device"
         return 1
     fi
+    DDR_STATS_DEVICE=$dsl_dev
     dsl_drv=$(platform_device_driver_name "$dsl_dev" || true)
     if [ -z "$dsl_drv" ]; then
         dsl_cfg=$(kernel_config_state CONFIG_QCOM_STATS 2>/dev/null || printf '%s\n' unknown)
@@ -699,4 +738,124 @@ ddr_stats_release() {
         fi
     fi
     return "$dsr_rc"
+}
+
+# qcom_sleep_stats_append <stats-dir> <snapshot>
+# Append "sleep <name> <count> <accumulated-ticks>" for each SoC sleep stats
+# file of a qcom,rpmh-stats node (ddr, aosd, cxsd) present in <stats-dir> to
+# a normalized ddr_stats snapshot, so ddr_stats_compare checks them too. The
+# driver adds the time of an ongoing sleep to the accumulated duration, so
+# both fields only grow. Returns 1 when a present file cannot be read and 2
+# when it lacks the Count or Accumulated Duration field (DDR_STATS_REASON).
+qcom_sleep_stats_append() {
+    for qssa_name in ddr aosd cxsd; do
+        qssa_file="$1/$qssa_name"
+        [ -e "$qssa_file" ] || continue
+        if ! cat "$qssa_file" >"$2.sleep" 2>"$2.sleep.err"; then
+            DDR_STATS_REASON="reading $qssa_file failed: $(head -n 1 "$2.sleep.err" 2>/dev/null)"
+            return 1
+        fi
+        if ! awk -v n="$qssa_name" '
+            $1 == "Count:" && $2 ~ /^[0-9]+$/ { c = $2 }
+            $1 == "Accumulated" && $2 == "Duration:" && $3 ~ /^[0-9]+$/ { a = $3 }
+            END {
+                if (c == "" || a == "") {
+                    exit 1
+                }
+                print "sleep", n, c, a
+            }' "$2.sleep" >>"$2"; then
+            DDR_STATS_REASON="$qssa_file has no numeric Count or Accumulated Duration field: $(tr '\n' ' ' <"$2.sleep")"
+            return 2
+        fi
+    done
+    return 0
+}
+
+# ddr_stats_sample <ddr_stats-file> <stats-dir> <snapshot> <malformed>
+# Take one normalized snapshot of ddr_stats plus the SoC sleep stats.
+# Returns the ddr_stats_parse or qcom_sleep_stats_append status, with
+# DDR_STATS_REASON set on failure.
+ddr_stats_sample() {
+    ddr_stats_parse "$1" "$3" "$4" || return $?
+    qcom_sleep_stats_append "$2" "$3"
+}
+
+# ddr_stats_read_loop <ddr_stats-file> <stats-dir> <end-monotonic-s> <interval> <prefix>
+# Reader worker for concurrency tests. Samples ddr_stats and the SoC sleep
+# stats every <interval> seconds (fractions allowed) until the monotonic
+# deadline and checks every sample against this reader's previous one. Writes
+# "reads=<n> status=<ok|read-error|regressed>" to <prefix>.summary, the first
+# problem to <prefix>.problem and keeps the last sample in <prefix>.last.
+# Returns 1 on the first read error or counter regression.
+ddr_stats_read_loop() {
+    dsrl_reads=0
+    dsrl_status=ok
+    : >"$5.problem"
+    rm -f "$5.last"
+    while [ "$(get_monotonic_seconds)" -lt "$3" ]; do
+        if ! ddr_stats_sample "$1" "$2" "$5.cur" "$5.malformed"; then
+            dsrl_status=read-error
+            printf 'read %s: %s\n' "$((dsrl_reads + 1))" "$DDR_STATS_REASON" >"$5.problem"
+            break
+        fi
+        dsrl_reads=$((dsrl_reads + 1))
+        if [ -f "$5.last" ] && ! ddr_stats_compare "$5.last" "$5.cur" "$5.delta"; then
+            dsrl_status=regressed
+            printf 'read %s: %s\n' "$dsrl_reads" "$DDR_STATS_REASON" >"$5.problem"
+            cp "$5.last" "$5.before-regression" 2>/dev/null || true
+            cp "$5.cur" "$5.after-regression" 2>/dev/null || true
+            break
+        fi
+        mv -f "$5.cur" "$5.last" || {
+            dsrl_status=read-error
+            printf 'read %s: cannot keep the sample in %s.last\n' "$dsrl_reads" "$5" >"$5.problem"
+            break
+        }
+        sleep "$4" 2>/dev/null || sleep 1
+    done
+    printf 'reads=%s status=%s\n' "$dsrl_reads" "$dsrl_status" >"$5.summary"
+    [ "$dsrl_status" = ok ]
+}
+
+# ddr_stats_dominant_mhz <delta-file>
+# Print the DDR frequency in MHz with the most residency in a delta file, or
+# nothing when no frequency residency accumulated.
+ddr_stats_dominant_mhz() {
+    awk '
+        $1 == "freq" && $4 > 0 {
+            split($2, k, ":")
+            r[k[1]] += $4
+        }
+        END {
+            for (m in r) {
+                if (r[m] > best) {
+                    best = r[m]
+                    top = m
+                }
+            }
+            if (best > 0) {
+                print top
+            }
+        }
+    ' "$1"
+}
+
+# ddr_stats_icc_vote_level <votes-file>
+# Print "<avg-sum> <peak-max>" in kBps over the ebi nodes of a
+# ddr_stats_icc_ddr_votes file. Returns 1 when the file lists no node.
+ddr_stats_icc_vote_level() {
+    awk '
+        $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ {
+            a += $2
+            if ($3 > p) {
+                p = $3
+            }
+            n++
+        }
+        END {
+            if (!n) {
+                exit 1
+            }
+            printf "%.0f %.0f\n", a, p
+        }' "$1" 2>/dev/null
 }
