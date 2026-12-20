@@ -1627,6 +1627,9 @@ def finish_jobs(folder, manifest, lifecycle=True):
         lines[2] += ", PR tests only"
     if manifest.get("build"):
         lines.append(f"[Nightly {manifest['build']['id']}]({manifest['build']['url']})")
+        for target, older in sorted(manifest["build"].get("fallbacks", {}).items()):
+            lines.append(f"{target}: last good images from [nightly {older['id']}]({older['url']}), "
+                         f"created {older['created_at']}")
     provenance = []
     for label, key in (("Controller", "controller_sha"), ("Base", "base_sha"), ("Tested code", "tested_sha")):
         if manifest.get(key):

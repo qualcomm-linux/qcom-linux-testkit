@@ -834,8 +834,40 @@ def image_variants_for(image_type, native=False):
     return {variant: YOCTO_IMAGES[variant]}
 
 
+def board_images(gh, endpoint, config, run, targets, distro, image_name):
+    """Verify each board's build, staging and S3 upload in one producer attempt."""
+    attempt = run["run_attempt"]
+    reference = f"{run['id']}-{attempt}"
+    jobs = defaultdict(list)
+    for job in gh.pages(f"{endpoint}/runs/{run['id']}/attempts/{attempt}/jobs", "jobs", per_page=100):
+        if job.get("run_attempt") == attempt:
+            jobs[job["name"].rsplit(" / ", 1)[-1]].append(job)
+    required = ("Kas build images", "Stage build artifacts for publishing", "Upload artifacts to S3 bucket")
+    # compile.yml publishes to run_id-run_attempt. Run-level build-url artifacts
+    # can outlive or be overwritten by another attempt, so do not follow them.
+    prefix = f"{config['artifact_prefix']}{reference}/"
+    urls, unavailable, image_jobs = {}, {}, {}
+    for target in targets:
+        matches = jobs.get(f"{target}/{distro}", [])
+        if len(matches) != 1:
+            unavailable[target] = (f"Producer {reference} has {len(matches)} image jobs for {target}/{distro}, "
+                                   "expected one. Check the producer matrix or a cache-skipped build.")
+            continue
+        job = matches[0]
+        steps = {step["name"]: step.get("conclusion") for step in job.get("steps", [])}
+        missing = [f"{name} ({steps.get(name, 'absent')})" for name in required if steps.get(name) != "success"]
+        if job.get("status") != "completed" or job.get("conclusion") != "success" or missing:
+            detail = ", ".join(missing) or f"job {job.get('status')}/{job.get('conclusion')}"
+            unavailable[target] = (f"Producer {reference}, {target}/{distro} did not successfully build and "
+                                   f"publish images: {detail}. See {job['html_url']}.")
+            continue
+        image_jobs[target] = job["id"]
+        urls[target] = prefix + f"{distro}/{target}/{image_name}-{target}.rootfs.qcomflash.tar.gz"
+    return prefix, urls, unavailable, image_jobs
+
+
 def select_build(gh, config, targets, distro, override, image_name):
-    """Pin the newest completed producer and verify each board's image publication."""
+    """Pin the newest completed producer, falling back per board to the last good images."""
     repository = config["artifact_repository"]
     endpoint = f"/repos/{repository}/actions"
     branch = config["target_ref"]
@@ -856,47 +888,52 @@ def select_build(gh, config, targets, distro, override, image_name):
                 run.get("event") in {"schedule", "workflow_dispatch"} and
                 (run.get("head_repository") or {}).get("full_name") == repository]
     if not eligible:
-        selection = f"Selected image run {override.strip()} is not a" if override else "No recent"
-        raise ValueError(f"{selection} completed nightly/extended build on {repository}:{branch}. "
-                         "Select a completed image-producing run on that branch.")
-    # A failed test or unrelated build must not send us back to weeks-old images.
-    # Select once, never fall back to older runs when this run lacks a board image.
-    run = max(eligible, key=lambda item: (item["created_at"], item["id"]))
+        if override:
+            raise ValueError(f"Selected image run {override.strip()} is not a completed nightly/extended build on "
+                             f"{repository}:{branch}. Select a completed image-producing run on that branch, "
+                             "or leave nightly_run empty to use the newest published board images.")
+        raise ValueError(f"No recent completed nightly/extended build on {repository}:{branch}.")
+    eligible.sort(key=lambda item: (item["created_at"], item["id"]), reverse=True)
+    run = eligible[0]
     attempt = run["run_attempt"]
     reference = f"{run['id']}-{attempt}"
     print(f"Selected images: {repository}:{branch}, {Path(run['path']).name}, "
           f"run {reference}, created {run['created_at']}, workflow {run['conclusion']}", flush=True)
-    jobs = defaultdict(list)
-    for job in gh.pages(f"{endpoint}/runs/{run['id']}/attempts/{attempt}/jobs", "jobs", per_page=100):
-        if job.get("run_attempt") == attempt:
-            jobs[job["name"].rsplit(" / ", 1)[-1]].append(job)
-    required = ("Kas build images", "Stage build artifacts for publishing", "Upload artifacts to S3 bucket")
-    # compile.yml publishes to run_id-run_attempt. Run-level build-url artifacts
-    # can outlive or be overwritten by another attempt, so do not follow them.
-    prefix = f"{config['artifact_prefix']}{reference}/"
-    urls, unavailable, image_jobs = {}, {}, {}
-    for target in targets:
-        matches = jobs.get(f"{target}/{distro}", [])
-        if len(matches) != 1:
-            unavailable[target] = (f"Producer {reference} has {len(matches)} image jobs for {target}/{distro}, "
-                                   "expected one. Check the producer matrix or a cache-skipped build. "
-                                   "No older images were substituted.")
-            continue
-        job = matches[0]
-        steps = {step["name"]: step.get("conclusion") for step in job.get("steps", [])}
-        missing = [f"{name} ({steps.get(name, 'absent')})" for name in required if steps.get(name) != "success"]
-        if job.get("status") != "completed" or job.get("conclusion") != "success" or missing:
-            detail = ", ".join(missing) or f"job {job.get('status')}/{job.get('conclusion')}"
-            unavailable[target] = (f"Producer {reference}, {target}/{distro} did not successfully build and "
-                                   f"publish images: {detail}. See {job['html_url']}. "
-                                   "No older images were substituted.")
-            continue
-        image_jobs[target] = job["id"]
-        urls[target] = prefix + f"{distro}/{target}/{image_name}-{target}.rootfs.qcomflash.tar.gz"
+    prefix, urls, unavailable, image_jobs = board_images(gh, endpoint, config, run, targets, distro, image_name)
+    prefixes = {target: prefix for target in urls}
+    fallbacks = {}
+    # A producer that failed before building a board, or a board that failed in
+    # the newest run, must not block validation. Use the newest earlier run that
+    # built and published that board, never an explicitly pinned attempt's
+    # substitute and never images older than the configured window.
+    days = int(config.get("artifact_fallback_days", 14))
+    oldest = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - days * 86400))
+    for older in ([] if override else eligible[1:]):
+        missing = [target for target in targets if target in unavailable]
+        if not missing:
+            break
+        if older["created_at"] < oldest:
+            break
+        older_prefix, older_urls, _, older_jobs = board_images(gh, endpoint, config, older, missing,
+                                                               distro, image_name)
+        older_reference = f"{older['id']}-{older['run_attempt']}"
+        for target, url in older_urls.items():
+            reason = unavailable.pop(target)
+            urls[target], image_jobs[target], prefixes[target] = url, older_jobs[target], older_prefix
+            fallbacks[target] = dict(id=older["id"], attempt=older["run_attempt"], url=older["html_url"],
+                                     sha=older["head_sha"], workflow=older["path"],
+                                     created_at=older["created_at"], reason=reason)
+            print(f"Fallback images: {target} from {Path(older['path']).name} run {older_reference}, "
+                  f"created {older['created_at']}, the newest run with published {target} images. "
+                  f"Reason: {reason}", flush=True)
+    for target in unavailable:
+        unavailable[target] += (" No older images were substituted." if override else
+                                f" No completed run in the last {days} days published {target} images.")
     # Actual file access is still checked per target/variant before submission.
     return dict(id=run["id"], attempt=attempt, url=run["html_url"], sha=run["head_sha"],
                 branch=branch, workflow=run["path"], created_at=run["created_at"],
-                prefix=prefix, images=urls, image_jobs=image_jobs, unavailable_images=unavailable)
+                prefix=prefix, prefixes=prefixes, fallbacks=fallbacks,
+                images=urls, image_jobs=image_jobs, unavailable_images=unavailable)
 
 
 def catalogue(source):
@@ -1594,7 +1631,7 @@ def prepare(folder):
         build = select_build(producer, config, targets, distro, os.environ.get("NIGHTLY_RUN_ID", ""), image_name)
         if image_type == "both":
             # Both images must come from the same verified board-build attempt.
-            build["overlay_images"] = {target: build["prefix"] +
+            build["overlay_images"] = {target: build.get("prefixes", {}).get(target, build["prefix"]) +
                                        f"{distro}/{target}/{variants['overlay']}-{target}.rootfs.qcomflash.tar.gz"
                                        for target in targets}
     overlay_images = build.get("overlay_images", {}) if image_type == "both" else {}
@@ -1649,7 +1686,8 @@ def prepare(folder):
         variant_fields = {"image_variant": variant} if image_type == "both" else {}
         context = dict(PROJECT="projects/meta-qcom/", PROJECT_NAME="meta-qcom", OS_INFO="qcom-distro",
                        LAVA_JOB_PRIORITY=50,  # Match meta-qcom's CI queue priority.
-                       BUILD_NUMBER=f"testkit-pr-{number}", BUILD_URL=build["prefix"],
+                       BUILD_NUMBER=f"testkit-pr-{number}",
+                       BUILD_URL=build.get("prefixes", {}).get(target, build["prefix"]),
                        ROOTFS_URL=rootfs_url, DEVICE_TYPE=target, overlays=[],
                        IMAGE_FILE_NAME=f"{image_name}-{target}.rootfs.qcomflash.tar.gz",
                        AUTO_LOGIN_PASSWORD_PROMPT="Password", AUTO_LOGIN_PASSWORD="oelinux123",

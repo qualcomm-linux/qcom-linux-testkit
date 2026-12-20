@@ -4,6 +4,7 @@
   "target_ref": "master",
   "excluded_targets": ["qcm6490-idp"],
   "artifact_workflows": ["nightly-build.yml", "extended-build.yml"],
+  "artifact_fallback_days": 14,
   "native_images": {
     "debian": {
       "repository": "qualcomm-linux/qcom-deb-images",

@@ -191,10 +191,13 @@ multimedia image directory, with matching main, LTS 6.18 or 7.3 ES targets and
 plans from meta-qcom. Targets use `devices_premerge` when declared, otherwise
 the matching test profile's `devices`. New machines use their pinned device
 templates without requiring a local board mapping, and still undergo Foundries
-device and tag checks before submission. Missing or unpublished board/profile
-images are reported without substituting another profile or an older build. Leave
-`nightly_run` empty for the newest completed producer, or select an explicit
-run/attempt that published the requested profile. The default remains
+device and tag checks before submission. Leave `nightly_run` empty for the
+newest completed producer. When that run did not build or publish a board, for
+example because the producer failed before its board jobs or one board build
+failed, that board uses the newest earlier completed run from the last 14 days
+that published it (`artifact_fallback_days`), and the PR comment names that
+run. An explicit run/attempt is never substituted, and another profile's
+images are never used. The default remains
 `meta-qcom-main`, and Debian, Ubuntu and CentOS remain separate native images.
 
 The `image_type` selector picks the Yocto image: `base` (multimedia), `overlay`

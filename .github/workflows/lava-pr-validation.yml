@@ -61,7 +61,7 @@ on:
           - both
           - container-orchestration
       nightly_run:
-        description: Image RUN_ID or RUN_ID-ATTEMPT. Empty uses the latest completed Yocto nightly's successful board builds, or the latest successful native-distro nightly. Reruns retain the images.
+        description: Image RUN_ID or RUN_ID-ATTEMPT. Empty uses the latest completed Yocto nightly's board builds, and for a board it did not publish, the newest run from the last 14 days that did, or the latest successful native-distro nightly. Reruns retain the images.
         type: string
       selections:
         description: Advanced JSON suite selections for params, tags or fresh_boot. Do not repeat suites from test_names.

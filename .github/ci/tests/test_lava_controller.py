@@ -3,11 +3,14 @@
 
 """Offline controller regression tests, no credentials, targets or PR execution."""
 
+from contextlib import redirect_stdout
+import io
 from pathlib import Path
 import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -356,6 +359,78 @@ class ImageSelectionTests(OfflineTest):
             self.assertEqual(build["images"]["board"],
                              f"https://bucket/1-1/{distro}/board/qcom-multimedia-image-board.rootfs.qcomflash.tar.gz")
         self.assertEqual(self.select("qcom-distro-catchall")["id"], 2)
+
+    def fallback_select(self, boards_by_run, override="", created=None, completed=None):
+        """Producer runs 3 (extended, newest), 2 and 1 (nightlies), each publishing the listed boards."""
+        repository = "example/meta-qcom"
+        config = dict(artifact_repository=repository, target_ref="master", artifact_prefix="https://bucket/",
+                      artifact_workflows=["nightly-build.yml", "extended-build.yml"])
+        now = time.time()
+        created = created or {3: now - 3600, 2: now - 86400, 1: now - 2 * 86400}
+        completed = completed or {}
+
+        def run(number, workflow):
+            return dict(id=number, run_attempt=1, status=completed.get(number, "completed"),
+                        conclusion="failure", event="schedule", head_branch="master",
+                        path=f".github/workflows/{workflow}",
+                        created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(created[number])),
+                        head_sha=HEAD, html_url=f"https://example/{number}",
+                        head_repository=dict(full_name=repository))
+
+        runs = {"nightly-build.yml": [run(2, "nightly-build.yml"), run(1, "nightly-build.yml")],
+                "extended-build.yml": [run(3, "extended-build.yml")]}
+        by_id = {item["id"]: item for items in runs.values() for item in items}
+        steps = [dict(name=name, conclusion="success") for name in
+                 ("Kas build images", "Stage build artifacts for publishing", "Upload artifacts to S3 bucket")]
+
+        def get(url, **_):
+            if "/workflows/" in url:
+                return dict(workflow_runs=runs[url.rsplit("/", 2)[-2]])
+            return by_id[int(url.rsplit("/", 1)[-1])]
+
+        def pages(url, *_args, **_kw):
+            number = int(url.split("/runs/")[1].split("/")[0])
+            return [dict(name=f"build / x / {board}/qcom-distro", run_attempt=1, status="completed",
+                         conclusion="success", steps=steps, id=number * 100 + index, html_url="https://example/job")
+                    for index, board in enumerate(boards_by_run.get(number, []))]
+
+        gh = Mock()
+        gh.get.side_effect = get
+        gh.pages.side_effect = pages
+        with redirect_stdout(io.StringIO()):
+            return preparation.select_build(gh, config, ["board-a", "board-b"], "qcom-distro", override,
+                                            "qcom-multimedia-image")
+
+    def test_board_missing_from_newest_run_uses_last_good_images(self):
+        # The newest extended build failed before its board jobs, board-b also failed in run 2.
+        build = self.fallback_select({3: [], 2: ["board-a"], 1: ["board-a", "board-b"]})
+        self.assertEqual(build["id"], 3)
+        self.assertEqual(build["unavailable_images"], {})
+        self.assertEqual(build["images"]["board-a"],
+                         "https://bucket/2-1/qcom-distro/board-a/qcom-multimedia-image-board-a.rootfs.qcomflash.tar.gz")
+        self.assertEqual(build["prefixes"], {"board-a": "https://bucket/2-1/", "board-b": "https://bucket/1-1/"})
+        self.assertEqual({target: older["id"] for target, older in build["fallbacks"].items()},
+                         {"board-a": 2, "board-b": 1})
+        self.assertIn("0 image jobs", build["fallbacks"]["board-b"]["reason"])
+
+    def test_newest_published_board_is_not_replaced(self):
+        build = self.fallback_select({3: ["board-a", "board-b"], 2: ["board-a", "board-b"]})
+        self.assertEqual(build["fallbacks"], {})
+        self.assertEqual(set(build["prefixes"].values()), {"https://bucket/3-1/"})
+
+    def test_fallback_never_uses_images_outside_the_window(self):
+        now = time.time()
+        build = self.fallback_select({3: ["board-a"], 1: ["board-a", "board-b"]},
+                                     created={3: now - 3600, 2: now - 86400, 1: now - 15 * 86400})
+        self.assertEqual(build["fallbacks"], {})
+        self.assertIn("No completed run in the last 14 days", build["unavailable_images"]["board-b"])
+
+    def test_explicit_run_is_never_substituted(self):
+        build = self.fallback_select({2: ["board-a"], 1: ["board-a", "board-b"]}, override="2")
+        self.assertEqual(build["fallbacks"], {})
+        self.assertIn("No older images were substituted", build["unavailable_images"]["board-b"])
+        with self.assertRaisesRegex(ValueError, "leave nightly_run empty"):
+            self.fallback_select({3: ["board-a", "board-b"]}, override="3", completed={3: "in_progress"})
 
     def test_image_types_map_to_published_yocto_images(self):
         self.assertEqual(preparation.image_variants_for("multimedia"), {"base": "qcom-multimedia-image"})
