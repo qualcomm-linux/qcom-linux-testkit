@@ -1,0 +1,26 @@
+metadata:
+  name: Remoteproc_SSR_Recovery_KPI_FastRPC
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay validation of the SSR recovery time of every running remote processor except modem over graceful stop/start restarts, adding the time until the first FastRPC transaction on the restarted DSP succeeds to the stop, start, firmware boot, QRTR, PDR and RPMsg recovery times"
+  os:
+    - linux
+  scope:
+    - functional
+    - performance
+
+params:
+  SSR_KPI_MODE: "stop-start"
+  SSR_KPI_PROCESSORS: null
+  SSR_KPI_SAMPLES: "5"
+  SSR_KPI_WARMUP: "1"
+  SSR_KPI_TIMEOUT: "60"
+  SSR_KPI_FASTRPC: "1"
+  SSR_KPI_MAX_RECOVERY_MS: null
+  SSR_KPI_RES_SUFFIX: "FastRPC"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/KPI/Remoteproc_SSR_Recovery_KPI
+    - ./run.sh ${SSR_KPI_MODE:+--mode "${SSR_KPI_MODE}"} ${SSR_KPI_PROCESSORS:+--processors "${SSR_KPI_PROCESSORS}"} ${SSR_KPI_SAMPLES:+--samples "${SSR_KPI_SAMPLES}"} ${SSR_KPI_WARMUP:+--warmup "${SSR_KPI_WARMUP}"} ${SSR_KPI_TIMEOUT:+--timeout "${SSR_KPI_TIMEOUT}"} ${SSR_KPI_FASTRPC:+--fastrpc "${SSR_KPI_FASTRPC}"} ${SSR_KPI_MAX_RECOVERY_MS:+--max-recovery-ms "${SSR_KPI_MAX_RECOVERY_MS}"} ${SSR_KPI_RES_SUFFIX:+--res-suffix "${SSR_KPI_RES_SUFFIX}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Remoteproc_SSR_Recovery_KPI${SSR_KPI_RES_SUFFIX:+_${SSR_KPI_RES_SUFFIX}}.res
