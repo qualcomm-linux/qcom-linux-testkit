@@ -156,20 +156,6 @@ case "$MMAP_RND_BITS" in
         ;;
 esac
 
-# sample_layouts <prefix> <count> [wrapper...]
-# Execute cat N times and save each process's own stat and maps.
-sample_layouts() {
-    sl_prefix=$1
-    sl_count=$2
-    shift 2
-    sl_i=1
-    while [ "$sl_i" -le "$sl_count" ]; do
-        ( exec "$@" "$CAT_BIN" /proc/self/stat /proc/self/maps ) >"$sl_prefix-$sl_i.txt" 2>"$sl_prefix-$sl_i.err" || return 1
-        sl_i=$((sl_i + 1))
-    done
-    return 0
-}
-
 # region_values <prefix> <count> <stack|brk|code|vdso|lib>
 # Print one decimal base address per sample for a region, nothing when the
 # region is absent from a sample.
@@ -193,7 +179,7 @@ region_values() {
     done
 }
 
-sample_layouts "$OUT_DIR/sample" "$SAMPLES" ||
+aslr_sample_layouts "$CAT_BIN" "$OUT_DIR/sample" "$SAMPLES" ||
     test_result_finish FAIL "Executing $CAT_BIN to sample /proc/self failed, see $OUT_DIR/sample-*.err"
 # Each sample must come from its own executed process, not this shell.
 pids=""
@@ -274,7 +260,7 @@ done
 if [ "$ASLR_LEVEL" -gt 0 ] && command -v setarch >/dev/null 2>&1; then
     nr_ok=0
     for persona in "$(uname -m)" linux64; do
-        if sample_layouts "$OUT_DIR/norandom" 3 setarch "$persona" -R; then
+        if aslr_sample_layouts "$CAT_BIN" "$OUT_DIR/norandom" 3 setarch "$persona" -R; then
             nr_ok=1
             log_info "ADDR_NO_RANDOMIZE control: setarch $persona -R"
             break

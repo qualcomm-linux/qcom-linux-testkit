@@ -5592,6 +5592,120 @@ socinfo_dt_msm_ids() {
     '
 }
 
+# socinfo_attribute_files <soc-device-dir> [qcom_socinfo-debugfs-dir]
+# Print every readable regular file of the socinfo soc device (family,
+# machine, soc_id, revision, serial_number, uevent) and, when a debugfs
+# directory is given, of qcom_socinfo and its image version directories,
+# one path per line. Directories and symlinks such as subsystem are skipped.
+socinfo_attribute_files() {
+    for saf_file in "$1"/*; do
+        [ -f "$saf_file" ] && [ ! -L "$saf_file" ] && [ -r "$saf_file" ] && printf '%s\n' "$saf_file"
+    done
+    [ -n "${2:-}" ] && [ -d "$2" ] || return 0
+    for saf_file in "$2"/* "$2"/*/*; do
+        [ -f "$saf_file" ] && [ -r "$saf_file" ] && printf '%s\n' "$saf_file"
+    done
+    return 0
+}
+
+# socinfo_attribute_snapshot <path-list-file> [soc-device-dir]
+# Read every file listed in <path-list-file> once, each with its own open,
+# and print "<path><TAB><value>". Paths below [soc-device-dir] are printed as
+# "soc/<name>", so snapshots compare equal when a rebind registers the soc
+# device under another socN index. Newlines inside a value
+# (pmic_model_array) are printed as '|', and an unreadable file prints
+# "<read-error>".
+socinfo_attribute_snapshot() {
+    sas_soc=${2:-}
+    while IFS= read -r sas_file; do
+        [ -n "$sas_file" ] || continue
+        sas_key=$sas_file
+        if [ -n "$sas_soc" ]; then
+            case "$sas_file" in
+                "$sas_soc"/*) sas_key="soc/${sas_file#"$sas_soc"/}" ;;
+            esac
+        fi
+        if sas_val=$(cat "$sas_file" 2>/dev/null); then
+            case "$sas_val" in
+                *"
+"*)
+                    sas_val=$(printf '%s' "$sas_val" | tr '\n' '|')
+                    ;;
+            esac
+        else
+            sas_val="<read-error>"
+        fi
+        printf '%s\t%s\n' "$sas_key" "$sas_val"
+    done <"$1"
+}
+
+# socinfo_snapshot_mismatches <reference-snapshot> <samples-file> [debugfs-dir]
+# Compare snapshots written by socinfo_attribute_snapshot against a reference.
+# <samples-file> holds one or more snapshots, each starting with a line
+# "#sample <id>". Prints one line per difference:
+#   "<kind><TAB><sample-id><TAB><path><TAB><value>"
+# where kind is "image" for files below an image version directory of
+# <debugfs-dir> (SMEM_IMAGE_VERSION_TABLE, written by the remote images
+# themselves), "fixed" for every other attribute, and "missing" when a sample
+# lacks reference paths (the value field then holds the count). Also prints
+# "samples<TAB><count>" as the last line. Returns 1 when a file is unreadable.
+socinfo_snapshot_mismatches() {
+    [ -r "$1" ] && [ -r "$2" ] || return 1
+    awk -F '\t' -v ref="$1" -v dbg="${3:-}" '
+        function kind(p,    rest) {
+            if (dbg != "" && substr(p, 1, length(dbg) + 1) == dbg "/") {
+                rest = substr(p, length(dbg) + 2)
+                if (rest ~ /\//) {
+                    return "image"
+                }
+            }
+            return "fixed"
+        }
+        function close_sample() {
+            if (sample != "" && seen < nref) {
+                printf "missing\t%s\t-\t%d\n", sample, nref - seen
+            }
+        }
+        BEGIN {
+            while ((getline line < ref) > 0) {
+                t = index(line, "\t")
+                if (t == 0) {
+                    continue
+                }
+                rv[substr(line, 1, t - 1)] = substr(line, t + 1)
+                nref++
+            }
+        }
+        /^#sample / {
+            close_sample()
+            sample = substr($0, 9)
+            seen = 0
+            count++
+            next
+        }
+        {
+            t = index($0, "\t")
+            if (t == 0) {
+                next
+            }
+            p = substr($0, 1, t - 1)
+            v = substr($0, t + 1)
+            if (p in rv) {
+                seen++
+                if (rv[p] != v) {
+                    printf "%s\t%s\t%s\t%s\n", kind(p), sample, p, v
+                }
+            } else {
+                printf "%s\t%s\t%s\t%s\n", kind(p), sample, p, v
+            }
+        }
+        END {
+            close_sample()
+            printf "samples\t%d\n", count
+        }
+    ' "$2"
+}
+
 # socinfra_check_clk_rates <debugfs_root> <clock_name_prefix> <report_file>
 # Reads <debugfs_root>/clk/<prefix>*/clk_rate and checks that every file holds
 # exactly one non-negative integer. The content is validated as read, so a value
@@ -14017,6 +14131,423 @@ hex_to_decimal() {
     '
 }
 
+# values_entropy_estimate
+# Read unsigned decimal values below 2^53 from stdin, one per line, and print
+# "<n> <distinct> <varying-bits> <lowest-varying-bit> <bit-entropy> <pairs> <collision-entropy> <bound>":
+#   bit-entropy        sum over bit positions of the binary entropy of the
+#                      observed ones fraction, in bits (an estimate of the
+#                      randomized width that also drops for biased bits);
+#   pairs              number of sample pairs with equal values;
+#   collision-entropy  log2(n*(n-1)/2 / pairs), the Renyi order-2 estimate;
+#   bound              1 when no pair collided, the collision entropy is then
+#                      only the lower bound log2(n*(n-1)/2) the sample count
+#                      can show.
+# Returns 1 when fewer than two values were read.
+# shellcheck disable=SC2317
+values_entropy_estimate() {
+    awk '
+        $1 ~ /^[0-9]+$/ {
+            n++
+            v[n] = $1 + 0
+            c[$1]++
+        }
+        END {
+            if (n < 2) {
+                exit 1
+            }
+            d = 0
+            pairs = 0
+            for (k in c) {
+                d++
+                pairs += c[k] * (c[k] - 1) / 2
+            }
+            bits = 0
+            low = -1
+            h = 0
+            pw = 1
+            for (k = 0; k < 53; k++) {
+                ones = 0
+                for (i = 1; i <= n; i++) {
+                    ones += int(v[i] / pw) % 2
+                }
+                if (ones > 0 && ones < n) {
+                    p = ones / n
+                    h += -(p * log(p) + (1 - p) * log(1 - p)) / log(2)
+                    bits++
+                    if (low < 0) {
+                        low = k
+                    }
+                }
+                pw *= 2
+            }
+            all = n * (n - 1) / 2
+            bound = 0
+            if (pairs > 0) {
+                h2 = log(all / pairs) / log(2)
+            } else {
+                h2 = log(all) / log(2)
+                bound = 1
+            }
+            printf "%d %d %d %d %.2f %d %.2f %d\n", n, d, bits, low, h, pairs, h2, bound
+        }
+    '
+}
+
+# values_uniform_bounds <samples> <bits>
+# Print "<expected-pairs> <allowed-pairs> <min-bit-entropy>" for <samples>
+# values drawn uniformly from 2^<bits> values:
+#   expected-pairs   n*(n-1)/2 / 2^bits, the expected number of equal pairs;
+#   allowed-pairs    the smallest k with P(pairs > k) below 1e-6 under the
+#                    Poisson approximation (normal approximation above 50);
+#   min-bit-entropy  the lowest values_entropy_estimate bit-entropy a uniform
+#                    source gives: <bits> less three times the expected
+#                    small-sample deficit bits/(2n ln 2), less one bit.
+# shellcheck disable=SC2317
+values_uniform_bounds() {
+    awk -v n="$1" -v b="$2" 'BEGIN {
+        lam = n * (n - 1) / 2 / (2 ^ b)
+        if (lam > 50) {
+            k = int(lam + 5 * sqrt(lam) + 1)
+        } else {
+            p = exp(-lam)
+            cdf = p
+            k = 0
+            while (1 - cdf > 1e-6 && k < 10000) {
+                k++
+                p = p * lam / k
+                cdf += p
+            }
+        }
+        floor = b - 3 * b / (2 * n * log(2)) - 1
+        if (floor < 0) {
+            floor = 0
+        }
+        printf "%.6f %d %.2f\n", lam, k, floor
+    }'
+}
+
+# lines_equal_pairs
+# Print the number of pairs of equal lines read from stdin.
+# shellcheck disable=SC2317
+lines_equal_pairs() {
+    awk '{ c[$0]++ } END { p = 0; for (k in c) p += c[k] * (c[k] - 1) / 2; printf "%d\n", p }'
+}
+
+# elf_max_load_align <path>
+# Print the largest power-of-two p_align of the PT_LOAD program headers of a
+# little-endian ELF file, in bytes, as maximum_alignment() in fs/binfmt_elf.c
+# computes it before page alignment. Prints 0 when no PT_LOAD header has a
+# power-of-two alignment. Returns 1 when the file is not a readable
+# little-endian ELF file or its program headers are beyond the first 64 KiB.
+# shellcheck disable=SC2317
+elf_max_load_align() {
+    od -An -v -tu1 -N 65536 "$1" 2>/dev/null | awk '
+        function num(off, len,    r, i) {
+            r = 0
+            for (i = len - 1; i >= 0; i--) {
+                r = r * 256 + b[off + i]
+            }
+            return r
+        }
+        { for (i = 1; i <= NF; i++) b[n++] = $i }
+        END {
+            if (n < 52 || b[0] != 127 || b[1] != 69 || b[2] != 76 || b[3] != 70 || b[5] != 1) {
+                exit 1
+            }
+            if (b[4] == 2) {
+                phoff = num(32, 8); entsz = num(54, 2); phnum = num(56, 2); aoff = 48; alen = 8
+            } else if (b[4] == 1) {
+                phoff = num(28, 4); entsz = num(42, 2); phnum = num(44, 2); aoff = 28; alen = 4
+            } else {
+                exit 1
+            }
+            if (entsz < aoff + alen || phoff + phnum * entsz > n) {
+                exit 1
+            }
+            best = 0
+            for (i = 0; i < phnum; i++) {
+                base = phoff + i * entsz
+                if (num(base, 4) != 1) {
+                    continue
+                }
+                a = num(base + aoff, alen)
+                p = 1
+                while (p < a) {
+                    p *= 2
+                }
+                if (a > 0 && p == a && a > best) {
+                    best = a
+                }
+            }
+            printf "%.0f\n", best
+        }
+    '
+}
+
+# aslr_sample_layouts <program> <prefix> <count> [wrapper...]
+# Execute <program> /proc/self/stat /proc/self/maps <count> times, optionally
+# through a wrapper command such as "setarch aarch64 -R" or "taskset -c 2",
+# and save each process's own stat line and maps in <prefix>-<i>.txt.
+# <program> must be a real executable started with execve, not a builtin.
+# Returns 1 on the first execution that fails, its stderr is <prefix>-<i>.err.
+# shellcheck disable=SC2317
+aslr_sample_layouts() {
+    asl_prog=$1
+    asl_prefix=$2
+    asl_count=$3
+    shift 3
+    asl_i=1
+    while [ "$asl_i" -le "$asl_count" ]; do
+        ( exec "$@" "$asl_prog" /proc/self/stat /proc/self/maps ) >"$asl_prefix-$asl_i.txt" 2>"$asl_prefix-$asl_i.err" || return 1
+        asl_i=$((asl_i + 1))
+    done
+    return 0
+}
+
+# aslr_layout_table <prefix> <count>
+# Parse the files written by aslr_sample_layouts in one pass and print one
+# line per sample: "<i> <pid> <cpu> <stack> <code> <brk-offset> <vdso> <lib> <lib-path>"
+# with decimal addresses: stack is startstack (stat field 28), code is
+# start_code (26), brk-offset is start_brk (47) less end_data (46), which
+# isolates the arch_randomize_brk() offset from the PIE load bias, vdso is
+# the [vdso] start and lib the lowest shared object mapping (the mmap base
+# region). An absent value is "-". cpu is the CPU the process last ran on
+# (field 39).
+# shellcheck disable=SC2317
+aslr_layout_table() {
+    alt_i=1
+    while [ "$alt_i" -le "$2" ]; do
+        [ -r "$1-$alt_i.txt" ] || return 1
+        alt_i=$((alt_i + 1))
+    done
+    alt_i=1
+    while [ "$alt_i" -le "$2" ]; do
+        cat "$1-$alt_i.txt"
+        printf '#end\n'
+        alt_i=$((alt_i + 1))
+    done | awk '
+        function hex(h,    i, r) {
+            h = tolower(h)
+            r = 0
+            for (i = 1; i <= length(h); i++) {
+                r = r * 16 + index("0123456789abcdef", substr(h, i, 1)) - 1
+            }
+            return r
+        }
+        function flush() {
+            printf "%d %s %s %s %s %s %s %s %s\n", s, pid, cpu, stk, code, brk, vdso, lib, lpath
+        }
+        BEGIN { s = 1; first = 1 }
+        /^#end$/ {
+            flush()
+            s++
+            first = 1
+            next
+        }
+        first {
+            first = 0
+            pid = "-"; cpu = "-"; stk = "-"; code = "-"; brk = "-"; vdso = "-"; lib = "-"; lpath = "-"
+            p = 0
+            for (i = length($0); i > 0; i--) {
+                if (substr($0, i, 1) == ")") {
+                    p = i
+                    break
+                }
+            }
+            if (p == 0) {
+                next
+            }
+            pid = $1
+            c = split(substr($0, p + 2), f, " ")
+            if (c >= 45) {
+                code = f[24]
+                stk = f[26]
+                cpu = f[37]
+                if (f[45] >= f[44]) {
+                    brk = sprintf("%.0f", f[45] - f[44])
+                }
+            }
+            next
+        }
+        $6 == "[vdso]" && vdso == "-" {
+            split($1, a, "-")
+            vdso = sprintf("%.0f", hex(a[1]))
+            next
+        }
+        lib == "-" && $6 ~ /\/(ld-|ld\.so|lib)[^\/]*\.so/ {
+            split($1, a, "-")
+            lib = sprintf("%.0f", hex(a[1]))
+            lpath = $6
+        }
+    '
+}
+
+# aslr_expected_region_bits <stack|brk|vdso|code|lib> <compat 0|1> <page-shift> <mmap-rnd-bits> [alignment-bytes]
+# Print the randomization width in bits that the arm64 kernel applies to a
+# region of a freshly executed process:
+#   stack  STACK_RND_MASK pages (randomize_stack_top() in mm/util.c) plus the
+#          sub-page offset of arch_align_stack() in 16-byte steps: 26 bits for
+#          64-bit tasks and 19 for compat tasks with any page size;
+#   brk    randomize_page(brk, SZ_1G), or SZ_32M for compat (arch_randomize_brk()):
+#          30 or 25 bits less the page shift;
+#   vdso   placed through get_unmapped_area() below the mmap base, so the
+#          mmap_rnd_bits of arch_mmap_rnd() (64-bit tasks only);
+#   code   ELF_ET_DYN_BASE + arch_mmap_rnd() masked to the largest PT_LOAD
+#          p_align (load_elf_binary()), and lib, mapped below the mmap base by
+#          the loader with the object alignment: mmap_rnd_bits less the bits
+#          between the page shift and the alignment.
+# <mmap-rnd-bits> may be empty for stack and brk. Returns 1 for other
+# architectures, compat vDSO, unknown regions and a missing mmap-rnd-bits.
+# shellcheck disable=SC2317
+aslr_expected_region_bits() {
+    case "$(uname -m 2>/dev/null)" in
+        aarch64|arm64) ;;
+        *) return 1 ;;
+    esac
+    aerb_align=${5:-0}
+    aerb_abits=0
+    aerb_p=1
+    while [ "$aerb_p" -lt "$aerb_align" ] && [ "$aerb_abits" -lt 40 ]; do
+        aerb_p=$((aerb_p * 2))
+        aerb_abits=$((aerb_abits + 1))
+    done
+    aerb_abits=$((aerb_abits - $3))
+    [ "$aerb_abits" -lt 0 ] && aerb_abits=0
+    case "$1" in
+        stack)
+            if [ "$2" -eq 1 ]; then printf '19\n'; else printf '26\n'; fi
+            ;;
+        brk)
+            if [ "$2" -eq 1 ]; then printf '%d\n' $((25 - $3)); else printf '%d\n' $((30 - $3)); fi
+            ;;
+        vdso)
+            [ "$2" -eq 0 ] && is_unsigned_number "$4" || return 1
+            printf '%d\n' "$4"
+            ;;
+        code|lib)
+            is_unsigned_number "$4" || return 1
+            printf '%d\n' $(($4 - aerb_abits))
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# aslr_sampling_context
+# Establish what userspace ASLR sampling needs and set:
+#   ASLR_LEVEL         kernel.randomize_va_space (0, 1 or 2);
+#   ASLR_PROGRAM       the cat executable in PATH, run once per sample;
+#   ASLR_PROGRAM_REAL  its resolved path, ASLR_PROGRAM_TYPE its ELF type
+#                      (exec, dyn, other or unknown);
+#   ASLR_COMPAT        1 for a 32-bit program, which uses compat bits;
+#   ASLR_RND_FILE and ASLR_RND_BITS  the vm.mmap_rnd_bits (or compat) sysctl
+#                      file and value, ASLR_RND_BITS empty when unreadable;
+#   ASLR_PAGE_SHIFT    from KernelPageSize in /proc/self/smaps, or empty;
+#   ASLR_CODE_ALIGN    largest PT_LOAD p_align of the program, 0 if unknown.
+# Returns 1 with ASLR_REASON set when randomize_va_space is unreadable, 2
+# when no cat executable is in PATH.
+# shellcheck disable=SC2317,SC2034
+aslr_sampling_context() {
+    ASLR_REASON=""
+    ASLR_LEVEL=$(cat /proc/sys/kernel/randomize_va_space 2>/dev/null || true)
+    case "$ASLR_LEVEL" in
+        0|1|2) ;;
+        *)
+            ASLR_REASON="Cannot read kernel.randomize_va_space (got '$ASLR_LEVEL')"
+            return 1
+            ;;
+    esac
+    if ! ASLR_PROGRAM=$(path_executable_file cat); then
+        ASLR_REASON="No cat executable is in PATH to sample fresh process layouts"
+        return 2
+    fi
+    ASLR_PROGRAM_REAL=$(readlink -f "$ASLR_PROGRAM" 2>/dev/null || printf '%s\n' "$ASLR_PROGRAM")
+    ASLR_PROGRAM_TYPE=$(elf_file_type "$ASLR_PROGRAM_REAL" || printf 'unknown\n')
+    ASLR_COMPAT=0
+    ASLR_RND_FILE=/proc/sys/vm/mmap_rnd_bits
+    if [ "$(od -An -tx1 -j4 -N1 "$ASLR_PROGRAM_REAL" 2>/dev/null | tr -d ' \n')" = 01 ]; then
+        ASLR_COMPAT=1
+        [ -e /proc/sys/vm/mmap_rnd_compat_bits ] && ASLR_RND_FILE=/proc/sys/vm/mmap_rnd_compat_bits
+    fi
+    ASLR_RND_BITS=$(cat "$ASLR_RND_FILE" 2>/dev/null || true)
+    is_unsigned_number "$ASLR_RND_BITS" || ASLR_RND_BITS=""
+    case "$(awk '/^KernelPageSize:/ { print $2; exit }' /proc/self/smaps 2>/dev/null)" in
+        4) ASLR_PAGE_SHIFT=12 ;;
+        16) ASLR_PAGE_SHIFT=14 ;;
+        64) ASLR_PAGE_SHIFT=16 ;;
+        *) ASLR_PAGE_SHIFT="" ;;
+    esac
+    ASLR_CODE_ALIGN=$(elf_max_load_align "$ASLR_PROGRAM_REAL" 2>/dev/null || printf '0\n')
+    return 0
+}
+
+# aslr_table_regions <layout-table>
+# Print the regions an aslr_layout_table output can be judged on, from its
+# first row: stack, vdso and lib when present, code only for an ET_DYN (PIE)
+# program and brk only at randomize_va_space 2. Uses aslr_sampling_context.
+# shellcheck disable=SC2317
+aslr_table_regions() {
+    awk -v pie="$([ "${ASLR_PROGRAM_TYPE:-}" = dyn ] && echo 1)" -v lvl="${ASLR_LEVEL:-0}" '
+        NR == 1 {
+            if ($4 != "-") printf "stack "
+            if ($7 != "-") printf "vdso "
+            if (pie == 1 && $5 != "-") printf "code "
+            if ($8 != "-") printf "lib "
+            if (lvl == 2 && $6 != "-") printf "brk "
+            printf "\n"
+            exit
+        }
+    ' "$1"
+}
+
+# aslr_region_column <stack|code|brk|vdso|lib>
+# Print the aslr_layout_table column that holds a region's value.
+# shellcheck disable=SC2317
+aslr_region_column() {
+    case "$1" in
+        stack) printf '4\n' ;;
+        code) printf '5\n' ;;
+        brk) printf '6\n' ;;
+        vdso) printf '7\n' ;;
+        lib) printf '8\n' ;;
+        *) return 1 ;;
+    esac
+}
+
+# aslr_region_stats <layout-table> <region>
+# Print the statistics of one region over every row of an aslr_layout_table
+# output (one or more concatenated tables), as
+#   "<n> <distinct> <varying-bits> <lowest-bit> <bit-entropy> <pairs> <collision-entropy> <bound> <expected-bits> <expected-pairs> <allowed-pairs> <min-bit-entropy>"
+# The first eight fields come from values_entropy_estimate. expected-bits is
+# aslr_expected_region_bits for this kernel and program, with the code
+# alignment from ASLR_CODE_ALIGN and the lib alignment from the mapped
+# object's PT_LOAD headers; the last three fields are "-" when it is unknown,
+# otherwise values_uniform_bounds for n samples of that width.
+# Returns 1 when a row lacks the region or fewer than two rows exist.
+# shellcheck disable=SC2317
+aslr_region_stats() {
+    ars_col=$(aslr_region_column "$2") || return 1
+    ars_vals=$(awk -v c="$ars_col" '{ print $c }' "$1")
+    printf '%s\n' "$ars_vals" | grep -q '^-$' && return 1
+    ars_est=$(printf '%s\n' "$ars_vals" | values_entropy_estimate) || return 1
+    ars_n=${ars_est%% *}
+    ars_align=0
+    case "$2" in
+        code) ars_align=${ASLR_CODE_ALIGN:-0} ;;
+        lib)
+            ars_path=$(awk 'NR == 1 { print $9 }' "$1")
+            ars_align=$(elf_max_load_align "$ars_path" 2>/dev/null || printf '0\n')
+            ;;
+    esac
+    if [ -n "${ASLR_PAGE_SHIFT:-}" ] &&
+       ars_exp=$(aslr_expected_region_bits "$2" "${ASLR_COMPAT:-0}" "$ASLR_PAGE_SHIFT" "${ASLR_RND_BITS:-}" "$ars_align"); then
+        printf '%s %s %s\n' "$ars_est" "$ars_exp" "$(values_uniform_bounds "$ars_n" "$ars_exp")"
+    else
+        printf '%s - - - -\n' "$ars_est"
+    fi
+}
+
 # kernel_count_lines
 # Count non-empty lines on stdin.
 # shellcheck disable=SC2317
@@ -14371,25 +14902,44 @@ kernel_log_has_pattern() {
 
 # system_resource_snapshot
 # Print one line of system-wide resource counters for stability tests:
-# "mem_available_kb=N slab_kb=N sunreclaim_kb=N file_handles=N tasks=N".
+# "mem_available_kb=N slab_kb=N sunreclaim_kb=N file_handles=N tasks=N
+# kernel_kb=N pcp_kb=N".
 # file_handles is the allocated file count of /proc/sys/fs/file-nr, which
 # grows with every leaked kernel file object such as an unreleased anonymous
-# inode, and tasks the scheduling entity count of /proc/loadavg. An
-# unreadable counter prints -1.
+# inode, and tasks the scheduling entity count of /proc/loadavg.
+# kernel_kb is the memory the kernel holds for itself: MemTotal less MemFree,
+# Buffers, Cached (page cache and Shmem), AnonPages, reclaimable kernel
+# memory (KReclaimable, or SReclaimable on kernels without it) and the free
+# pages parked on the per-CPU page lists (the pageset "count" values of
+# /proc/zoneinfo, which MemFree leaves out and which grow and shrink by tens
+# of MB with fork and exit churn). It covers unreclaimable slab, kernel
+# stacks, page tables, vmalloc and pages drivers allocate directly, and unlike
+# mem_available_kb it does not move with page cache or process memory.
+# pcp_kb is the per-CPU list total that was subtracted. An unreadable counter
+# prints -1.
 # shellcheck disable=SC2317
 system_resource_snapshot() {
-    srs_mem=$(awk '
+    srs_page_kb=$(($(getconf PAGESIZE 2>/dev/null || echo 4096) / 1024))
+    srs_pcp=$(awk -v pk="$srs_page_kb" '$1 == "count:" { n += $2 } END { print n * pk }' /proc/zoneinfo 2>/dev/null)
+    srs_mem=$(awk -v pcp="${srs_pcp:-0}" '
         $1 == "MemAvailable:" { a = $2 }
         $1 == "Slab:" { s = $2 }
         $1 == "SUnreclaim:" { u = $2 }
-        END { printf "%s %s %s\n", (a == "" ? -1 : a), (s == "" ? -1 : s), (u == "" ? -1 : u) }' /proc/meminfo 2>/dev/null)
-    [ -n "$srs_mem" ] || srs_mem="-1 -1 -1"
+        { m = $1; sub(/:$/, "", m); v[m] = $2 }
+        END {
+            r = ("KReclaimable" in v) ? v["KReclaimable"] : v["SReclaimable"]
+            k = -1
+            if (("MemTotal" in v) && ("MemFree" in v) && ("Cached" in v) && ("AnonPages" in v) && r != "")
+                k = v["MemTotal"] - v["MemFree"] - v["Buffers"] - v["Cached"] - v["AnonPages"] - r - pcp
+            printf "%s %s %s %s\n", (a == "" ? -1 : a), (s == "" ? -1 : s), (u == "" ? -1 : u), k
+        }' /proc/meminfo 2>/dev/null)
+    [ -n "$srs_mem" ] || srs_mem="-1 -1 -1 -1"
     srs_files=$(awk '{ print $1; exit }' /proc/sys/fs/file-nr 2>/dev/null)
     srs_tasks=$(awk '{ n = $4; sub(/.*\//, "", n); print n; exit }' /proc/loadavg 2>/dev/null)
-    # shellcheck disable=SC2086 # Three numeric words.
+    # shellcheck disable=SC2086 # Four numeric words.
     set -- $srs_mem
-    printf 'mem_available_kb=%s slab_kb=%s sunreclaim_kb=%s file_handles=%s tasks=%s\n' \
-        "$1" "$2" "$3" "${srs_files:--1}" "${srs_tasks:--1}"
+    printf 'mem_available_kb=%s slab_kb=%s sunreclaim_kb=%s file_handles=%s tasks=%s kernel_kb=%s pcp_kb=%s\n' \
+        "$1" "$2" "$3" "${srs_files:--1}" "${srs_tasks:--1}" "$4" "${srs_pcp:--1}"
 }
 
 # system_resource_field <snapshot> <field>
@@ -14441,4 +14991,206 @@ wait_pids_bounded() {
         printf '%s %s\n' "$wpb_pid" "$wpb_rc" >>"$wpb_status"
     done
     [ -z "$wpb_late" ]
+}
+
+# values_summary_stats
+# Read numbers from stdin, one per line, and print "<count> <min> <median> <max>"
+# with two decimals for the statistics. The median of an even count is the
+# mean of the two middle values. Returns 1 when no number was read.
+# shellcheck disable=SC2317
+values_summary_stats() {
+    vss_sorted=$(awk '$1 ~ /^-?[0-9]+(\.[0-9]+)?$/ { print $1 }' | sort -n)
+    [ -n "$vss_sorted" ] || return 1
+    printf '%s\n' "$vss_sorted" | awk '
+        { v[NR] = $1 }
+        END {
+            if (NR % 2) {
+                m = v[(NR + 1) / 2]
+            } else {
+                m = (v[NR / 2] + v[NR / 2 + 1]) / 2
+            }
+            printf "%d %.2f %.2f %.2f\n", NR, v[1], m, v[NR]
+        }
+    '
+}
+
+# file_read_batch_ns <file> <count>
+# Read <file> <count> times with the shell read builtin, each read opening,
+# reading one line and closing the file in this process (no fork). Sets
+# FILE_READ_BATCH_NS to the elapsed nanoseconds from get_clock_ns and
+# FILE_READ_LAST_VALUE to the last line read. Call it directly, not in a
+# command substitution, so both variables reach the caller. A count of 0
+# measures the clock overhead alone. Returns 1 when the clock is unavailable.
+# shellcheck disable=SC2317,SC2034
+file_read_batch_ns() {
+    FILE_READ_BATCH_NS=""
+    FILE_READ_LAST_VALUE=""
+    frb_t0=$(get_clock_ns) || return 1
+    frb_i=0
+    while [ "$frb_i" -lt "$2" ]; do
+        IFS= read -r FILE_READ_LAST_VALUE <"$1" || :
+        frb_i=$((frb_i + 1))
+    done
+    frb_t1=$(get_clock_ns) || return 1
+    FILE_READ_BATCH_NS=$((frb_t1 - frb_t0))
+}
+
+# clock_ns_resolution
+# Print "ns" when date +%s%N gives nanoseconds, so get_clock_ns is precise,
+# or "cs" when get_clock_ns falls back to /proc/uptime (10 ms resolution).
+# shellcheck disable=SC2317
+clock_ns_resolution() {
+    cnr_value=$(date +%s%N 2>/dev/null || true)
+    case "$cnr_value" in
+        ''|*[!0-9]*) printf 'cs\n' ;;
+        *) printf 'ns\n' ;;
+    esac
+}
+
+# system_resource_growth <before> <after> <max-file-handles> <max-tasks> <max-slab-kB> <max-kernel-kB>
+# Compare two system_resource_snapshot lines and print one line per counter
+# whose growth exceeds its limit, as "<counter> <before> -> <after> (limit +<n>)".
+# File handles, tasks, slab_kb and kernel_kb are judged. MemAvailable is not:
+# it also falls when page cache or unrelated processes grow. A judged counter
+# unreadable in either snapshot is reported as "<counter> unreadable".
+# Returns 1 when anything was printed.
+# shellcheck disable=SC2317
+system_resource_growth() {
+    printf '%s\n%s\n' "$1" "$2" | awk -v lfh="$3" -v lth="$4" -v lsl="$5" -v lkm="$6" '
+        {
+            for (f = 1; f <= NF; f++) {
+                if (split($f, kv, "=") == 2) v[NR, kv[1]] = kv[2]
+            }
+        }
+        END {
+            split("file_handles tasks slab_kb kernel_kb", name, " ")
+            lim[1] = lfh; lim[2] = lth; lim[3] = lsl; lim[4] = lkm
+            bad = 0
+            for (i = 1; i <= 4; i++) {
+                b = v[1, name[i]]; a = v[2, name[i]]
+                if (b !~ /^[0-9]+$/ || a !~ /^[0-9]+$/) {
+                    printf "%s unreadable\n", name[i]
+                    bad = 1
+                    continue
+                }
+                if (a - b > lim[i] + 0) {
+                    printf "%s %s -> %s (limit +%s)\n", name[i], b, a, lim[i]
+                    bad = 1
+                }
+            }
+            exit bad
+        }
+    '
+}
+
+# system_resource_summary <before> <after>
+# Print "file_handles A -> B, tasks A -> B, slab_kb A -> B, kernel_kb A -> B"
+# from two system_resource_snapshot lines, the counters system_resource_growth
+# judges.
+# shellcheck disable=SC2317
+system_resource_summary() {
+    srsu_out=""
+    for srsu_f in file_handles tasks slab_kb kernel_kb; do
+        srsu_out="$srsu_out${srsu_out:+, }$srsu_f $(system_resource_field "$1" "$srsu_f") -> $(system_resource_field "$2" "$srsu_f")"
+    done
+    printf '%s\n' "$srsu_out"
+}
+
+# cpu_load_start <cpu>...
+# Start one busy-loop process per listed CPU, pinned with taskset when it is
+# available, and append the PIDs to CPU_LOAD_PIDS. Stop them with
+# cpu_load_stop. Returns 1 when a loop could not be started.
+# shellcheck disable=SC2317
+cpu_load_start() {
+    for cls_cpu in "$@"; do
+        if command -v taskset >/dev/null 2>&1; then
+            taskset -c "$cls_cpu" sh -c 'while :; do :; done' >/dev/null 2>&1 &
+        else
+            sh -c 'while :; do :; done' >/dev/null 2>&1 &
+        fi
+        CPU_LOAD_PIDS="${CPU_LOAD_PIDS:-} $!"
+    done
+    for cls_pid in $CPU_LOAD_PIDS; do
+        kill -0 "$cls_pid" 2>/dev/null || return 1
+    done
+    return 0
+}
+
+# cpu_load_stop
+# Stop and reap every process started by cpu_load_start. Safe to call twice.
+# shellcheck disable=SC2317
+cpu_load_stop() {
+    for cls_pid in ${CPU_LOAD_PIDS:-}; do
+        kill "$cls_pid" 2>/dev/null || true
+        wait "$cls_pid" 2>/dev/null || true
+    done
+    CPU_LOAD_PIDS=""
+}
+
+# worker_barrier_create <fifo-path>
+# Create a start barrier for background workers: a FIFO that this shell keeps
+# open read-write on file descriptor 9, so workers never block opening it.
+# Workers call worker_barrier_wait and stay blocked until
+# worker_barrier_release writes one line per worker, which starts them
+# together. Returns 1 when the FIFO cannot be created or opened.
+# shellcheck disable=SC2317
+worker_barrier_create() {
+    rm -f "$1" 2>/dev/null
+    mkfifo "$1" 2>/dev/null || return 1
+    exec 9<>"$1" || return 1
+    WORKER_BARRIER_FIFO=$1
+}
+
+# worker_barrier_wait
+# Block a worker until worker_barrier_release starts it.
+# shellcheck disable=SC2317,SC2034
+worker_barrier_wait() {
+    IFS= read -r wbw_go <"$WORKER_BARRIER_FIFO"
+}
+
+# worker_barrier_release <count>
+# Start <count> workers waiting in worker_barrier_wait.
+# shellcheck disable=SC2317
+worker_barrier_release() {
+    wbr_i=0
+    wbr_lines=""
+    while [ "$wbr_i" -lt "$1" ]; do
+        wbr_lines="$wbr_lines
+"
+        wbr_i=$((wbr_i + 1))
+    done
+    printf '%s' "$wbr_lines" >&9
+}
+
+# worker_barrier_close
+# Close and remove the barrier FIFO. Safe to call twice.
+# shellcheck disable=SC2317
+worker_barrier_close() {
+    [ -n "${WORKER_BARRIER_FIFO:-}" ] || return 0
+    exec 9>&-
+    rm -f "$WORKER_BARRIER_FIFO" 2>/dev/null
+    WORKER_BARRIER_FIFO=""
+}
+
+# kernel_log_new_errors <before-dir> <after-dir> <module-regex> <output> [fault-regex]
+# Report kernel errors logged since a baseline. <before-dir> holds a
+# scan_dmesg_errors capture taken before the operation with the same module
+# and fault regexes. This captures <after-dir> and writes to <output> the
+# module error lines and the fault splats attributed to <fault-regex> (default
+# <module-regex>) through their header or stack symbols that are not in the
+# baseline. Splats from unrelated subsystems are not reported.
+# Returns: 0 new errors found, 1 clean, 2 the kernel log is unavailable, so a
+# clean result cannot be claimed.
+# shellcheck disable=SC2317
+kernel_log_new_errors() {
+    scan_dmesg_errors "$2" "$3" "" "${5:-$3}" >/dev/null 2>&1 || true
+    [ "${DMESG_ACCESS_STATUS:-unavailable}" = available ] || return 2
+    : >"$4" || return 2
+    if [ -s "$1/dmesg_errors.log" ]; then
+        grep -vxFf "$1/dmesg_errors.log" "$2/dmesg_errors.log" >>"$4" 2>/dev/null || true
+    else
+        cat "$2/dmesg_errors.log" >>"$4" 2>/dev/null || true
+    fi
+    [ -s "$4" ] && return 0
+    return 1
 }
