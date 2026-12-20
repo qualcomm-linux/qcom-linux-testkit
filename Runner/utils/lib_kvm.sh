@@ -669,3 +669,17 @@ kvm_log_optional_kernel_config() {
     log_warn "Optional KVM config not enabled or not visible: $cfg"
     return 1
 }
+
+# kvm_kernel_log_faults <window-file>
+# Print KVM fault evidence from a kernel log window saved with
+# kernel_log_since: error or failure reports logged under the kvm prefix and
+# oops/WARN blocks attributed to KVM code. Lines logged before the window and
+# unrelated drivers are not evidence about the measured guest run.
+# Output: matching evidence on stdout. Returns 1 when the window is unreadable.
+kvm_kernel_log_faults() {
+    kklf_window=$1
+    [ -r "$kklf_window" ] || return 1
+    grep -Ei '(^|[^[:alnum:]_])kvm([[:space:]]+\[[0-9]+\])?:.*(error|fail|invalid|unexpected|bug)' \
+        "$kklf_window" || true
+    kernel_log_filter_faults "$kklf_window" 'kvm|vgic'
+}
