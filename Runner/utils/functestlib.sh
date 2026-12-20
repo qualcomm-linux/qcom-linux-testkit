@@ -152,6 +152,7 @@ test_result_init() {
     TEST_RESULT_FINALIZED=0
     TEST_RESULT_FINAL_STATUS=""
     TEST_RESULT_CLEANUP_DONE=0
+    TEST_RESULT_CASES=""
 
     if [ -z "$TEST_RESULT_NAME" ] || [ -z "$TEST_RESULT_FILE" ]; then
         log_error "test_result_init requires a test name and result file"
@@ -201,6 +202,25 @@ test_result_record() {
             return 3
             ;;
     esac
+}
+
+# test_result_record_case <case-id> <PASS|FAIL|SKIP> <message>
+# Record a subcheck the same way as test_result_record, and also report it as a
+# testcase of its own: test_result_finalize writes "<case-id> <status>" after
+# the main result line, so LAVA shows one result per case.
+# Returns 3 for an invalid case id or status; nothing is recorded then.
+test_result_record_case() {
+    test_result_case="$1"
+    shift
+
+    if ! test_result_valid_name "$test_result_case"; then
+        log_error "test_result_record_case rejected the testcase name: $test_result_case"
+        return 3
+    fi
+
+    test_result_record "$@" || return $?
+    TEST_RESULT_CASES="${TEST_RESULT_CASES:-}$test_result_case $1
+"
 }
 
 # test_result_finalize [PASS|FAIL|SKIP] [message]
@@ -255,6 +275,12 @@ test_result_finalize() {
 
     if ! printf '%s %s\n' "$TEST_RESULT_NAME" "$test_result_status" >"$TEST_RESULT_FILE"; then
         log_error "Could not write testcase result file: $TEST_RESULT_FILE"
+        TEST_RESULT_FINALIZED=0
+        return 1
+    fi
+    if [ -n "${TEST_RESULT_CASES:-}" ] &&
+       ! printf '%s' "$TEST_RESULT_CASES" >>"$TEST_RESULT_FILE"; then
+        log_error "Could not write testcase case results: $TEST_RESULT_FILE"
         TEST_RESULT_FINALIZED=0
         return 1
     fi
