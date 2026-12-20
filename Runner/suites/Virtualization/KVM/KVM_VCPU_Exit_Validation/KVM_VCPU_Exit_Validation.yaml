@@ -1,0 +1,16 @@
+metadata:
+  name: KVM_VCPU_Exit_Validation
+  format: Lava-Test Test Definition 1.0
+  description: Run a tiny AArch64 guest on one KVM vCPU and verify its MMIO and PSCI SYSTEM_OFF exits, without guest assets.
+  os:
+    - linux
+  scope:
+    - functional
+params:
+  TIMEOUT: "30"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Virtualization/KVM/KVM_VCPU_Exit_Validation
+    - ./run.sh ${TIMEOUT:+--timeout "${TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KVM_VCPU_Exit_Validation.res
