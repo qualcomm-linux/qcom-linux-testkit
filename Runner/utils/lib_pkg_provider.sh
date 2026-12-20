@@ -629,6 +629,19 @@ pkg_ensure_optional_package_set() {
             old_optional_source="${PKG_APT_DEBUSINE_SOURCE:-none}"
             old_optional_suite="${PKG_APT_DEBUSINE_SUITE:-auto}"
 
+            # Debusine publishes Debian suites only. Ubuntu overlays come from
+            # the apt sources provisioned on the Ubuntu image.
+            if [ "$optional_os_id" = ubuntu ]; then
+                case "$optional_apt_source" in
+                    ""|none|disabled)
+                        ;;
+                    *)
+                        pkg_log_info "Ubuntu uses its image-provisioned apt sources, Debusine source not configured, requested=$optional_apt_source set=$optional_set_name"
+                        ;;
+                esac
+                optional_apt_source="none"
+            fi
+
             case "$old_optional_source" in
                 ""|none|disabled)
                     PKG_APT_DEBUSINE_SOURCE="$optional_apt_source"
@@ -1221,6 +1234,19 @@ pkg_apt_source_file_matches() {
 pkg_apt_install_debusine_source_if_configured() {
     debusine_source_name="$PKG_APT_DEBUSINE_SOURCE"
     debusine_source_dir="${1:-/etc/apt/sources.list.d}"
+
+    case "$debusine_source_name" in
+        ""|none|disabled)
+            ;;
+        *)
+            # Debusine has no Ubuntu suites, adding one breaks apt metadata
+            # refresh. Keep the Ubuntu image's own sources instead.
+            if [ "$(pkg_detect_os_id)" = ubuntu ]; then
+                pkg_log_warn "Debusine apt source is not used on Ubuntu, keeping image-provisioned sources, requested=$debusine_source_name"
+                return 0
+            fi
+            ;;
+    esac
 
     case "$PKG_APT_DEBUSINE_SUITE" in
         ''|auto)
