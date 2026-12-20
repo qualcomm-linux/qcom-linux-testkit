@@ -566,6 +566,68 @@ def producer_file(gh, repository, revision, path):
     return base64.b64decode(response["content"]).decode("utf-8")
 
 
+def resolve_flash_variants(gh, config, build, target):
+    """Map groups to the qcomflash board variants the target's image commit builds."""
+    wanted = {group: boards[target] for group, boards in config.get("flash_variants", {}).items()
+              if target in boards}
+    for group, name in wanted.items():
+        if group not in config["groups"] or not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name in {".", ".."}:
+            raise ValueError(f"Invalid flash variant {group}/{target}: {name}")
+    if not wanted:
+        return {}
+    # meta-qcom publishes no member listing of the qcomflash tarball. Its image
+    # class writes variants/<name> with the root's rawprogram and patch names
+    # for each QCOM_FLASH_VARIANTS board and fails the build if it cannot, so
+    # a published image from that commit contains the directory.
+    revision = build.get("fallbacks", {}).get(target, {}).get("sha") or build.get("sha")
+    machine = image_class = ""
+    if revision:
+        try:
+            machine = producer_file(gh, config["artifact_repository"], revision, f"conf/machine/{target}.conf")
+            image_class = producer_file(gh, config["artifact_repository"], revision,
+                                        "classes-recipe/image_types_qcom.bbclass")
+        except APIError as error:
+            if error.status != 404:
+                raise
+    assignments = re.findall(r'^QCOM_FLASH_VARIANTS[ \t]*(?:\?\?=|\?=|:=|=)[ \t]*"([^"]*)"[ \t]*$', machine, re.M)
+    # Appends, removals and overrides are not resolved here, keep the root.
+    declared = assignments[-1].split() if assignments and not re.search(
+        r"^QCOM_FLASH_VARIANTS[:_]", machine, re.M) else []
+    writes = "create_qcomflash_variants" in image_class and 'vdir="variants/$name"' in image_class
+    resolved = {}
+    for group, name in sorted(wanted.items()):
+        if not writes or name not in declared:
+            print(f"Flash variant: {target} {group} keeps the bundle root, image commit "
+                  f"{revision or 'unknown'} does not build variants/{name}", flush=True)
+            continue
+        programmer = re.findall(r'^QCOM_FLASH_VARIANT_PROGRAMMER\[' + re.escape(name) +
+                                r'\][ \t]*(?:\?\?=|\?=|=)[ \t]*"([^"]*)"', machine, re.M)
+        resolved[group] = dict(name=name, programmer=programmer[-1] if programmer else "")
+    return resolved
+
+
+def apply_flash_variant(job, target, group, variant):
+    """Flash a meta-qcom bundle's variants/<name>, which shares the root rootfs and XML names."""
+    name = variant["name"]
+    qcomflash = any(action.get("deploy", {}).get("to") == "qdl" and "qcomflash" in action["deploy"]
+                    for action in job["actions"])
+    # Variants copy only the bundle root's XMLs, never a subdirectory stage such as spinor.
+    boots = [action["boot"] for action in job["actions"]
+             if action.get("boot", {}).get("method") == "qdl" and
+             re.fullmatch(r"[A-Za-z0-9._-]+", str(action["boot"].get("path", "")))]
+    reason = ""
+    if not qcomflash or len(boots) != 1:
+        reason = "the job has no single QDL flash of a qcomflash bundle root"
+    elif variant.get("programmer") and variant["programmer"] != boots[0].get("firehose_program"):
+        reason = f"variants/{name} uses programmer {variant['programmer']}"
+    if reason:
+        print(f"Flash variant: {target} {group} keeps the bundle root, {reason}", flush=True)
+        return False
+    boots[0]["path"] = f"{boots[0]['path']}/variants/{name}"
+    print(f"Flash variant: {target} {group} uses variants/{name}", flush=True)
+    return True
+
+
 def producer_run(gh, endpoint, reference):
     """Resolve a run or an exact run-attempt without substituting newer images."""
     match = re.fullmatch(r"([1-9][0-9]*)(?:-([1-9][0-9]*))?", reference.strip())
@@ -1738,6 +1800,13 @@ def prepare(folder):
             continue
         if native:
             build["images"][target] = url
+        else:
+            # Saved requests keep their resolution. Earlier ones flash the root.
+            if not previous and target not in build.setdefault("flash_variants", {}):
+                build["flash_variants"][target] = resolve_flash_variants(producer, config, build, target)
+            for group, flash_variant in build.get("flash_variants", {}).get(target, {}).items():
+                if group in jobs:
+                    apply_flash_variant(jobs[group], target, group, flash_variant)
         if include_meta_qcom:
             baseline_job_count += len(jobs)
         manifest["exclusions"].extend(f"{variant}: {item}" if image_type == "both" else item for item in excluded)
