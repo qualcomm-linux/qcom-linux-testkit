@@ -1,0 +1,24 @@
+metadata:
+  name: DCC-Software-Trigger-Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of Qualcomm DCC stability: repeated enable, software trigger, SRAM capture check, disable and a trigger with the list disabled on one free link list for ITERATIONS or DURATION, with the list's SRAM placement, file handle, slab and task health checked and the driver default lists restored, reporting the first failing cycle"
+  os:
+    - linux
+  scope:
+    - functional
+    - stress
+
+params:
+  ITERATIONS: "0"
+  DURATION: "120"
+  LIST: "auto"
+  ADDRESS: null
+  WORDS: null
+  HEALTH_EVERY: "25"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/DCC-Software-Trigger-Stability
+    - ./run.sh --iterations "${ITERATIONS}" --duration "${DURATION}" ${LIST:+--list "${LIST}"} ${ADDRESS:+--address "${ADDRESS}"} ${WORDS:+--words "${WORDS}"} --health-every "${HEALTH_EVERY}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh DCC-Software-Trigger-Stability.res || true
