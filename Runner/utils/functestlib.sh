@@ -18842,6 +18842,33 @@ system_resource_field() {
     printf '%s\n' "$1" | tr ' ' '\n' | sed -n "s/^$2=//p"
 }
 
+# numeric_sample_summary <file>
+# Print "<count> <median> <min> <max>" of the numeric lines of <file>, one
+# value per line, for KPI tables. The median of an even count is the mean of
+# the two middle values. Non-numeric lines are ignored. Returns 1 when the
+# file has no numeric value.
+# shellcheck disable=SC2317
+numeric_sample_summary() {
+    sort -n "$1" 2>/dev/null | awk '
+        $1 ~ /^-?[0-9]+([.][0-9]+)?$/ {
+            v[n++] = $1 + 0
+        }
+        END {
+            if (!n) {
+                exit 1
+            }
+            if (n % 2) {
+                m = v[int(n / 2)]
+            } else {
+                m = (v[n / 2 - 1] + v[n / 2]) / 2
+            }
+            printf "%d %s %s %s\n", n, num(m), num(v[0]), num(v[n - 1])
+        }
+        function num(x) {
+            return (x == int(x)) ? sprintf("%d", x) : sprintf("%.3f", x)
+        }'
+}
+
 # wait_pids_bounded <timeout-seconds> <status-file> <pid>...
 # Wait for background children of this shell to exit, at most
 # <timeout-seconds> of monotonic time in total, then stop the remaining
