@@ -10539,6 +10539,23 @@ tracefs_instance_enable_events() {
 }
 
 ###############################################################################
+# tracefs_instance_set_clock <instance-dir> <clock>
+# Selects the trace clock of the instance, for example mono so timestamps of
+# events on different CPUs compare. Returns 1 when the kernel does not offer
+# the clock or rejects it. Prints the clock in use either way.
+###############################################################################
+tracefs_instance_set_clock() {
+    tisc_file="$1/trace_clock"
+    if [ -w "$tisc_file" ] && tr ' ' '\n' <"$tisc_file" 2>/dev/null | tr -d '[]' | grep -qx "$2" &&
+        printf '%s\n' "$2" >"$tisc_file" 2>/dev/null; then
+        printf '%s\n' "$2"
+        return 0
+    fi
+    sed -n 's/.*\[\([^]]*\)\].*/\1/p' "$tisc_file" 2>/dev/null
+    return 1
+}
+
+###############################################################################
 # tracefs_instance_remove <instance-dir>
 # Stops tracing, disables every event of the instance and removes it. Returns
 # 0 when the instance is gone, 1 when it remains.
@@ -10784,6 +10801,132 @@ qcom_scm_trace_calls() {
             printf "OPPORTUNITY %d %.6f %.6f\n", in_span, (std_last == "" ? 0 : std_last - std_first), std_busy
         }
     ' "$1"
+}
+
+###############################################################################
+# qcom_scm_trace_latencies <trace-file>
+# Prints one line per completed SCM call of a text trace with the qcom_scm
+# tracepoints: "<owner> <svc>:<cmd> <latency-us> <cpu>". The latency runs from
+# the first scm_smc_request of the calling task to its scm_smc_done for the
+# same smc_id, so it covers firmware interruptions resumed with
+# QCOM_SCM_INTERRUPTED, waitqueue sleeps and busy retries, but not the wait
+# for the qcom_scm call lock, which is taken before the first request. Use a
+# trace clock that is common to all CPUs (tracefs_instance_set_clock mono).
+# Returns 1 when the file is unreadable.
+###############################################################################
+qcom_scm_trace_latencies() {
+    [ -r "${1:-}" ] || return 1
+    awk '
+        function hex(s,    i, d, v) {
+            s = tolower(s)
+            sub(/^0x/, "", s)
+            v = 0
+            for (i = 1; i <= length(s); i++) {
+                d = index("0123456789abcdef", substr(s, i, 1)) - 1
+                if (d < 0)
+                    return -1
+                v = v * 16 + d
+            }
+            return v
+        }
+        / scm_smc_(request|done): / {
+            if (!match($0, /-[0-9]+ +\[[0-9]+\]/))
+                next
+            hdr = substr($0, RSTART + 1, RLENGTH - 1)
+            split(hdr, h, /[ []+/)
+            pid = h[1]
+            cpu = h[2] + 0
+            if (!match($0, /[0-9]+[.][0-9]+: scm_smc_/))
+                next
+            ts = substr($0, RSTART, RLENGTH)
+            sub(/: scm_smc_$/, "", ts)
+            if (!match($0, /smc_id:0x[0-9a-fA-F]+/))
+                next
+            id = substr($0, RSTART + 7, RLENGTH - 7)
+        }
+        / scm_smc_request: / {
+            if (hex(id) == 1)
+                next
+            if (!(pid in start)) {
+                start[pid] = ts
+                sid[pid] = id
+            }
+            next
+        }
+        / scm_smc_done: / {
+            if ((pid in start) && sid[pid] == id) {
+                v = hex(id)
+                printf "%d %02x:%02x %.0f %d\n", int(v / 16777216) % 64, int(v / 256) % 256, v % 256, (ts - start[pid]) * 1000000, cpu
+            }
+            delete start[pid]
+            delete sid[pid]
+        }
+    ' "$1"
+}
+
+###############################################################################
+# qcom_scm_trace_setup <instance-name> <buffer-kb>
+# Prepares SCM call tracing for a test that drives SCM calls through the
+# qcom_scm download_mode parameter: needs root, an enabled qcom,scm node
+# bound to qcom_scm, a writable download_mode and the qcom_scm tracepoints.
+# Creates a private trace instance with the mono clock when offered, enables
+# scm_smc_request, scm_smc_done and the waitqueue events the kernel has, and
+# leaves tracing off. Sets QCOM_SCM_NODE, QCOM_SCM_DEV, QCOM_SCM_PARAM_DIR,
+# QCOM_SCM_TRACE_INSTANCE (remove it with tracefs_instance_remove),
+# QCOM_SCM_TRACE_CLOCK and, on failure, QCOM_SCM_REASON. Returns 0 when
+# ready, 2 when not applicable on this target or image and 1 on a failure.
+###############################################################################
+# shellcheck disable=SC2034 # QCOM_SCM_* results are read by sourcing runners.
+qcom_scm_trace_setup() {
+    QCOM_SCM_TRACE_INSTANCE=""
+    QCOM_SCM_TRACE_CLOCK=""
+    QCOM_SCM_REASON=""
+    QCOM_SCM_PARAM_DIR=/sys/module/qcom_scm/parameters
+    if [ "$(id -u 2>/dev/null)" != 0 ]; then
+        QCOM_SCM_REASON="Tracing SCM calls and writing qcom_scm download_mode need root, run as root"
+        return 2
+    fi
+    QCOM_SCM_NODE=$(dt_list_compatible_nodes qcom,scm 2>/dev/null | head -n 1)
+    if [ -z "$QCOM_SCM_NODE" ]; then
+        QCOM_SCM_REASON="The runtime device tree has no enabled qcom,scm firmware node, so this target makes no Qualcomm SCM calls"
+        return 2
+    fi
+    if ! QCOM_SCM_DEV=$(qcom_scm_device); then
+        QCOM_SCM_REASON="The enabled qcom,scm node is not bound to the qcom_scm driver, so no SCM call can be made; QCOM_SCM_Driver_Validation reports the probe evidence"
+        return 1
+    fi
+    if [ ! -w "$QCOM_SCM_PARAM_DIR/download_mode" ]; then
+        QCOM_SCM_REASON="qcom_scm has no writable download_mode parameter at $QCOM_SCM_PARAM_DIR, so there is no userspace operation that makes SCM calls on this kernel"
+        return 2
+    fi
+    if ! qsts_root=$(tracefs_root); then
+        QCOM_SCM_REASON="tracefs is not available (CONFIG_TRACING or the tracefs mount is missing), so SCM calls cannot be observed"
+        return 2
+    fi
+    for qsts_event in scm_smc_request scm_smc_done; do
+        if [ ! -d "$qsts_root/events/qcom_scm/$qsts_event" ]; then
+            QCOM_SCM_REASON="The kernel has no qcom_scm:$qsts_event tracepoint under $qsts_root/events, so SCM calls cannot be observed; the qcom_scm tracepoints come from drivers/firmware/qcom/qcom_scm_trace.h"
+            return 2
+        fi
+    done
+    if ! QCOM_SCM_TRACE_INSTANCE=$(tracefs_instance_create "$1"); then
+        QCOM_SCM_TRACE_INSTANCE=""
+        QCOM_SCM_REASON="Cannot create a private trace instance under $qsts_root/instances, needed to record SCM calls without touching the global trace buffer"
+        return 1
+    fi
+    printf '0\n' >"$QCOM_SCM_TRACE_INSTANCE/tracing_on" 2>/dev/null || true
+    printf '%s\n' "$2" >"$QCOM_SCM_TRACE_INSTANCE/buffer_size_kb" 2>/dev/null || true
+    QCOM_SCM_TRACE_CLOCK=$(tracefs_instance_set_clock "$QCOM_SCM_TRACE_INSTANCE" mono || true)
+    qsts_events="qcom_scm/scm_smc_request qcom_scm/scm_smc_done"
+    for qsts_event in scm_waitq_sleep scm_waitq_resume scm_waitq_get_wq_ctx; do
+        [ -d "$qsts_root/events/qcom_scm/$qsts_event" ] && qsts_events="$qsts_events qcom_scm/$qsts_event"
+    done
+    # shellcheck disable=SC2086 # One word per event.
+    if ! qsts_bad=$(tracefs_instance_enable_events "$QCOM_SCM_TRACE_INSTANCE" $qsts_events); then
+        QCOM_SCM_REASON="Cannot enable tracepoint $qsts_bad in $QCOM_SCM_TRACE_INSTANCE"
+        return 1
+    fi
+    return 0
 }
 
 ###############################################################################
