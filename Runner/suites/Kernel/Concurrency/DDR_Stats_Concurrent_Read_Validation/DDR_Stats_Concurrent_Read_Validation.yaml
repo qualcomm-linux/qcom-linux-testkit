@@ -1,0 +1,22 @@
+metadata:
+  name: DDR_Stats_Concurrent_Read_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate concurrent qcom_stats ddr_stats and SoC sleep stats readers under memory bandwidth load: well-formed reads, per-reader monotonic counters and a final read not behind any reader"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  DDR_READERS: "auto"  # Concurrent readers, 2 to 16, auto uses the online CPU count within that range
+  DURATION: "20"  # Seconds the readers and the load run together, 5 to 600
+  DDR_READ_INTERVAL: "0.2"  # Pause between the reads of one reader in seconds, 0 to 5
+  DDR_LOAD_WORKERS: "auto"  # Memory bandwidth workers alongside the readers, 0 for none, auto uses the online CPU count
+  REQUIRED: "0"  # 1 reports FAIL instead of SKIP when the target has no DDR statistics interface
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Concurrency/DDR_Stats_Concurrent_Read_Validation
+    - ./run.sh --readers "${DDR_READERS}" --duration "${DURATION}" --read-interval "${DDR_READ_INTERVAL}" --load-workers "${DDR_LOAD_WORKERS}" --required "${REQUIRED}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh DDR_Stats_Concurrent_Read_Validation.res
