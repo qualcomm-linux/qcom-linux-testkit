@@ -1,0 +1,26 @@
+metadata:
+  name: DDR_Stats_Stability_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate qcom_stats DDR statistics over a bounded run of alternating memory-load and idle phases: monotonic counters on every sample, residency within the elapsed time, driver still bound and no resource growth"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  DURATION: "180"  # Seconds to run, 20 to 86400
+  DDR_PHASE_SECONDS: "15"  # Length of each load or idle phase, 4 to 600
+  DDR_SAMPLE_SECONDS: "3"  # Seconds between samples within a phase
+  DDR_LOAD_WORKERS: "auto"  # Memory bandwidth workers in load phases, auto uses the online CPU count
+  MAX_FILE_GROWTH: "256"  # Allowed growth of allocated file handles
+  MAX_SLAB_GROWTH_KB: "16384"  # Allowed growth of slab memory in kB
+  MAX_TASK_GROWTH: "32"  # Allowed growth of the task count
+  MAX_KERNEL_MEM_GROWTH_KB: "65536"  # Allowed growth of kernel stack and page table memory in kB
+  REQUIRED: "0"  # 1 reports FAIL instead of SKIP when the target has no DDR statistics interface
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Stress/DDR_Stats_Stability_Validation
+    - ./run.sh --duration "${DURATION}" --phase-seconds "${DDR_PHASE_SECONDS}" --sample-seconds "${DDR_SAMPLE_SECONDS}" --load-workers "${DDR_LOAD_WORKERS}" --max-file-growth "${MAX_FILE_GROWTH}" --max-slab-growth-kb "${MAX_SLAB_GROWTH_KB}" --max-task-growth "${MAX_TASK_GROWTH}" --max-kernel-mem-growth-kb "${MAX_KERNEL_MEM_GROWTH_KB}" --required "${REQUIRED}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh DDR_Stats_Stability_Validation.res
