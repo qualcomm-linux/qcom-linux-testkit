@@ -1,0 +1,15 @@
+metadata:
+  name: QCOM_SCM_Call_Trace_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Drive SCM calls from userspace and verify through the qcom_scm tracepoints that each reached TrustZone and returned success"
+  os:
+    - linux
+  scope:
+    - functional
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/QCOM_SCM_Call_Trace_Validation
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh QCOM_SCM_Call_Trace_Validation.res || true
