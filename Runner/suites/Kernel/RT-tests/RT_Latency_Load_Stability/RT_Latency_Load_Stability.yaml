@@ -1,0 +1,31 @@
+metadata:
+  name: RT_Latency_Load_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "PREEMPT_RT kernel only (meta-qcom linux-qcom-rt or linux-qcom-next-rt build), SKIPs on other kernels: soak SCHED_FIFO latency measurement under a mixed CPU, memory, storage and network load for DURATION seconds in back-to-back intervals, with per-interval maximum latency, starvation, load, kernel fault and resource health checks and the first bad interval reported"
+  os:
+    - linux
+  scope:
+    - stability
+    - preempt-rt
+
+params:
+  DURATION: "180"  # total soak in seconds
+  INTERVAL_LENGTH: null  # seconds per measured interval, runner default 30
+  THREADS_PER_CPU: null  # SCHED_FIFO threads per CPU, runner default 1
+  INTERVAL_US: null  # wakeup period per thread, runner default 1000
+  PRIORITY: null  # priority of the first thread, runner default 95
+  HISTOGRAM_US: null  # histogram range, runner default 1000
+  LATENCY_CPUS: null  # CPU list to measure, default all online CPUs
+  MEM_MB: null  # memory load buffer in MiB, runner default 64
+  IO_MB: null  # storage load file in MiB, runner default 64
+  MAX_LATENCY_GOAL_US: null  # an interval above this many us is bad
+  ENGINE: null  # auto, cyclictest or python, runner default auto
+  CYCLICTEST: null  # path of the cyclictest binary
+  REQUIRED: "0"  # 1 reports FAIL instead of SKIP when the kernel is not PREEMPT_RT
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/RT-tests/RT_Latency_Load_Stability
+    - ./run.sh ${DURATION:+--duration "${DURATION}"} ${INTERVAL_LENGTH:+--interval-length "${INTERVAL_LENGTH}"} ${THREADS_PER_CPU:+--threads-per-cpu "${THREADS_PER_CPU}"} ${INTERVAL_US:+--interval "${INTERVAL_US}"} ${PRIORITY:+--priority "${PRIORITY}"} ${HISTOGRAM_US:+--histogram "${HISTOGRAM_US}"} ${LATENCY_CPUS:+--cpus "${LATENCY_CPUS}"} ${MEM_MB:+--mem-mb "${MEM_MB}"} ${IO_MB:+--io-mb "${IO_MB}"} ${MAX_LATENCY_GOAL_US:+--max-latency-goal-us "${MAX_LATENCY_GOAL_US}"} ${ENGINE:+--engine "${ENGINE}"} ${CYCLICTEST:+--cyclictest "${CYCLICTEST}"} ${REQUIRED:+--required "${REQUIRED}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh RT_Latency_Load_Stability.res || true
