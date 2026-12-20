@@ -804,3 +804,365 @@ gpio_debugfs_line_offsets() {
     done
     return 1
 }
+
+# gpio_cdev_select
+# Select the bundled character-device client as the line request adapter,
+# also when the libgpiod tools are installed. The concurrency, stability and
+# KPI suites need its cycle, race, watch and kpi commands, which no libgpiod
+# tool provides. Returns 1 and sets GPIO_REASON when it cannot run.
+gpio_cdev_select() {
+    if ! command -v python3 >/dev/null 2>&1 || [ ! -r "$TOOLS/gpio_cdev.py" ] ||
+       ! gpio_cdev probe >/dev/null 2>&1; then
+        GPIO_REASON="The bundled GPIO character-device client $TOOLS/gpio_cdev.py cannot run, it needs python3 with fcntl in the image"
+        return 1
+    fi
+    GPIO_TOOL_API=cdev
+    GPIO_TOOL_CONSUMER=testkit-gpio-cdev
+    return 0
+}
+
+# gpio_cdev_start <log-file> <command> [args...]
+# Start the bundled client in the background with its output in <log-file>.
+# Sets GPIO_CDEV_PID.
+gpio_cdev_start() {
+    gcs_log=$1
+    shift
+    python3 "$TOOLS/gpio_cdev.py" "$@" >"$gcs_log" 2>&1 &
+    GPIO_CDEV_PID=$!
+}
+
+# gpio_debugfs_pin_states <chip> [debugfs-gpio-file]
+# Print "<offset> <in|out> <0|1> <gpio|other> <pull> <msm|spmi>" for each
+# line of a chip
+# described by its pin-controller section of the gpiolib debugfs file, or of
+# a saved copy of it:
+# - pinctrl-msm " gpioN : in high func0 2mA pull up [remote-owned]": offset
+#   N; gpio for func0 on a pin that is not remote-owned; pull pull-up,
+#   pull-down, disabled or keeper.
+# - pinctrl-spmi-gpio " gpioN : in high normal vin-0 pull-up 30uA ...":
+#   offset N-1, because PMIC GPIO numbers start at 1; gpio for the normal
+#   function; pull pull-up for the 30 uA pull that a bias request selects,
+#   pull-up-other for the other pull-up currents, pull-down or disabled.
+#   Disabled pads ("---") and analog-pass pads are left out.
+# Returns 1 when the file is unreadable or the chip has no such line.
+gpio_debugfs_pin_states() {
+    gdps_files="/sys/kernel/debug/gpio /debug/gpio"
+    [ -n "${2:-}" ] && gdps_files=$2
+    for gdps_file in $gdps_files; do
+        [ -r "$gdps_file" ] || continue
+        awk -v c="$1:" '
+            $1 ~ /^gpiochip[0-9]+:$/ {
+                inchip = ($1 == c)
+                next
+            }
+            inchip && $1 ~ /^gpio[0-9]+:?$/ {
+                off = $1
+                sub(/^gpio/, "", off)
+                sub(/:$/, "", off)
+                i = ($2 == ":") ? 3 : 2
+                if (($i != "in" && $i != "out") || ($(i + 1) != "high" && $(i + 1) != "low")) {
+                    next
+                }
+                lvl = ($(i + 1) == "high") ? 1 : 0
+                rest = ""
+                for (j = i + 3; j <= NF; j++) {
+                    rest = rest " " $j
+                }
+                if ($(i + 3) ~ /^[0-9]+mA$/) {
+                    fn = ($(i + 2) == "func0" && $NF != "remote-owned") ? "gpio" : "other"
+                    if (rest ~ / pull up/) pull = "pull-up"
+                    else if (rest ~ / pull down/) pull = "pull-down"
+                    else if (rest ~ / no pull/) pull = "disabled"
+                    else if (rest ~ / keeper/) pull = "keeper"
+                    else next
+                    fmt = "msm"
+                } else if ($(i + 3) ~ /^vin-[0-9]+$/) {
+                    off = off - 1
+                    fn = ($(i + 2) == "normal") ? "gpio" : "other"
+                    if (rest ~ / pull-up 30uA /) pull = "pull-up"
+                    else if (rest ~ / pull-up /) pull = "pull-up-other"
+                    else if (rest ~ / pull-down /) pull = "pull-down"
+                    else if (rest ~ / no pull /) pull = "disabled"
+                    else next
+                    fmt = "spmi"
+                } else {
+                    next
+                }
+                print off, $i, lvl, fn, pull, fmt
+                found = 1
+            }
+            END {
+                exit !found
+            }' "$gdps_file" 2>/dev/null
+        return $?
+    done
+    return 1
+}
+
+# gpio_find_safe_lines <max-per-chip> <chip-list-file> <log-file>
+# Print "<chip> <offset> <level> <bias>" for up to <max-per-chip> lines of
+# every chip in a gpio_chip_list file that a test can request, reconfigure
+# and drive at their resting level without changing what is on the pin:
+# - the chip's DT node is an interrupt-controller, such as the SoC TLMM or
+#   a PMIC GPIO block, so its input requests leave the pull alone (pin
+#   controllers without interrupts, such as LPASS LPI, rewrite it);
+# - gpio_debugfs_pin_states shows the line as an input muxed to the GPIO
+#   function, resting at the level of its pull-up or pull-down, so nothing
+#   external drives it;
+# - line info reports it unused;
+# - the board DT neither names it in a pin configuration state of the chip
+#   nor references it from an enabled node (*-gpios, interrupts), see
+#   gpio_cdev dtrefs, because such a line is connected even when no driver
+#   requests it, such as a PCIe WAKE# input;
+# - it accepts an edge-detection request, so no driver has requested its
+#   interrupt. gpiolib refuses an output request on such a line with EIO.
+# <bias> is the bias that holds the level (pull-up or pull-down), or - for
+# PMIC pull-up currents that a bias request would change. Every chip, its
+# selection and the reason it has none are appended to <log-file>. Returns 1
+# when no chip has a line.
+gpio_find_safe_lines() {
+    gfsl_found=1
+    while IFS='|' read -r gfsl_chip gfsl_node; do
+        if [ ! -c "/dev/$gfsl_chip" ]; then
+            printf '%s: excluded, no /dev/%s character device\n' "$gfsl_chip" "$gfsl_chip" >>"$3"
+            continue
+        fi
+        if [ ! -e "$gfsl_node/interrupt-controller" ]; then
+            printf '%s: excluded, DT node %s is not an interrupt-controller\n' "$gfsl_chip" "$gfsl_node" >>"$3"
+            continue
+        fi
+        gfsl_states=$(gpio_debugfs_pin_states "$gfsl_chip") || {
+            printf '%s: excluded, its pin state is not in a pinctrl-msm or pinctrl-spmi-gpio debugfs format\n' "$gfsl_chip" >>"$3"
+            continue
+        }
+        gfsl_free=$(gpio_chip_line_infos "$gfsl_chip" | awk '$2 == "used=0" { printf "%s ", $1 }')
+        gfsl_first=0
+        printf '%s\n' "$gfsl_states" | awk '$6 == "spmi" { f = 1 } END { exit !f }' && gfsl_first=1
+        gfsl_dt=$(gpio_cdev dtrefs "$gfsl_node" --first "$gfsl_first" 2>/dev/null)
+        gfsl_conn=$(printf '%s\n' "$gfsl_dt" | awk 'NF { printf "%s ", $1 }')
+        gfsl_cand=$(printf '%s\n' "$gfsl_states" | awk -v free=" $gfsl_free" -v conn=" $gfsl_conn" '
+            $2 == "in" && $4 == "gpio" && index(free, " " $1 " ") && !index(conn, " " $1 " ") {
+                if (($5 == "pull-up" || $5 == "pull-up-other") && $3 == 1) print $1
+                else if ($5 == "pull-down" && $3 == 0) print $1
+            }' | tr '\n' ' ')
+        if [ -n "$gfsl_dt" ]; then
+            printf '%s: %s lines configured or referenced by the board DT are left out: %s\n' "$gfsl_chip" \
+                "$(printf '%s\n' "$gfsl_dt" | grep -c .)" "$(printf '%s\n' "$gfsl_dt" | head -n 8 | tr '\n' ' ')" >>"$3"
+        fi
+        if [ -z "$gfsl_cand" ]; then
+            printf '%s: excluded, no unused GPIO-function input that the DT leaves unconnected rests at its pull level\n' "$gfsl_chip" >>"$3"
+            continue
+        fi
+        # shellcheck disable=SC2086 # Offsets are single words.
+        gfsl_probe=$(gpio_cdev edgeprobe "$gfsl_chip" $gfsl_cand --max "$1" 2>&1)
+        gfsl_ok=$(printf '%s\n' "$gfsl_probe" | awk '$2 == "ok" { printf "%s ", $1 }')
+        gfsl_refused=$(printf '%s\n' "$gfsl_probe" | awk '$2 != "ok" && $1 ~ /^[0-9]+$/ { printf "%s:%s ", $1, $2 }')
+        if [ -z "$gfsl_ok" ]; then
+            printf '%s: excluded, every candidate refused edge detection (%s)\n' "$gfsl_chip" "${gfsl_refused:-$gfsl_probe}" >>"$3"
+            continue
+        fi
+        printf '%s: selected %s%s\n' "$gfsl_chip" "$gfsl_ok" "${gfsl_refused:+(edge request refused: $gfsl_refused)}" >>"$3"
+        printf '%s\n' "$gfsl_states" | awk -v chip="$gfsl_chip" -v ok=" $gfsl_ok" '
+            index(ok, " " $1 " ") {
+                bias = ($5 == "pull-up" || $5 == "pull-down") ? $5 : "-"
+                print chip, $1, $3, bias
+            }'
+        gfsl_found=0
+    done <"$2"
+    return "$gfsl_found"
+}
+
+# gpio_chip_driver <chip>
+# Print "<device> <driver>" of the device that registered a gpiochip.
+# Returns 1 when the chip is gone or its device has no bound driver.
+gpio_chip_driver() {
+    gcd_dev=$(readlink -f "/sys/bus/gpio/devices/$1" 2>/dev/null) || return 1
+    [ -d "$gcd_dev" ] || return 1
+    gcd_dev=${gcd_dev%/*}
+    [ -e "$gcd_dev/driver" ] || return 1
+    gcd_drv=$(readlink -f "$gcd_dev/driver" 2>/dev/null) || return 1
+    printf '%s %s\n' "${gcd_dev##*/}" "${gcd_drv##*/}"
+}
+
+# gpio_workers_overlap <log-file>...
+# Print "<latest start ns> <earliest end ns> <overlap us>" from the "start N"
+# and "end N" lines of concurrent gpio_cdev workers. Returns 1 when a log has
+# no start or end, or the workers did not all run at the same time.
+gpio_workers_overlap() {
+    awk '
+        FNR == 1 {
+            files++
+        }
+        $1 == "start" && $2 ~ /^[0-9]+$/ {
+            starts++
+            if (!seen_s || $2 > max_s) max_s = $2
+            seen_s = 1
+        }
+        $1 == "end" && $2 ~ /^[0-9]+$/ {
+            ends++
+            if (!seen_e || $2 < min_e) min_e = $2
+            seen_e = 1
+        }
+        END {
+            if (!files || starts != files || ends != files) {
+                exit 1
+            }
+            printf "%.0f %.0f %.1f\n", max_s, min_e, (min_e - max_s) / 1000
+            exit !(min_e > max_s)
+        }' "$@"
+}
+
+# gpio_irq_count <label>
+# Print the number of /proc/interrupts entries whose action name is <label>,
+# such as the consumer of character-device edge requests.
+gpio_irq_count() {
+    awk -v l="$1" '$NF == l { n++ } END { print n + 0 }' /proc/interrupts 2>/dev/null || printf '0\n'
+}
+
+# gpio_scan_kernel_faults <kernel-log> <output-file>
+# Write the gpiolib, pin-controller, PMIC GPIO and interrupt messages of a
+# kernel log window to <output-file>, matched on their message prefixes,
+# followed by the fault reports (BUG, Oops, WARNING) that
+# kernel_log_filter_faults attributes to GPIO code through their header or
+# stack, so faults of unrelated drivers in the same window do not match.
+# Returns 0 when such lines were found.
+gpio_scan_kernel_faults() {
+    {
+        grep -E 'gpio-[0-9]+ \(|gpiochip[0-9]+:|gpiolib|pinctrl|msm_gpio|spmi-gpio|spmi spmi-[0-9]+:|genirq:|irq [0-9]+: nobody cared' "$1" 2>/dev/null |
+            grep -v 'Modules linked in'
+        kernel_log_filter_faults "$1" 'gpio|pinctrl|msm_gpio|pmic_gpio|linereq|edge_irq' 2>/dev/null
+    } >"$2"
+    [ -s "$2" ]
+}
+
+# gpio_cdev_wait_ready <timeout-seconds> <log-file>...
+# Wait until every gpio_cdev worker started with --go has logged "ready",
+# that is holds its request or is about to make it. Returns 1 when a worker
+# logged a client error or the timeout passed first.
+gpio_cdev_wait_ready() {
+    gcwr_deadline=$(($(get_monotonic_seconds) + $1))
+    shift
+    while :; do
+        gcwr_pending=0
+        for gcwr_log in "$@"; do
+            grep -q '^gpio_cdev: ' "$gcwr_log" 2>/dev/null && return 1
+            grep -q '^ready$' "$gcwr_log" 2>/dev/null || gcwr_pending=1
+        done
+        [ "$gcwr_pending" -eq 0 ] && return 0
+        [ "$(get_monotonic_seconds)" -ge "$gcwr_deadline" ] && return 1
+        sleep 0.1 2>/dev/null || sleep 1
+    done
+}
+
+# gpio_safe_lines_from_list <chip:offset[,chip:offset...]> <log-file>
+# Print "<chip> <offset> <level> <bias>" for user-selected lines, after the
+# same pin-state, line-info and edge-request checks as gpio_find_safe_lines,
+# except the interrupt-controller check. Returns 1 and sets GPIO_REASON for
+# the first line that fails them.
+gpio_safe_lines_from_list() {
+    for gsll_spec in $(printf '%s\n' "$1" | tr ',' ' '); do
+        gsll_chip=${gsll_spec%%:*}
+        gsll_off=${gsll_spec#*:}
+        case "$gsll_chip:$gsll_off" in
+            gpiochip[0-9]*:[0-9]*) ;;
+            *)
+                GPIO_REASON="Line '$gsll_spec' is not gpiochipN:OFFSET"
+                return 1
+                ;;
+        esac
+        case "$gsll_off" in
+            *[!0-9]*)
+                GPIO_REASON="Line '$gsll_spec' is not gpiochipN:OFFSET"
+                return 1
+                ;;
+        esac
+        gsll_state=$(gpio_debugfs_pin_states "$gsll_chip" | awk -v o="$gsll_off" '$1 == o') || gsll_state=""
+        case "$(printf '%s\n' "$gsll_state" | awk '{ print $2, $3, $4, $5 }')" in
+            "in 1 gpio pull-up"|"in 1 gpio pull-up-other"|"in 0 gpio pull-down") ;;
+            *)
+                GPIO_REASON="Line $gsll_spec is not a GPIO-function input resting at its pull level in pin-controller debugfs (${gsll_state:-no pinctrl-msm or pinctrl-spmi-gpio state})"
+                return 1
+                ;;
+        esac
+        gsll_info=$(gpio_line_info "$gsll_chip" "$gsll_off" 2>/dev/null || true)
+        case "$gsll_info" in
+            *used=0*) ;;
+            *)
+                GPIO_REASON="Line $gsll_spec is in use or not listed: ${gsll_info:-no line info}"
+                return 1
+                ;;
+        esac
+        gsll_probe=$(gpio_cdev edgeprobe "$gsll_chip" "$gsll_off" 2>&1)
+        if [ "$gsll_probe" != "$gsll_off ok" ]; then
+            GPIO_REASON="Line $gsll_spec refused edge detection ($gsll_probe), a driver may own its interrupt"
+            return 1
+        fi
+        printf '%s: selected %s (user selection)\n' "$gsll_chip" "$gsll_off" >>"$2"
+        printf '%s\n' "$gsll_state" | awk -v chip="$gsll_chip" '{
+            bias = ($5 == "pull-up" || $5 == "pull-down") ? $5 : "-"
+            print chip, $1, $3, bias
+        }'
+    done
+}
+
+# gpio_lines_interleave <line-file>
+# Print the "<chip> <offset> ..." lines of a gpio_find_safe_lines file in
+# round-robin chip order, so that the first N lines span as many chips as
+# possible.
+gpio_lines_interleave() {
+    awk '
+        {
+            if (!($1 in n)) {
+                order[++chips] = $1
+            }
+            line[$1, ++n[$1]] = $0
+            if (n[$1] > max) max = n[$1]
+        }
+        END {
+            for (i = 1; i <= max; i++) {
+                for (c = 1; c <= chips; c++) {
+                    if (i <= n[order[c]]) print line[order[c], i]
+                }
+            }
+        }' "$1"
+}
+
+# gpio_lines_pin_states <line-file> [debugfs-gpio-file]
+# Print "<chip> <offset> <in|out> <func> <pull>" for every line of a
+# gpio_find_safe_lines file from pin-controller debugfs or a saved copy of
+# it, without the input level, which follows the board. Lines without a
+# state print "<chip> <offset> unreadable".
+gpio_lines_pin_states() {
+    while read -r glps_chip glps_off _glps_rest; do
+        glps_state=$(gpio_debugfs_pin_states "$glps_chip" "${2:-}" | awk -v o="$glps_off" '$1 == o { print $2, $4, $5; exit }')
+        printf '%s %s %s\n' "$glps_chip" "$glps_off" "${glps_state:-unreadable}"
+    done <"$1"
+}
+
+# gpio_debugfs_snapshot <file>
+# Save the gpiolib debugfs file once, so that several lines are compared
+# from one read. Returns 1 when debugfs is unreadable.
+gpio_debugfs_snapshot() {
+    for gds_file in /sys/kernel/debug/gpio /debug/gpio; do
+        [ -r "$gds_file" ] || continue
+        cat "$gds_file" >"$1" 2>/dev/null
+        return $?
+    done
+    return 1
+}
+
+# gpio_kpi_rows <log-file> <chip> <driver> <line>
+# Print one tab-separated row "<chip> <driver> <line> <operation> <samples>
+# <median_us> <min_us> <max_us>" per "kpi" line of gpio_cdev kpi or watch
+# output.
+gpio_kpi_rows() {
+    awk -v chip="$2" -v drv="$3" -v line="$4" '
+        $1 == "kpi" {
+            for (k in v) delete v[k]
+            for (i = 3; i <= NF; i++) {
+                split($i, kv, "=")
+                v[kv[1]] = kv[2]
+            }
+            printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", chip, drv, line, $2, v["samples"], v["median_us"], v["min_us"], v["max_us"]
+        }' "$1"
+}
