@@ -14368,3 +14368,77 @@ kernel_log_has_pattern() {
     [ -r "${KERNEL_DMESG_SNAPSHOT:-}" ] || return 2
     grep -Eiq "$1" "$KERNEL_DMESG_SNAPSHOT"
 }
+
+# system_resource_snapshot
+# Print one line of system-wide resource counters for stability tests:
+# "mem_available_kb=N slab_kb=N sunreclaim_kb=N file_handles=N tasks=N".
+# file_handles is the allocated file count of /proc/sys/fs/file-nr, which
+# grows with every leaked kernel file object such as an unreleased anonymous
+# inode, and tasks the scheduling entity count of /proc/loadavg. An
+# unreadable counter prints -1.
+# shellcheck disable=SC2317
+system_resource_snapshot() {
+    srs_mem=$(awk '
+        $1 == "MemAvailable:" { a = $2 }
+        $1 == "Slab:" { s = $2 }
+        $1 == "SUnreclaim:" { u = $2 }
+        END { printf "%s %s %s\n", (a == "" ? -1 : a), (s == "" ? -1 : s), (u == "" ? -1 : u) }' /proc/meminfo 2>/dev/null)
+    [ -n "$srs_mem" ] || srs_mem="-1 -1 -1"
+    srs_files=$(awk '{ print $1; exit }' /proc/sys/fs/file-nr 2>/dev/null)
+    srs_tasks=$(awk '{ n = $4; sub(/.*\//, "", n); print n; exit }' /proc/loadavg 2>/dev/null)
+    # shellcheck disable=SC2086 # Three numeric words.
+    set -- $srs_mem
+    printf 'mem_available_kb=%s slab_kb=%s sunreclaim_kb=%s file_handles=%s tasks=%s\n' \
+        "$1" "$2" "$3" "${srs_files:--1}" "${srs_tasks:--1}"
+}
+
+# system_resource_field <snapshot> <field>
+# Print one counter of a system_resource_snapshot line.
+# shellcheck disable=SC2317
+system_resource_field() {
+    printf '%s\n' "$1" | tr ' ' '\n' | sed -n "s/^$2=//p"
+}
+
+# wait_pids_bounded <timeout-seconds> <status-file> <pid>...
+# Wait for background children of this shell to exit, at most
+# <timeout-seconds> of monotonic time in total, then stop the remaining
+# ones with TERM and KILL. Writes "<pid> <exit status>" per pid to <status-file>, 124 for a pid
+# stopped at the deadline. Call it directly, not in a command substitution,
+# so that the children are reaped by their own shell. Returns 1 when a pid
+# had to be stopped.
+# shellcheck disable=SC2317
+wait_pids_bounded() {
+    wpb_deadline=$(($(get_monotonic_seconds) + $1))
+    wpb_status=$2
+    shift 2
+    : >"$wpb_status"
+    wpb_late=""
+    while :; do
+        wpb_running=""
+        for wpb_pid in "$@"; do
+            kill -0 "$wpb_pid" 2>/dev/null && wpb_running="$wpb_running $wpb_pid"
+        done
+        [ -n "$wpb_running" ] || break
+        if [ "$(get_monotonic_seconds)" -ge "$wpb_deadline" ]; then
+            wpb_late=$wpb_running
+            for wpb_pid in $wpb_running; do
+                kill -TERM "$wpb_pid" 2>/dev/null || true
+            done
+            sleep 1
+            for wpb_pid in $wpb_running; do
+                kill -KILL "$wpb_pid" 2>/dev/null || true
+            done
+            break
+        fi
+        sleep 0.1 2>/dev/null || sleep 1
+    done
+    for wpb_pid in "$@"; do
+        wait "$wpb_pid" 2>/dev/null
+        wpb_rc=$?
+        case " $wpb_late " in
+            *" $wpb_pid "*) wpb_rc=124 ;;
+        esac
+        printf '%s %s\n' "$wpb_pid" "$wpb_rc" >>"$wpb_status"
+    done
+    [ -z "$wpb_late" ]
+}
