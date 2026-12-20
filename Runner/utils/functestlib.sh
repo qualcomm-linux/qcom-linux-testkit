@@ -11218,6 +11218,57 @@ remoteproc_name_selected() {
     return 1
 }
 
+# remoteproc_crash_recover <remoteproc-sysfs-path> <timeout-seconds> <kernel-log-file>
+# Report a watchdog crash through remoteproc_inject_crash and wait for the
+# kernel's automatic recovery of that instance: after a kernel log mark,
+# "handling crash #N in <name>" followed by "remote processor <name> is now
+# up" on the same remoteproc device, with the sysfs state back to running.
+# The callers check remoteproc_policy first, a disabled recovery policy is
+# never changed. The kernel log from the injection on is saved to
+# <kernel-log-file>. Sets REMOTEPROC_RECOVERY_SECONDS.
+# Returns 0 when recovered, 1 when not recovered within the timeout, 2 when
+# the crash control is unavailable and 3 for invalid input, a failed crash
+# write or an unreadable kernel log, so that recovery cannot be attributed.
+# shellcheck disable=SC2034 # REMOTEPROC_RECOVERY_SECONDS is read by callers.
+remoteproc_crash_recover() {
+    rcr_path=$1
+    rcr_timeout=$2
+    rcr_log=$3
+    REMOTEPROC_RECOVERY_SECONDS=-
+    case "$rcr_timeout" in
+        ''|*[!0-9]*|0*) return 3 ;;
+    esac
+    rcr_name=""
+    [ -r "$rcr_path/name" ] && IFS= read -r rcr_name <"$rcr_path/name"
+    [ -n "$rcr_name" ] || return 3
+    rcr_mark=$(kernel_log_mark) || return 3
+    rcr_begin=$(get_monotonic_seconds)
+    remoteproc_inject_crash "$rcr_path" 1
+    rcr_rc=$?
+    case "$rcr_rc" in
+        0) ;;
+        2) return 2 ;;
+        *) return 3 ;;
+    esac
+    while :; do
+        kernel_log_since "$rcr_mark" "$rcr_log" || return 3
+        rcr_elapsed=$(($(get_monotonic_seconds) - rcr_begin))
+        # remoteproc_core.c logs both lines against the rproc device.
+        if [ "$(get_remoteproc_state "$rcr_path")" = running ] &&
+           awk -v inst=" ${rcr_path##*/}: " -v name="$rcr_name" '
+               { sub(/\r$/, "") }
+               index($0, inst "handling crash #") && substr($0, length($0) - length(name) - 3) == " in " name { crashed = 1 }
+               crashed && index($0, inst "remote processor " name " is now up") { up = 1 }
+               END { exit !up }
+           ' "$rcr_log"; then
+            REMOTEPROC_RECOVERY_SECONDS=$rcr_elapsed
+            return 0
+        fi
+        [ "$rcr_elapsed" -lt "$rcr_timeout" ] || return 1
+        sleep 1
+    done
+}
+
 # Validate remoteproc running state with retries and logging
 validate_remoteproc_running() {
     fw_name="$1"
@@ -18990,6 +19041,28 @@ kernel_log_device_pattern() {
     kldp_pre='^(<[0-9]+>)?(\[[^]]*\] *)*(([^ ]+ +){2,4}kernel: (\[[^]]*\] *)*)?'
     printf '%s[^ ]* %s: .*(%s)|%s[^ ]+: probe of %s failed\n' \
         "$kldp_pre" "$kldp_name" "$2" "$kldp_pre" "$kldp_name"
+}
+
+# kernel_blocked_tasks <output-file>
+# Record every task in uninterruptible sleep (state D) with its pid, comm,
+# wchan and, when readable, its kernel stack, to locate a stalled kernel
+# operation such as a remoteproc recovery. Reads procfs only.
+# Returns 0 when a blocked task was found, 1 when none, 2 when <output-file>
+# cannot be written.
+kernel_blocked_tasks() {
+    : >"$1" 2>/dev/null || return 2
+    kbt_found=1
+    for kbt_dir in /proc/[0-9]*; do
+        kbt_state=$(sed -n 's/^State:[[:space:]]*\([A-Z]\).*/\1/p' "$kbt_dir/status" 2>/dev/null) || continue
+        [ "$kbt_state" = D ] || continue
+        kbt_found=0
+        {
+            printf 'pid=%s comm=%s wchan=%s\n' "${kbt_dir#/proc/}" \
+                "$(cat "$kbt_dir/comm" 2>/dev/null)" "$(cat "$kbt_dir/wchan" 2>/dev/null)"
+            sed 's/^/    /' "$kbt_dir/stack" 2>/dev/null
+        } >>"$1"
+    done
+    return "$kbt_found"
 }
 
 # kernel_log_window_faults <mark> <output-file> <fault-module-regex> [error-regex]
