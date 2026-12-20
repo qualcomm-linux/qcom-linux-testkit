@@ -217,7 +217,9 @@ if [ "$OVERLAY_REQUESTED" -eq 1 ]; then
   for required_helper in \
     pkg_provider_init \
     pkg_ensure_optional_package_set_present \
-    pkg_verify_package_set_installed; do
+    pkg_verify_package_set_installed \
+    pkg_lookup_package_set \
+    platform_soc_codename; do
     if ! command -v "$required_helper" >/dev/null 2>&1; then
       log_fail "$TESTNAME FAIL - required package helper is unavailable: $required_helper"
       echo "$TESTNAME FAIL" >"$RES_FILE"
@@ -227,17 +229,35 @@ if [ "$OVERLAY_REQUESTED" -eq 1 ]; then
 
   pkg_provider_init
 
+  # CAMX packages are SoC specific, prefer camera-nhx-<soc> over the generic set.
+  CAMX_SOC="$(platform_soc_codename 2>/dev/null || true)"
+  CAMX_PACKAGE_SET=""
+  for camx_set in "camera-nhx-${CAMX_SOC:-unknown}" camera-nhx; do
+    if pkg_lookup_package_set "$camx_set" >/dev/null 2>&1; then
+      CAMX_PACKAGE_SET="$camx_set"
+      break
+    fi
+  done
+
+  if [ -z "$CAMX_PACKAGE_SET" ]; then
+    log_skip "$TESTNAME SKIP - no CAMX package set for os=$(pkg_detect_os_id 2>/dev/null || echo unknown) soc=${CAMX_SOC:-unknown}, add camera-nhx-${CAMX_SOC:-<soc>} to Runner/config/pkg_command_map.conf or preinstall camx-nhx with the SoC CAMX and firmware packages"
+    echo "$TESTNAME SKIP" >"$RES_FILE"
+    exit 0
+  fi
+
+  log_info "CAMX package set selected, set=$CAMX_PACKAGE_SET soc=${CAMX_SOC:-unknown}"
+
   if ! pkg_ensure_optional_package_set_present \
-    camera-nhx \
+    "$CAMX_PACKAGE_SET" \
     qli-staging \
     auto \
     --overlay; then
-    log_fail "$TESTNAME FAIL - failed to ensure Camera NHX CAMX package set"
+    log_fail "$TESTNAME FAIL - failed to ensure Camera NHX CAMX package set $CAMX_PACKAGE_SET"
     echo "$TESTNAME FAIL" >"$RES_FILE"
     exit 0
   fi
 
-  log_pass "Camera NHX CAMX package set is ready"
+  log_pass "Camera NHX CAMX package set is ready, set=$CAMX_PACKAGE_SET"
 
   CAMX_OVERLAY_OS_ID="$(pkg_detect_os_id 2>/dev/null || true)"
   case "$CAMX_OVERLAY_OS_ID" in
@@ -328,7 +348,11 @@ elif [ -z "$NHX_RUNNER_SOURCE" ] && \
   NHX_RUNNER="/usr/libexec/camx/nhx.sh"
   NHX_RUNNER_SOURCE="packaged-libexec"
 elif [ -z "$NHX_RUNNER_SOURCE" ]; then
-  log_skip "$TESTNAME SKIP NHX launcher not found, provide executable nhx.sh or camera-nhx in PATH, or /usr/libexec/camx/nhx.sh"
+  if [ "$OVERLAY_REQUESTED" -eq 1 ]; then
+    log_skip "$TESTNAME SKIP NHX launcher not found after installing ${CAMX_PACKAGE_SET:-the CAMX package set}, provide executable nhx.sh or camera-nhx in PATH, or /usr/libexec/camx/nhx.sh"
+  else
+    log_skip "$TESTNAME SKIP NHX launcher not found, provide executable nhx.sh or camera-nhx in PATH, or /usr/libexec/camx/nhx.sh. On Debian, Ubuntu or CentOS rerun with --overlay to install the CAMX package set for this SoC"
+  fi
   echo "$TESTNAME SKIP" >"$RES_FILE"
   exit 0
 fi
