@@ -373,6 +373,15 @@ def stage_media(job, documents, resolve, token_name):
                 required.append((definition, "test_binaries", "APP_FALLBACK_DIR"))
             if not params.get("CLIPS_TAR"):
                 name, parameter = "video", "CLIPS_TAR"
+        elif suite in {"Runner/suites/Multimedia/Video/Video_Runtime_PM_Validation",
+                       "Runner/suites/Multimedia/Video/Video_Driver_Rebind_Validation"}:
+            # Their defaults name the staged paths, replace them like unset values.
+            # The runner prefers an installed iris_v4l2_test over the staged copy.
+            if (not params.get("APP") and params.get("APP_FALLBACK_DIR", "").rstrip("/") in
+                    {"", "/home/testkit-media/tools/Lava_binaries"}):
+                required.append((definition, "test_binaries", "APP_FALLBACK_DIR"))
+            if params.get("STREAMS", "") in {"", "/home/testkit-media/video_clips_iris.tar.gz"}:
+                name, parameter = "video", "STREAMS"
         if not name:
             continue
         required.append((definition, name, parameter))
