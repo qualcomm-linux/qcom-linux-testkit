@@ -1,0 +1,26 @@
+metadata:
+  name: Remoteproc_SSR_Peer_Isolation_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Restart the adsp, or the first restartable remote processor, by graceful stop/start while concurrent QRTR lookup clients keep checking every server of the other processors, and check that no peer server, RPMsg channel or state changes during the restart and that the target recovers"
+  os:
+    - linux
+  scope:
+    - functional
+    - stress
+
+params:
+  SSR_PEER_TARGET: null
+  SSR_PEER_MODE: "stop-start"
+  SSR_PEER_ROUNDS: "3"
+  SSR_PEER_FASTRPC: "0"
+  SSR_PEER_LOOKUP_WORKERS: "2"
+  SSR_PEER_TAIL: "5"
+  SSR_PEER_TIMEOUT: "60"
+  SSR_PEER_RES_SUFFIX: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Remoteproc_SSR_Peer_Isolation_Validation
+    - ./run.sh ${SSR_PEER_TARGET:+--target "${SSR_PEER_TARGET}"} ${SSR_PEER_MODE:+--mode "${SSR_PEER_MODE}"} ${SSR_PEER_ROUNDS:+--rounds "${SSR_PEER_ROUNDS}"} ${SSR_PEER_FASTRPC:+--fastrpc "${SSR_PEER_FASTRPC}"} ${SSR_PEER_LOOKUP_WORKERS:+--lookup-workers "${SSR_PEER_LOOKUP_WORKERS}"} ${SSR_PEER_TAIL:+--tail "${SSR_PEER_TAIL}"} ${SSR_PEER_TIMEOUT:+--timeout "${SSR_PEER_TIMEOUT}"} ${SSR_PEER_RES_SUFFIX:+--res-suffix "${SSR_PEER_RES_SUFFIX}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Remoteproc_SSR_Peer_Isolation_Validation${SSR_PEER_RES_SUFFIX:+_${SSR_PEER_RES_SUFFIX}}.res
