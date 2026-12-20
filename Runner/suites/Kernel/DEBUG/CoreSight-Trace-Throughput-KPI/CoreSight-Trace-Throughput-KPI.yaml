@@ -1,0 +1,28 @@
+metadata:
+  name: CoreSight-Trace-Throughput-KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build KPI of CoreSight trace capture: bytes captured and throughput for a fixed pinned workload of one CPU trace source (ETE or ETMv4) into every reachable ETF and ETR sink, and the time to fill an ETR buffer behind the SMMU polled through the TMC Full status; warm-up captures, every sample's trace ID and alignment synchronization packet verified, median, minimum and maximum reported with optional goals"
+  os:
+    - linux
+  scope:
+    - performance
+
+params:
+  SAMPLES: "10"
+  WARMUP: "2"
+  SOURCE: null
+  SINKS: null
+  WORKLOAD: "200000"
+  BUFFER_SIZE: "0x1000000"
+  FILL_BUFFER_SIZE: "0x1000000"
+  FILL_SAMPLES: "5"
+  FILL_TIMEOUT: "10"
+  MIN_THROUGHPUT_KBPS: null
+  MAX_FILL_MS: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/CoreSight-Trace-Throughput-KPI
+    - ./run.sh --samples "${SAMPLES}" --warmup "${WARMUP}" ${SOURCE:+--source "${SOURCE}"} ${SINKS:+--sinks "${SINKS}"} --workload "${WORKLOAD}" --buffer-size "${BUFFER_SIZE}" --fill-buffer-size "${FILL_BUFFER_SIZE}" --fill-samples "${FILL_SAMPLES}" --fill-timeout "${FILL_TIMEOUT}" ${MIN_THROUGHPUT_KBPS:+--min-throughput-kbps "${MIN_THROUGHPUT_KBPS}"} ${MAX_FILL_MS:+--max-fill-ms "${MAX_FILL_MS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CoreSight-Trace-Throughput-KPI.res || true
