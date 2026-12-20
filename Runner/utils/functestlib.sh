@@ -13825,6 +13825,276 @@ cpu_hotplug_log_topology() {
     fi
 }
 
+# cpu_hotplug_capable_cpus
+# Print, one per line, the online CPUs whose cpuN/online control exists and is
+# writable, i.e. the kernel marked them hot-pluggable (arm64 hides the control
+# when the enable method cannot disable the CPU, for example a CPU hosting a
+# resident Trusted OS). Returns 1 when no online CPU is hot-pluggable.
+# shellcheck disable=SC2317
+cpu_hotplug_capable_cpus() {
+    chcc_found=1
+    for chcc_cpu in $(get_online_cpus); do
+        if [ -w "$(cpu_hotplug_control_file "$chcc_cpu")" ]; then
+            printf '%s\n' "$chcc_cpu"
+            chcc_found=0
+        fi
+    done
+    return "$chcc_found"
+}
+
+# cpu_hotplug_timed_write <cpu> <0|1> <result-file> <timeout-seconds> [control-file]
+# Write the CPU online control in a bounded child shell that reads the clock
+# right before and after the write, so the 1 s polling of the timeout helper
+# does not enter the measurement. [control-file] replaces cpuN/online, used to
+# calibrate the clock and shell overhead against a regular file.
+# Stdout: elapsed nanoseconds. Stderr: the write error text.
+# Returns: 0 for an accepted write, 1 for a rejected write or a missing
+# nanosecond clock, 124 when the write did not return within the timeout.
+# Side effects: replaces <result-file> and <result-file>.err/.process.
+# shellcheck disable=SC2317
+cpu_hotplug_timed_write() {
+    chtw_file="${5:-$(cpu_hotplug_control_file "$1")}"
+    chtw_result="$3"
+    rm -f "$chtw_result" "$chtw_result.err"
+    # shellcheck disable=SC2016 # Positional arguments belong to the child shell.
+    run_with_bounded_timeout_capture "$4" "$chtw_result.process" sh -c '
+        t0=$(date +%s%N)
+        printf "%s\n" "$2" >"$1"
+        rc=$?
+        t1=$(date +%s%N)
+        printf "%s %s %s\n" "$rc" "$t0" "$t1" >"$3"
+    ' sh "$chtw_file" "$2" "$chtw_result" 2>"$chtw_result.err"
+    chtw_status=$?
+    if [ "$chtw_status" -eq 124 ]; then
+        {
+            printf 'the write of %s to %s did not return within %s s\n' "$2" "$chtw_file" "$4"
+            bounded_timeout_log_wait_state "CPU$1-online-write" "$chtw_result.process"
+        } >&2
+        return 124
+    fi
+    chtw_line=$(cat "$chtw_result" 2>/dev/null)
+    # shellcheck disable=SC2086 # Split "rc t0 t1".
+    set -- $chtw_line
+    case "${1:-}:${2:-}:${3:-}" in
+        0:*[!0-9:]*|0::*|0:*:)
+            printf 'no nanosecond clock (date +%%s%%N gave "%s")\n' "$chtw_line" >&2
+            return 1
+            ;;
+        0:*)
+            awk -v s="$2" -v e="$3" 'BEGIN { printf "%.0f\n", e - s }'
+            return 0
+            ;;
+    esac
+    cat "$chtw_result.err" >&2
+    return 1
+}
+
+# cpu_run_pinned_probe <cpu>
+# Run a short task with its affinity restricted to <cpu> and print the CPU the
+# task was running on, from field 39 of its own /proc/self/stat. Returns 0 when
+# the task ran on <cpu>, 1 when it ran elsewhere or could not be started, and
+# 2 when taskset is missing.
+# shellcheck disable=SC2317
+cpu_run_pinned_probe() {
+    command -v taskset >/dev/null 2>&1 || return 2
+    # shellcheck disable=SC2016 # $39 is an awk field of the pinned task's stat.
+    crpp_ran=$(taskset -c "$1" awk '{ print $39 }' /proc/self/stat 2>/dev/null) || return 1
+    printf '%s\n' "${crpp_ran:-none}"
+    [ "$crpp_ran" = "$1" ]
+}
+
+# cpu_hotplug_cycle_once <cpu> <write-dir>
+# Take a CPU offline and back online and check both states: cpuN/online, the
+# online mask, that a pinned task cannot run on the offline CPU and runs on it
+# again once online, and that its CPUFreq policy drops it from affected_cpus
+# while offline, and that MIDR_EL1 reads the same once the CPU is back (the
+# identification the kernel's errata and feature checks rely on). Offline
+# retries EBUSY 3 times, 1 s apart. The caller records
+# the CPU with cpu_hotplug_record_offlined_cpu first, so its cleanup restores
+# it, because this helper is usually run in a command substitution.
+# Stdout: the failure reason. Returns 0 when every check passed, 1 otherwise.
+# Side effects: request logs under <write-dir>, CPU left online on success.
+# shellcheck disable=SC2317
+cpu_hotplug_cycle_once() {
+    chco_cpu="$1"
+    chco_dir="$2"
+    chco_log="$chco_dir/cpu$chco_cpu-offline.log"
+    chco_pol=$(readlink -f "/sys/devices/system/cpu/cpu$chco_cpu/cpufreq" 2>/dev/null || true)
+    chco_midr=$(cpu_midr_el1 "$chco_cpu" || true)
+    if ! cpu_hotplug_try_offline_with_retry "$chco_cpu" 3 1 "$chco_dir" >"$chco_log" 2>&1; then
+        printf 'offline request failed: %s\n' "$(grep -E 'FAIL|WARN' "$chco_log" | tail -n 1 | sed 's/^.*\] *//')"
+        return 1
+    fi
+    chco_state=$(cpu_hotplug_read_state "$chco_cpu")
+    if [ "$chco_state" != 0 ]; then
+        printf 'cpu%s/online reads "%s" after offline\n' "$chco_cpu" "$chco_state"
+        return 1
+    fi
+    if cpu_hotplug_in_online_mask "$chco_cpu"; then
+        printf 'still in the online mask after offline\n'
+        return 1
+    fi
+    if cpu_run_pinned_probe "$chco_cpu" >/dev/null; then
+        printf 'a task pinned to the offline CPU still ran on it\n'
+        return 1
+    fi
+    if [ -n "$chco_pol" ] && [ -r "$chco_pol/affected_cpus" ]; then
+        chco_aff=$(read_first_line "$chco_pol/affected_cpus")
+        case " $chco_aff " in
+            *" $chco_cpu "*)
+                printf 'CPUFreq %s still lists the offline CPU in affected_cpus (%s)\n' "${chco_pol##*/}" "$chco_aff"
+                return 1
+                ;;
+        esac
+    fi
+    if ! chco_out=$(cpu_hotplug_write_state "$chco_cpu" 1 online "$chco_dir" 2>&1); then
+        printf 'online request failed: %s\n' "${chco_out:-no error text}"
+        return 1
+    fi
+    chco_state=$(cpu_hotplug_read_state "$chco_cpu")
+    if [ "$chco_state" != 1 ]; then
+        printf 'cpu%s/online reads "%s" after online\n' "$chco_cpu" "$chco_state"
+        return 1
+    fi
+    if ! cpu_hotplug_in_online_mask "$chco_cpu"; then
+        printf 'missing from the online mask after online\n'
+        return 1
+    fi
+    if ! chco_ran=$(cpu_run_pinned_probe "$chco_cpu"); then
+        printf 'a task pinned to the restored CPU ran on CPU%s, scheduling did not resume on it\n' "${chco_ran:-none}"
+        return 1
+    fi
+    if [ -n "$chco_midr" ]; then
+        chco_midr_now=$(cpu_midr_el1 "$chco_cpu" || printf 'unreadable\n')
+        if [ "$chco_midr_now" != "$chco_midr" ]; then
+            printf 'MIDR_EL1 reads %s after online but %s before offline, the CPU came back with different identification\n' "$chco_midr_now" "$chco_midr"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+# cpufreq_cpu_policy_state <cpu>
+# Print one line describing the CPUFreq policy of <cpu>:
+# "policy=<name> governor=<g> min=<kHz> max=<kHz> hw_min=<kHz> hw_max=<kHz> affected=<cpus>"
+# with affected CPUs joined by commas. Returns 2 when the CPU has no policy.
+# shellcheck disable=SC2317
+cpufreq_cpu_policy_state() {
+    ccps_dir="/sys/devices/system/cpu/cpu$1/cpufreq"
+    [ -d "$ccps_dir" ] || return 2
+    ccps_policy=$(readlink -f "$ccps_dir" 2>/dev/null || printf '%s\n' "$ccps_dir")
+    printf 'policy=%s governor=%s min=%s max=%s hw_min=%s hw_max=%s affected=%s\n' \
+        "${ccps_policy##*/}" \
+        "$(read_first_line "$ccps_dir/scaling_governor")" \
+        "$(read_first_line "$ccps_dir/scaling_min_freq")" \
+        "$(read_first_line "$ccps_dir/scaling_max_freq")" \
+        "$(read_first_line "$ccps_dir/cpuinfo_min_freq")" \
+        "$(read_first_line "$ccps_dir/cpuinfo_max_freq")" \
+        "$(read_first_line "$ccps_dir/affected_cpus" | tr ' ' ',')"
+}
+
+# cpuidle_cpu_state_signature <cpu>
+# Print the cpuidle states of <cpu> as "<name>:<disable>" words in state order
+# on one line. Returns 2 when the CPU has no cpuidle states.
+# shellcheck disable=SC2317
+cpuidle_cpu_state_signature() {
+    ccss_out=""
+    for ccss_dir in /sys/devices/system/cpu/cpu"$1"/cpuidle/state[0-9]*; do
+        [ -d "$ccss_dir" ] || continue
+        ccss_out="$ccss_out $(read_first_line "$ccss_dir/name"):$(read_first_line "$ccss_dir/disable")"
+    done
+    [ -n "$ccss_out" ] || return 2
+    printf '%s\n' "${ccss_out# }"
+}
+
+# cpuidle_cpu_usage_total <cpu>
+# Print the sum of the usage counters of every cpuidle state of <cpu>.
+# Returns 2 when the CPU has no cpuidle states.
+# shellcheck disable=SC2317
+cpuidle_cpu_usage_total() {
+    set -- /sys/devices/system/cpu/cpu"$1"/cpuidle/state[0-9]*/usage
+    [ -r "$1" ] || return 2
+    cat "$@" 2>/dev/null | awk '{ s += $1 } END { printf "%.0f\n", s }'
+}
+
+# cpu_cluster_key <cpu>
+# Print the cluster a CPU belongs to: "cluster<id>" from a set
+# topology/cluster_id, else the CPUFreq policy name, else "package<id>", else "unknown".
+# shellcheck disable=SC2317
+cpu_cluster_key() {
+    cck_dir="/sys/devices/system/cpu/cpu$1"
+    cck_id=$(read_first_line "$cck_dir/topology/cluster_id")
+    # An unset cluster_id reads -1, or 65535 on kernels printing it unsigned.
+    if is_unsigned_number "$cck_id" && [ "$cck_id" != 65535 ]; then
+        printf 'cluster%s\n' "$cck_id"
+        return 0
+    fi
+    if [ -d "$cck_dir/cpufreq" ]; then
+        cck_policy=$(readlink -f "$cck_dir/cpufreq" 2>/dev/null || true)
+        if [ -n "$cck_policy" ]; then
+            printf '%s\n' "${cck_policy##*/}"
+            return 0
+        fi
+    fi
+    cck_id=$(read_first_line "$cck_dir/topology/physical_package_id")
+    if is_unsigned_number "$cck_id"; then
+        printf 'package%s\n' "$cck_id"
+        return 0
+    fi
+    printf 'unknown\n'
+}
+
+# cpu_hotplug_scan_kernel_faults <kernel-log> <output-file> [other-faults-file]
+# Save to <output-file> the CPU hotplug, PSCI and cpuidle failure messages of
+# arm64 smp.c and psci.c, kernel/cpu.c and cpuidle-psci.c, lockup, stall and
+# hung task reports, and the BUG/WARNING/Oops blocks whose header or stack
+# names the hotplug, idle or CPU bring-up path (kernel_log_filter_faults).
+# Fault headers in <kernel-log> without such attribution, for example a
+# driver warning raised from its own worker, go to [other-faults-file] so
+# the caller can report them without blaming hotplug.
+# Returns 0 when <output-file> is not empty, 1 when the log is clean.
+# shellcheck disable=SC2317
+cpu_hotplug_scan_kernel_faults() {
+    chskf_stack='cpuhp|_cpu_(up|down)|cpu_(up|down|die)|cpu_startup_entry|takedown_cpu|secondary_start_kernel|__secondary_switched|do_idle|cpuidle|psci|smpboot|sched_cpu_|migration_cpu|multi_cpu_stop|stop_machine|tick_nohz|tick_cpu_dying|hrtimers_(prepare|dead|cpu)|timers_(prepare|dead)_cpu|rcutree_|rcu_report_dead|workqueue_(online|offline)_cpu|irq_migrate|irq_affinity_online|ct_(idle|kernel)_'
+    grep -E 'CPU[0-9]+: failed to (boot|come online)|failed to boot CPU[0-9]+|CPU[0-9]+: failed in unknown state|CPU[0-9]+: died during early boot|may not have shut down cleanly|CPU[0-9]+: is stuck in kernel|CPU[0-9]+: will not boot|CPU[0-9]+ failed to report (dead|alive) state|Failed to offline CPU|CPU [0-9]+ (UP|DOWN) state .* failed|failed to PSCI idle|CPUidle PSCI: .*[Ff]ailed|Error taking CPU[0-9]+ (up|down)|blocked for more than|soft lockup|hard LOCKUP|rcu: INFO: .*stall|detected stalls? on CPUs|self-detected stall|workqueue lockup' \
+        "$1" >"$2" 2>/dev/null
+    kernel_log_filter_faults "$1" "$chskf_stack" >>"$2" 2>/dev/null || true
+    if [ -n "${3:-}" ]; then
+        grep -E 'BUG:|WARNING:|Oops|Internal error:|Unable to handle kernel|Kernel panic|kernel BUG at' "$1" 2>/dev/null |
+            grep -vxF -f "$2" >"$3" 2>/dev/null || true
+    fi
+    [ -s "$2" ]
+}
+
+# numeric_min_median_max <file>
+# Print "<count> <min> <median> <max>" for the numbers in <file>, one per line,
+# with three decimals. Returns 1 when the file has no number.
+# shellcheck disable=SC2317
+numeric_min_median_max() {
+    grep -E '^[0-9]+(\.[0-9]+)?$' "$1" 2>/dev/null | sort -n | awk '
+        { v[NR] = $1 }
+        END {
+            if (NR == 0) exit 1
+            if (NR % 2) med = v[(NR + 1) / 2]
+            else med = (v[NR / 2] + v[NR / 2 + 1]) / 2
+            printf "%d %.3f %.3f %.3f\n", NR, v[1], med, v[NR]
+        }'
+}
+
+# ns_delta_ms <nanoseconds> [subtract-nanoseconds]
+# Print <nanoseconds> minus the optional offset, in milliseconds with three
+# decimals, clamped at 0. Returns 1 for a non-numeric input.
+# shellcheck disable=SC2317
+ns_delta_ms() {
+    awk -v n="$1" -v o="${2:-0}" 'BEGIN {
+        if (n !~ /^[0-9]+$/ || o !~ /^[0-9]+$/) exit 1
+        d = n - o
+        if (d < 0) d = 0
+        printf "%.3f\n", d / 1000000
+    }'
+}
+
+
 # rng_validate_entropy <source> <blocks> <maximum-failures> <out-dir> <read-seconds> <statistics-seconds>
 # Require complete entropy and statistics from the selected source. No fallback.
 rng_validate_entropy() (
