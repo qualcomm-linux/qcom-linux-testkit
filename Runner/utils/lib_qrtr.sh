@@ -260,6 +260,184 @@ qrtr_find_service_endpoint() {
     ' "$qfse_file"
 }
 
+# qrtr_topology_node_rows <topology-file> <node>
+# Print "service version instance" for every server row on <node>, sorted.
+# Returns 1 when the topology is unreadable.
+qrtr_topology_node_rows() {
+    [ -r "$1" ] || return 1
+    awk -v node="$2" 'NR > 1 && $1 ~ /^[0-9]+$/ && $4 == node { print $1, $2, $3 }' "$1" | sort -u
+}
+
+# qrtr_topology_nodes <topology-file>
+# Print every remote node that hosts at least one server, sorted. Returns 1
+# when the topology is unreadable.
+qrtr_topology_nodes() {
+    [ -r "$1" ] || return 1
+    awk 'NR > 1 && $1 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ { print $4 }' "$1" | sort -un
+}
+
+# qrtr_topology_vanished_nodes <before-file> <after-file>
+# Print the nodes that hosted servers in <before-file> and host none in
+# <after-file>, as when a remote processor and its QRTR endpoint go down.
+# Returns 1 when either topology is unreadable.
+qrtr_topology_vanished_nodes() {
+    [ -r "$1" ] && [ -r "$2" ] || return 1
+    qtvn_after=$(qrtr_topology_nodes "$2") || return 1
+    qrtr_topology_nodes "$1" | while read -r qtvn_node; do
+        if ! printf '%s\n' "$qtvn_after" | grep -qx "$qtvn_node"; then
+            printf '%s\n' "$qtvn_node"
+        fi
+    done
+}
+
+# qrtr_topology_missing_rows <before-file> <after-file> [skip-node]
+# Print "service version instance node" for every server in <before-file>
+# that <after-file> no longer lists, ignoring ports, which change when a
+# server re-registers. Rows on <skip-node> are ignored. Returns 1 when either
+# topology is unreadable.
+qrtr_topology_missing_rows() {
+    [ -r "$1" ] && [ -r "$2" ] || return 1
+    awk -v skip="${3:-}" '
+        FNR == 1 { file++ }
+        FNR > 1 && $1 ~ /^[0-9]+$/ {
+            key = $1 " " $2 " " $3 " " $4
+            if (file == 1 && $4 != skip) before[key] = 1
+            if (file == 2) after[key] = 1
+        }
+        END { for (key in before) if (!(key in after)) print key }
+    ' "$1" "$2" | sort
+}
+
+# qrtr_wait_rows_restored <before-file> <after-file> <missing-file> <seconds> [lookup-timeout]
+# Capture the topology into <after-file> once a second until every server of
+# <before-file> is listed again or <seconds> passed, because servers of a
+# restarted processor re-register over several seconds. <missing-file> holds
+# the rows still missing at the end, and QRTR_RESTORE_MS the wait in
+# milliseconds. Returns 0 when nothing is missing, 1 when rows are still
+# missing, and 2 when the name service could not be listed.
+qrtr_wait_rows_restored() {
+    qwrr_start=$(get_monotonic_ms)
+    QRTR_RESTORE_MS=0
+    while :; do
+        qrtr_capture_topology "$2" "${5:-5}" || return 2
+        qrtr_topology_missing_rows "$1" "$2" >"$3" || return 2
+        QRTR_RESTORE_MS=$(($(get_monotonic_ms) - qwrr_start))
+        [ -s "$3" ] || return 0
+        [ "$QRTR_RESTORE_MS" -lt $(($4 * 1000)) ] || return 1
+        sleep 1
+    done
+}
+
+# qrtr_watch_start <event-file> <seconds> [lookup-timeout]
+# Start the bundled AF_QIPCRTR client in the background with --watch. The file
+# begins with the normal "Service Version Instance Node Port" listing, so the
+# topology helpers accept it, followed by
+# "WATCH begin seconds=<n> [uptime_ms=<ms>]" and one
+# "EVENT <ms> <new|del> <service> <version> <instance> <node> <port>" line per
+# later name-service notification, <ms> counting from the watch start. Waits for the listing to finish and sets
+# QRTR_WATCH_PID. Returns 0 when watching, 1 when the client failed, 2 when
+# QRTR, python3 or the client is unavailable and 3 for invalid arguments.
+qrtr_watch_start() {
+    qws_file="$1"
+    qws_seconds="$2"
+    qws_timeout="${3:-5}"
+    qws_client="${QRTR_LOOKUP_FALLBACK_BIN:-$TOOLS/qrtr_lookup.py}"
+    QRTR_WATCH_PID=""
+    QRTR_WATCH_FILE="$qws_file"
+
+    [ -n "$qws_file" ] || return 3
+    case "$qws_seconds$qws_timeout" in
+        ''|*[!0-9]*) return 3 ;;
+    esac
+    [ "$qws_seconds" -gt 0 ] && [ "$qws_timeout" -gt 0 ] || return 3
+    qrtr_runtime_present || return 2
+    command -v python3 >/dev/null 2>&1 || return 2
+    [ -r "$qws_client" ] || return 2
+    : >"$qws_file" || return 1
+
+    python3 "$qws_client" --timeout "$qws_timeout" --watch "$qws_seconds" \
+        >"$qws_file" 2>"$qws_file.err" &
+    QRTR_WATCH_PID=$!
+    qws_waited=0
+    while [ "$qws_waited" -le $((qws_timeout + 3)) ]; do
+        if grep -q '^WATCH begin' "$qws_file" 2>/dev/null; then
+            return 0
+        fi
+        if ! kill -0 "$QRTR_WATCH_PID" 2>/dev/null; then
+            QRTR_WATCH_PID=""
+            return 1
+        fi
+        sleep 1
+        qws_waited=$((qws_waited + 1))
+    done
+    qrtr_watch_stop
+    return 1
+}
+
+# qrtr_watch_stop
+# Stop the client started by qrtr_watch_start, killing it when it has not
+# exited 3 seconds after TERM, and record its exit status in
+# <event-file>.stop. Always returns 0.
+qrtr_watch_stop() {
+    [ -n "${QRTR_WATCH_PID:-}" ] || return 0
+    kill "$QRTR_WATCH_PID" 2>/dev/null || true
+    wait_pids_bounded 3 "$QRTR_WATCH_FILE.stop" "$QRTR_WATCH_PID" || true
+    QRTR_WATCH_PID=""
+    return 0
+}
+
+# qrtr_watch_event_ms <event-file> <new|del> <service> [instance] [node] [after-ms]
+# Print the milliseconds of the first EVENT of that kind for the service, at
+# or after <after-ms>. Empty instance or node arguments match any value.
+# Returns 0 when found, 1 otherwise.
+qrtr_watch_event_ms() {
+    [ -r "$1" ] || return 1
+    awk -v kind="$2" -v service="$3" -v instance="${4:-}" -v node="${5:-}" \
+        -v after="${6:-0}" '
+        $1 == "EVENT" && $3 == kind && $4 == service &&
+            (instance == "" || $6 == instance) &&
+            (node == "" || $7 == node) && $2 + 0 >= after + 0 {
+            print $2
+            found = 1
+            exit
+        }
+        END { exit !found }
+    ' "$1"
+}
+
+# qrtr_watch_begin_ms <event-file>
+# Print the /proc/uptime milliseconds that the client recorded on its
+# "WATCH begin" line, which lets callers count event times from their own
+# get_monotonic_ms reading. Returns 1 when the line carries no uptime_ms.
+qrtr_watch_begin_ms() {
+    [ -r "$1" ] || return 1
+    awk '
+        $1 == "WATCH" && $2 == "begin" {
+            for (i = 3; i <= NF; i++) {
+                if ($i ~ /^uptime_ms=[0-9]+$/) {
+                    print substr($i, 11)
+                    found = 1
+                    exit
+                }
+            }
+        }
+        END { exit !found }
+    ' "$1"
+}
+
+# qrtr_watch_events <event-file> <service>...
+# Print the EVENT lines of the listed services in arrival order. Returns 0
+# when at least one matched, otherwise 1.
+qrtr_watch_events() {
+    qwe_file="$1"
+    shift
+    [ -r "$qwe_file" ] || return 1
+    awk -v services=" $* " '
+        $1 == "EVENT" && index(services, " " $4 " ") { print; found = 1 }
+        END { exit !found }
+    ' "$qwe_file"
+}
+
 # qrtr_validate_expected_services <topology-file> <selectors> <report-file>
 # Validates comma-separated service[:version[:instance]] selectors and records
 # one stable report row per requested selector.
@@ -576,6 +754,58 @@ pd_mapper_capture_registry_files() {
     if [ -s "$pmcrf_output_file" ]; then
         sort -u "$pmcrf_output_file" -o "$pmcrf_output_file"
     fi
+}
+
+# pd_mapper_domain_report <topology-file> <report-file> <log-file> [timeout]
+# Ask the unique PD locator (QRTR service 64:1:1) for its domain list with the
+# bundled QMI client. The kernel mapper answers the public tms/servreg query;
+# a userspace mapper is queried for the services of the running processors'
+# registry files. Writes "state<TAB>domain<TAB>instance" rows to the report,
+# and the domains the mapper returned to <report-file>.returned as
+# "domain<TAB>instance". Sets PD_MAPPER_DOMAIN_IMPLEMENTATION. Returns 0 when
+# the mapper returned domains, 1 when the query failed or returned none, 2 when
+# python3 or a unique locator is unavailable and 3 for invalid arguments.
+pd_mapper_domain_report() {
+    pmdr_topology="$1"
+    pmdr_report="$2"
+    pmdr_log="$3"
+    pmdr_timeout="${4:-5}"
+    PD_MAPPER_DOMAIN_IMPLEMENTATION="none"
+
+    [ -r "$pmdr_topology" ] && [ -n "$pmdr_report" ] && [ -n "$pmdr_log" ] || return 3
+    command -v python3 >/dev/null 2>&1 || return 2
+    [ -r "$TOOLS/pd_mapper_client.py" ] || return 2
+    pmdr_endpoint=$(qrtr_find_service_endpoint "$pmdr_topology" 64 1 1) || return 2
+    pmdr_node=$(printf '%s\n' "$pmdr_endpoint" | awk '{ print $1 }')
+    pmdr_port=$(printf '%s\n' "$pmdr_endpoint" | awk '{ print $2 }')
+
+    pd_mapper_capture_kernel_runtime "$pmdr_report.runtime" || return 1
+    PD_MAPPER_DOMAIN_IMPLEMENTATION="userspace"
+    if [ "$PD_MAPPER_AUX_COUNT" -gt 0 ]; then
+        PD_MAPPER_DOMAIN_IMPLEMENTATION="kernel"
+    fi
+    pd_mapper_capture_registry_files "$pmdr_report.registries" || return 1
+    # qcom_pd_mapper.c lists every domain under tms/servreg, while a registry
+    # service such as avs/audio returns only its own domains. The client asks
+    # for tms/servreg when it is given no registry services.
+    pmdr_query="$pmdr_report.registries"
+    if [ "$PD_MAPPER_DOMAIN_IMPLEMENTATION" = kernel ]; then
+        pmdr_query="$pmdr_report.registries.none"
+        : >"$pmdr_query" || return 1
+    fi
+    rm -f "$pmdr_report" "$pmdr_report.returned"
+    run_with_timeout_log "$((pmdr_timeout + 5))" "$pmdr_log" \
+        python3 "$TOOLS/pd_mapper_client.py" \
+            --node "$pmdr_node" --port "$pmdr_port" \
+            --registry-list "$pmdr_query" \
+            --report-file "$pmdr_report" \
+            --implementation "$PD_MAPPER_DOMAIN_IMPLEMENTATION" \
+            --timeout "$pmdr_timeout" || true
+    [ -r "$pmdr_report" ] || return 1
+    # "missing" rows are registry expectations the mapper did not return.
+    awk -F '\t' 'NR > 1 && $1 != "missing" && $2 != "" { print $2 "\t" $3 }' \
+        "$pmdr_report" | sort -u >"$pmdr_report.returned"
+    [ -s "$pmdr_report.returned" ]
 }
 
 # pd_mapper_validate_registry_files <list-file> <report-file> [timeout]
