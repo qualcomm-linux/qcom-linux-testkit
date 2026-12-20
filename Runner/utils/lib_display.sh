@@ -7248,3 +7248,22 @@ display_client_test_exit() {
     fi
     exit "$dcte_status"
 }
+
+# gpu_kernel_log_faults <window-file>
+# Print msm/Adreno GPU fault evidence from a kernel log window saved with
+# kernel_log_since: the msm driver's fault and hang reports (drivers/gpu/drm/msm
+# "*** gpu fault", "gpu fault ring", hangcheck lockup/recover), the KGSL
+# driver's page-fault, hang and timeout reports ("GPU PAGE FAULT", "GPU hang
+# detected", "gpu timeout ctx", "Fault id:"), errors logged by the GPU, GMU and
+# kgsl-3d0 devices, and oops/WARN blocks attributed to msm GPU or KGSL code.
+# Display controller messages and unrelated drivers are not GPU faults.
+# Output: matching evidence on stdout. Returns 1 when the window is unreadable.
+gpu_kernel_log_faults() {
+    gklf_window=$1
+    [ -r "$gklf_window" ] || return 1
+    grep -E '\*\*\* gpu fault|gpu fault ring [0-9]|hangcheck (detected gpu lockup|recover)|[^ ]+ [0-9a-f]+\.(gpu|gmu): .*(\*ERROR\*|timed out|timeout|fail)' \
+        "$gklf_window" || true
+    grep -E '(GPU|LPAC) PAGE FAULT|GPU hang detected|gpu timeout ctx [0-9]|Fault id:[0-9]+|Fault in global memory|fault and GX is|kgsl kgsl-3d0: .*([Tt]imed out|timeout|[Ff]ail)' \
+        "$gklf_window" || true
+    kernel_log_filter_faults "$gklf_window" 'msm_gpu|adreno|a[2-8]xx_|msm_gem|msm_ringbuffer|freedreno|kgsl'
+}
