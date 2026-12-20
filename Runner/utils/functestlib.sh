@@ -404,6 +404,65 @@ get_kernel_log() {
     fi
 }
 
+# kernel_module_tree_dir <release>
+# Prints the rootfs module directory installed for kernel <release>, checking
+# /lib/modules then /usr/lib/modules. Returns 0 when found, 1 when neither
+# exists and 3 when the release is omitted.
+kernel_module_tree_dir() {
+    [ -n "${1:-}" ] || return 3
+    for kmtd_base in /lib/modules /usr/lib/modules; do
+        if [ -d "$kmtd_base/$1" ]; then
+            printf '%s\n' "$kmtd_base/$1"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# os_release_field_value <os-release-file> <key>
+# Prints the value of <key> from an os-release file, parsed as data and never
+# sourced, with the case preserved (pkg_os_release_value normalizes distro
+# identifiers). A quoted value is unquoted, and in double quotes only the
+# escapes \\ \$ \` \" are accepted. An unquoted value must be one shell-safe
+# word. Returns 0 with the value printed, 1 when the key is absent, 2 when the
+# key is malformed, empty or set more than once, 3 for a missing argument or
+# an unreadable file.
+os_release_field_value() {
+    [ -n "${1:-}" ] && [ -n "${2:-}" ] || return 3
+    [ -r "$1" ] || return 3
+    awk -v key="$2" '
+        index($0, key "=") == 1 {
+            count++
+            value = substr($0, length(key) + 2)
+            quote = substr(value, 1, 1)
+            if (quote == "\047" || quote == "\042") {
+                if (length(value) < 2 || substr(value, length(value), 1) != quote) { bad = 1; exit }
+                value = substr(value, 2, length(value) - 2)
+                if (quote == "\042") {
+                    decoded = ""
+                    for (i = 1; i <= length(value); i++) {
+                        ch = substr(value, i, 1)
+                        if (ch == "\\") {
+                            i++
+                            ch = substr(value, i, 1)
+                            if (ch !~ /^[\\$`"]$/) { bad = 1; exit }
+                        } else if (ch ~ /^["$`]$/) { bad = 1; exit }
+                        decoded = decoded ch
+                    }
+                    value = decoded
+                } else if (index(value, "\047")) { bad = 1; exit }
+            } else if (value !~ /^[A-Za-z0-9_.+-]+$/) { bad = 1; exit }
+            if (value == "") { bad = 1; exit }
+            found = value
+        }
+        END {
+            if (bad || count > 1) exit 2
+            if (!count) exit 1
+            print found
+        }
+    ' "$1"
+}
+
 # Locate a kernel module file by name.
 # Supports uncompressed and commonly compressed module formats.
 # Optional second argument running forbids fallback to another kernel tree.
