@@ -1,0 +1,23 @@
+metadata:
+  name: SMP2P_SSR_State_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Stop and start every running remote processor except modem while all CPUs are busy and a QRTR client loops, and check the SMP2P state changes of each processor's own SMP2P device on every cycle: the q6v5 ready interrupt, no wdog or fatal interrupt, a traced inbound bit set, the outbound stop bit when used and a consistent SSR acknowledgement"
+  os:
+    - linux
+  scope:
+    - functional
+    - stress
+
+params:
+  SMP2P_SSR_PROCESSORS: null
+  SMP2P_SSR_ROUNDS: "3"
+  SMP2P_SSR_LOAD_CPUS: "0"
+  SMP2P_SSR_TIMEOUT: "60"
+  SMP2P_SSR_RES_SUFFIX: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/SMP2P_SSR_State_Validation
+    - ./run.sh ${SMP2P_SSR_PROCESSORS:+--processors "${SMP2P_SSR_PROCESSORS}"} ${SMP2P_SSR_ROUNDS:+--rounds "${SMP2P_SSR_ROUNDS}"} ${SMP2P_SSR_LOAD_CPUS:+--load-cpus "${SMP2P_SSR_LOAD_CPUS}"} ${SMP2P_SSR_TIMEOUT:+--timeout "${SMP2P_SSR_TIMEOUT}"} ${SMP2P_SSR_RES_SUFFIX:+--res-suffix "${SMP2P_SSR_RES_SUFFIX}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh SMP2P_SSR_State_Validation${SMP2P_SSR_RES_SUFFIX:+_${SMP2P_SSR_RES_SUFFIX}}.res
