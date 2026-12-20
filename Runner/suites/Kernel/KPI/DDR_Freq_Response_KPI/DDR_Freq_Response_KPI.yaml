@@ -1,0 +1,30 @@
+metadata:
+  name: DDR_Freq_Response_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Report how fast the interconnect DDR vote and the qcom_stats DDR frequency rise after a memory bandwidth load starts and how fast the vote falls after it stops, as median, minimum and maximum in milliseconds"
+  os:
+    - linux
+  scope:
+    - performance
+
+params:
+  DDR_KPI_SAMPLES: "5"  # Measured load cycles, 3 to 50
+  DDR_KPI_WARMUP: "1"  # Discarded load cycles before them, 0 to 5
+  IDLE_SECONDS: "3"  # Idle window that sets the idle level, 1 to 60
+  LOAD_SECONDS: "5"  # Load window per cycle, 2 to 60
+  SETTLE_SECONDS: "10"  # Longest wait for the vote to return to idle, 1 to 120
+  POLL_MS: "20"  # Polling period in milliseconds, 10 to 1000
+  WORKERS: "auto"  # Memory bandwidth workers, auto uses the online CPU count
+  MAX_VOTE_RISE_MS: null  # Optional goal for the median vote rise time in ms
+  MAX_DDR_RISE_MS: null  # Optional goal for the median DDR frequency rise time in ms
+  MAX_VOTE_FALL_MS: null  # Optional goal for the median vote fall time in ms
+  REQUIRE_RESPONSE: "0"  # 1 fails when neither the vote nor the DDR frequency rose under load in any cycle
+  DDR_CPUFREQ_FLOOR: "auto"  # auto repeats the cycles with CPUFreq capped at its lowest frequency while idle when a CPU holds the top DDR vote, 0 never caps
+  REQUIRED: "0"  # 1 reports FAIL instead of SKIP when the target has no DDR statistics interface
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/KPI/DDR_Freq_Response_KPI
+    - ./run.sh --samples "${DDR_KPI_SAMPLES}" --warmup "${DDR_KPI_WARMUP}" --idle-seconds "${IDLE_SECONDS}" --load-seconds "${LOAD_SECONDS}" --settle-seconds "${SETTLE_SECONDS}" --poll-ms "${POLL_MS}" --workers "${WORKERS}" ${MAX_VOTE_RISE_MS:+--max-vote-rise-ms "${MAX_VOTE_RISE_MS}"} ${MAX_DDR_RISE_MS:+--max-ddr-rise-ms "${MAX_DDR_RISE_MS}"} ${MAX_VOTE_FALL_MS:+--max-vote-fall-ms "${MAX_VOTE_FALL_MS}"} --require-response "${REQUIRE_RESPONSE}" --cpufreq-floor "${DDR_CPUFREQ_FLOOR}" --required "${REQUIRED}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh DDR_Freq_Response_KPI.res
