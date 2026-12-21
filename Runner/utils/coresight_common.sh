@@ -543,3 +543,258 @@ coresight_source_arch() {
         *) printf 'other %s\n' "$csa_val" ;;
     esac
 }
+
+# coresight_source_traceid <source-dir>
+# Print the trace ID of an enabled source as a decimal number: mgmt/trctraceid
+# for ETMv4/ETE, traceid for STM and other sources. Return 1 when the source
+# exports none or it is not a number.
+coresight_source_traceid() {
+    for cst_attr in "$1/mgmt/trctraceid" "$1/traceid"; do
+        [ -r "$cst_attr" ] || continue
+        cst_val=$(cat "$cst_attr" 2>/dev/null) || continue
+        case "$cst_val" in
+            0x[0-9a-fA-F]*|[0-9]*)
+                printf '%s\n' "$((cst_val))"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+# coresight_stm_device <sysfs-root>
+# Print the name of the first CoreSight STM source that has an STM class
+# character device (/dev/<name>). Return 1 when none is registered.
+coresight_stm_device() {
+    for csd_dev in "$1"/stm*; do
+        [ -r "$csd_dev/enable_source" ] || continue
+        [ -c "/dev/${csd_dev##*/}" ] || continue
+        printf '%s\n' "${csd_dev##*/}"
+        return 0
+    done
+    return 1
+}
+
+# coresight_stm_prepare <stm-name> <state-file>
+# Make /dev/<stm-name> writable by any task. The STM class gives a writer
+# the "default" node of the device's STP policy (stm_char_write in
+# drivers/hwtracing/stm/core.c), so mount configfs, load the basic STP
+# protocol and create a "<stm>:p_basic.testkit" policy with a default node
+# when the device has none. Every action is recorded in <state-file> for
+# coresight_stm_release. Return 0 ready, 4 when the kernel has no STP policy
+# support, 1 on a failed step (reason on stderr).
+coresight_stm_prepare() {
+    csp_stm=$1
+    csp_state=$2
+    : >"$csp_state" || return 1
+    csp_cfs=/sys/kernel/config
+    if ! awk -v m="$csp_cfs" '$2 == m && $3 == "configfs" { f = 1 } END { exit !f }' /proc/mounts 2>/dev/null; then
+        if ! mount -t configfs configfs "$csp_cfs" 2>/dev/null; then
+            echo "configfs is not mounted at $csp_cfs and could not be mounted" >&2
+            return 4
+        fi
+        printf 'umount %s\n' "$csp_cfs" >>"$csp_state"
+    fi
+    if [ ! -d "$csp_cfs/stp-policy" ]; then
+        echo "$csp_cfs/stp-policy is missing, the kernel lacks STM policy support (CONFIG_STM with CONFIG_CONFIGFS_FS)" >&2
+        return 4
+    fi
+    for csp_pol in "$csp_cfs/stp-policy/$csp_stm".* "$csp_cfs/stp-policy/$csp_stm":*; do
+        [ -d "$csp_pol" ] || continue
+        [ -d "$csp_pol/default" ] && return 0
+        if ! mkdir "$csp_pol/default" 2>/dev/null; then
+            echo "Cannot add a default node to the existing STP policy $csp_pol" >&2
+            return 1
+        fi
+        printf 'rmdir %s\n' "$csp_pol/default" >>"$csp_state"
+        return 0
+    done
+    if [ ! -d /sys/module/stm_p_basic ] && modprobe stm_p_basic >/dev/null 2>&1; then
+        printf 'modprobe-r stm_p_basic\n' >>"$csp_state"
+    fi
+    csp_pol="$csp_cfs/stp-policy/$csp_stm:p_basic.testkit"
+    if ! mkdir "$csp_pol" 2>/dev/null; then
+        echo "Cannot create the STP policy $csp_pol, the basic STP protocol (CONFIG_STM_PROTO_BASIC) is unavailable" >&2
+        return 1
+    fi
+    printf 'rmdir %s\n' "$csp_pol" >>"$csp_state"
+    if ! mkdir "$csp_pol/default" 2>/dev/null; then
+        echo "Cannot create $csp_pol/default" >&2
+        return 1
+    fi
+    printf 'rmdir %s\n' "$csp_pol/default" >>"$csp_state"
+}
+
+# coresight_stm_release <state-file>
+# Undo the actions recorded by coresight_stm_prepare, newest first, and empty
+# the file. Return 1 when one of them failed.
+coresight_stm_release() {
+    [ -s "$1" ] || return 0
+    csr_rc=0
+    csr_list="$1.reverse"
+    awk '{ l[NR] = $0 } END { for (i = NR; i > 0; i--) print l[i] }' "$1" >"$csr_list" || return 1
+    while read -r csr_op csr_arg; do
+        case "$csr_op" in
+            rmdir) rmdir "$csr_arg" 2>/dev/null || csr_rc=1 ;;
+            umount) umount "$csr_arg" 2>/dev/null || csr_rc=1 ;;
+            modprobe-r) modprobe -r "$csr_arg" >/dev/null 2>&1 || csr_rc=1 ;;
+        esac
+    done <"$csr_list"
+    rm -f "$csr_list"
+    : >"$1"
+    return "$csr_rc"
+}
+
+# coresight_sink_capacity <sink-dir>
+# Print the trace buffer size of a TMC sink in bytes: an ETR's buffer_size,
+# else the TMC RAM size (mgmt/rsz, in 32-bit words). Return 1 when unknown.
+coresight_sink_capacity() {
+    csc_v=""
+    if [ -r "$1/buffer_size" ]; then
+        read -r csc_v 2>/dev/null <"$1/buffer_size" || csc_v=""
+        case "$csc_v" in
+            0x[0-9a-fA-F]*|[1-9]*) printf '%s\n' "$((csc_v))"; return 0 ;;
+        esac
+    fi
+    read -r csc_v 2>/dev/null <"$1/mgmt/rsz" || return 1
+    case "$csc_v" in
+        0x[0-9a-fA-F]*|[1-9]*) ;;
+        *) return 1 ;;
+    esac
+    [ $((csc_v)) -gt 0 ] || return 1
+    printf '%s\n' "$((csc_v * 4))"
+}
+
+# coresight_ctcu_prepare <sysfs-root>
+# When the device tree has a TMC control unit (qcom,<soc>-ctcu), which filters
+# the trace IDs each ETR accepts, but none is registered, load coresight_ctcu
+# and set CORESIGHT_CTCU_LOADED=1. Prints one line describing the state.
+# ETR-SMMU-Trace-Capture reports a CTCU that is not loaded automatically.
+coresight_ctcu_prepare() {
+    CORESIGHT_CTCU_LOADED=0
+    if ! dt_list_compatible_nodes '(^|[[:space:]])qcom,[a-z0-9]+-ctcu([[:space:]]|$)' regex >/dev/null 2>&1; then
+        echo "No TMC control unit in the device tree"
+        return 0
+    fi
+    for ccp_dev in "$1"/ctcu*; do
+        if [ -e "$ccp_dev" ]; then
+            echo "TMC control unit registered: ${ccp_dev##*/}"
+            return 0
+        fi
+    done
+    if modprobe coresight_ctcu >/dev/null 2>&1; then
+        CORESIGHT_CTCU_LOADED=1
+        echo "Loaded coresight_ctcu, the device tree has a TMC control unit that was not registered automatically"
+    else
+        echo "The device tree has a TMC control unit but coresight_ctcu could not be loaded, ETR captures can miss trace IDs"
+    fi
+}
+
+# coresight_ctcu_release
+# Unload coresight_ctcu when coresight_ctcu_prepare loaded it.
+coresight_ctcu_release() {
+    [ "${CORESIGHT_CTCU_LOADED:-0}" = 1 ] || return 0
+    CORESIGHT_CTCU_LOADED=0
+    modprobe -r coresight_ctcu >/dev/null 2>&1 ||
+        log_warn "coresight_ctcu loaded by this test is still in use"
+}
+
+# coresight_frame_id_summary <trace-file>
+# Decode CoreSight formatter frames in one pass and print
+# "<trace-id> <data-bytes> <async>" for every non-null trace ID, where
+# <async> is 1 when that ID's de-formatted stream contains an ETMv4/ETE
+# alignment synchronization packet (eleven 0x00 bytes then 0x80) and 0
+# otherwise. The formatter rules match coresight_frame_id_bytes and
+# coresight_frame_stream, so several sources sharing one sink are checked
+# without a decode pass per source.
+coresight_frame_id_summary() {
+    od -An -v -tu1 "$1" 2>/dev/null | awk '
+        function emit(id, v) {
+            cnt[id]++
+            if (v == 0) {
+                z[id]++
+            } else {
+                if (v == 128 && z[id] >= 11) as[id] = 1
+                z[id] = 0
+            }
+        }
+        BEGIN { p2[0] = 1; for (i = 1; i < 8; i++) p2[i] = p2[i - 1] * 2 }
+        { for (i = 1; i <= NF; i++) buf[n++] = $i }
+        END {
+            cur = 0
+            for (f = 0; f + 16 <= n; f += 16) {
+                aux = buf[f + 15]
+                for (i = 0; i < 8; i++) {
+                    b = buf[f + 2 * i]
+                    abit = int(aux / p2[i]) % 2
+                    if (b % 2 == 1) {
+                        nid = int(b / 2)
+                        if (i < 7) {
+                            if (abit) {
+                                emit(cur, buf[f + 2 * i + 1])
+                                cur = nid
+                            } else {
+                                cur = nid
+                                emit(cur, buf[f + 2 * i + 1])
+                            }
+                        } else {
+                            cur = nid
+                        }
+                    } else {
+                        emit(cur, b + abit)
+                        if (i < 7) emit(cur, buf[f + 2 * i + 1])
+                    }
+                }
+            }
+            for (id in cnt) {
+                if (id != 0 && id != 127) print id, cnt[id], as[id] + 0
+            }
+        }
+    '
+}
+
+# coresight_kernel_faults <kernel-log> <output-file>
+# Save CoreSight fault evidence from a kernel log window: fault blocks
+# (WARNING, BUG, Oops) whose header or stack names a CoreSight driver, and
+# error, failure or timeout messages printed by a CoreSight device. Messages
+# are anchored on the device prefix ("coresight <dev>: " or
+# "coresight-<driver> <dev>: "), so other drivers and module lists do not
+# match. Return 0 when evidence was found.
+coresight_kernel_faults() {
+    {
+        kernel_log_filter_faults "$1" 'coresight|tmc_|etm4|etm_|ete_|stm_|tpdm|tpda|tnoc|ctcu|funnel|replicator' 2>/dev/null
+        grep -E '(^|[] ])coresight(-[a-z0-9-]+)? [^ :]+: .*([Ee]rror|[Ff]ail|[Tt]imeout|[Uu]nable)' "$1" 2>/dev/null
+    } >"$2"
+    [ -s "$2" ]
+}
+
+# coresight_etr_set_buffer <etr-dir> <size> <restore-file>
+# Set an ETR buffer_size, written in the %#x form the driver prints. The first
+# change of each ETR appends "<etr>|<mode>|<size>" to <restore-file> for
+# coresight_etr_restore_buffers. Return 1 when the ETR rejects the size or
+# <etr-dir> is not an ETR (no buf_modes_available; an ETF's buffer_size is
+# read-only).
+coresight_etr_set_buffer() {
+    [ -e "$1/buf_modes_available" ] || return 1
+    if ! grep -q "^$1|" "$3" 2>/dev/null; then
+        printf '%s|%s|%s\n' "$1" "$(cat "$1/buf_mode_preferred" 2>/dev/null)" "$(cat "$1/buffer_size" 2>/dev/null)" >>"$3" || return 1
+    fi
+    coresight_write "$1/buffer_size" "$(printf '%#x' "$(($2))")"
+}
+
+# coresight_etr_restore_buffers <restore-file>
+# Restore the buffer mode and size of every ETR recorded in <restore-file>,
+# then empty it. Return 1 when one could not be restored.
+coresight_etr_restore_buffers() {
+    cerb_rc=0
+    [ -s "$1" ] || return 0
+    while IFS='|' read -r cerb_etr cerb_mode cerb_size; do
+        [ -n "$cerb_etr" ] || continue
+        if [ -n "$cerb_mode" ] && [ "$(cat "$cerb_etr/buf_mode_preferred" 2>/dev/null)" != "$cerb_mode" ]; then
+            coresight_write "$cerb_etr/buf_mode_preferred" "$cerb_mode" || cerb_rc=1
+        fi
+        coresight_write "$cerb_etr/buffer_size" "$cerb_size" || cerb_rc=1
+    done <"$1"
+    : >"$1"
+    return "$cerb_rc"
+}

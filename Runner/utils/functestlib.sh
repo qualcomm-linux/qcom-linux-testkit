@@ -3997,18 +3997,16 @@ bounded_timeout_pid_running() {
         return 1
     fi
     kill -0 "$1" 2>/dev/null || return 1
-    if [ -r "/proc/$1/status" ]; then
-        while read -r btp_key btp_value; do
-            if [ "$btp_key" = "State:" ]; then
-                case "$btp_value" in
-                    Z*|X*)
-                        return 1
-                        ;;
-                esac
-                break
-            fi
-        done <"/proc/$1/status"
-    fi
+    # Read the state in a child process. A bash read loop that stops early
+    # leaves the rest of the file in the read builtin's buffer when the
+    # process exits meanwhile and the buffer cannot be seeked back, and the
+    # next read builtin in this shell, from any file, returns that leftover.
+    btp_status=$(sed -n 's/^State:[[:space:]]*//p' "/proc/$1/status" 2>/dev/null)
+    case "$btp_status" in
+        Z*|X*)
+            return 1
+            ;;
+    esac
     return 0
 }
 
