@@ -889,6 +889,164 @@ coresight_tmc_full() {
     [ $((ctf_sts & 1)) -eq 1 ]
 }
 
+# coresight_tmc_state <sink-dir>
+# Print "<capture> <mode>" from a TMC's control and mode registers
+# (mgmt/ctl bit 0 TraceCaptEn, mgmt/mode 0 circular buffer, 1 software
+# FIFO, 2 hardware FIFO, the mode of an ETF acting as a link). Return 1 when
+# a register is unreadable or not a number.
+coresight_tmc_state() {
+    cts_ctl=""
+    cts_mode=""
+    read -r cts_ctl 2>/dev/null <"$1/mgmt/ctl" || return 1
+    read -r cts_mode 2>/dev/null <"$1/mgmt/mode" || return 1
+    for cts_v in "$cts_ctl" "$cts_mode"; do
+        case "$cts_v" in
+            0x[0-9a-fA-F]*|[0-9]*) ;;
+            *) return 1 ;;
+        esac
+    done
+    printf '%s %s\n' "$((cts_ctl & 1))" "$((cts_mode & 3))"
+}
+
+# coresight_reset_sysfs <sysfs-root>
+# Disable every enabled CoreSight source, then deselect every activated
+# sink, as a user resets sysfs tracing, and check that each control reads
+# back 0. Print the names of the controls that were set. Return 1 when a
+# control still reads nonzero or cannot be read.
+coresight_reset_sysfs() {
+    crs_rc=0
+    crs_set=""
+    for crs_attr in "$1"/*/enable_source "$1"/*/enable_sink; do
+        [ -e "$crs_attr" ] || continue
+        crs_v=$(cat "$crs_attr" 2>/dev/null) || { crs_rc=1; continue; }
+        [ "$crs_v" = 0 ] && continue
+        crs_dev=${crs_attr%/*}
+        crs_set="$crs_set ${crs_dev##*/}"
+        coresight_write "$crs_attr" 0 || crs_rc=1
+    done
+    printf '%s\n' "${crs_set# }"
+    return "$crs_rc"
+}
+
+# coresight_stm_stream <dev-node> <stop-file> <output-file>
+# Write 32-byte messages to an STM class device through one open file until
+# <stop-file> exists or a write fails, as a logging client streams. Run it
+# in the background. <output-file>.started appears after the first message
+# is written. At exit, <output-file> holds "<bytes-written> ok" or
+# "<bytes-written> error <message>". Keeping one open file matters: closing
+# the STM device disables a sysfs-enabled source (stm_char_release unlinks
+# it), which would end the session early.
+coresight_stm_stream() (
+    css_err="$3.err"
+    css_n=0
+    rm -f "$3.started"
+    if ! exec 3>"$1"; then
+        printf '0 error failed to open %s\n' "$1" >"$3"
+        exit 1
+    fi
+    while [ ! -e "$2" ]; do
+        if ! printf 'testkit-stm-stream-%012d\n' "$css_n" 2>"$css_err" >&3; then
+            printf '%s error message %s: %s\n' "$((css_n * 32))" "$((css_n + 1))" "$(tr '\n' ' ' <"$css_err")" >"$3"
+            exec 3>&-
+            exit 1
+        fi
+        css_n=$((css_n + 1))
+        [ "$css_n" -eq 1 ] && : >"$3.started"
+    done
+    exec 3>&-
+    rm -f "$css_err"
+    printf '%s ok\n' "$((css_n * 32))" >"$3"
+)
+
+# coresight_pick_source <sysfs-root> <stm-state-file> <requested> <work-dir>
+# Choose a source that can be kept producing trace: the STM when it accepts
+# writes (coresight_stm_prepare records its setup in <stm-state-file>), else
+# the first CPU trace source on a schedulable CPU. A nonempty <requested>
+# name must be one of them. Writes <work-dir>/cpu-sources.txt and, when the
+# STM exists but cannot be written, <work-dir>/stm-error.txt. Print
+# "<name> <cpu>", with "-" as the CPU of the STM. Return 0 on success, 2
+# when <requested> is not usable (reason on stderr), 4 when no source is.
+coresight_pick_source() {
+    cps_root=$1
+    cps_state=$2
+    cps_want=$3
+    cps_dir=$4
+    coresight_cpu_sources "$cps_root" >"$cps_dir/cpu-sources.txt"
+    rm -f "$cps_dir/stm-error.txt"
+    if cps_stm=$(coresight_stm_device "$cps_root"); then
+        if [ -z "$cps_want" ] || [ "$cps_want" = "$cps_stm" ]; then
+            coresight_stm_prepare "$cps_stm" "$cps_state" 2>"$cps_dir/stm-prepare.err"
+            case $? in
+                0)
+                    printf '%s -\n' "$cps_stm"
+                    return 0
+                    ;;
+                4) ;;
+                *) cp "$cps_dir/stm-prepare.err" "$cps_dir/stm-error.txt" 2>/dev/null ;;
+            esac
+            if [ "$cps_want" = "$cps_stm" ]; then
+                echo "STM $cps_stm cannot be written: $(cat "$cps_dir/stm-prepare.err" 2>/dev/null)" >&2
+                return 2
+            fi
+        fi
+    fi
+    if [ -n "$cps_want" ]; then
+        cps_cpu=$(awk -v want="$cps_want" '$1 == want { print $2 }' "$cps_dir/cpu-sources.txt")
+        if [ -z "$cps_cpu" ]; then
+            echo "$cps_want is neither a writable STM nor a CPU trace source on a schedulable CPU" >&2
+            return 2
+        fi
+        printf '%s %s\n' "$cps_want" "$cps_cpu"
+        return 0
+    fi
+    awk 'NR == 1 { print $1, $2; found = 1 } END { exit !found }' "$cps_dir/cpu-sources.txt" || return 4
+}
+
+# coresight_activity_start <source-name> <cpu|-> <work-dir>
+# Keep a source producing trace: for the STM (CPU "-") stream messages to
+# /dev/<source-name> with coresight_stm_stream until coresight_activity_stop,
+# waiting up to 5 s for the first message; for a CPU trace source start a
+# busy loop pinned to <cpu> with cpu_load_start. The STM writer's result is
+# saved to <work-dir>/stream.txt. Return 1 with the reason in
+# <work-dir>/reason.txt when the activity does not start.
+coresight_activity_start() {
+    if [ "$2" = - ]; then
+        CORESIGHT_ACTIVITY_STOP="$3/stream.stop"
+        rm -f "$CORESIGHT_ACTIVITY_STOP"
+        coresight_stm_stream "/dev/$1" "$CORESIGHT_ACTIVITY_STOP" "$3/stream.txt" &
+        CORESIGHT_ACTIVITY_PID=$!
+        cas_wait=0
+        while [ ! -e "$3/stream.txt.started" ] && [ "$cas_wait" -lt 50 ]; do
+            kill -0 "$CORESIGHT_ACTIVITY_PID" 2>/dev/null || break
+            sleep 0.1 2>/dev/null || sleep 1
+            cas_wait=$((cas_wait + 1))
+        done
+        if [ ! -e "$3/stream.txt.started" ]; then
+            coresight_activity_stop
+            printf 'the STM writer did not write to /dev/%s: %s\n' "$1" "$(cat "$3/stream.txt" 2>/dev/null)" >"$3/reason.txt"
+            return 1
+        fi
+        return 0
+    fi
+    if ! cpu_load_start "$2"; then
+        cpu_load_stop
+        printf 'the busy load on CPU %s could not be started\n' "$2" >"$3/reason.txt"
+        return 1
+    fi
+    return 0
+}
+
+# coresight_activity_stop
+# Stop and wait for the activity coresight_activity_start started, if any.
+coresight_activity_stop() {
+    if [ -n "${CORESIGHT_ACTIVITY_PID:-}" ]; then
+        : >"$CORESIGHT_ACTIVITY_STOP"
+        wait "$CORESIGHT_ACTIVITY_PID" 2>/dev/null || true
+        CORESIGHT_ACTIVITY_PID=""
+    fi
+    cpu_load_stop
+}
+
 # coresight_sink_capacity <sink-dir>
 # Print the trace buffer size of a TMC sink in bytes: an ETR's buffer_size,
 # else the TMC RAM size (mgmt/rsz, in 32-bit words). Return 1 when unknown.
