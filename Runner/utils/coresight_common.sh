@@ -465,6 +465,130 @@ coresight_tpdm_capture() (
     echo "Captured $(wc -c <"$cs_out/trace.bin") bytes, raw trace retained at $cs_out/trace.bin"
 )
 
+# coresight_tpdm_grown_id <sysfs-root> <dev-root> <tpdm-dir> <sink-dir> <outdir> <min-bytes>
+# Find the trace ID that carries a TPDM's integration-test data through
+# <sink-dir> on a route that does not export it, such as one through a TPDA.
+# A control capture with no integration_test writes goes to
+# <outdir>/control, then test captures with value 1 (64-bit) and, when that
+# delivers nothing, value 2 (32-bit) go to <outdir>/value<N>. The test data
+# is the one trace ID that grew by at least <min-bytes> over the control.
+# Print "<value> <id> <test-bytes> <control-bytes>". Capture logs and the
+# per-value result are kept in <outdir>. Return 0 when exactly one ID grew,
+# 3 when none or several did (summary in <outdir>/tried.txt), 4 when the
+# route is busy and 1 when a capture failed (reason in <outdir>/reason.txt).
+coresight_tpdm_grown_id() {
+    ctgi_out=$5
+    mkdir -p "$ctgi_out/control" || return 1
+    : >"$ctgi_out/tried.txt"
+    coresight_tpdm_capture "$1" "$2" "$3" "$4" "$ctgi_out/control" 0 >"$ctgi_out/control.log" 2>&1
+    ctgi_rc=$?
+    case "$ctgi_rc" in
+        0) ;;
+        4) return 4 ;;
+        *)
+            printf 'control capture through %s failed: %s\n' "${4##*/}" "$(tail -n 1 "$ctgi_out/control.log")" >"$ctgi_out/reason.txt"
+            return 1
+            ;;
+    esac
+    coresight_frame_id_bytes "$ctgi_out/control/trace.bin" >"$ctgi_out/control/trace-ids.txt"
+    for ctgi_mode in 1 2; do
+        ctgi_dir="$ctgi_out/value$ctgi_mode"
+        mkdir -p "$ctgi_dir" || return 1
+        if ! coresight_tpdm_capture "$1" "$2" "$3" "$4" "$ctgi_dir" "" "$ctgi_mode" >"$ctgi_dir/capture.log" 2>&1; then
+            printf 'integration_test=%s capture through %s failed: %s\n' "$ctgi_mode" "${4##*/}" "$(tail -n 1 "$ctgi_dir/capture.log")" >"$ctgi_out/reason.txt"
+            return 1
+        fi
+        coresight_frame_id_bytes "$ctgi_dir/trace.bin" >"$ctgi_dir/trace-ids.txt"
+        coresight_grown_ids "$ctgi_out/control/trace-ids.txt" "$ctgi_dir/trace-ids.txt" "$6" >"$ctgi_dir/grown-ids.txt"
+        ctgi_n=$(awk 'END { print NR }' "$ctgi_dir/grown-ids.txt")
+        if [ "$ctgi_n" -eq 1 ]; then
+            read -r ctgi_id ctgi_test ctgi_ctl <"$ctgi_dir/grown-ids.txt"
+            printf '%s %s %s %s\n' "$ctgi_mode" "$ctgi_id" "$ctgi_test" "$ctgi_ctl"
+            return 0
+        fi
+        printf 'integration_test=%s: %s IDs grew (IDs seen: %s; control: %s)\n' "$ctgi_mode" "$ctgi_n" \
+            "$(tr '\n' ';' <"$ctgi_dir/trace-ids.txt")" "$(tr '\n' ';' <"$ctgi_out/control/trace-ids.txt")" \
+            >>"$ctgi_out/tried.txt"
+    done
+    return 3
+}
+
+# coresight_module_load <module> <config-symbol> <reason-file>
+# Load a CoreSight driver module that is built as a module (or whose build
+# is unknown) and not loaded yet, so devices it drives register on the bus,
+# through kernel_module_ensure_loaded. Modules this call loaded are appended
+# to CORESIGHT_LOADED_MODULES for coresight_module_unload, so call it in the
+# current shell, not in a command substitution. A module already present in
+# /sys/module is left alone. Writes the reason to <reason-file> when loading
+# fails and empties it otherwise. Return 0 when the module is loaded, built
+# in or already present, 1 otherwise.
+coresight_module_load() {
+    : >"$3"
+    cml_sys=$(printf '%s' "$1" | tr '-' '_')
+    [ ! -d "/sys/module/$cml_sys" ] || return 0
+    cml_cfg=$(kernel_config_state "$2" 2>/dev/null || printf 'unknown\n')
+    if ! kernel_module_ensure_loaded "$1" "$cml_cfg" "$3.modprobe"; then
+        printf '%s (%s=%s)\n' "${KERNEL_MODULE_REASON:-loading $1 failed}" "$2" "$cml_cfg" >"$3"
+        rm -f "$3.modprobe"
+        return 1
+    fi
+    rm -f "$3.modprobe"
+    [ "$KERNEL_MODULE_LOADED" != 1 ] || CORESIGHT_LOADED_MODULES="${CORESIGHT_LOADED_MODULES:-} $1"
+    return 0
+}
+
+# coresight_module_unload
+# Unload the modules coresight_module_load loaded, newest first. Return 1
+# when one is still in use.
+coresight_module_unload() {
+    cmu_rc=0
+    cmu_rev=""
+    for cmu_m in ${CORESIGHT_LOADED_MODULES:-}; do
+        cmu_rev="$cmu_m $cmu_rev"
+    done
+    CORESIGHT_LOADED_MODULES=""
+    for cmu_m in $cmu_rev; do
+        modprobe -r "$cmu_m" >/dev/null 2>&1 || cmu_rc=1
+    done
+    return "$cmu_rc"
+}
+
+# coresight_log_tpdm_grown <label> <outdir>
+# Log the evidence of a coresight_tpdm_grown_id run: each capture's log,
+# its byte count per trace ID, a bounded hexdump of each test capture, the
+# grown IDs and the failure summary.
+coresight_log_tpdm_grown() {
+    for cltg_run in control value1 value2; do
+        cltg_dir="$2/$cltg_run"
+        [ -d "$cltg_dir" ] || continue
+        cltg_log="$cltg_dir/capture.log"
+        [ "$cltg_run" != control ] || cltg_log="$2/control.log"
+        log_file_with_label "$1 $cltg_run" "$cltg_log" 20
+        [ ! -f "$cltg_dir/trace-ids.txt" ] || coresight_log_ids "$1 $cltg_run ids (id bytes)" "$cltg_dir/trace-ids.txt"
+        if [ "$cltg_run" != control ] && [ -f "$cltg_dir/trace.bin" ]; then
+            coresight_log_hex "$1 $cltg_run trace" "$cltg_dir/trace.bin" 64
+        fi
+        [ ! -s "$cltg_dir/grown-ids.txt" ] || log_file_with_label "$1 $cltg_run grown (id test control)" "$cltg_dir/grown-ids.txt" 8
+    done
+    [ ! -s "$2/tried.txt" ] || log_file_with_label "$1 tried" "$2/tried.txt" 4
+    [ ! -s "$2/reason.txt" ] || log_file_with_label "$1 reason" "$2/reason.txt" 4
+}
+
+# coresight_in_port <device-dir> <source-name>
+# Print the input port number of <device-dir> that <source-name> feeds,
+# from its connections/in:<port> links. Return 1 when none points to it.
+coresight_in_port() {
+    for cip_link in "$1"/connections/in:* "$1"/in:*; do
+        [ -e "$cip_link" ] || continue
+        cip_target=$(readlink -f "$cip_link" 2>/dev/null) || continue
+        if [ "${cip_target##*/}" = "$2" ]; then
+            printf '%s\n' "${cip_link##*:}"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # coresight_dt_node <device>
 # Print the device-tree node directory of the bus device that registered a
 # CoreSight device. Return 1 when the device has no device-tree node.
