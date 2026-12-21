@@ -148,6 +148,8 @@ test_result_init() {
     TEST_RESULT_PASS_COUNT=0
     TEST_RESULT_FAIL_COUNT=0
     TEST_RESULT_SKIP_COUNT=0
+    TEST_RESULT_FIRST_FAIL=""
+    TEST_RESULT_FIRST_SKIP=""
     TEST_RESULT_INITIALIZED=0
     TEST_RESULT_FINALIZED=0
     TEST_RESULT_FINAL_STATUS=""
@@ -178,7 +180,9 @@ test_result_init() {
 }
 
 # test_result_record <PASS|FAIL|SKIP> <message>
-# Logs one subcheck and updates the shared result counters.
+# Logs one subcheck and updates the shared result counters. The first FAIL and
+# the first SKIP message are kept, so the final verdict line can repeat why the
+# test failed or skipped.
 test_result_record() {
     test_result_status="$1"
     test_result_message="$2"
@@ -191,16 +195,59 @@ test_result_record() {
         FAIL)
             log_fail "$test_result_message"
             TEST_RESULT_FAIL_COUNT=$((TEST_RESULT_FAIL_COUNT + 1))
+            if [ -z "${TEST_RESULT_FIRST_FAIL:-}" ]; then
+                TEST_RESULT_FIRST_FAIL="$test_result_message"
+            fi
             ;;
         SKIP)
             log_skip "$test_result_message"
             TEST_RESULT_SKIP_COUNT=$((TEST_RESULT_SKIP_COUNT + 1))
+            if [ -z "${TEST_RESULT_FIRST_SKIP:-}" ]; then
+                TEST_RESULT_FIRST_SKIP="$test_result_message"
+            fi
             ;;
         *)
             log_error "Unsupported testcase result status: $test_result_status"
             return 3
             ;;
     esac
+}
+
+# test_result_default_message <PASS|FAIL|SKIP>
+# Print the default final verdict line: the counters and, for FAIL and SKIP,
+# the first recorded FAIL or SKIP reason with the number of further ones, so
+# the console shows why the test did not pass next to its result. A FAIL or
+# SKIP without any recorded reason says so instead of printing only counters.
+# Inputs: the final status. Output: one line on stdout. Returns: 0.
+# Side effects: none.
+test_result_default_message() {
+    trdm_counts="passed=${TEST_RESULT_PASS_COUNT:-0} failed=${TEST_RESULT_FAIL_COUNT:-0} skipped=${TEST_RESULT_SKIP_COUNT:-0}"
+    trdm_reason=""
+    trdm_count=0
+    case "$1" in
+        FAIL)
+            trdm_reason="${TEST_RESULT_FIRST_FAIL:-}"
+            trdm_count="${TEST_RESULT_FAIL_COUNT:-0}"
+            ;;
+        SKIP)
+            trdm_reason="${TEST_RESULT_FIRST_SKIP:-}"
+            trdm_count="${TEST_RESULT_SKIP_COUNT:-0}"
+            ;;
+    esac
+
+    if [ -z "$trdm_reason" ] && { [ "$1" = FAIL ] || [ "$1" = SKIP ]; }; then
+        printf '%s %s: no %s reason recorded (%s)\n' "${TEST_RESULT_NAME:-test}" \
+            "$1" "$1" "$trdm_counts"
+    elif [ -z "$trdm_reason" ]; then
+        printf '%s %s: %s\n' "${TEST_RESULT_NAME:-test}" "$1" "$trdm_counts"
+    elif [ "$trdm_count" -gt 1 ]; then
+        printf '%s %s: %s (and %s more; %s)\n' "${TEST_RESULT_NAME:-test}" "$1" \
+            "$trdm_reason" "$((trdm_count - 1))" "$trdm_counts"
+    else
+        printf '%s %s: %s (%s)\n' "${TEST_RESULT_NAME:-test}" "$1" \
+            "$trdm_reason" "$trdm_counts"
+    fi
+    return 0
 }
 
 # test_result_finalize [PASS|FAIL|SKIP] [message]
@@ -243,7 +290,7 @@ test_result_finalize() {
     esac
 
     if [ -z "$test_result_message" ]; then
-        test_result_message="$TEST_RESULT_NAME $test_result_status: passed=$TEST_RESULT_PASS_COUNT failed=$TEST_RESULT_FAIL_COUNT skipped=$TEST_RESULT_SKIP_COUNT"
+        test_result_message="$(test_result_default_message "$test_result_status")"
     fi
 
     case "$test_result_status" in
