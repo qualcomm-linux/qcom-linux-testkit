@@ -1,0 +1,20 @@
+metadata:
+  name: Memlat_Cluster_Load_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Memory-latency (memlat) votes with latency-bound pointer-chase loads on several CPU clusters at once and mixed with bandwidth loads: every vote raised by one cluster must stay raised with all clusters loaded, and interconnect nodes must aggregate every cluster request"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  LOAD_MS: "5000"  # Sampling window of each load phase
+  INTERVAL_MS: "100"  # Vote sampling interval
+  SIZE_MIB: "64"  # Buffer per load worker
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/Memlat_Cluster_Load_Concurrency
+    - ./run.sh ${LOAD_MS:+--load-ms "${LOAD_MS}"} ${INTERVAL_MS:+--interval-ms "${INTERVAL_MS}"} ${SIZE_MIB:+--size-mib "${SIZE_MIB}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Memlat_Cluster_Load_Concurrency.res || true
