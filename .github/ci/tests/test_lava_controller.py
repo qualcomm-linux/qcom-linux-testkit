@@ -171,19 +171,74 @@ class RevisionTests(OfflineTest):
                 if mode == "merged":
                     previous.update(pins)
                 gh = Mock()
-                gh.get.side_effect = [pull_request(), {"status": "identical"}, {"object": {"sha": BASE}},
-                                      {"parents": [{"sha": BASE}, {"sha": HEAD}]}]
+                gh.get.side_effect = [pull_request(), {"workflow_runs": []}, {"status": "identical"},
+                                      {"object": {"sha": BASE}}, {"parents": [{"sha": BASE}, {"sha": HEAD}]}]
+                if previous:
+                    gh.get.side_effect = [item for item in gh.get.side_effect if "workflow_runs" not in item]
                 with patch.object(controller, "github", return_value=gh), \
                         patch.object(controller, "previous_request", return_value=previous), \
                         patch.object(controller, "update_validation_status"):
                     controller.begin_request(self.folder)
                 saved = json.loads((self.folder / "context.json").read_text())
                 self.assertEqual(saved["sha"], HEAD)
+                # Run number 4 maps to queue 1, an idle lookup also gives queue 1.
+                self.assertEqual(saved["validation_slot"], 1)
                 if mode == "legacy":
                     self.assertNotIn("tested_sha", saved)
                 else:
                     self.assertEqual({key: saved[key] for key in pins}, pins)
 
+
+class ValidationSlotTests(OfflineTest):
+    def api(self, runs, jobs):
+        gh = Mock()
+        gh.get.return_value = {"workflow_runs": runs}
+        gh.pages.side_effect = lambda path, **params: jobs.get(path.split("/")[-2], [])
+        return gh
+
+    def test_lowest_idle_queue_is_selected(self):
+        runs = [{"id": 1, "status": "in_progress"}, {"id": 2, "status": "queued"},
+                {"id": 3, "status": "completed"}, {"id": 123, "status": "in_progress"}]
+        jobs = {"1": [{"name": "validate (slot 1)", "status": "in_progress"}],
+                "2": [{"name": "validate (slot 3)", "status": "queued"}],
+                "3": [{"name": "validate (slot 2)", "status": "completed"}],
+                "123": [{"name": "validate (slot 2)", "status": "queued"}]}
+        self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "381"), 2)
+
+    def test_finished_jobs_and_legacy_names_do_not_hold_a_queue(self):
+        runs = [{"id": 1, "status": "in_progress"}]
+        jobs = {"1": [{"name": "request", "status": "in_progress"},
+                      {"name": "validate", "status": "in_progress"},
+                      {"name": "validate (slot 1)", "status": "completed"}]}
+        self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "381"), 1)
+
+    def test_busy_or_unreadable_queues_fall_back_to_the_run_number(self):
+        runs = [{"id": slot, "status": "in_progress"} for slot in (1, 2, 3)]
+        jobs = {str(slot): [{"name": f"validate (slot {slot})", "status": "in_progress"}] for slot in (1, 2, 3)}
+        self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "380"), 2)
+        gh = Mock()
+        gh.get.side_effect = controller.APIError("GET runs: HTTP 502", 502)
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(controller.free_validation_slot(gh, "123", "381"), 3)
+        self.assertIn("using queue 3", output.getvalue())
+
+    def test_rerun_keeps_its_saved_queue(self):
+        for saved_slot, expected in ((3, 3), (None, 1)):
+            with self.subTest(saved_slot=saved_slot):
+                previous = dict(pr=42, sha=HEAD, lava_url=controller.LAVA, tested_sha=MERGE, base_sha=BASE,
+                                tested_repository=controller.REPOSITORY, source_mode="base-plus-pr",
+                                controller_sha=CONTROLLER)
+                if saved_slot:
+                    previous["validation_slot"] = saved_slot
+                gh = Mock()
+                gh.get.side_effect = [pull_request(), {"status": "identical"}]
+                with patch.object(controller, "github", return_value=gh), \
+                        patch.object(controller, "previous_request", return_value=previous), \
+                        patch.object(controller, "update_validation_status"):
+                    controller.begin_request(self.folder)
+                self.assertEqual(json.loads((self.folder / "context.json").read_text())["validation_slot"], expected)
+                self.assertIn(f"validation_slot={expected}", (self.folder / "outputs").read_text())
+                gh.pages.assert_not_called()
 
 class PreparationTests(OfflineTest):
     def setUp(self):
