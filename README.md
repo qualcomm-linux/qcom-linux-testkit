@@ -188,10 +188,15 @@ the kernel with `debug.config` and `qcom_debug.config` (for example DCC). meta-q
 publishes them only from its Extended Build, so an empty `nightly_run` selects
 the newest completed Extended Build for them. These use the exact selected profile's
 multimedia image directory, with matching main, LTS 6.18 or 7.3 ES targets and
-plans from meta-qcom. Targets use `devices_premerge` when declared, otherwise
-the matching test profile's `devices`. New machines use their pinned device
-templates without requiring a local board mapping, and still undergo Foundries
-device and tag checks before submission. Leave `nightly_run` empty for the
+plans from meta-qcom. The `meta-qcom` target selection uses `devices_premerge`
+when declared, otherwise the matching test profile's `devices`. Boards that
+meta-qcom tests only in its nightly `devices` list, such as newly enabled
+machines, can be named explicitly in `targets`. New machines use their pinned
+device templates without requiring a local board mapping, and still undergo
+Foundries device and tag checks before submission. A board whose device
+template is missing from the pinned lava-test-plans, or whose device type has
+no usable board in the lab, is skipped with the reason in the PR comment, and
+the other boards still run. The validation fails only when no board can run. Leave `nightly_run` empty for the
 newest completed producer. When that run did not build or publish a board, for
 example because the producer failed before its board jobs or one board build
 failed, that board uses the newest earlier completed run from the last 14 days

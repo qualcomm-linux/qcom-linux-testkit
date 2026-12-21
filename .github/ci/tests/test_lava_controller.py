@@ -398,6 +398,121 @@ class PreparationTests(OfflineTest):
                     read.assert_not_called()
 
 
+    def prepare_two_boards(self, unavailable):
+        """Prepare fixture-board and new-board, with the named boards lacking templates."""
+        output = self.folder / ("boards-" + "-".join(unavailable or ["none"]))
+        output.mkdir()
+        controller.save_json(output / "context.json", self.pins)
+        controller.save_json(output / "target-matrix.json", {
+            "selected": ["fixture-board", "new-board"], "plans_revision": PLAN,
+        })
+        url = f"https://github.com/{controller.REPOSITORY}/archive/{self.merge}.tar.gz"
+
+        def templates(plans, targets):
+            missing = [target for target in targets if target in unavailable]
+            if missing:
+                raise preparation.TargetUnavailable(
+                    ", ".join(f"{target}: device template is absent from the pinned lava-test-plans"
+                              for target in missing))
+
+        def render(plans, target, context, config, **kwargs):
+            context.update(expected_device_type=target, excluded_definitions=[])
+            return {"pre-merge-basic": {"device_type": target, "actions": [{"test": {"definitions": [
+                {"name": "Example", "path": DEFINITION, "from": "url", "repository": url,
+                 "strip-components": 1}]}}], "timeouts": {"job": {"minutes": 10}}}}, []
+
+        gh = Mock()
+        gh.get.return_value = self.pr | {"base": {"sha": self.merge, "ref": "main"}}
+        build = dict(id=456, prefix="https://example.invalid/images/", url="https://example.invalid/run",
+                     images={board: f"https://example.invalid/{board}.tar.gz"
+                             for board in ("fixture-board", "new-board")})
+        stdout = io.StringIO()
+        with patch.dict(os.environ, {"PR_REVISION": self.head, "LAVA_PLANS_PATH": "/fixture-plans"}), \
+                patch.object(preparation, "github", return_value=gh), \
+                patch.object(preparation, "previous_request", return_value=None), \
+                patch.object(preparation, "artifact_token_name", return_value="fixture-token-name"), \
+                patch.object(preparation, "validate_target_templates", side_effect=templates), \
+                patch.object(preparation, "select_build", return_value=build), \
+                patch.object(preparation, "check_download"), \
+                patch.object(preparation, "resolve_flash_variants", return_value={}), \
+                patch.object(preparation, "render_baseline", side_effect=render), \
+                redirect_stdout(stdout):
+            preparation.prepare(output)
+        return json.loads((output / "manifest.json").read_text()), stdout.getvalue()
+
+    def test_board_without_a_template_is_skipped_and_the_others_run(self):
+        manifest, stdout = self.prepare_two_boards(["new-board"])
+        self.assertEqual([row["target"] for row in manifest["jobs"]], ["fixture-board"])
+        self.assertEqual(len(manifest["unavailable_targets"]), 1)
+        self.assertIn("new-board", manifest["unavailable_targets"][0])
+        self.assertIn("device template is absent", manifest["unavailable_targets"][0])
+        self.assertIn("SKIP new-board", stdout)
+
+    def test_no_board_with_a_template_still_fails(self):
+        with self.assertRaisesRegex(ValueError, "No LAVA jobs prepared.*fixture-board.*new-board"):
+            self.prepare_two_boards(["fixture-board", "new-board"])
+
+    def test_missing_template_and_device_type_mismatch_mark_the_board_unavailable(self):
+        plans = self.folder / "plans"
+        (plans / "lava_test_plans/projects/meta-qcom/devices").mkdir(parents=True)
+        (plans / "lava_test_plans/projects/meta-qcom/devices/present").write_text("")
+        preparation.validate_target_templates(plans, ["present"])
+        with self.assertRaisesRegex(preparation.TargetUnavailable, "absent-board: device template is absent"):
+            preparation.validate_target_templates(plans, ["present", "absent-board"])
+        with self.assertRaisesRegex(ValueError, "literal machine names") as raised:
+            preparation.validate_target_templates(plans, ["Not A Name"])
+        self.assertNotIsInstance(raised.exception, preparation.TargetUnavailable)
+
+
+class TargetSelectionTests(OfflineTest):
+    def select(self, requested, settings, config_targets=None, excluded=None):
+        workflow = {"jobs": {"test-qcom-distro": {"with": dict(distro_name="qcom-distro",
+                                                               lava_test_plans_ref=PLAN, **settings)}}}
+        content = __import__("base64").b64encode(yaml.safe_dump(workflow).encode()).decode()
+
+        def get(url, **_):
+            if "/contents/" in url:
+                return {"content": content}
+            return {"sha": PLAN}
+
+        gh = Mock()
+        gh.get.side_effect = get
+        config = dict(artifact_repository="example/meta-qcom", target_ref="master",
+                      target_workflow=".github/workflows/test.yml",
+                      targets=config_targets or {}, excluded_targets=excluded or [])
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            matrix = preparation.select_targets(gh, config, "qcom-distro", requested)
+        return matrix, stdout.getvalue()
+
+    NIGHTLY = dict(devices="board-a,board-b,new-c,new-d,skip-x", devices_premerge="board-a,board-b")
+
+    def test_default_selection_stays_the_premerge_list(self):
+        matrix, _ = self.select("meta-qcom", self.NIGHTLY)
+        self.assertEqual(matrix["selected"], ["board-a", "board-b"])
+        self.assertEqual(matrix["nightly_targets"], ["new-c", "new-d", "skip-x"])
+
+    def test_nightly_tested_boards_are_selectable_by_name_or_device_type(self):
+        matrix, stdout = self.select("board-a,new-c,lab-d", self.NIGHTLY, config_targets={"new-d": "lab-d"})
+        self.assertEqual(matrix["selected"], ["board-a", "new-c", "new-d"])
+        self.assertIn("new-c is tested by meta-qcom test-qcom-distro nightly, not pre-merge", stdout)
+        self.assertIn("Resolved Foundries device type lab-d to meta-qcom machine new-d", stdout)
+
+    def test_unknown_and_excluded_boards_are_still_rejected(self):
+        with self.assertRaisesRegex(ValueError, "Targets not enabled.*unknown-z.*"
+                                                "Nightly-tested, by explicit name only: new-c, new-d\\."):
+            self.select("unknown-z", self.NIGHTLY, excluded=["skip-x"])
+        with self.assertRaisesRegex(ValueError, "excluded from Testkit PR validation: skip-x"):
+            self.select("skip-x", self.NIGHTLY, excluded=["skip-x"])
+
+    def test_devices_only_profile_is_unchanged(self):
+        matrix, _ = self.select("new-c", dict(devices="board-a,new-c"))
+        self.assertEqual(matrix["selected"], ["new-c"])
+        self.assertEqual(matrix["nightly_targets"], [])
+        with self.assertRaisesRegex(ValueError, "unique literal machine names"):
+            self.select("meta-qcom", dict(devices="board-a,board-a", devices_premerge="board-a"))
+
+
 class ImageSelectionTests(OfflineTest):
     def select(self, distro, override=""):
         repository = "example/meta-qcom"

@@ -11,7 +11,7 @@ on:
         required: true
         type: string
       targets:
-        description: meta-qcom selects enabled boards published for the image distro, or enter comma-separated machine names or Foundries device types
+        description: meta-qcom selects the pre-merge boards published for the image distro, or enter comma-separated machine names or Foundries device types, including boards meta-qcom tests only nightly
         required: true
         default: meta-qcom
         type: string
