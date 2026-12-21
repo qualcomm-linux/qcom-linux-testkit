@@ -114,9 +114,11 @@ find test-models/inception-v3 -type f -name '*.tflite' -print
 Select the actual extracted file, record its SHA256 with `sha256sum`, and
 retain the source release, precision and export/runtime details. Newer exports
 are not automatically compatible with an older image runtime. Upload the
-selected raw `.tflite` files to a lab-accessible artifact store. Keep credentials
-out of repository YAML, using a LAVA remote-artifact token owned by the job
-submitter when the store requires authentication.
+selected raw `.tflite` files to a lab-accessible artifact store. Authenticate
+with a LAVA remote-artifact token owned by the job submitter, referenced by name
+in the overlay `headers`. Keep the token value out of repository YAML. Never use
+a pre-signed S3 or CDN URL, the job must fetch through the token-authenticated
+object URL.
 
 In a custom LAVA job, inject the files into the rootfs that the job will flash,
 then point each benchmark definition at its destination. For a QDL job with
@@ -134,11 +136,15 @@ overlays:
   inception-model:
     url: https://ARTIFACT_HOST/PATH/inception_v3_quantized.tflite
     sha256sum: REPLACE_WITH_RAW_MODEL_SHA256
+    headers:
+      QLIAuthorization: REPLACE_WITH_LAVA_ARTIFACT_TOKEN_NAME
     format: file
     path: /opt/test-models/inception_v3_quantized.tflite
   yolov8-model:
     url: https://ARTIFACT_HOST/PATH/yolov8_det_w8a8.tflite
     sha256sum: REPLACE_WITH_RAW_MODEL_SHA256
+    headers:
+      QLIAuthorization: REPLACE_WITH_LAVA_ARTIFACT_TOKEN_NAME
     format: file
     path: /opt/test-models/yolov8_det_w8a8.tflite
 ```
@@ -153,26 +159,41 @@ If the dispatcher does not support it, provision the models through the image
 build or the lab's supported deployment method instead. No DUT download utility
 is needed for dispatcher-side injection.
 
-For the PR validation workflow, leave `test_names` empty when supplying these
-explicit `selections`, select `image_type: overlay` and `include_meta_qcom:
-false` for PR-only validation:
+### PR validation workflow
+
+The LAVA PR validation workflow stages the published AI/ML model bundle,
+`test/AI_ML/classification.tar.gz` in the QLI test artifact bucket, the same way
+it stages the audio and video media. The bundle is extracted to
+`/home/testkit-media/aiml` in the flashed rootfs. Both the workflow and the
+LAVA dispatcher fetch it with the `QLIAuthorization` artifact token, not a
+pre-signed URL. Each benchmark definition
+names its graph by file name in `TFLITE_MODEL_ASSET`. When `TFLITE_MODEL` is
+empty, the workflow sets it to the staged file:
+
+| Definition | `TFLITE_MODEL_ASSET` |
+| --- | --- |
+| CPU, three threads | `inception-v3-w8a8.tflite` |
+| GPU, one thread | `inception-v3-w8a8.tflite` |
+| QNN HTP, one thread | `yolov8_det_w8a8.tflite` |
+
+An explicit `TFLITE_MODEL` is kept and nothing is staged for that definition.
+A file name that is not in the bundle is logged with the available graphs and
+the suite reports SKIP. A null asset disables staging.
+
+To run only these suites, leave `test_names` empty, select `image_type:
+overlay` and `include_meta_qcom: false`, and supply explicit `selections`:
 
 ```json
 {
   "Runner/suites/AI_ML/TFLite_Benchmark_CPU": {
     "path": "Runner/suites/AI_ML/TFLite_Benchmark_CPU/AI_ML_Tflite_Benchmark_CPU_3_thread_inception_v3_quant.tflite.yaml",
     "group": "pre-merge-basic",
-    "params": {"TFLITE_MODEL": "/opt/test-models/inception_v3_quantized.tflite", "TFLITE_CONFIGURATION": "config2"}
+    "params": {"TFLITE_CONFIGURATION": "config2"}
   },
   "Runner/suites/AI_ML/TFLite_Benchmark_GPU": {
     "path": "Runner/suites/AI_ML/TFLite_Benchmark_GPU/AI_ML_Tflite_Benchmark_GPU_1_thread_inception_v3_quant.tflite.yaml",
     "group": "pre-merge-basic",
-    "params": {"TFLITE_MODEL": "/opt/test-models/inception_v3_quantized.tflite", "TFLITE_CONFIGURATION": "config2"}
-  },
-  "Runner/suites/AI_ML/TFLite_Benchmark_QNNHTP": {
-    "path": "Runner/suites/AI_ML/TFLite_Benchmark_QNNHTP/AI_ML_Tflite_Benchmark_QNNHTP_1_thread_yolov8_det_quantized.tflite.yaml",
-    "group": "pre-merge-basic",
-    "params": {"TFLITE_MODEL": "/opt/test-models/yolov8_det_w8a8.tflite", "TFLITE_CONFIGURATION": "config2"}
+    "params": {"TFLITE_CONFIGURATION": "config2"}
   },
   "Runner/suites/AI_ML/QNN_Net_Run_Version": {
     "path": "Runner/suites/AI_ML/QNN_Net_Run_Version/AI_ML_QNN_Net_Run_Version.yaml",
@@ -182,13 +203,9 @@ false` for PR-only validation:
 }
 ```
 
-These selections configure paths only. The workflow currently stages audio/video
-assets, not AI/ML models. They work only when the selected image already contains
-these model files. Otherwise use a custom job with same-job model injection as
-above until workflow model staging is implemented. Do not rerun with only these
-paths against an image without models. For base validation select only CPU with
-`TFLITE_CONFIGURATION: config1`. Keep the existing names/result IDs for plan
-compatibility and supply the named models for the named validation.
+For base validation select only CPU with `TFLITE_CONFIGURATION: config1`. Keep
+the existing names/result IDs for plan compatibility and supply the named
+models for the named validation.
 
 On supported desktop distributions, the Inception CPU and GPU suites can
 explicitly download the official Qualcomm AI Hub Models TFLite `w8a8` asset

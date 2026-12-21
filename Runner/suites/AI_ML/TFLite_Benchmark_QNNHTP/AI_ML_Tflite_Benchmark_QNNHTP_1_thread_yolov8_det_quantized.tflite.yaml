@@ -13,6 +13,9 @@ params:
   # Absolute DUT path to your exported YOLOv8 quantized TFLite graph, not a URL.
   # See ../README.md, the official model card does not offer pre-exported assets.
   TFLITE_MODEL: null
+  # Graph file name in the LAVA PR workflow's AI/ML model bundle. The workflow
+  # stages that bundle and sets TFLITE_MODEL when it is empty. Null disables staging.
+  TFLITE_MODEL_ASSET: "yolov8_det_w8a8.tflite"
   # Retained for compatibility, this profile cannot fetch a model.
   TFLITE_FETCH_MODEL: "0"
   TFLITE_AI_HUB_VERSION: "0.63.0"

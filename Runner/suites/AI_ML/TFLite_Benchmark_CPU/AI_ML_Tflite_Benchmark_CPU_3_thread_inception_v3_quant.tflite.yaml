@@ -13,6 +13,9 @@ params:
   # Absolute DUT path to the provisioned Inception V3 quantized graph, not a URL.
   # See ../README.md for same-job LAVA provisioning and workflow selections.
   TFLITE_MODEL: null
+  # Graph file name in the LAVA PR workflow's AI/ML model bundle. The workflow
+  # stages that bundle and sets TFLITE_MODEL when it is empty. Null disables staging.
+  TFLITE_MODEL_ASSET: "inception-v3-w8a8.tflite"
   # Legacy desktop opt-in only, Yocto requires a provisioned model.
   TFLITE_FETCH_MODEL: "0"
   TFLITE_AI_HUB_VERSION: "0.63.0"
