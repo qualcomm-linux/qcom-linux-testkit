@@ -1,0 +1,22 @@
+metadata:
+  name: Memlat_Hotplug_Vote_Release_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Memory-latency (memlat) votes across CPU hotplug: a loaded cluster taken offline must release its L3/LLCC/DDR votes as it does online, and the votes must follow the load again after the cluster comes back, repeated per hotpluggable cluster"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  CYCLES: "3"  # Offline/online cycles per policy
+  LOAD_MS: "3000"  # Load window
+  RELEASE_TIMEOUT_MS: "5000"  # Time allowed for the votes to fall back
+  INTERVAL_MS: "100"  # Vote sampling interval
+  SIZE_MIB: "64"  # Pointer-chase buffer
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/Memlat_Hotplug_Vote_Release_Validation
+    - ./run.sh ${CYCLES:+--cycles "${CYCLES}"} ${LOAD_MS:+--load-ms "${LOAD_MS}"} ${RELEASE_TIMEOUT_MS:+--release-timeout-ms "${RELEASE_TIMEOUT_MS}"} ${INTERVAL_MS:+--interval-ms "${INTERVAL_MS}"} ${SIZE_MIB:+--size-mib "${SIZE_MIB}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Memlat_Hotplug_Vote_Release_Validation.res || true
