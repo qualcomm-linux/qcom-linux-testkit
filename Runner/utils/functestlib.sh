@@ -15062,6 +15062,102 @@ cpufreq_policies_restore_max() {
     return "$cprm_rc"
 }
 
+# cpufreq_policy_set_range <policy-dir> <min-kHz> <max-kHz>
+# Set scaling_min_freq and scaling_max_freq of one CPUFreq policy in an order
+# the kernel accepts from any current range: the minimum first drops to
+# cpuinfo_min_freq, then the maximum and the minimum are written. Equal
+# values pin the policy at one frequency. Returns 1 when a write fails.
+cpufreq_policy_set_range() {
+    [ -w "${1:-}/scaling_min_freq" ] && [ -w "$1/scaling_max_freq" ] || return 1
+    cpsr_floor=$(read_first_line "$1/cpuinfo_min_freq")
+    if [ -n "$cpsr_floor" ]; then
+        printf '%s\n' "$cpsr_floor" >"$1/scaling_min_freq" 2>/dev/null || return 1
+    fi
+    printf '%s\n' "$3" >"$1/scaling_max_freq" 2>/dev/null || return 1
+    printf '%s\n' "$2" >"$1/scaling_min_freq" 2>/dev/null || return 1
+}
+
+# cpufreq_policy_spread_freqs <policy-dir> <count>
+# Print up to <count> frequencies (kHz) of the policy's
+# scaling_available_frequencies, ascending, spread evenly and always including
+# the lowest and the highest. scaling_boost_frequencies count only while boost
+# is enabled (the policy's or the global cpufreq boost file reads 1): with
+# boost off the kernel leaves them out of cpuinfo_max_freq and clamps a
+# scaling_max_freq write to the highest non-boost frequency. Returns 1 when
+# the policy lists no frequency.
+cpufreq_policy_spread_freqs() {
+    cpsf_boost=""
+    if [ "$(read_first_line "${1:-}/boost" 2>/dev/null)" = 1 ] ||
+       [ "$(read_first_line /sys/devices/system/cpu/cpufreq/boost 2>/dev/null)" = 1 ]; then
+        cpsf_boost="$1/scaling_boost_frequencies"
+    fi
+    cat "${1:-}/scaling_available_frequencies" ${cpsf_boost:+"$cpsf_boost"} 2>/dev/null |
+        tr ' ' '\n' | awk '$1 ~ /^[0-9]+$/' | sort -n -u | awk -v want="${2:-8}" '
+            {
+                f[++n] = $1
+            }
+            END {
+                if (n == 0) {
+                    exit 1
+                }
+                if (want < 2 || n <= want) {
+                    for (i = 1; i <= n; i++) {
+                        print f[i]
+                    }
+                    exit 0
+                }
+                last = 0
+                for (k = 0; k < want; k++) {
+                    i = 1 + int(k * (n - 1) / (want - 1) + 0.5)
+                    if (i != last) {
+                        print f[i]
+                    }
+                    last = i
+                }
+            }
+        '
+}
+
+# cpufreq_limit_churn_start <state-file> <period-ms> <seconds> <log-file>
+# Start one background process that alternates cpufreq_policies_cap_min and
+# cpufreq_policies_restore_max on every CPUFreq policy each <period-ms> until a
+# monotonic deadline <seconds> away, so CPU DVFS, and the interconnect votes
+# that qcom-cpufreq-hw ties to the CPU OPPs, keep changing while a test runs.
+# The limits end restored, also when the process is stopped with TERM. Writes
+# "toggles=<n> failures=<n>" to <log-file> when it exits, and exits 1 when a
+# limit could not be written. Sets CPUFREQ_CHURN_PID. Call it directly, not in
+# a command substitution. Returns 2 when there is no CPUFreq policy, 3 for
+# invalid input.
+# shellcheck disable=SC2034 # CPUFREQ_CHURN_PID is read by the calling suite.
+cpufreq_limit_churn_start() {
+    CPUFREQ_CHURN_PID=""
+    is_unsigned_number "${2:-}" && is_unsigned_number "${3:-}" && [ -n "${4:-}" ] || return 3
+    [ "$2" -gt 0 ] || return 3
+    set -- "$1" "$(awk -v ms="$2" 'BEGIN { printf "%.3f", ms / 1000 }')" "$3" "$4"
+    for clcs_p in "${CPUFREQ_SYS_CPU_ROOT:-/sys/devices/system/cpu}"/cpufreq/policy[0-9]*; do
+        [ -w "$clcs_p/scaling_max_freq" ] && break
+        clcs_p=""
+    done
+    [ -n "$clcs_p" ] || return 2
+    (
+        clcc_toggles=0
+        clcc_fail=0
+        trap 'cpufreq_policies_restore_max "$1" || clcc_fail=$((clcc_fail + 1)); printf "toggles=%s failures=%s\n" "$clcc_toggles" "$clcc_fail" >"$4"; exit $((clcc_fail > 0))' TERM
+        clcc_end=$(($(get_monotonic_seconds) + $3))
+        while [ "$(get_monotonic_seconds)" -lt "$clcc_end" ]; do
+            cpufreq_policies_cap_min "$1" >/dev/null 2>&1 || clcc_fail=$((clcc_fail + 1))
+            sleep "$2" 2>/dev/null || sleep 1
+            cpufreq_policies_restore_max "$1" >/dev/null 2>&1 || clcc_fail=$((clcc_fail + 1))
+            sleep "$2" 2>/dev/null || sleep 1
+            clcc_toggles=$((clcc_toggles + 1))
+        done
+        printf 'toggles=%s failures=%s\n' "$clcc_toggles" "$clcc_fail" >"$4"
+        [ "$clcc_fail" -eq 0 ]
+    ) >/dev/null 2>&1 &
+    CPUFREQ_CHURN_PID=$!
+    return 0
+}
+
 # cpuidle_cpu_state_signature <cpu>
 # Print the cpuidle states of <cpu> as "<name>:<disable>" words in state order
 # on one line. Returns 2 when the CPU has no cpuidle states.
