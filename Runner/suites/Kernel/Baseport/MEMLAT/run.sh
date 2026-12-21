@@ -28,66 +28,316 @@ fi
 # shellcheck disable=SC1090,SC1091
 . "$TOOLS/functestlib.sh"
 
+# A memory-latency-bound load (lmbench lat_mem_rd) on every CPU must raise
+# the memory votes that follow the CPUs. qcom-next has two such paths:
+# - SCMI memlat (drivers/devfreq/scmi-qcom-memlat-devfreq.c): CPUCP firmware
+#   scales DDR, LLCC and DDR QoS, exposed as devfreq devices with the
+#   "remote" governor whose cur_freq is read back from the firmware.
+# - CPU OPP bandwidth votes (qcom-cpufreq-hw): CPU nodes with interconnects
+#   and opp-peak-kBps, where each CPUFreq policy CPU votes the bandwidth of
+#   its current OPP on its DDR and L3 paths (interconnect_summary "cpuN" rows).
+# The idle baseline is taken with every CPUFreq policy capped at
+# cpuinfo_min_freq, the cap is lifted for the load window, and the votes must
+# rise above that baseline.
+
 TESTNAME="MEMLAT"
-test_path=$(find_test_case_by_name "$TESTNAME")
-cd "$test_path" || exit 1
-# shellcheck disable=SC2034
-res_file="./$TESTNAME.res"
+RES_FILE="$SCRIPT_DIR/$TESTNAME.res"
+LOAD_SECONDS=10
+BASELINE_SAMPLES=3
+CAP_STATE=""
+
+usage() {
+    printf '%s\n' "Usage: $0 [--load-seconds N]" \
+        "  --load-seconds N  latency load and vote sampling window in seconds, at least 3, default $LOAD_SECONDS"
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --load-seconds)
+            [ "$#" -ge 2 ] || {
+                usage >&2
+                exit 2
+            }
+            LOAD_SECONDS=$2
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            log_error "Unknown argument: $1"
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+# cleanup
+# Stops the load workers and restores the CPUFreq limits this run capped.
+# Returns 1 when a limit cannot be restored.
+# shellcheck disable=SC2317
+cleanup() {
+    memory_load_workers_stop >/dev/null 2>&1 || true
+    [ -n "$CAP_STATE" ] || return 0
+    cpufreq_policies_restore_max "$CAP_STATE"
+}
+
+# sample_votes <phase>
+# Appends "<phase> <key> <value>" lines for the selected memory votes: the
+# cur_freq (Hz or level) of every memlat devfreq device, or the peak kBps of
+# every "cpuN" request row as "cpuN@<node>".
+# shellcheck disable=SC2317
+sample_votes() {
+    if [ "$mode" = devfreq ]; then
+        for sv_dev in $memlat_devices; do
+            sv_freq=$(read_first_line "$sv_dev/cur_freq")
+            is_unsigned_number "$sv_freq" && printf '%s %s %s\n' "$1" "${sv_dev##*/}" "$sv_freq" >>"$samples_file"
+        done
+        return 0
+    fi
+    printf '=== %s\n' "$1" >>"$summary_log"
+    cat "$icc_dir/interconnect_summary" >>"$summary_log" 2>/dev/null || return 1
+    interconnect_summary_consumer_rows "$icc_dir/interconnect_summary" "$cpu_consumers" |
+        awk -v phase="$1" '{ print phase, $1 "@" $2, $4 }' >>"$samples_file"
+}
+
+test_result_init "$TESTNAME" "$RES_FILE" || exit 1
+# shellcheck disable=SC2034 # Consumed by shared finalization.
+TEST_RESULT_CLEANUP=cleanup
+trap cleanup 0
+trap 'test_result_finalize FAIL "$TESTNAME FAIL: interrupted by a signal"; exit 130' HUP INT TERM
 
 log_info "-----------------------------------------------------------------------------------------"
 log_info "-------------------Starting $TESTNAME Testcase----------------------------"
-log_info "=== Test Initialization ==="
 
-test_bin_path=$(find_test_case_bin_by_name "lat_mem_rd")
-log_info "Checking if dependency binary is available"
-check_dependencies lat_mem_rd
+case "$LOAD_SECONDS" in
+    ''|*[!0-9]*|[0-2])
+        test_result_finish FAIL "$TESTNAME FAIL: --load-seconds must be an integer of at least 3, got '$LOAD_SECONDS'"
+        ;;
+esac
 
-extract_votes() {
-  grep -i cpu /sys/kernel/debug/interconnect/interconnect_summary | awk '{print $NF}'
-}
+if ! CHECK_DEPS_NO_EXIT=1 check_dependencies awk grep sed sort find od tr readlink dirname; then
+    test_result_finish SKIP "$TESTNAME SKIP: base utilities (awk grep sed sort find od tr readlink dirname) are missing from the image"
+fi
+# lmbench lat_mem_rd is the latency load, bw_mem or dd the fallback.
+CHECK_DEPS_NO_EXIT=1 check_dependencies lat_mem_rd >/dev/null 2>&1 || true
 
-log_info "Initial vote check:"
-initial_votes=$(extract_votes)
-log_info "$initial_votes"
+OUT_DIR=$(test_create_run_directory "$SCRIPT_DIR/results/$TESTNAME") ||
+    test_result_finish FAIL "$TESTNAME FAIL: cannot create the evidence directory under $SCRIPT_DIR/results"
+log_info "Evidence: $OUT_DIR"
+samples_file="$OUT_DIR/memlat_samples.txt"
+summary_log="$OUT_DIR/interconnect_summary.log"
+: >"$samples_file"
+: >"$summary_log"
 
+dt_root=$(dt_runtime_root 2>/dev/null || true)
+machine=$(dt_property_text "$dt_root" compatible 2>/dev/null || printf '%s\n' unknown)
 
-log_info "Running lat_mem_rd tool..."
-$test_bin_path -t 128MB 16 &
-lat_pid=$!
-
-sleep 30
-log_info "Vote check while bw_mem tool is running:"
-final_votes=$(extract_votes)
-log_info "$final_votes"
-
-wait "$lat_pid"
-
-log_info "Comparing votes..."
-
-incremented=true
-# shellcheck disable=SC2046
-for i in $(seq 1 $(echo "$initial_votes" | wc -l)); do
-  initial_vote=$(echo "$initial_votes" | sed -n "${i}p")
-  final_vote=$(echo "$final_votes" | sed -n "${i}p")
-  if [ "$final_vote" -le "$initial_vote" ]; then
-    incremented=false
-    log_pass "Vote did not increment for row $i: initial=$initial_vote, final=$final_vote"
-  else
-    log_fail "Vote incremented for row $i: initial=$initial_vote, final=$final_vote"
-  fi
+# SCMI memlat: devfreq devices with the remote governor, and the CPUCP SCMI
+# vendor protocol node (protocol@80) that the driver binds to.
+memlat_devices=$(devfreq_devices_by_governor remote 2>/dev/null | tr '\n' ' ')
+scmi_vendor=""
+for scmi_node in $(dt_list_compatible_nodes arm,scmi fixed 2>/dev/null); do
+    dt_property_text "$scmi_node" compatible 2>/dev/null | grep -Eq '(^|[[:space:]])arm,scmi([[:space:]]|$)' || continue
+    if [ -d "$scmi_node/protocol@80" ] && dt_node_enabled "$scmi_node/protocol@80"; then
+        scmi_vendor="$scmi_node/protocol@80"
+    fi
 done
 
-if $incremented; then
-  log_pass "TEST PASSED."
-else
-  log_fail "TEST FAILED."
+# CPU OPP bandwidth votes: CPU nodes declaring interconnects.
+dt_cpu_icc=""
+for cpu_dir in /sys/devices/system/cpu/cpu[0-9]*; do
+    cpu_node=$(readlink -f "$cpu_dir/of_node" 2>/dev/null) || continue
+    dt_node_has_property "$cpu_node" interconnects && dt_cpu_icc="$dt_cpu_icc ${cpu_dir##*/}"
+done
+dt_cpu_icc=${dt_cpu_icc# }
+
+icc_dir=$(interconnect_debugfs_dir 2>/dev/null || true)
+cpu_consumers=""
+if [ -n "$icc_dir" ]; then
+    cpu_consumers=$(interconnect_summary_consumer_peaks "$icc_dir/interconnect_summary" 'cpu[0-9]+' 2>/dev/null |
+        awk '{ printf "%s%s", sep, $1; sep = "|" }')
 fi
-if $incremented; then
-    log_pass "$TESTNAME : Test Passed"
-    echo "$TESTNAME PASS" > "$res_file"
-    exit 0
+
+log_info "[MEMLAT] machine=$machine memlat_devfreq='${memlat_devices% }' scmi_vendor_protocol=${scmi_vendor:-none} dt_cpu_interconnects='${dt_cpu_icc:-none}' icc_cpu_consumers='${cpu_consumers:-none}'"
+
+memlat_config=$(kernel_config_value CONFIG_SCMI_QCOM_MEMLAT_DEVFREQ 2>/dev/null || printf '%s\n' "CONFIG_SCMI_QCOM_MEMLAT_DEVFREQ unknown")
+memlat_count=0
+for dev in $memlat_devices; do
+    memlat_count=$((memlat_count + 1))
+done
+
+mode=""
+if [ -n "$memlat_devices" ]; then
+    mode=devfreq
+elif [ -n "$scmi_vendor" ] &&
+     case "$memlat_config" in *=y|*=m) true ;; *) false ;; esac; then
+    test_result_finish FAIL "$TESTNAME FAIL: $memlat_config and the device tree enables the SCMI vendor protocol $scmi_vendor, but no devfreq device uses the remote (memlat) governor, check dmesg for scmi-qcom-devfreq-memlat probe errors and the CPUCP firmware memlat support"
+elif [ -n "$dt_cpu_icc" ]; then
+    [ -n "$icc_dir" ] ||
+        test_result_finish SKIP "$TESTNAME SKIP: CPU nodes ($dt_cpu_icc) declare interconnects but /sys/kernel/debug/interconnect/interconnect_summary is not readable, mount debugfs on /sys/kernel/debug (CONFIG_DEBUG_FS) to read their votes"
+    [ -n "$cpu_consumers" ] ||
+        test_result_finish FAIL "$TESTNAME FAIL: CPU nodes ($dt_cpu_icc) declare interconnects but interconnect_summary has no cpuN request, so CPUFreq does not vote OPP bandwidth, check the CPU OPP tables (opp-peak-kBps) and dmesg for qcom-cpufreq-hw errors"
+    mode=cpu
 else
-    log_fail "$TESTNAME : Test Failed"
-    echo "$TESTNAME FAIL" > "$res_file"
-    exit 1
+    test_result_finish SKIP "$TESTNAME SKIP: no memory-latency scaling path on $machine: no devfreq device uses the remote (SCMI memlat) governor ($memlat_config, SCMI vendor protocol@80 node: ${scmi_vendor:-none}) and no CPU node declares interconnects; MEMLAT needs CONFIG_SCMI_QCOM_MEMLAT_DEVFREQ with a CPUCP protocol@80 node in the device tree, or CPU OPP tables with opp-peak-kBps DDR/L3 votes"
 fi
+
+if [ "$mode" = devfreq ]; then
+    for dev in $memlat_devices; do
+        log_info "[MEMLAT] devfreq ${dev##*/}: governor=$(read_first_line "$dev/governor") cur_freq=$(read_first_line "$dev/cur_freq") available='$(read_first_line "$dev/available_frequencies")'"
+    done
+else
+    for consumer in $(printf '%s\n' "$cpu_consumers" | tr '|' ' '); do
+        policy=$(readlink -f "/sys/devices/system/cpu/$consumer/cpufreq" 2>/dev/null || true)
+        log_info "[MEMLAT] $consumer votes for ${policy##*/}: $(interconnect_summary_consumer_rows "$icc_dir/interconnect_summary" "$consumer" | awk '{ printf "%s%s=%s", sep, $2, $4; sep = " " }')"
+    done
+fi
+
+log_mark=$(kernel_log_mark 2>/dev/null || true)
+
+# Idle baseline at the lowest CPU OPPs.
+CAP_STATE="$OUT_DIR/cpufreq_caps.txt"
+capped=0
+if cpufreq_policies_cap_min "$CAP_STATE"; then
+    capped=1
+    sleep 2
+    log_info "CPUFreq capped at cpuinfo_min_freq for the baseline: $(for p in /sys/devices/system/cpu/cpufreq/policy[0-9]*; do printf '%s=%s ' "${p##*/}" "$(read_first_line "$p/scaling_cur_freq")"; done)"
+else
+    cap_rc=$?
+    cpufreq_policies_restore_max "$CAP_STATE" || true
+    if [ "$cap_rc" -eq 2 ]; then
+        log_info "No CPUFreq policy, the baseline uses the current CPU frequencies"
+    else
+        log_warn "CPUFreq limits could not be capped, the baseline uses the current CPU frequencies"
+    fi
+fi
+
+sample_index=0
+while [ "$sample_index" -lt "$BASELINE_SAMPLES" ]; do
+    sample_votes baseline || true
+    sleep 1
+    sample_index=$((sample_index + 1))
+done
+
+if ! cpufreq_policies_restore_max "$CAP_STATE"; then
+    test_result_record FAIL "The original CPUFreq scaling_max_freq limits could not be restored after the baseline, see $CAP_STATE"
+fi
+
+workers=$(get_online_cpus 2>/dev/null | awk 'END { print NR }')
+[ "${workers:-0}" -gt 0 ] || workers=1
+size_mib=$(memory_load_size_mib "$workers" 32) || size_mib=16
+if ! memory_load_workers_start latency "$LOAD_SECONDS" "$workers" "$size_mib" "$OUT_DIR"; then
+    test_result_finish SKIP "$TESTNAME SKIP: no memory load tool is available, provide lmbench lat_mem_rd (or bw_mem or dd) in the image"
+fi
+case "$MEMORY_LOAD_TOOL" in
+    lat_mem_rd*)
+        ;;
+    *)
+        log_warn "lat_mem_rd is not available, using $MEMORY_LOAD_TOOL: this is a bandwidth load, so latency-only memlat monitors are not exercised"
+        ;;
+esac
+log_info "Latency load: $workers worker(s) of $MEMORY_LOAD_TOOL on ${size_mib} MiB buffers for ${LOAD_SECONDS}s"
+
+# The first second lets CPUFreq and the memlat firmware ramp.
+sleep 1
+sample_index=1
+while [ "$sample_index" -lt "$LOAD_SECONDS" ]; do
+    sample_votes load || true
+    sleep 1
+    sample_index=$((sample_index + 1))
+done
+
+if ! memory_load_workers_stop; then
+    test_result_record FAIL "$MEMORY_LOAD_FAILED of $workers memory load worker(s) failed, so the load did not run as intended: $(tail -q -n 1 "$OUT_DIR"/memory-load-*.log 2>/dev/null | sort -u | head -n 2 | tr '\n' ' ')"
+fi
+
+baseline_ranges=$(keyed_samples_range "$samples_file" baseline || true)
+load_ranges=$(keyed_samples_range "$samples_file" load || true)
+if [ -z "$baseline_ranges" ] || [ -z "$load_ranges" ]; then
+    test_result_finish FAIL "$TESTNAME FAIL: no $mode vote was sampled (baseline '$(printf '%s' "$baseline_ranges" | head -n 1)', load '$(printf '%s' "$load_ranges" | head -n 1)'), see $samples_file and $summary_log"
+fi
+baseline_note="idle baseline"
+[ "$capped" -eq 1 ] && baseline_note="baseline at cpuinfo_min_freq"
+
+if [ "$mode" = devfreq ]; then
+    rose=""
+    stuck=""
+    at_top=0
+    for dev in $memlat_devices; do
+        name=${dev##*/}
+        base=$(printf '%s\n' "$baseline_ranges" | awk -v k="$name" '$1 == k { print $2, $3 }')
+        load=$(printf '%s\n' "$load_ranges" | awk -v k="$name" '$1 == k { print $3 }')
+        top=$(devfreq_max_available_freq "$dev" 2>/dev/null || printf '%s\n' -)
+        if [ -z "$base" ] || [ -z "$load" ]; then
+            stuck="$stuck $name(cur_freq unreadable)"
+            continue
+        fi
+        note="$name ${base% *}-${base#* } -> max $load (top $top)"
+        if [ "$load" -gt "${base% *}" ]; then
+            rose="$rose; $note"
+        elif [ "$top" != "-" ] && [ "${base% *}" -ge "$top" ]; then
+            at_top=$((at_top + 1))
+            stuck="$stuck; $note at top"
+        else
+            stuck="$stuck; $note"
+        fi
+    done
+    [ -z "$stuck" ] || log_info "memlat buses that did not rise:${stuck#;}"
+    if [ -n "$rose" ]; then
+        test_result_record PASS "memlat raised the memory frequency under $MEMORY_LOAD_TOOL load from the $baseline_note:${rose#;}"
+    elif [ "$at_top" -gt 0 ] && [ "$at_top" -eq "$memlat_count" ]; then
+        test_result_record SKIP "every memlat bus was already at its top frequency, so none could rise:${stuck#;}"
+    else
+        test_result_record FAIL "no memlat bus raised its frequency under $MEMORY_LOAD_TOOL load from the $baseline_note:${stuck#;}; check trans_stat under /sys/class/devfreq and dmesg for scmi-qcom-devfreq-memlat errors"
+    fi
+else
+    for consumer in $(printf '%s\n' "$cpu_consumers" | tr '|' ' '); do
+        policy=$(readlink -f "/sys/devices/system/cpu/$consumer/cpufreq" 2>/dev/null || true)
+        rows=$(printf '%s\n%s\n' "$baseline_ranges" "$load_ranges" | awk -v c="$consumer@" 'index($1, c) == 1 { print $1 }' | sort -u)
+        rose=""
+        stuck=""
+        for key in $rows; do
+            base=$(printf '%s\n' "$baseline_ranges" | awk -v k="$key" '$1 == k { print $2, $3 }')
+            load=$(printf '%s\n' "$load_ranges" | awk -v k="$key" '$1 == k { print $3 }')
+            if [ -z "$base" ] || [ -z "$load" ]; then
+                continue
+            fi
+            note="${key#*@} ${base% *}-${base#* } -> max $load kBps"
+            if [ "$load" -gt "${base% *}" ]; then
+                rose="$rose; $note"
+            else
+                stuck="$stuck; $note"
+            fi
+        done
+        detail="$consumer (${policy##*/}) under $workers worker(s) of $MEMORY_LOAD_TOOL from the $baseline_note"
+        if [ -n "$rose" ]; then
+            test_result_record PASS "$detail raised its OPP bandwidth vote:${rose#;}"
+            continue
+        fi
+        if [ -z "$stuck" ]; then
+            test_result_record FAIL "$detail: no vote row was sampled in both windows, see $summary_log"
+            continue
+        fi
+        cpu_node=$(readlink -f "/sys/devices/system/cpu/$consumer/of_node" 2>/dev/null || true)
+        opp_span=$(dt_opp_table_peaks "$cpu_node" 2>/dev/null | awk 'NR == 1 { $1 = ""; low = $0 } { $1 = ""; high = $0 } END { if (NR) print (low == high) ? "flat" : "varies" }')
+        if [ "$opp_span" = flat ]; then
+            test_result_record SKIP "$detail could not change its vote, its OPP table votes the same bandwidth at every OPP:${stuck#;}"
+        elif [ "$capped" -ne 1 ]; then
+            test_result_record SKIP "$detail did not change its vote, and CPUFreq could not be capped for a low baseline, so it may already be at its top OPP:${stuck#;}"
+        else
+            test_result_record FAIL "$detail did not raise its OPP bandwidth vote:${stuck#;}; check ${policy##*/} scaling_cur_freq under load and dmesg for qcom-cpufreq-hw bandwidth errors"
+        fi
+    done
+fi
+
+if [ -n "$log_mark" ] && kernel_log_since "$log_mark" "$OUT_DIR/kernel_log.txt" 2>/dev/null; then
+    if grep -E '(scmi-qcom-devfreq-memlat|qcom-cpufreq-hw) [^ ]+: |cpufreq: ' "$OUT_DIR/kernel_log.txt" | grep -Ei 'fail|error|timed out|timeout' >"$OUT_DIR/memlat_kernel_errors.txt"; then
+        test_result_record FAIL "memory scaling errors were logged during the test: $(head -n 2 "$OUT_DIR/memlat_kernel_errors.txt" | tr '\n' ' ')"
+    fi
+else
+    log_info "The kernel log is not readable, memlat and CPUFreq errors during the test were not checked"
+fi
+
+test_result_finish

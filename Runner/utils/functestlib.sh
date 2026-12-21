@@ -5606,6 +5606,97 @@ interconnect_debugfs_dir() {
     return 1
 }
 
+# interconnect_summary_consumer_rows <summary-file> <consumer-ere>
+# Print "<consumer> <node> <avg-kBps> <peak-kBps>" for every interconnect
+# request whose consumer device name fully matches the extended regular
+# expression <consumer-ere>, from one interconnect_summary snapshot. The core
+# prints node lines from column 0 as "<node> <avg> <peak>" and the requests on
+# that node indented as "<device> <tag> <avg> <peak>", so a path request is
+# listed once per node of its path. Escape dots in device names ("90b6400\.pmu").
+# Returns 0 when a request matches, 1 when none does, 3 for an unreadable
+# summary or an empty expression.
+interconnect_summary_consumer_rows() {
+    [ -r "${1:-}" ] && [ -n "${2:-}" ] || return 3
+    # ENVIRON keeps the expression as written, -v would expand its escapes.
+    ISCR_WANT="^(${2})\$" awk '
+        BEGIN {
+            want = ENVIRON["ISCR_WANT"]
+        }
+        /^[^[:space:]]/ {
+            node = (NF == 3) ? $1 : ""
+            next
+        }
+        node != "" && NF == 4 && $1 ~ want &&
+        $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ {
+            print $1, node, $3, $4
+            found = 1
+        }
+        END {
+            exit !found
+        }
+    ' "$1"
+}
+
+# interconnect_summary_consumer_peaks <summary-file> <consumer-ere>
+# Print "<consumer> <peak-kBps>" once per matching consumer, the highest peak
+# among its interconnect_summary_consumer_rows. One path request carries the
+# same vote on every node of that path, so for a single-path consumer such as
+# a BWMON device this is its current vote. Returns as
+# interconnect_summary_consumer_rows.
+interconnect_summary_consumer_peaks() {
+    iscp_rows=$(interconnect_summary_consumer_rows "$@") || return $?
+    printf '%s\n' "$iscp_rows" | awk '
+        !($1 in peak) {
+            order[++n] = $1
+            peak[$1] = $4
+        }
+        $4 + 0 > peak[$1] + 0 {
+            peak[$1] = $4
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                print order[i], peak[order[i]]
+            }
+        }
+    '
+}
+
+# devfreq_devices_by_governor <governor>
+# Print each /sys/class/devfreq device directory whose governor reads
+# <governor>, one per line. The class root is DEVFREQ_CLASS_ROOT when set
+# (e.g. for a test fixture). Returns 0 when one is found, 1 when none is,
+# 3 for an empty governor name.
+devfreq_devices_by_governor() {
+    [ -n "${1:-}" ] || return 3
+    ddbg_found=1
+    for ddbg_dev in "${DEVFREQ_CLASS_ROOT:-/sys/class/devfreq}"/*; do
+        [ -r "$ddbg_dev/governor" ] || continue
+        [ "$(read_first_line "$ddbg_dev/governor")" = "$1" ] || continue
+        printf '%s\n' "$ddbg_dev"
+        ddbg_found=0
+    done
+    return "$ddbg_found"
+}
+
+# devfreq_max_available_freq <devfreq-dir>
+# Print the highest frequency in the device's available_frequencies, the top
+# operating point it can report. Returns 1 when the list is unreadable or empty.
+devfreq_max_available_freq() {
+    [ -r "${1:-}/available_frequencies" ] || return 1
+    tr ' ' '\n' <"$1/available_frequencies" 2>/dev/null | awk '
+        $1 ~ /^[0-9]+$/ && (!found || $1 + 0 > max + 0) {
+            max = $1
+            found = 1
+        }
+        END {
+            if (!found) {
+                exit 1
+            }
+            print max
+        }
+    '
+}
+
 # ---------------------------------------------------------------------------
 # SoC Infra helpers
 # ---------------------------------------------------------------------------
@@ -6084,6 +6175,67 @@ dt_property_number() {
     dtpn_cells=$(dt_property_u32_cells "$1" "$2") || return $?
     [ -n "$dtpn_cells" ] || return 2
     printf '%s\n' "$dtpn_cells" | awk '{ v = 0; for (i = 1; i <= NF; i++) v = v * 4294967296 + $i; printf "%.0f\n", v }'
+}
+
+###############################################################################
+# dt_phandle_node <phandle-hex> [search-dir...]
+# Print the runtime device-tree node whose phandle property equals
+# <phandle-hex>, as dt_property_hex prints it (for example 000000a5). Each
+# search directory and then the runtime root are scanned three levels deep
+# first, so a table beside its consumer or at the top level is found without
+# walking the whole tree; the deeper levels of the root are scanned last.
+# Returns 0 when found, 1 when not found or the tree is unavailable, 3 for
+# empty input.
+###############################################################################
+dt_phandle_node() {
+    [ -n "${1:-}" ] || return 3
+    dtphn_want=$1
+    shift
+    dtphn_root=$(dt_runtime_root) || return 1
+    # Shallow passes first, then the rest of the tree as the last pass.
+    for dtphn_dir in "$@" "$dtphn_root" deep; do
+        if [ "$dtphn_dir" = deep ]; then
+            dtphn_files=$(find "$dtphn_root" -mindepth 4 -name phandle -type f 2>/dev/null)
+        else
+            [ -d "$dtphn_dir" ] || continue
+            dtphn_files=$(find "$dtphn_dir" -maxdepth 3 -name phandle -type f 2>/dev/null)
+        fi
+        for dtphn_file in $dtphn_files; do
+            if [ "$(dt_property_hex "${dtphn_file%/*}" phandle 2>/dev/null)" = "$dtphn_want" ]; then
+                printf '%s\n' "${dtphn_file%/*}"
+                return 0
+            fi
+        done
+    done
+    return 1
+}
+
+###############################################################################
+# dt_opp_table_peaks <consumer-node>
+# Resolve the operating-points-v2 table of a device-tree node and print one
+# line per OPP that has opp-peak-kBps: "<opp-hz or 0> <peak-kBps cell>...",
+# one peak cell per interconnect path, sorted by frequency and then by the
+# first peak. A bandwidth-only table (such as a BWMON one) prints 0 for the
+# frequency. Returns 0 when an OPP is printed, 1 when the node has no table,
+# the phandle does not resolve or no OPP carries opp-peak-kBps, 3 for a
+# missing node.
+###############################################################################
+dt_opp_table_peaks() {
+    [ -d "${1:-}" ] || return 3
+    dtop_phandle=$(dt_property_hex "$1" operating-points-v2) || return 1
+    [ "${#dtop_phandle}" -eq 8 ] || return 1
+    dtop_table=$(dt_phandle_node "$dtop_phandle" "$1" "${1%/*}") || return 1
+    dtop_out=$(
+        for dtop_opp in "$dtop_table"/*; do
+            [ -r "$dtop_opp/opp-peak-kBps" ] || continue
+            dtop_cells=$(dt_property_u32_cells "$dtop_opp" opp-peak-kBps) || continue
+            [ -n "$dtop_cells" ] || continue
+            dtop_hz=$(dt_property_number "$dtop_opp" opp-hz 2>/dev/null) || dtop_hz=0
+            printf '%s %s\n' "$dtop_hz" "$dtop_cells"
+        done | sort -n -k1,1 -k2,2
+    )
+    [ -n "$dtop_out" ] || return 1
+    printf '%s\n' "$dtop_out"
 }
 
 ###############################################################################
@@ -14744,6 +14896,50 @@ cpufreq_cpu_policy_state() {
         "$(read_first_line "$ccps_dir/affected_cpus" | tr ' ' ',')"
 }
 
+# cpufreq_policies_cap_min <state-file>
+# Cap scaling_max_freq of every CPUFreq policy at its cpuinfo_min_freq, so the
+# CPUs and any bandwidth vote tied to their OPPs drop to the lowest level. The
+# original limits are recorded in <state-file> ("<policy-dir> <kHz>" lines)
+# the first time; later calls keep them. Undo with
+# cpufreq_policies_restore_max. The CPU sysfs root is CPUFREQ_SYS_CPU_ROOT
+# when set (e.g. for a test fixture). Return 2 when there is no policy, 1 when
+# a limit cannot be read or written.
+cpufreq_policies_cap_min() {
+    cpcm_found=0
+    [ -s "$1" ] || : >"$1" || return 1
+    for cpcm_p in "${CPUFREQ_SYS_CPU_ROOT:-/sys/devices/system/cpu}"/cpufreq/policy[0-9]*; do
+        [ -r "$cpcm_p/scaling_max_freq" ] || continue
+        cpcm_found=1
+        cpcm_min=$(read_first_line "$cpcm_p/cpuinfo_min_freq")
+        is_unsigned_number "$cpcm_min" || return 1
+        if ! grep -q "^$cpcm_p " "$1" 2>/dev/null; then
+            cpcm_max=$(read_first_line "$cpcm_p/scaling_max_freq")
+            is_unsigned_number "$cpcm_max" || return 1
+            printf '%s %s\n' "$cpcm_p" "$cpcm_max" >>"$1" || return 1
+        fi
+        printf '%s\n' "$cpcm_min" >"$cpcm_p/scaling_max_freq" 2>/dev/null || return 1
+        [ "$(read_first_line "$cpcm_p/scaling_max_freq")" -le "$cpcm_min" ] 2>/dev/null || return 1
+    done
+    [ "$cpcm_found" -eq 1 ] || return 2
+    return 0
+}
+
+# cpufreq_policies_restore_max <state-file>
+# Write back the scaling_max_freq values cpufreq_policies_cap_min recorded.
+# The state file is kept, so caps can be applied again. scaling_max_freq reads
+# back the effective limit, which a thermal cap may hold lower, so only the
+# write is checked. Return 1 when a value cannot be written, 0 when there is
+# nothing to restore.
+cpufreq_policies_restore_max() {
+    [ -s "$1" ] || return 0
+    cprm_rc=0
+    while read -r cprm_p cprm_max; do
+        [ -n "$cprm_p" ] || continue
+        printf '%s\n' "$cprm_max" >"$cprm_p/scaling_max_freq" 2>/dev/null || cprm_rc=1
+    done <"$1"
+    return "$cprm_rc"
+}
+
 # cpuidle_cpu_state_signature <cpu>
 # Print the cpuidle states of <cpu> as "<name>:<disable>" words in state order
 # on one line. Returns 2 when the CPU has no cpuidle states.
@@ -16053,6 +16249,164 @@ values_summary_stats() {
             printf "%d %.2f %.2f %.2f\n", NR, v[1], m, v[NR]
         }
     '
+}
+
+# keyed_samples_range <file> <phase>
+# Read "<phase> <key> <value>" sample lines and print "<key> <min> <max>
+# <count>" for every key sampled in <phase>, in first-seen order, so a test
+# can compare the range of one signal between phases. Non-numeric values are
+# ignored. Returns 1 when <phase> has no sample, 3 for an unreadable file.
+keyed_samples_range() {
+    [ -r "${1:-}" ] && [ -n "${2:-}" ] || return 3
+    awk -v phase="$2" '
+        $1 == phase && NF >= 3 && $3 ~ /^[0-9]+$/ {
+            if (!($2 in cnt)) {
+                order[++n] = $2
+                min[$2] = $3
+                max[$2] = $3
+            }
+            if ($3 + 0 < min[$2] + 0) min[$2] = $3
+            if ($3 + 0 > max[$2] + 0) max[$2] = $3
+            cnt[$2]++
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                k = order[i]
+                print k, min[k], max[k], cnt[k]
+            }
+            exit !n
+        }
+    ' "$1"
+}
+
+# memory_load_size_mib <workers> <max-MiB>
+# Print a per-worker buffer size in MiB for <workers> memory load workers: at
+# most <max-MiB>, so that all buffers together stay within a quarter of
+# MemAvailable, and at least 4. Prints <max-MiB> when MemAvailable is not
+# readable. Returns 3 for non-numeric input.
+memory_load_size_mib() {
+    is_unsigned_number "${1:-}" && is_unsigned_number "${2:-}" || return 3
+    [ "$1" -gt 0 ] || return 3
+    mlsm_kb=$(awk '/^MemAvailable:/ { print $2; exit }' /proc/meminfo 2>/dev/null)
+    if ! is_unsigned_number "$mlsm_kb"; then
+        printf '%s\n' "$2"
+        return 0
+    fi
+    mlsm_size=$((mlsm_kb / 1024 / 4 / $1))
+    [ "$mlsm_size" -le "$2" ] || mlsm_size=$2
+    [ "$mlsm_size" -ge 4 ] || mlsm_size=4
+    printf '%s\n' "$mlsm_size"
+}
+
+# memory_load_workers_start <bandwidth|latency> <seconds> <workers> <size-MiB> <dir>
+# Start <workers> background memory load workers. Each repeats one run of an
+# image-provided tool on a <size-MiB> buffer until a monotonic deadline
+# <seconds> away, so the load lasts the whole window however fast one run is.
+# Worker i is pinned to the i-th online CPU (modulo their count) with taskset
+# when it is available, so every CPU cluster carries load.
+#   bandwidth: lmbench "bw_mem <size>m rd", else dd copying <size> MiB blocks
+#              from /dev/zero to /dev/null.
+#   latency:   lmbench "lat_mem_rd -t <size>M 16", a dependent-load pointer
+#              chase, else the bandwidth tools.
+# Sets MEMORY_LOAD_PIDS, MEMORY_LOAD_DIR and MEMORY_LOAD_TOOL (the tool, with
+# "pinned" or "unpinned"). Worker i writes the tool output to
+# <dir>/memory-load-<i>.log. Call it directly, not in a command substitution,
+# and reap with memory_load_workers_stop. Returns 0 when the workers started,
+# 1 when no tool is available, 3 for invalid input.
+# shellcheck disable=SC2034 # MEMORY_LOAD_TOOL is read by the calling suite.
+memory_load_workers_start() {
+    MEMORY_LOAD_PIDS=""
+    MEMORY_LOAD_TOOL=""
+    MEMORY_LOAD_DIR=$5
+    case "${1:-}" in
+        bandwidth|latency)
+            ;;
+        *)
+            return 3
+            ;;
+    esac
+    is_unsigned_number "${2:-}" && is_unsigned_number "${3:-}" && is_unsigned_number "${4:-}" || return 3
+    [ "$2" -gt 0 ] && [ "$3" -gt 0 ] && [ "$4" -gt 0 ] && [ -d "${5:-}" ] || return 3
+
+    mlws_tool=""
+    if [ "$1" = latency ] && command -v lat_mem_rd >/dev/null 2>&1; then
+        mlws_tool=lat_mem_rd
+    elif command -v bw_mem >/dev/null 2>&1; then
+        mlws_tool=bw_mem
+    elif command -v dd >/dev/null 2>&1; then
+        mlws_tool="dd"
+    else
+        return 1
+    fi
+
+    mlws_seconds=$2
+    mlws_size=$4
+    mlws_cpus=$(get_online_cpus 2>/dev/null | tr '\n' ' ')
+    mlws_pin=unpinned
+    if [ -n "$mlws_cpus" ] && command -v taskset >/dev/null 2>&1; then
+        mlws_pin=pinned
+    fi
+    MEMORY_LOAD_TOOL="$mlws_tool $mlws_pin"
+
+    mlws_i=0
+    while [ "$mlws_i" -lt "$3" ]; do
+        mlws_cpu=""
+        if [ "$mlws_pin" = pinned ]; then
+            # shellcheck disable=SC2086 # One word per online CPU.
+            mlws_cpu=$(printf '%s\n' $mlws_cpus | awk -v i="$mlws_i" '{ c[NR - 1] = $1 } END { print c[i % NR] }')
+        fi
+        (
+            mlww_child=""
+            trap 'if [ -n "$mlww_child" ]; then kill "$mlww_child" 2>/dev/null; fi; exit 0' TERM
+            mlww_end=$(($(get_monotonic_seconds) + mlws_seconds))
+            while [ "$(get_monotonic_seconds)" -lt "$mlww_end" ]; do
+                case "$mlws_tool" in
+                    lat_mem_rd)
+                        set -- lat_mem_rd -t "${mlws_size}M" 16
+                        ;;
+                    bw_mem)
+                        set -- bw_mem "${mlws_size}m" rd
+                        ;;
+                    *)
+                        set -- dd if=/dev/zero of=/dev/null bs="${mlws_size}M" count=16
+                        ;;
+                esac
+                [ -z "$mlws_cpu" ] || set -- taskset -c "$mlws_cpu" "$@"
+                "$@" &
+                mlww_child=$!
+                wait "$mlww_child"
+                mlww_rc=$?
+                mlww_child=""
+                # A status above 128 is the TERM sent by memory_load_workers_stop.
+                [ "$mlww_rc" -eq 0 ] || [ "$mlww_rc" -gt 128 ] || exit 1
+            done
+            exit 0
+        ) >"$MEMORY_LOAD_DIR/memory-load-$mlws_i.log" 2>&1 &
+        MEMORY_LOAD_PIDS="$MEMORY_LOAD_PIDS $!"
+        mlws_i=$((mlws_i + 1))
+    done
+    return 0
+}
+
+# memory_load_workers_stop [status-file]
+# Stop the workers memory_load_workers_start left running, with their current
+# tool run, and reap them through wait_pids_bounded. Writes "<pid> <status>"
+# lines to [status-file] (default <dir>/memory-load-status.txt): 0 for a
+# worker that reached its deadline or was stopped, 1 for one whose tool run
+# failed, 124 for one that had to be killed. Sets MEMORY_LOAD_FAILED to the
+# number of workers with status 1. Returns 1 when a tool run failed.
+memory_load_workers_stop() {
+    MEMORY_LOAD_FAILED=0
+    [ -n "${MEMORY_LOAD_PIDS:-}" ] || return 0
+    mlwt_status=${1:-$MEMORY_LOAD_DIR/memory-load-status.txt}
+    for mlwt_pid in $MEMORY_LOAD_PIDS; do
+        kill -TERM "$mlwt_pid" 2>/dev/null || true
+    done
+    # shellcheck disable=SC2086 # One word per PID.
+    wait_pids_bounded 10 "$mlwt_status" $MEMORY_LOAD_PIDS || true
+    MEMORY_LOAD_PIDS=""
+    MEMORY_LOAD_FAILED=$(awk '$2 == 1 { n++ } END { print n + 0 }' "$mlwt_status" 2>/dev/null)
+    [ "${MEMORY_LOAD_FAILED:-0}" -eq 0 ]
 }
 
 # file_read_batch_ns <file> <count>
