@@ -323,6 +323,16 @@ test_result_finish() {
     exit 0
 }
 
+# test_result_finish_unavailable <required 0|1> <reason>
+# Finish with SKIP for an absent optional capability, or with FAIL when the
+# caller's --required 1 policy makes that capability mandatory.
+test_result_finish_unavailable() {
+    if [ "$1" = 1 ]; then
+        test_result_finish FAIL "$2"
+    fi
+    test_result_finish SKIP "$2"
+}
+
 # --- Kernel Log Collection ---
 get_kernel_log() {
     if command -v journalctl >/dev/null 2>&1; then
@@ -459,6 +469,53 @@ load_kernel_module() {
     fi
 
     log_error "modprobe failed: $(cat modprobe_err.log)"
+    return 1
+}
+
+# kernel_module_builtin <module>
+# Return 0 when modules.builtin of the running kernel lists <module>,
+# treating - and _ in the name as equivalent.
+kernel_module_builtin() {
+    kmb_list="/lib/modules/$(uname -r)/modules.builtin"
+    [ -r "$kmb_list" ] || return 1
+    kmb_pat=$(printf '%s\n' "$1" | sed 's/[-_]/[-_]/g')
+    grep -Eq "/${kmb_pat}\.ko(\.[^./]+)?$" "$kmb_list"
+}
+
+# kernel_module_ensure_loaded <module> <config-state> <log-file>
+# Make a driver module available before checking a device binding.
+# <config-state> is the kernel_config_state value (y, m, n or unknown).
+# Returns 0 when the driver is built in, already loaded or loaded now, 2 when
+# it is disabled or the running kernel has no module file, and 1 when
+# modprobe is unavailable or fails, with its output in <log-file>. Sets
+# KERNEL_MODULE_LOADED=1 only when this call loaded the module, so the caller
+# can unload it again, and KERNEL_MODULE_REASON when it returns 1 or 2.
+# shellcheck disable=SC2034 # Results are read by the caller.
+kernel_module_ensure_loaded() {
+    KERNEL_MODULE_LOADED=0
+    KERNEL_MODULE_REASON=""
+    case "$2" in
+        y) return 0 ;;
+        n)
+            KERNEL_MODULE_REASON="the kernel configuration disables $1"
+            return 2
+            ;;
+    esac
+    kernel_module_builtin "$1" && return 0
+    is_module_loaded "$1" && return 0
+    if [ -z "$(find_kernel_module "$1" running 2>/dev/null)" ]; then
+        KERNEL_MODULE_REASON="the image has no $1 module for kernel $(uname -r)"
+        return 2
+    fi
+    if ! command -v modprobe >/dev/null 2>&1; then
+        KERNEL_MODULE_REASON="modprobe is unavailable to load $1"
+        return 1
+    fi
+    if modprobe "$1" >"$3" 2>&1; then
+        KERNEL_MODULE_LOADED=1
+        return 0
+    fi
+    KERNEL_MODULE_REASON="modprobe $1 failed: $(head -n 1 "$3" 2>/dev/null)"
     return 1
 }
 
@@ -4888,6 +4945,25 @@ dt_has_remoteproc_fw() (
 )
 
 ###############################################################################
+# dt_graph_unconnected_ports <node>
+# Print the OF graph ports of a DT node, "port" or "port@N" under the node or
+# its ports child, whose endpoints carry no remote-endpoint, one per line.
+# Returns 1 when every port is connected or the node has no graph port.
+dt_graph_unconnected_ports() {
+    dgup_found=1
+    for dgup_port in "$1"/port "$1"/port@* "$1"/ports/port "$1"/ports/port@*; do
+        [ -d "$dgup_port" ] || continue
+        dgup_linked=0
+        for dgup_ep in "$dgup_port"/endpoint*; do
+            [ -s "$dgup_ep/remote-endpoint" ] && dgup_linked=1
+        done
+        if [ "$dgup_linked" -eq 0 ]; then
+            printf '%s\n' "${dgup_port##*/}"
+            dgup_found=0
+        fi
+    done
+    return "$dgup_found"
+}
 # dt_list_compatible_nodes <compatible-pattern> [fixed|regex]
 # Prints one enabled device-tree node directory per line from both standard DT
 # roots. The default mode performs a fixed substring match. Returns 0 when at
@@ -4944,6 +5020,29 @@ dt_list_compatible_nodes() {
     done
 
     [ "$dtlc_found" -eq 1 ]
+}
+
+# dt_list_disabled_compatible_nodes <compatible>
+# Prints one runtime device-tree node directory per line for nodes listing the
+# exact <compatible> string that their own or an ancestor's status disables.
+# Returns 0 when at least one is found, 1 when none are found, and 3 for a
+# missing argument.
+dt_list_disabled_compatible_nodes() {
+    [ -n "$1" ] || return 3
+    dtld_root=$(dt_runtime_root) || return 1
+    # Read each compatible as text: BusyBox grep -a stops at the NUL between
+    # strings, so a content search misses a compatible that is not listed first.
+    dtld_nodes=$(find "$dtld_root" -type f -name compatible 2>/dev/null |
+        while IFS= read -r dtld_file; do
+            dtld_node=${dtld_file%/compatible}
+            case " $(dt_property_text "$dtld_node" compatible 2>/dev/null) " in
+                *" $1 "*) ;;
+                *) continue ;;
+            esac
+            dt_node_enabled "$dtld_node" || printf '%s\n' "$dtld_node"
+        done)
+    [ -n "$dtld_nodes" ] || return 1
+    printf '%s\n' "$dtld_nodes"
 }
 
 ###############################################################################
@@ -6394,6 +6493,22 @@ dt_validate_network_runtime() {
     done
 
     test_result_record "SKIP" "$dtvnr_label runtime evidence is not exposed"
+}
+
+# usb_role_switch_host [evidence-file]
+# Return 0 when a USB role switch under /sys/class/usb_role reports host.
+# Appends "<role-file>=<role>" for every switch to the optional evidence file.
+usb_role_switch_host() {
+    ursh_host=1
+    for ursh_file in /sys/class/usb_role/*/role; do
+        [ -r "$ursh_file" ] || continue
+        ursh_role=$(sysfs_attr_read "$ursh_file" || true)
+        if [ -n "${1:-}" ]; then
+            printf '%s=%s\n' "$ursh_file" "$ursh_role" >>"$1"
+        fi
+        [ "$ursh_role" = host ] && ursh_host=0
+    done
+    return "$ursh_host"
 }
 
 ###############################################################################
@@ -13776,6 +13891,39 @@ is_decimal_in_range() {
     [ "${#1}" -le 9 ] && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
 }
 
+# sysfs_attr_read <file>
+# Print a sysfs attribute value with all whitespace removed. Returns 1 when
+# the attribute is missing or unreadable.
+sysfs_attr_read() {
+    sar_value=$(cat "$1" 2>/dev/null) || return 1
+    printf '%s\n' "$sar_value" | tr -d '[:space:]'
+}
+
+# sysfs_attr_write <file> <value> <error-file>
+# Write one value to a sysfs attribute. Returns the write status. On failure
+# <error-file> holds the kernel's errno string (such as "Invalid argument")
+# without the shell's script, line and printf prefix; it is empty on success.
+sysfs_attr_write() {
+    if saw_err=$( (printf '%s\n' "$2" >"$1") 2>&1); then
+        : >"$3"
+        return 0
+    fi
+    printf '%s\n' "$saw_err" | sed '$!d; s/.*: //' >"$3"
+    return 1
+}
+
+# sysfs_attr_write_verify <file> <value> <error-file> [settle-seconds]
+# Write a value, wait <settle-seconds> (default 1) and print the value read
+# back. Returns 0 when it reads back <value>, 1 when the write fails and 2
+# when the write succeeds but reads back something else.
+sysfs_attr_write_verify() {
+    sysfs_attr_write "$1" "$2" "$3" || return 1
+    sleep "${4:-1}"
+    sawv_value=$(sysfs_attr_read "$1" || printf 'unreadable\n')
+    printf '%s\n' "$sawv_value"
+    [ "$sawv_value" = "$2" ] || return 2
+}
+
 # Read the first line from a sysfs/procfs file.
 # shellcheck disable=SC2317
 read_first_line() {
@@ -15765,6 +15913,24 @@ kernel_log_since() {
             }
         }
     ' >"$2"
+}
+
+# kernel_log_probe_error <mark> <extended-regex> <output-dir>
+# Print the kernel message explaining why a driver did not bind: the first
+# line matching <extended-regex> logged after kernel_log_mark printed <mark>,
+# else, for a driver that probed at boot, the last matching error or failure
+# line of the whole retained log. Saves the logs it read as kernel-probe.log
+# and kernel-boot.log in <output-dir>. Returns 1 when no message is found.
+kernel_log_probe_error() {
+    klpe_msg=""
+    if kernel_log_since "$1" "$3/kernel-probe.log" 2>/dev/null; then
+        klpe_msg=$(grep -E "$2" "$3/kernel-probe.log" | head -n 1)
+    fi
+    if [ -z "$klpe_msg" ] && kernel_log_since 0 "$3/kernel-boot.log" 2>/dev/null; then
+        klpe_msg=$(grep -E "$2" "$3/kernel-boot.log" | grep -iE 'error|fail' | tail -n 1)
+    fi
+    [ -n "$klpe_msg" ] || return 1
+    printf '%s\n' "$klpe_msg"
 }
 
 # kernel_log_has_pattern <extended-regex>
