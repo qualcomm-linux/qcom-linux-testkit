@@ -8979,6 +8979,39 @@ list_remoteproc_instances() {
     [ "$found" -eq 1 ]
 }
 
+# remoteproc_running_count <list-file>
+# Print how many list_remoteproc_instances rows are in the running or
+# attached state.
+remoteproc_running_count() {
+    awk -F '|' '$4 == "running" || $4 == "attached" { n++ } END { print n + 0 }' "$1"
+}
+
+# remoteproc_state_changes <list-before> <list-after>
+# Compare two list_remoteproc_instances files, keyed by sysfs path, and
+# print on one line, space separated, "<name>=<before>-><after>" for every
+# instance whose state changed, "<name>=<none>-><state>" for one that was
+# registered and "<name>=<state>-><gone>" for one that was removed, for
+# example "cdsp=offline->running". Prints "none" and returns 1 when nothing
+# changed. Read-only.
+remoteproc_state_changes() {
+    awk -F '|' '
+        function rname(path, name) {
+            if (name == "") { name = path; sub(".*/", "", name) }
+            return name
+        }
+        FILENAME == ARGV[1] { st[$1] = $4; nm[$1] = $2; next }
+        {
+            seen[$1] = 1
+            if (!($1 in st)) { o = o sep rname($1, $2) "=<none>->" $4; sep = " " }
+            else if (st[$1] != $4) { o = o sep rname($1, $2) "=" st[$1] "->" $4; sep = " " }
+        }
+        END {
+            for (p in st) if (!(p in seen)) { o = o sep rname(p, nm[p]) "=" st[p] "-><gone>"; sep = " " }
+            print (o == "" ? "none" : o)
+            exit (o == "" ? 1 : 0)
+        }' "$1" "$2"
+}
+
 ###############################################################################
 # find_image_firmware <firmware-name>
 # Prints the first matching image-provided firmware path under custom, update,
@@ -9635,6 +9668,63 @@ remoteproc_state_summary() {
     done
     rss_line=${rss_line# }
     printf '%s\n' "${rss_line:-none}"
+}
+
+# remoteproc_transitional_instances
+# Print "<name>=<state>" for every remoteproc instance whose state is
+# transitional: crashed (recovery is pending or running), deleted (the
+# instance is being unregistered, on kernels that report it), or an empty,
+# unreadable or unknown state. offline, running, suspended, attached and
+# detached are settled. The kernel also reports offline while the firmware
+# of an auto-booted processor loads, which sysfs cannot tell apart from a
+# stopped processor, and creates some devices only after running, so a
+# caller that needs the devices a processor creates must handle them
+# appearing later. Built on list_remoteproc_instances, run in a pipeline so
+# its globals stay in a subshell. Read-only. Returns 0 when an instance is
+# printed, 1 when none is.
+remoteproc_transitional_instances() {
+    list_remoteproc_instances "" | awk -F '|' '
+        $4 !~ /^(offline|running|suspended|attached|detached)$/ {
+            n = $2
+            if (n == "") { n = $1; sub(".*/", "", n) }
+            print n "=" ($4 == "" ? "<unreadable>" : $4)
+            found = 1
+        }
+        END { exit !found }
+    '
+}
+
+# device_remoteproc_owner <device-sysfs-path>
+# For a device created below a remote processor, such as a glink edge,
+# FastRPC context bank or GPR service, print "<remoteprocN> <name> <state>"
+# of the nearest remoteproc instance in the path. The path is only parsed,
+# so it may belong to a device that no longer exists. <name> and <state>
+# print as <gone> when the instance is no longer registered. Read-only.
+# Returns 0 when printed, 1 when the path is not below a remoteproc instance.
+device_remoteproc_owner() {
+    dro_rest=${1:-}
+    dro_id=""
+    while :; do
+        case "$dro_rest" in
+            */remoteproc/remoteproc[0-9]*) ;;
+            *) break ;;
+        esac
+        dro_rest=${dro_rest#*/remoteproc/}
+        dro_id=${dro_rest%%/*}
+    done
+    case "$dro_id" in
+        remoteproc[0-9]*) ;;
+        *) return 1 ;;
+    esac
+    dro_name="<gone>"
+    dro_state="<gone>"
+    if [ -d "/sys/class/remoteproc/$dro_id" ]; then
+        dro_name=""
+        dro_state=""
+        [ -r "/sys/class/remoteproc/$dro_id/name" ] && IFS= read -r dro_name <"/sys/class/remoteproc/$dro_id/name"
+        [ -r "/sys/class/remoteproc/$dro_id/state" ] && IFS= read -r dro_state <"/sys/class/remoteproc/$dro_id/state"
+    fi
+    printf '%s %s %s\n' "$dro_id" "${dro_name:-<unreadable>}" "${dro_state:-<unreadable>}"
 }
 
 # stop_remoteproc PATH [TIMEOUT] [POLL]
@@ -16383,6 +16473,28 @@ system_resource_snapshot() {
         "$1" "$2" "$3" "${srs_files:--1}" "${srs_tasks:--1}" "$4" "${srs_pcp:--1}"
 }
 
+# sockets_in_use_median [samples] [interval-seconds]
+# Print the median of [samples] (default 3) readings of "sockets: used" from
+# /proc/net/sockstat, taken [interval-seconds] (default 1) apart. The counter
+# holds the live user sockets of the network namespace, so it stays raised
+# when a closed socket is leaked. Returns 1 when it cannot be read.
+# shellcheck disable=SC2317
+sockets_in_use_median() {
+    siu_n="${1:-3}"
+    siu_gap="${2:-1}"
+    siu_i=0
+    siu_vals=""
+    while [ "$siu_i" -lt "$siu_n" ]; do
+        [ "$siu_i" -eq 0 ] || sleep "$siu_gap"
+        siu_v=$(awk '$1 == "sockets:" && $2 == "used" { print $3; exit }' /proc/net/sockstat 2>/dev/null)
+        is_unsigned_number "$siu_v" || return 1
+        siu_vals="$siu_vals$siu_v
+"
+        siu_i=$((siu_i + 1))
+    done
+    printf '%s' "$siu_vals" | sort -n | awk '{ v[NR] = $1 } END { if (NR) print v[int((NR + 1) / 2)] }'
+}
+
 # system_resource_field <snapshot> <field>
 # Print one counter of a system_resource_snapshot line.
 # shellcheck disable=SC2317
@@ -16453,6 +16565,40 @@ values_summary_stats() {
             printf "%d %.2f %.2f %.2f\n", NR, v[1], m, v[NR]
         }
     '
+}
+
+# counter_rate_per_second <delta> <start-seconds> <end-seconds>
+# Print <delta> divided by the elapsed time with two decimals, for counter
+# deltas sampled between two /proc/uptime readings. Prints 0.00 for a
+# non-positive interval. Returns 3 for a non-numeric argument.
+# shellcheck disable=SC2317
+counter_rate_per_second() {
+    awk -v d="$1" -v t0="$2" -v t1="$3" 'BEGIN {
+        if (d !~ /^-?[0-9]+(\.[0-9]+)?$/ || t0 !~ /^[0-9]+(\.[0-9]+)?$/ || t1 !~ /^[0-9]+(\.[0-9]+)?$/) exit 3
+        printf "%.2f\n", (t1 > t0) ? d / (t1 - t0) : 0
+    }'
+}
+
+# values_longest_gap [end]
+# Read increasing timestamps in seconds from stdin, one per line, such as
+# /proc/uptime readings, and print the longest interval between consecutive
+# ones with two decimals, counting the interval from the last one to [end]
+# when given. Returns 1 when fewer than two points are available.
+# shellcheck disable=SC2317
+values_longest_gap() {
+    awk -v end="${1:-}" '
+        $1 ~ /^[0-9]+(\.[0-9]+)?$/ {
+            if (n++ && $1 - last > g) g = $1 - last
+            last = $1
+        }
+        END {
+            if (n && end ~ /^[0-9]+(\.[0-9]+)?$/) {
+                if (end - last > g) g = end - last
+                n++
+            }
+            if (n < 2) exit 1
+            printf "%.2f\n", g
+        }'
 }
 
 # keyed_samples_rise <file> <idle-phase> <load-phase> <key> [top]
@@ -17114,21 +17260,37 @@ kernel_log_new_errors() {
 # kernel_log_device_message_counts <log-file> <message>
 # Print "<device> <count>" for every device that logged <message> exactly,
 # as dev_printk() writes it: "<driver> <device>: <message>", after optional
-# "[...]" timestamp or caller prefixes. Prints nothing when none did.
+# "[...]" timestamp or caller prefixes. A device without a driver, bus or
+# class, such as a qcom_glink edge, has an empty driver string, which leaves
+# one more blank before "<device>: <message>". Prints nothing when none did.
 # Returns 1 when the log is unreadable.
 kernel_log_device_message_counts() {
     [ -r "$1" ] || return 1
     awk -v want="$2" '
         {
             text = $0
-            sub(/^[[:space:]]+/, "", text)
+            match(text, /^[[:space:]]*/)
+            gap = RLENGTH
+            text = substr(text, RLENGTH + 1)
+            prefixed = 0
             while (text ~ /^\[[^]]*\]/) {
-                sub(/^\[[^]]*\][[:space:]]*/, "", text)
+                sub(/^\[[^]]*\]/, "", text)
+                match(text, /^[[:space:]]*/)
+                gap = RLENGTH
+                text = substr(text, RLENGTH + 1)
+                prefixed = 1
             }
             split(text, word, " ")
-            if (word[2] !~ /:$/) next
-            device = substr(word[2], 1, length(word[2]) - 1)
-            message = substr(text, length(word[1]) + length(word[2]) + 3)
+            # printk separates a prefix from the message with one blank.
+            if (gap > prefixed && word[1] ~ /.:$/) {
+                device = substr(word[1], 1, length(word[1]) - 1)
+                message = substr(text, length(word[1]) + 2)
+            } else if (word[2] ~ /:$/) {
+                device = substr(word[2], 1, length(word[2]) - 1)
+                message = substr(text, length(word[1]) + length(word[2]) + 3)
+            } else {
+                next
+            }
             sub(/[[:space:]]+$/, "", message)
             if (message == want) count[device]++
         }
