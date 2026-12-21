@@ -5356,6 +5356,128 @@ platform_device_driver_name() {
     basename "$pddn_driver_path"
 }
 
+# device_sync_state_blockers <device-dir>
+# Print one "<consumer> link=<status> driver=<driver|none>[ sync_state_only]
+# dev=<consumer-dir>" line for every device link of the supplier
+# <device-dir> (its consumer:* entries) that is not active. The driver core
+# calls a supplier's sync_state() only when all its managed consumer links
+# are active, that is when every consumer has bound
+# (fw_devlink_dev_sync_state), so these consumers keep state_synced at 0. A
+# sync_state_only link is marked "sync_state_only"; <consumer-dir> is the
+# consumer's sysfs device directory, "-" when unresolved. Returns 1 when
+# every consumer link is active or the device has none.
+device_sync_state_blockers() {
+    dssb_found=1
+    for dssb_link in "$1"/consumer:*; do
+        [ -e "$dssb_link" ] || continue
+        dssb_status=$(cat "$dssb_link/status" 2>/dev/null || printf 'unknown')
+        [ "$dssb_status" != active ] || continue
+        dssb_cons=$(readlink -f "$dssb_link/consumer" 2>/dev/null || true)
+        dssb_name=${dssb_link##*/consumer:}
+        dssb_name=${dssb_name#*:}
+        dssb_drv=none
+        if [ -n "$dssb_cons" ] && [ -L "$dssb_cons/driver" ]; then
+            dssb_drv=$(readlink -f "$dssb_cons/driver" 2>/dev/null)
+            dssb_drv=${dssb_drv##*/}
+        fi
+        dssb_only=""
+        [ "$(cat "$dssb_link/sync_state_only" 2>/dev/null)" != 1 ] || dssb_only=" sync_state_only"
+        printf '%s link=%s driver=%s%s dev=%s\n' "$dssb_name" "$dssb_status" "$dssb_drv" "$dssb_only" "${dssb_cons:--}"
+        dssb_found=0
+    done
+    return "$dssb_found"
+}
+
+# device_driver_availability <device-dir> <control-device-dir> [modules-dir]
+# Tell whether the running image has a driver for the device <device-dir>,
+# from its modalias resolved through the image's module alias database with
+# kernel_modules_for_modalias (modprobe -R). That also resolves built-in
+# drivers only when the kernel lists their aliases in modules.builtin.modinfo
+# and depmod has indexed it (modules.builtin.alias.bin), so a missing match
+# counts only when both hold: the bound device <control-device-dir> must
+# resolve, and either its own driver is built-in (no loadable module behind
+# it) or [modules-dir] (default /lib/modules/<uname -r>) holds alias entries
+# in modules.builtin.modinfo and the depmod index of them. Prints the module
+# candidates for 0 and the device's modalias for 1. Returns 0 when a driver
+# matches, 1 when none matches although built-in and module aliases are
+# proven to resolve, 2 when it cannot be told (no modalias, no modprobe -R,
+# the control did not resolve or the built-in aliases are not proven), 3 for
+# invalid input.
+device_driver_availability() {
+    [ -d "${1:-}" ] && [ -d "${2:-}" ] || return 3
+    dda_moddir=${3:-/lib/modules/$(uname -r 2>/dev/null)}
+    dda_alias=$(cat "$1/modalias" 2>/dev/null) || return 2
+    [ -n "$dda_alias" ] || return 2
+    dda_mods=$(kernel_modules_for_modalias "$dda_alias")
+    case $? in
+        0)
+            printf '%s\n' "$dda_mods"
+            return 0
+            ;;
+        1) ;;
+        *) return 2 ;;
+    esac
+    dda_ctl=$(cat "$2/modalias" 2>/dev/null) || return 2
+    kernel_modules_for_modalias "$dda_ctl" >/dev/null || return 2
+    # A loadable module has an initstate; a built-in driver has none, or no
+    # module link at all.
+    if [ -L "$2/driver" ] && [ ! -e "$2/driver/module/initstate" ]; then
+        :
+    elif [ -r "$dda_moddir/modules.builtin.modinfo" ] &&
+         [ -e "$dda_moddir/modules.builtin.alias.bin" ] &&
+         tr '\0' '\n' <"$dda_moddir/modules.builtin.modinfo" | grep -q '^[^=]*\.alias='; then
+        :
+    else
+        return 2
+    fi
+    printf '%s\n' "$dda_alias"
+    return 1
+}
+
+# device_unbound_reason <device-dir> <kernel-log> <control-device-dir> [devices-deferred-file] [modules-dir]
+# Tell why the device <device-dir> has no driver bound. Prints one
+# "<class> <detail>" line:
+#   bound <driver>            it is bound after all;
+#   deferred <entry>          its devices_deferred entry ([devices-deferred-file],
+#                             default /sys/kernel/debug/devices_deferred);
+#   probe-failed <lines>      the last two probe failure lines of <kernel-log>
+#                             that name it, ";"-joined;
+#   driver-not-bound <mods>   no probe failure was logged although the image
+#                             has a driver for it (device_driver_availability);
+#   no-driver <modalias>      the image has no built-in or module driver for it;
+#   unknown <why>             the image's driver for it cannot be resolved.
+# <control-device-dir> is a bound device whose modalias resolves, see
+# device_driver_availability. Returns 0, or 3 for invalid input.
+device_unbound_reason() {
+    [ -d "${1:-}" ] || return 3
+    dur_name=${1%/}
+    dur_name=${dur_name##*/}
+    if [ -L "$1/driver" ]; then
+        dur_drv=$(readlink -f "$1/driver" 2>/dev/null)
+        printf 'bound %s\n' "${dur_drv##*/}"
+        return 0
+    fi
+    dur_def=$(grep -F "$dur_name" "${4:-/sys/kernel/debug/devices_deferred}" 2>/dev/null | head -n 1 | tr '\t' ' ')
+    if [ -n "$dur_def" ]; then
+        printf 'deferred %s\n' "$dur_def"
+        return 0
+    fi
+    dur_why=$(grep -F "$dur_name" "${2:-/dev/null}" 2>/dev/null |
+        grep -E 'probe.*fail|failed with error|error -[A-Z0-9]+|deferred|timed.out' |
+        tail -n 2 | sed 's/^\[[^]]*\] *//' | tr '\n' ';')
+    if [ -n "$dur_why" ]; then
+        printf 'probe-failed %s\n' "$dur_why"
+        return 0
+    fi
+    dur_found=$(device_driver_availability "$1" "${3:-}" ${5:+"$5"})
+    case $? in
+        0) printf 'driver-not-bound %s\n' "$(printf '%s\n' "$dur_found" | tr '\n' ' ' | sed 's/ $//')" ;;
+        1) printf 'no-driver %s\n' "$dur_found" ;;
+        *) printf 'unknown %s\n' "no modalias, no modprobe -R alias database, or built-in driver aliases not proven to resolve" ;;
+    esac
+    return 0
+}
+
 # iommu_validate_runtime_devices <result-directory> [all|registered]
 # Validate enabled DT DMA contexts against their exact runtime bus devices.
 # Container parents need no group when the DT assigns DMA to child contexts.
