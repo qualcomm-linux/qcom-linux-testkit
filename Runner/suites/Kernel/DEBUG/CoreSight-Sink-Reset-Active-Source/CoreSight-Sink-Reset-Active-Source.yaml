@@ -1,0 +1,22 @@
+metadata:
+  name: CoreSight-Sink-Reset-Active-Source
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of a CoreSight sysfs reset during active tracing: for every readable TMC sink reachable from the source (the STM streamed through one open /dev/stm file, else a busy CPU trace source), ITERATIONS cycles select the sink, enable the source and disable both mid-stream; the controls must read back 0 and no TMC may keep capturing, then a fresh capture through the sink must carry the source trace, with file handle, slab and task health and a clean CoreSight kernel log"
+  os:
+    - linux
+  scope:
+    - functional
+    - stress
+
+params:
+  ITERATIONS: "20"
+  SINK: null
+  SOURCE: null
+  STM_MESSAGES: "200"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/CoreSight-Sink-Reset-Active-Source
+    - ./run.sh --iterations "${ITERATIONS}" --stm-messages "${STM_MESSAGES}" ${SINK:+--sink "$SINK"} ${SOURCE:+--source "$SOURCE"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CoreSight-Sink-Reset-Active-Source.res || true
