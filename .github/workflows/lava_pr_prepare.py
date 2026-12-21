@@ -149,6 +149,10 @@ class ArtifactUnavailable(ValueError):
     """A published object is missing, not an authentication or service failure."""
 
 
+class TargetUnavailable(ValueError):
+    """The pinned plans cannot render this board. Skip it and keep the other boards."""
+
+
 def check_download(url, access=None, download_path=None):
     """Probe access, or download bounded media for hashing, without retaining secrets."""
     parsed = urlsplit(url)
@@ -480,7 +484,7 @@ def prepare_ostree_handoff(job):
 
 
 def select_targets(gh, config, distro, requested):
-    """Resolve machines or configured device types against the selected pre-merge list."""
+    """Resolve machines or configured device types against the pre-merge list, or nightly-tested boards by name."""
     premerge_profile = PREMERGE_PROFILES[distro]
     repository = config["artifact_repository"]
     revision = gh.get(f"/repos/{repository}/commits/{config['target_ref']}")["sha"]
@@ -497,7 +501,8 @@ def select_targets(gh, config, distro, requested):
                          f"(image profile {distro})")
     name, settings = matches[0]
     # Some kernel profiles declare only devices. Never widen an explicitly
-    # supplied pre-merge list, including an empty or malformed one.
+    # supplied pre-merge list for the default selection, including an empty
+    # or malformed one.
     target_field = "devices_premerge" if "devices_premerge" in settings else "devices"
     if not isinstance(settings[target_field], str):
         raise ValueError(f"meta-qcom {target_field} must contain unique literal machine names")
@@ -505,8 +510,23 @@ def select_targets(gh, config, distro, requested):
     if (len(targets) != len(set(targets)) or
             any(not re.fullmatch(r"[a-z0-9][a-z0-9-]*", target) for target in targets)):
         raise ValueError(f"meta-qcom {target_field} must contain unique literal machine names")
-    excluded = [target for target in targets if target in config.get("excluded_targets", [])]
+    # The default selection is the pre-merge list. A profile that also lists
+    # nightly-tested devices makes those boards available by explicit name, so
+    # newly enabled machines can validate a PR before meta-qcom adds them to
+    # its pre-merge list.
+    nightly = []
+    if target_field == "devices_premerge" and "devices" in settings:
+        if not isinstance(settings["devices"], str):
+            raise ValueError("meta-qcom devices must contain unique literal machine names")
+        nightly = [target.strip() for target in settings["devices"].split(",")]
+        if (len(nightly) != len(set(nightly)) or
+                any(not re.fullmatch(r"[a-z0-9][a-z0-9-]*", target) for target in nightly)):
+            raise ValueError("meta-qcom devices must contain unique literal machine names")
+        nightly = [target for target in nightly if target not in targets]
+    known = targets + nightly
+    excluded = [target for target in known if target in config.get("excluded_targets", [])]
     eligible = [target for target in targets if target not in excluded]
+    explicit = [target for target in nightly if target not in excluded]
     selected = []
     invalid = []
     if requested.strip() == "meta-qcom":
@@ -514,8 +534,8 @@ def select_targets(gh, config, distro, requested):
     else:
         supplied = [target.strip() for target in requested.split(",") if target.strip()]
         for target in dict.fromkeys(supplied):
-            if target not in targets:
-                machines = [machine for machine in targets if config["targets"].get(machine) == target]
+            if target not in known:
+                machines = [machine for machine in known if config["targets"].get(machine) == target]
                 if len(machines) > 1:
                     raise ValueError(f"Foundries device type {target} maps to multiple machines: "
                                      f"{', '.join(machines)}. Select an explicit machine name.")
@@ -526,12 +546,15 @@ def select_targets(gh, config, distro, requested):
                 target = machines[0]
             if target not in selected:
                 selected.append(target)
+                if target in nightly:
+                    print(f"{target} is tested by meta-qcom {name} nightly, not pre-merge. Selected by explicit name")
     if set(selected) & set(excluded):
         raise ValueError("Targets excluded from Testkit PR validation: " +
                          ", ".join(target for target in selected if target in excluded))
     if invalid or not selected:
         reason = f"Targets not enabled for {name}: {', '.join(invalid)}." if invalid else "No targets selected."
-        raise ValueError(f"{reason} Use meta-qcom or choose machine names from: {', '.join(eligible)}. "
+        nightly_names = f" Nightly-tested, by explicit name only: {', '.join(explicit)}." if explicit else ""
+        raise ValueError(f"{reason} Use meta-qcom or choose machine names from: {', '.join(eligible)}.{nightly_names} "
                          "Configured Foundries device types are also accepted.")
     plans_ref = settings.get("lava_test_plans_ref")
     # Follow the selected profile's declared pin, including the prepare-env
@@ -557,7 +580,7 @@ def select_targets(gh, config, distro, requested):
                 image_profile=distro, premerge_profile=premerge_profile,
                 plans_ref=plans_ref, plans_revision=plans_revision,
                 job=name, kernel=settings.get("kernel"), target_field=target_field, targets=targets, selected=selected,
-                excluded=excluded)
+                excluded=excluded, nightly_targets=nightly)
 
 
 def producer_file(gh, repository, revision, path):
@@ -879,7 +902,12 @@ def resolve_plans(folder):
 
 
 def validate_target_templates(plans, targets):
-    """Require trusted device templates, lab availability is checked before submission."""
+    """Require trusted device templates, lab availability is checked before submission.
+
+    A missing template raises TargetUnavailable naming every affected board.
+    Callers skip those boards with the reason in the published summary, never
+    silently.
+    """
     gaps = []
     for target in targets:
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", target):
@@ -888,7 +916,7 @@ def validate_target_templates(plans, targets):
         if not (plans / "lava_test_plans" / relative).is_file():
             gaps.append(f"{target}: device template is absent from the pinned lava-test-plans")
     if gaps:
-        raise ValueError("Pre-merge targets cannot be silently omitted. " + ", ".join(gaps))
+        raise TargetUnavailable(", ".join(gaps))
 
 
 YOCTO_IMAGES = {"base": "qcom-multimedia-image", "overlay": "qcom-multimedia-proprietary-image",
@@ -1223,15 +1251,23 @@ def render_baseline(plans, target, context, config, native=None, distro_plans=No
     if native:
         native_context(environment, target, context, native, distro_plans)
     context["device_type"] = f"projects/meta-qcom/devices/{target}"
-    device = environment.get_template(context["device_type"]).make_module(context)
+    from jinja2 import TemplateNotFound
+    try:
+        device = environment.get_template(context["device_type"]).make_module(context)
+    except TemplateNotFound as missing:
+        # The machine template exists but extends a board template that the
+        # pinned plans do not provide yet.
+        raise TargetUnavailable(f"{target}: device template needs {missing.name}, "
+                                "absent from the pinned lava-test-plans") from missing
     # Reuse the already rendered trusted device template, including inherited
     # device types. New meta-qcom machines do not need a duplicate local map.
     device_job = yaml.safe_load(str(device))
     device_type = device_job.get("device_type") if isinstance(device_job, dict) else None
     if not isinstance(device_type, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", device_type):
-        raise ValueError(f"{target}: pinned template must declare a literal Foundries device type")
+        raise TargetUnavailable(f"{target}: pinned template must declare a literal Foundries device type")
     if target in config["targets"] and config["targets"][target] != device_type:
-        raise ValueError(f"{target}: configured Foundries device type differs from the pinned template")
+        raise TargetUnavailable(f"{target}: configured Foundries device type {config['targets'][target]} "
+                                f"differs from the pinned template's {device_type}")
     context["expected_device_type"] = device_type
     excluded_groups = context.get("native_excluded_groups", getattr(device, "EXCLUDED_TESTPLANS", []))
     if not native or native["image_distro"] != "debian":
@@ -1630,8 +1666,8 @@ def prepare(folder):
     plans = Path(os.environ["LAVA_PLANS_PATH"]).resolve()
     if git(plans, "rev-parse", "HEAD").decode().strip() != plans_revision:
         raise ValueError("lava-test-plans checkout does not match the resolved meta-qcom pin")
-    if not native:
-        validate_target_templates(plans, targets)
+    # Boards are checked one by one in the render loop below. A board whose
+    # template is missing is skipped with its reason, the others still run.
     # Keep historical names in saved requests so older reruns select the same artifact.
     image_variants = {"base": "multimedia", "overlay": "proprietary",
                       "multimedia": "multimedia", "proprietary": "proprietary", "both": "both",
@@ -1783,7 +1819,14 @@ def prepare(folder):
                 manifest["unavailable_targets"].append(reason)
                 continue
         else:
-            jobs, excluded = render_baseline(plans, target, context, config, image_profile=distro)
+            try:
+                validate_target_templates(plans, [target])
+                jobs, excluded = render_baseline(plans, target, context, config, image_profile=distro)
+            except TargetUnavailable as failure:
+                reason = f"{target} ({variant}): {failure}"
+                print(f"SKIP {reason}", flush=True)
+                manifest["unavailable_targets"].append(reason)
+                continue
         url = context["ROOTFS_URL"]
         try:
             if url not in verified_image_urls:
