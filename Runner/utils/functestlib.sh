@@ -16817,11 +16817,44 @@ keyed_samples_longest_run() {
     ' "$1"
 }
 
+# cpu_cache_largest_kib
+# Print "<KiB> L<level>" for the largest cache any CPU lists in
+# /sys/devices/system/cpu/cpu*/cache/index*, normally the last-level CPU cache
+# (shared L2 or L3). A memory-side system cache (Qualcomm LLCC) is not listed
+# there. Returns 1 when no cache size is readable.
+cpu_cache_largest_kib() {
+    for cclk_dir in /sys/devices/system/cpu/cpu[0-9]*/cache/index[0-9]*; do
+        [ -r "$cclk_dir/size" ] || continue
+        printf '%s %s\n' "$(cat "$cclk_dir/size" 2>/dev/null)" "$(cat "$cclk_dir/level" 2>/dev/null)"
+    done | awk '
+        {
+            v = $1
+            mult = 1
+            if (v ~ /[Mm]$/) mult = 1024
+            else if (v ~ /[Gg]$/) mult = 1048576
+            sub(/[KkMmGg]$/, "", v)
+            if (v !~ /^[0-9]+$/) next
+            kib = v * mult
+            if (kib > best) {
+                best = kib
+                lvl = $2
+            }
+        }
+        END {
+            if (!best) exit 1
+            printf "%d L%s\n", best, lvl
+        }
+    '
+}
+
 # memory_load_size_mib <workers> <max-MiB>
 # Print a per-worker buffer size in MiB for <workers> memory load workers: at
 # most <max-MiB>, so that all buffers together stay within a quarter of
-# MemAvailable, and at least 4. Prints <max-MiB> when MemAvailable is not
-# readable. Returns 3 for non-numeric input.
+# MemAvailable, and at least 4. A size below twice the largest CPU cache
+# (cpu_cache_largest_kib) would let the loop run from the cache instead of
+# memory, so it is raised to that floor, also above <max-MiB>, while all
+# buffers still fit in half of MemAvailable. Prints <max-MiB> when MemAvailable is not readable. Returns 3
+# for non-numeric input.
 memory_load_size_mib() {
     is_unsigned_number "${1:-}" && is_unsigned_number "${2:-}" || return 3
     [ "$1" -gt 0 ] || return 3
@@ -16833,15 +16866,103 @@ memory_load_size_mib() {
     mlsm_size=$((mlsm_kb / 1024 / 4 / $1))
     [ "$mlsm_size" -le "$2" ] || mlsm_size=$2
     [ "$mlsm_size" -ge 4 ] || mlsm_size=4
+    mlsm_cache=$(cpu_cache_largest_kib 2>/dev/null | awk '{ print $1 }')
+    if is_unsigned_number "$mlsm_cache"; then
+        mlsm_floor=$(((mlsm_cache * 2 + 1023) / 1024))
+        if [ "$mlsm_size" -lt "$mlsm_floor" ] && [ $((mlsm_floor * $1 * 1024)) -le $((mlsm_kb / 2)) ]; then
+            mlsm_size=$mlsm_floor
+        fi
+    fi
     printf '%s\n' "$mlsm_size"
 }
 
-# memory_load_workers_start <bandwidth|latency> <seconds> <workers> <size-MiB> <dir>
+# process_descendants <pid> [pid...]
+# Print "<pid> <starttime>" for every descendant of the given PIDs (children,
+# grandchildren and so on) from one /proc/<pid>/stat scan, the start time in
+# clock ticks since boot so a caller can tell a reused PID apart. The command
+# name may contain spaces, so the fields are read after its closing ")".
+# Returns 1 when no given PID has a descendant.
+process_descendants() {
+    [ "$#" -gt 0 ] || return 1
+    for pd_root in "$@"; do
+        is_unsigned_number "$pd_root" || return 1
+    done
+    for pd_stat in /proc/[0-9]*/stat; do
+        { read -r pd_line <"$pd_stat"; } 2>/dev/null || continue
+        pd_pid=${pd_line%% *}
+        pd_rest=${pd_line##*) }
+        printf '%s %s\n' "$pd_pid" "$pd_rest"
+    done | awk -v roots="$*" '
+        {
+            parent[$1] = $3
+            start[$1] = $21
+        }
+        END {
+            changed = 1
+            nr = split(roots, r, " ")
+            for (i = 1; i <= nr; i++) {
+                want[r[i]] = 1
+                root[r[i]] = 1
+            }
+            while (changed) {
+                changed = 0
+                for (p in parent) {
+                    if (!(p in want) && (parent[p] in want)) {
+                        want[p] = 1
+                        changed = 1
+                    }
+                }
+            }
+            for (p in want) {
+                if (!(p in root)) {
+                    print p, start[p]
+                    found = 1
+                }
+            }
+            exit !found
+        }
+    '
+}
+
+# process_kill_saved <signal> <saved-list>
+# Send <signal> to every "<pid> <starttime>" line of <saved-list> (from
+# process_descendants) whose process still has that start time, so processes
+# that outlived their parent are stopped without hitting a reused PID.
+process_kill_saved() {
+    pks_signal=$1
+    printf '%s\n' "$2" | while read -r pks_pid pks_start; do
+        [ -n "$pks_pid" ] || continue
+        { read -r pks_line <"/proc/$pks_pid/stat"; } 2>/dev/null || continue
+        # shellcheck disable=SC2086 # The stat fields after the command name.
+        set -- ${pks_line##*) }
+        [ "${20:-}" = "$pks_start" ] || continue
+        kill "-$pks_signal" "$pks_pid" 2>/dev/null || true
+    done
+}
+
+# process_saved_alive <saved-list>
+# Print the number of "<pid> <starttime>" lines of <saved-list> (from
+# process_descendants) whose process still runs with that start time.
+process_saved_alive() {
+    psa_n=0
+    psa_list=$(printf '%s\n' "$1" | while read -r psa_pid psa_start; do
+        [ -n "$psa_pid" ] || continue
+        { read -r psa_line <"/proc/$psa_pid/stat"; } 2>/dev/null || continue
+        # shellcheck disable=SC2086 # The stat fields after the command name.
+        set -- ${psa_line##*) }
+        [ "${20:-}" = "$psa_start" ] && printf '%s\n' "$psa_pid"
+    done)
+    [ -z "$psa_list" ] || psa_n=$(printf '%s\n' "$psa_list" | awk 'END { print NR }')
+    printf '%s\n' "$psa_n"
+}
+
+# memory_load_workers_start <bandwidth|latency> <seconds> <workers> <size-MiB> <dir> [cpu-list]
 # Start <workers> background memory load workers. Each repeats one run of an
 # image-provided tool on a <size-MiB> buffer until a monotonic deadline
 # <seconds> away, so the load lasts the whole window however fast one run is.
-# Worker i is pinned to the i-th online CPU (modulo their count) with taskset
-# when it is available, so every CPU cluster carries load.
+# Worker i is pinned with taskset, when it is available, to the i-th CPU of
+# [cpu-list] (CPU numbers separated by spaces or commas), or without a list
+# to the i-th online CPU, modulo the count, so every CPU cluster carries load.
 #   bandwidth: lmbench "bw_mem <size>m rd", else dd copying <size> MiB blocks
 #              from /dev/zero to /dev/null.
 #   latency:   lmbench "lat_mem_rd -t <size>M 16", a dependent-load pointer
@@ -16854,7 +16975,8 @@ memory_load_size_mib() {
 # LOOP_O=0 when the caller did not set them, so the memory stays loaded.
 # Sets MEMORY_LOAD_PIDS, MEMORY_LOAD_DIR and MEMORY_LOAD_TOOL (the tool, with
 # "pinned" or "unpinned", and the lmbench interval). Worker i writes the tool output to
-# <dir>/memory-load-<i>.log. Call it directly, not in a command substitution,
+# <dir>/memory-load-<i>.log and "<i> <cpu>" (the CPU "-" when unpinned) to
+# <dir>/memory-load-workers.txt. Call it directly, not in a command substitution,
 # and reap with memory_load_workers_stop. Returns 0 when the workers started,
 # 1 when no tool is available, 3 for invalid input.
 # shellcheck disable=SC2034 # MEMORY_LOAD_TOOL is read by the calling suite.
@@ -16885,7 +17007,11 @@ memory_load_workers_start() {
 
     mlws_seconds=$2
     mlws_size=$4
-    mlws_cpus=$(get_online_cpus 2>/dev/null | tr '\n' ' ')
+    if [ -n "${6:-}" ]; then
+        mlws_cpus=$(printf '%s\n' "$6" | tr ',' ' ')
+    else
+        mlws_cpus=$(get_online_cpus 2>/dev/null | tr '\n' ' ')
+    fi
     mlws_pin=unpinned
     if [ -n "$mlws_cpus" ] && command -v taskset >/dev/null 2>&1; then
         mlws_pin=pinned
@@ -16899,6 +17025,10 @@ memory_load_workers_start() {
             ;;
     esac
 
+    # memory_load_workers_stop creates the stop file before it signals.
+    mlws_stop="$MEMORY_LOAD_DIR/memory-load.stop"
+    rm -f "$mlws_stop"
+    : >"$MEMORY_LOAD_DIR/memory-load-workers.txt"
     mlws_i=0
     while [ "$mlws_i" -lt "$3" ]; do
         mlws_cpu=""
@@ -16906,17 +17036,22 @@ memory_load_workers_start() {
             # shellcheck disable=SC2086 # One word per online CPU.
             mlws_cpu=$(printf '%s\n' $mlws_cpus | awk -v i="$mlws_i" '{ c[NR - 1] = $1 } END { print c[i % NR] }')
         fi
+        printf '%s %s\n' "$mlws_i" "${mlws_cpu:--}" >>"$MEMORY_LOAD_DIR/memory-load-workers.txt"
         (
             mlww_child=""
+            mlww_tree=""
             if [ -n "${mlws_enough:-}" ]; then
                 ENOUGH=$mlws_enough
                 TIMING_O=${TIMING_O:-0}
                 LOOP_O=${LOOP_O:-0}
                 export ENOUGH TIMING_O LOOP_O
             fi
-            trap 'if [ -n "$mlww_child" ]; then kill "$mlww_child" 2>/dev/null; fi; exit 0' TERM
+            # lmbench forks its benchmark processes, so stop the whole tree;
+            # memory_load_workers_stop already signalled it when the stop
+            # file exists.
+            trap 'if [ -n "$mlww_child" ]; then [ -e "$mlws_stop" ] || mlww_tree=$(process_descendants "$mlww_child" || true); kill "$mlww_child" 2>/dev/null; process_kill_saved TERM "$mlww_tree"; fi; exit 0' TERM
             mlww_end=$(($(get_monotonic_seconds) + mlws_seconds))
-            while [ "$(get_monotonic_seconds)" -lt "$mlww_end" ]; do
+            while [ ! -e "$mlws_stop" ] && [ "$(get_monotonic_seconds)" -lt "$mlww_end" ]; do
                 case "$mlws_tool" in
                     lat_mem_rd)
                         set -- lat_mem_rd -t "${mlws_size}M" 16
@@ -16947,23 +17082,149 @@ memory_load_workers_start() {
 
 # memory_load_workers_stop [status-file]
 # Stop the workers memory_load_workers_start left running, with their current
-# tool run, and reap them through wait_pids_bounded. Writes "<pid> <status>"
-# lines to [status-file] (default <dir>/memory-load-status.txt): 0 for a
-# worker that reached its deadline or was stopped, 1 for one whose tool run
-# failed, 124 for one that had to be killed. Sets MEMORY_LOAD_FAILED to the
-# number of workers with status 1. Returns 1 when a tool run failed.
+# tool run and every process it forked (lmbench benchmp children that would
+# otherwise keep loading memory after their parent is gone), and reap them
+# through wait_pids_bounded. One /proc scan saves the whole tree after the
+# stop file tells the workers not to start another run, so the load ends
+# within one signal round trip. The forked processes get TERM, up to 2 s to exit
+# and then KILL; MEMORY_LOAD_LEFTOVER is set to the number still running after
+# the TERM wait. Writes "<pid> <status>" lines to [status-file] (default
+# <dir>/memory-load-status.txt): 0 for a worker that reached its deadline or
+# was stopped, 1 for one whose tool run failed, 124 for one that had to be
+# killed. Sets MEMORY_LOAD_FAILED to the number of workers with status 1.
+# Returns 1 when a tool run failed.
 memory_load_workers_stop() {
     MEMORY_LOAD_FAILED=0
+    MEMORY_LOAD_LEFTOVER=0
     [ -n "${MEMORY_LOAD_PIDS:-}" ] || return 0
     mlwt_status=${1:-$MEMORY_LOAD_DIR/memory-load-status.txt}
+    : >"$MEMORY_LOAD_DIR/memory-load.stop"
+    # shellcheck disable=SC2086 # One word per PID.
+    mlwt_tree=$(process_descendants $MEMORY_LOAD_PIDS || true)
+    process_kill_saved TERM "$mlwt_tree"
     for mlwt_pid in $MEMORY_LOAD_PIDS; do
         kill -TERM "$mlwt_pid" 2>/dev/null || true
     done
     # shellcheck disable=SC2086 # One word per PID.
     wait_pids_bounded 10 "$mlwt_status" $MEMORY_LOAD_PIDS || true
+    mlwt_i=0
+    while [ "$mlwt_i" -lt 40 ]; do
+        MEMORY_LOAD_LEFTOVER=$(process_saved_alive "$mlwt_tree")
+        [ "$MEMORY_LOAD_LEFTOVER" -gt 0 ] || break
+        sleep 0.05 2>/dev/null || sleep 1
+        mlwt_i=$((mlwt_i + 1))
+    done
+    [ "$MEMORY_LOAD_LEFTOVER" -eq 0 ] || process_kill_saved KILL "$mlwt_tree"
     MEMORY_LOAD_PIDS=""
     MEMORY_LOAD_FAILED=$(awk '$2 == 1 { n++ } END { print n + 0 }' "$mlwt_status" 2>/dev/null)
     [ "${MEMORY_LOAD_FAILED:-0}" -eq 0 ]
+}
+
+# memory_load_throughput [dir]
+# Print "runs=<n> MBps=<min>/<median>/<max> aggregate_MBps=<sum> idle=<n>"
+# for the lmbench bw_mem runs the last memory_load_workers_start workers
+# logged in [dir] (default MEMORY_LOAD_DIR), from the "<size-MB> <MB/s>" lines
+# bw_mem reports: the per-run rates, the sum of every worker's median rate
+# (the bandwidth the workers drew together) and the number of workers that
+# finished no run, so a suite can show the load was really applied when a
+# monitor did not react. Returns 1 when no run reported a rate (another tool,
+# or no run finished).
+memory_load_throughput() {
+    mlth_dir=${1:-${MEMORY_LOAD_DIR:-}}
+    [ -r "$mlth_dir/memory-load-workers.txt" ] || return 1
+    # Only the logs of the last start: a smaller run leaves older logs behind.
+    while read -r mlth_w _; do
+        mlth_log="$mlth_dir/memory-load-$mlth_w.log"
+        [ -r "$mlth_log" ] || continue
+        awk -v w="$mlth_w" '
+            NF == 2 && $1 ~ /^[0-9]+(\.[0-9]+)?$/ && $2 ~ /^[0-9]+(\.[0-9]+)?$/ { print w, $2; n++ }
+            END { if (!n) print w, "-" }
+        ' "$mlth_log"
+    done <"$mlth_dir/memory-load-workers.txt" | awk '
+        function med(arr, c,    a, b, x) {
+            for (a = 2; a <= c; a++) {
+                x = arr[a]
+                for (b = a - 1; b >= 1 && arr[b] > x; b--) arr[b + 1] = arr[b]
+                arr[b + 1] = x
+            }
+            return (c % 2) ? arr[(c + 1) / 2] : (arr[c / 2] + arr[c / 2 + 1]) / 2
+        }
+        $2 == "-" { idle++; next }
+        {
+            all[++n] = $2 + 0
+            if (!($1 in cnt)) wl[++nw] = $1
+            cnt[$1]++
+            v[$1, cnt[$1]] = $2 + 0
+        }
+        END {
+            if (!n) exit 1
+            for (i = 1; i <= nw; i++) {
+                k = wl[i]
+                split("", tmp)
+                for (j = 1; j <= cnt[k]; j++) tmp[j] = v[k, j]
+                sum += med(tmp, cnt[k])
+            }
+            m = med(all, n)
+            printf "runs=%d MBps=%.0f/%.0f/%.0f aggregate_MBps=%.0f idle=%d\n", n, all[1], m, all[n], sum, idle + 0
+        }'
+}
+
+# memory_load_worker_rates [dir]
+# Print one "<i>@cpu<cpu>:<runs>x<median-MBps>" word per worker of the last
+# memory_load_workers_start, from <dir>/memory-load-workers.txt and the bw_mem
+# rates in its logs, "<i>@cpu<cpu>:0" for a worker that finished no run, so a
+# log shows which CPU did not load memory. Returns 1 without a worker list.
+memory_load_worker_rates() {
+    mlwr_dir=${1:-${MEMORY_LOAD_DIR:-}}
+    [ -r "$mlwr_dir/memory-load-workers.txt" ] || return 1
+    while read -r mlwr_i mlwr_cpu; do
+        [ -n "$mlwr_i" ] || continue
+        awk -v w="$mlwr_i" -v c="$mlwr_cpu" '
+            NF == 2 && $1 ~ /^[0-9]+(\.[0-9]+)?$/ && $2 ~ /^[0-9]+(\.[0-9]+)?$/ { v[++n] = $2 + 0 }
+            END {
+                if (!n) {
+                    printf "%s@cpu%s:0\n", w, c
+                    exit
+                }
+                for (a = 2; a <= n; a++) {
+                    x = v[a]
+                    for (b = a - 1; b >= 1 && v[b] > x; b--) v[b + 1] = v[b]
+                    v[b + 1] = x
+                }
+                printf "%s@cpu%s:%dx%.0f\n", w, c, n, (n % 2) ? v[(n + 1) / 2] : (v[n / 2] + v[n / 2 + 1]) / 2
+            }
+        ' "$mlwr_dir/memory-load-$mlwr_i.log" 2>/dev/null || printf '%s@cpu%s:?\n' "$mlwr_i" "$mlwr_cpu"
+    done <"$mlwr_dir/memory-load-workers.txt" | tr '\n' ' ' | sed 's/ $//'
+    printf '\n'
+}
+
+# memory_load_plan <workers> <size-MiB> [cpu-list]
+# Print one line describing a memory load before it starts: the worker count,
+# the CPUs they are pinned to ([cpu-list] or all online CPUs), the buffer size
+# against the largest CPU cache, and MemAvailable, for the console log.
+memory_load_plan() {
+    mlp_cpus=${3:-$(get_online_cpus 2>/dev/null | tr '\n' ' ')}
+    mlp_cache=$(cpu_cache_largest_kib 2>/dev/null || printf 'unknown')
+    mlp_avail=$(awk '/^MemAvailable:/ { printf "%d", $2 / 1024; exit }' /proc/meminfo 2>/dev/null)
+    printf '%s worker(s) on CPUs %s, %s MiB buffer each (largest CPU cache %s KiB), MemAvailable %s MiB\n' \
+        "$1" "$(printf '%s\n' "$mlp_cpus" | tr ',' ' ' | awk '{ $1 = $1; print }')" "$2" "$mlp_cache" "${mlp_avail:-?}"
+}
+
+# memory_pressure_stall_us
+# Print the cumulative "some" and "full" memory stall times in microseconds
+# from /proc/pressure/memory (PSI) as "<some> <full>", so a suite can show how
+# long tasks waited on memory reclaim during a window. Returns 1 when PSI is
+# unavailable (CONFIG_PSI, psi=0).
+memory_pressure_stall_us() {
+    awk '
+        $1 == "some" || $1 == "full" {
+            for (i = 2; i <= NF; i++) if ($i ~ /^total=/) t[$1] = substr($i, 7)
+        }
+        END {
+            if (t["some"] == "") exit 1
+            printf "%s %s\n", t["some"], (t["full"] == "" ? 0 : t["full"])
+        }
+    ' /proc/pressure/memory 2>/dev/null
 }
 
 # file_read_batch_ns <file> <count> [<expected-first-line>]
