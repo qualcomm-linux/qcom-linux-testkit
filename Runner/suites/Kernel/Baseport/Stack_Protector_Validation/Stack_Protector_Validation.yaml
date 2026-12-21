@@ -1,0 +1,15 @@
+metadata:
+  name: Stack_Protector_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate kernel stack protector configuration and per-task stack canaries through LKDTM REPORT_STACK_CANARY when available"
+  os:
+    - linux
+  scope:
+    - functional
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Stack_Protector_Validation
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Stack_Protector_Validation.res || true

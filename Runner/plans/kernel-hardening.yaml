@@ -1,0 +1,29 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: kernel-hardening
+    description: "Kernel security feature coverage (PAN, stack protector, SCS, kCFI, kernel PAC, BTI, LSE atomics) without destructive LKDTM exercises"
+    maintainer:
+        - Qualcomm Linux Testkit
+    os:
+        - linux
+    scope:
+        - functional
+
+run:
+    steps:
+        - cd Runner
+        - $PWD/suites/Kernel/Baseport/PAN_Validation/run.sh || true
+        - $PWD/utils/send-to-lava.sh $PWD/suites/Kernel/Baseport/PAN_Validation/PAN_Validation.res || true
+        - $PWD/suites/Kernel/Baseport/Stack_Protector_Validation/run.sh || true
+        - $PWD/utils/send-to-lava.sh $PWD/suites/Kernel/Baseport/Stack_Protector_Validation/Stack_Protector_Validation.res || true
+        - $PWD/suites/Kernel/Baseport/Shadow_Call_Stack_Validation/run.sh || true
+        - $PWD/utils/send-to-lava.sh $PWD/suites/Kernel/Baseport/Shadow_Call_Stack_Validation/Shadow_Call_Stack_Validation.res || true
+        - $PWD/suites/Kernel/Baseport/Kernel_CFI_Validation/run.sh || true
+        - $PWD/utils/send-to-lava.sh $PWD/suites/Kernel/Baseport/Kernel_CFI_Validation/Kernel_CFI_Validation.res || true
+        - $PWD/suites/Kernel/Baseport/Kernel_PAuth_Validation/run.sh || true
+        - $PWD/utils/send-to-lava.sh $PWD/suites/Kernel/Baseport/Kernel_PAuth_Validation/Kernel_PAuth_Validation.res || true
+        - $PWD/suites/Kernel/Baseport/BTI_Validation/run.sh || true
+        - $PWD/utils/send-to-lava.sh $PWD/suites/Kernel/Baseport/BTI_Validation/BTI_Validation.res || true
+        - $PWD/suites/Kernel/Baseport/LSE_Atomics_Validation/run.sh || true
+        - $PWD/utils/send-to-lava.sh $PWD/suites/Kernel/Baseport/LSE_Atomics_Validation/LSE_Atomics_Validation.res || true
+        - $PWD/utils/result_parse.sh
