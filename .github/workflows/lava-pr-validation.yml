@@ -128,11 +128,14 @@ jobs:
           retention-days: 30
 
   validate:
+    # The queue number in the name lets new requests find an idle queue.
+    name: validate (slot ${{ needs.request.outputs.validation_slot }})
     needs: request
     if: github.repository == 'qualcomm-linux/qcom-linux-testkit' && github.ref == 'refs/heads/main'
     environment: lava-foundries
     runs-on: ubuntu-latest
     # Three native queues cap validation jobs across manual and approval runs.
+    # A new request takes the lowest queue no other active run holds.
     # Pending jobs wait without occupying a hosted runner or replacing each other.
     concurrency:
       group: testkit-lava-foundries-slot-${{ needs.request.outputs.validation_slot }}

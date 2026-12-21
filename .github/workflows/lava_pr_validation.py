@@ -427,6 +427,32 @@ def test_revision(gh, pr, sha):
                      "updating the PR, no hardware jobs were submitted")
 
 
+VALIDATION_SLOTS = 3
+VALIDATE_JOB = re.compile(r"validate(?: \(slot ([1-9])\))?")
+
+
+def free_validation_slot(gh, run_id, run_number):
+    """Lowest queue no other active validation run holds, else the run-number queue."""
+    fallback = (int(run_number) - 1) % VALIDATION_SLOTS + 1
+    endpoint = f"/repos/{REPOSITORY}/actions"
+    busy = set()
+    try:
+        runs = gh.get(f"{endpoint}/workflows/lava-pr-validation.yml/runs", per_page=50)["workflow_runs"]
+        for run in runs:
+            if str(run.get("id")) == run_id or run.get("status") == "completed":
+                continue
+            # The validate job name carries the queue it waits on or holds.
+            for job in gh.pages(f"{endpoint}/runs/{run['id']}/jobs", key="jobs", per_page=100):
+                match = VALIDATE_JOB.fullmatch(job.get("name", ""))
+                if match and match.group(1) and job.get("status") != "completed":
+                    busy.add(int(match.group(1)))
+    except (APIError, KeyError, TypeError) as error:
+        print(f"Validation queue lookup failed ({error}), using queue {fallback}")
+        return fallback
+    free = [slot for slot in range(1, VALIDATION_SLOTS + 1) if slot not in busy]
+    return free[0] if free else fallback
+
+
 def begin_request(folder):
     """Bind the PR SHA before waiting for a runner, without executing PR code."""
     gh = github()
@@ -436,9 +462,6 @@ def begin_request(folder):
     number = os.environ["PR_NUMBER"]
     if any(not re.fullmatch(r"[1-9][0-9]{0,19}", value) for value in (run_id, attempt, run_number, number)):
         raise ValueError("Invalid run, attempt, workflow run number or PR number")
-    # Run numbers distribute new requests over three queues and stay fixed on
-    # reruns. GitHub holds each queue's lock for the entire validation job.
-    validation_slot = (int(run_number) - 1) % 3 + 1
     pr = gh.get(f"/repos/{REPOSITORY}/pulls/{number}")
     if pr["state"] != "open" or pr["base"]["ref"] != "main":
         raise ValueError("Select an open PR targeting main")
@@ -451,6 +474,14 @@ def begin_request(folder):
         raise ValueError("revision must be a full lowercase commit SHA")
     if previous and previous["pr"] != int(number):
         raise ValueError("Rerun PR differs from the saved request")
+    # A new request takes the lowest idle queue of three. A rerun keeps its
+    # saved queue, older requests used the run-number queue. GitHub holds
+    # each queue's lock for the entire validation job.
+    validation_slot = previous.get("validation_slot") if previous else None
+    if previous and validation_slot not in range(1, VALIDATION_SLOTS + 1):
+        validation_slot = (int(run_number) - 1) % VALIDATION_SLOTS + 1
+    if not previous:
+        validation_slot = free_validation_slot(gh, run_id, run_number)
     baseline_input = os.environ.get("INCLUDE_META_QCOM", "true").lower()
     if baseline_input not in {"true", "false"}:
         raise ValueError("include_meta_qcom must be true or false")
@@ -461,7 +492,7 @@ def begin_request(folder):
     if comparison.get("status") not in {"identical", "ahead"}:
         raise ValueError("Requested revision is not an ancestor of the current PR head")
     context = dict(pr=int(number), sha=sha, run_id=run_id, run_attempt=attempt, lava_url=LAVA,
-                   include_meta_qcom=include_meta_qcom,
+                   include_meta_qcom=include_meta_qcom, validation_slot=validation_slot,
                    submit_requested=os.environ.get("SUBMIT_REQUEST", "false") == "true")
     if previous:
         # Do not silently change what an existing run tests when it is retried.
@@ -523,7 +554,7 @@ def resolve_request():
         # own outcome so reporting errors do not become hardware failures.
         validators = [job for job in gh.pages(
             f"{endpoint}/runs/{run_id}/attempts/{attempt}/jobs", key="jobs", per_page=100)
-            if job.get("name") == "validate" and str(job.get("run_id")) == run_id
+            if VALIDATE_JOB.fullmatch(job.get("name", "")) and str(job.get("run_id")) == run_id
             and str(job.get("run_attempt")) == attempt]
         if len(validators) != 1 or validators[0].get("status") != "completed":
             raise ValueError("The completed validation job could not be identified for this attempt")
