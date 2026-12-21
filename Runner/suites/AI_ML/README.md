@@ -9,6 +9,10 @@ an independent result.
   QNN tool readiness.
 - `TFLite_Benchmark_GPU` uses TFLite's built-in GPU delegate and is not
   reported as QNN coverage.
+- Model variant definitions reuse a runner with another graph and publish
+  their own result name through `--result-name`, for example
+  `AI_ML_Tflite_Benchmark_GPU_1_thread_googlenet_quantized.tflite` and
+  `AI_ML_Tflite_Benchmark_QNNHTP_1_thread_fcn_resnet50_quantized.tflite`.
 
 Models are external test assets. Provision the required `.tflite` file on the
 device and pass its path through `--model` or `TFLITE_MODEL`. This is the
@@ -175,6 +179,8 @@ empty, the workflow sets it to the staged file:
 | CPU, three threads | `inception-v3-w8a8.tflite` |
 | GPU, one thread | `inception-v3-w8a8.tflite` |
 | QNN HTP, one thread | `yolov8_det_w8a8.tflite` |
+| GPU, one thread, GoogLeNet | `googlenet-w8a8.tflite` |
+| QNN HTP, one thread, FCN-ResNet50 | `fcn-resnet50-w8a8.tflite` |
 
 An explicit `TFLITE_MODEL` is kept and nothing is staged for that definition.
 A file name that is not in the bundle is logged with the available graphs and
