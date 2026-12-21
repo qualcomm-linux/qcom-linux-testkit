@@ -137,25 +137,34 @@ coresight_find_pair() (
 )
 
 # coresight_write <attribute> <value>
-# Write/read back an enable flag. No stdout, return nonzero on failure.
+# Write/read back an enable flag. No stdout, return nonzero on failure. With
+# CORESIGHT_WRITE_LOG=1 each write is logged to stderr with its status, the
+# kernel's error and the value read back, so a console log shows every step.
 coresight_write() (
     cs_attribute="$1"
     cs_setting="$2"
+    cs_status=0
+    cs_err=""
     case "$cs_attribute" in
         */enable_sink)
             cs_component=${cs_attribute%/*}
             CS_BASE=${cs_component%/*}
             if [ "$cs_setting" = 1 ]; then
-                cs_enable_sink "${cs_component##*/}" || exit 1
+                cs_err=$(cs_enable_sink "${cs_component##*/}" 2>&1) || cs_status=1
             else
-                cs_disable_sink "${cs_component##*/}" || exit 1
+                cs_err=$(cs_disable_sink "${cs_component##*/}" 2>&1) || cs_status=1
             fi
             ;;
         *)
-            printf '%s\n' "$cs_setting" >"$cs_attribute" || exit 1
+            cs_err=$( (printf '%s\n' "$cs_setting" >"$cs_attribute") 2>&1) || cs_status=1
             ;;
     esac
-    [ "$(cat "$cs_attribute")" = "$cs_setting" ]
+    cs_read=$(cat "$cs_attribute" 2>/dev/null) || cs_read=unreadable
+    if [ "${CORESIGHT_WRITE_LOG:-0}" = 1 ]; then
+        cs_err=$(printf '%s\n' "$cs_err" | sed '$!d; s/.*: //')
+        log_info "[sysfs] ${cs_attribute#/sys/bus/coresight/devices/} <- $cs_setting: status $cs_status${cs_err:+ ($cs_err)}, reads back $cs_read" >&2
+    fi
+    [ "$cs_status" -eq 0 ] && [ "$cs_read" = "$cs_setting" ]
 )
 
 # coresight_restore
@@ -887,6 +896,85 @@ coresight_tmc_full() {
         *) return 2 ;;
     esac
     [ $((ctf_sts & 1)) -eq 1 ]
+}
+
+# coresight_log_environment
+# Log the kernel release, board and SoC identity, OS build and CoreSight
+# kernel configuration at the start of a run.
+coresight_log_environment() {
+    log_info "[env] kernel $(uname -r 2>/dev/null || printf 'unknown')"
+    cle_model=$( (tr -d '\000' </proc/device-tree/model) 2>/dev/null) || cle_model=unknown
+    log_info "[env] board $cle_model"
+    log_soc_info
+    cle_os=$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null | tr -d '"')
+    log_info "[env] os ${cle_os:-unknown}"
+    cle_cfg=""
+    for cle_sym in CORESIGHT CORESIGHT_LINK_AND_SINK_TMC CORESIGHT_STM CORESIGHT_SOURCE_ETM4X CORESIGHT_TPDM CORESIGHT_TPDA CORESIGHT_TNOC CORESIGHT_CTCU; do
+        cle_cfg="$cle_cfg $cle_sym=$(kernel_config_state "CONFIG_$cle_sym" 2>/dev/null || printf '?')"
+    done
+    log_info "[env] config$cle_cfg"
+}
+
+# coresight_log_device <sysfs-root> <device-name>
+# Log a CoreSight device with its device-tree node, driver and output
+# targets, so the console shows which instance a test selected.
+coresight_log_device() {
+    cld_dev="$1/$2"
+    cld_node=$(coresight_dt_node "$cld_dev" 2>/dev/null || printf 'none')
+    cld_drv=$(readlink -f "$cld_dev/../driver" 2>/dev/null || printf 'unbound')
+    log_info "[device] $2: dt=${cld_node#/sys/firmware/devicetree/base} driver=${cld_drv##*/} outputs=$(coresight_out_targets "$cld_dev" | tr '\n' ' ')"
+}
+
+# coresight_log_tmc <sysfs-root> <label>
+# Log the raw management registers of every TMC (ctl, mode, sts, rwp, rrp,
+# ffsr), one line per TMC.
+coresight_log_tmc() {
+    for clt_dev in "$1"/*; do
+        [ -r "$clt_dev/mgmt/ctl" ] || continue
+        clt_line=""
+        for clt_reg in ctl mode sts rwp rrp ffsr; do
+            clt_v=$(cat "$clt_dev/mgmt/$clt_reg" 2>/dev/null || printf '?')
+            clt_line="$clt_line $clt_reg=$clt_v"
+        done
+        log_info "[$2] ${clt_dev##*/}:$clt_line enable_sink=$(cat "$clt_dev/enable_sink" 2>/dev/null || printf '-')"
+    done
+}
+
+# coresight_log_ids <label> <trace-ids-file>
+# Log a coresight_frame_id_bytes or coresight_frame_id_summary file, one
+# trace ID per line, at most 32 lines.
+coresight_log_ids() {
+    if [ -s "$2" ]; then
+        log_file_with_label "$1" "$2" 32
+    else
+        log_info "[$1] no framed trace data"
+    fi
+}
+
+# coresight_log_hex <label> <file> [max-bytes]
+# Log a bounded hexdump of a trace file (default the first 128 bytes) with
+# a truncation note naming the full size and file.
+coresight_log_hex() {
+    clh_max=${3:-128}
+    clh_total=$(wc -c <"$2" 2>/dev/null | tr -d ' ')
+    case "$clh_total" in ''|*[!0-9]*) clh_total=0 ;; esac
+    if [ "$clh_total" -eq 0 ]; then
+        log_info "[$1] empty, 0 bytes"
+        return 0
+    fi
+    od -A x -t x1 -v -N "$clh_max" "$2" 2>/dev/null >"$2.hex" || return 0
+    log_file_with_label "$1" "$2.hex" 16
+    rm -f "$2.hex"
+    [ "$clh_total" -le "$clh_max" ] ||
+        log_info "[$1] first $clh_max of $clh_total bytes shown, full trace at $2"
+}
+
+# coresight_log_faults <fault-file> [label]
+# Log the kernel fault block found by coresight_kernel_faults, at most 40
+# lines, escaped so LAVA does not act on records inside it.
+coresight_log_faults() {
+    [ -s "$1" ] || return 0
+    log_file_with_label_escaped "${2:-kernel-faults}" "$1" 40
 }
 
 # coresight_sink_capacity <sink-dir>
