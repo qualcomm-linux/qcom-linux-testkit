@@ -15246,6 +15246,32 @@ numeric_min_median_max() {
         }'
 }
 
+# numeric_min_median_max_censored <file>
+# Like numeric_min_median_max for lines that are a number or a right-censored
+# ">number" (the true value is above it, e.g. an event that did not happen
+# within a window). Censored values rank above every plain value, ordered by
+# their bound. Prints "<count> <min> <median> <max>"; a value that is, or
+# that averages, a censored one is printed with a ">" prefix and is a lower
+# bound. Returns 1 when the file holds no value.
+numeric_min_median_max_censored() {
+    grep -E '^>?[0-9]+(\.[0-9]+)?$' "$1" 2>/dev/null | awk '
+        { c = (substr($1, 1, 1) == ">"); v = c ? substr($1, 2) + 0 : $1 + 0; printf "%d %s\n", c, v }
+    ' | sort -k1,1n -k2,2n | awk '
+        { c[NR] = $1; v[NR] = $2 }
+        function show(x, cen) { return sprintf("%s%.3f", cen ? ">" : "", x) }
+        END {
+            if (NR == 0) exit 1
+            if (NR % 2) {
+                m = (NR + 1) / 2
+                med = show(v[m], c[m])
+            } else {
+                m = NR / 2
+                med = show((v[m] + v[m + 1]) / 2, c[m] || c[m + 1])
+            }
+            printf "%d %s %s %s\n", NR, show(v[1], c[1]), med, show(v[NR], c[NR])
+        }'
+}
+
 # ns_delta_ms <nanoseconds> [subtract-nanoseconds]
 # Print <nanoseconds> minus the optional offset, in milliseconds with three
 # decimals, clamped at 0. Returns 1 for a non-numeric input.
@@ -16667,6 +16693,128 @@ dir_free_kb() {
     dfk_v=$(df -Pk "$1" 2>/dev/null | awk 'NR == 2 { print $4 }')
     is_unsigned_number "$dfk_v" || return 1
     printf '%s\n' "$dfk_v"
+}
+
+# keyed_samples_stats <file> <phase> [from-ms] [to-ms]
+# Read "<phase> <key> <value> <ms>" sample lines and print
+# "<key> <count> <min> <median> <max>" for every key sampled in <phase>, in
+# first-seen order, using only samples whose timestamp lies in
+# [from-ms, to-ms] when those bounds are given. The median of an even count is
+# the lower middle value, so it is always a sampled level. Returns 1 when no
+# sample matches, 3 for an unreadable file.
+keyed_samples_stats() {
+    [ -r "${1:-}" ] && [ -n "${2:-}" ] || return 3
+    awk -v phase="$2" -v from="${3:-}" -v to="${4:-}" '
+        $1 == phase && NF >= 4 && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ {
+            if (from != "" && $4 + 0 < from + 0) next
+            if (to != "" && $4 + 0 > to + 0) next
+            if (!($2 in cnt)) order[++n] = $2
+            cnt[$2]++
+            val[$2, cnt[$2]] = $3
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                k = order[i]
+                c = cnt[k]
+                for (a = 1; a <= c; a++) v[a] = val[k, a] + 0
+                for (a = 2; a <= c; a++) {
+                    x = v[a]
+                    for (b = a - 1; b >= 1 && v[b] > x; b--) v[b + 1] = v[b]
+                    v[b + 1] = x
+                }
+                printf "%s %d %.0f %.0f %.0f\n", k, c, v[1], v[int((c + 1) / 2)], v[c]
+            }
+            exit !n
+        }
+    ' "$1"
+}
+
+# keyed_samples_first_crossing <file> <phase> <key> <ge|le> <threshold> [from-ms]
+# Print the timestamp of the first "<phase> <key> <value> <ms>" sample, at or
+# after [from-ms], whose value is greater than or equal to (ge) or less than or
+# equal to (le) <threshold>. Returns 1 when no sample crosses, 3 for invalid
+# input.
+keyed_samples_first_crossing() {
+    [ -r "${1:-}" ] && [ -n "${2:-}" ] && [ -n "${3:-}" ] || return 3
+    case "${4:-}" in
+        ge|le) ;;
+        *) return 3 ;;
+    esac
+    is_unsigned_number "${5:-}" || return 3
+    awk -v phase="$2" -v key="$3" -v op="$4" -v thr="$5" -v from="${6:-}" '
+        $1 == phase && $2 == key && NF >= 4 && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ {
+            if (from != "" && $4 + 0 < from + 0) next
+            if ((op == "ge" && $3 + 0 >= thr + 0) || (op == "le" && $3 + 0 <= thr + 0)) {
+                print $4
+                found = 1
+                exit
+            }
+        }
+        END {
+            exit !found
+        }
+    ' "$1"
+}
+
+# keyed_samples_changes <file> <phase> <key> [max]
+# Print the value changes of <key> in <phase> of a "<phase> <key> <value> <ms>"
+# sample file as one line of "<ms>:<old>-><new>" words, the first value as
+# "<ms>:<value>", so a log shows when a signal rose and fell. At most [max]
+# changes (default 12) are listed, then "+<n> more". Returns 1 when the key has
+# no sample in <phase>, 3 for an unreadable file.
+keyed_samples_changes() {
+    [ -r "${1:-}" ] && [ -n "${2:-}" ] && [ -n "${3:-}" ] || return 3
+    awk -v phase="$2" -v key="$3" -v max="${4:-12}" '
+        $1 == phase && $2 == key && NF >= 4 && $3 ~ /^[0-9]+$/ {
+            if (!n++) {
+                out = $4 ":" $3
+            } else if ($3 != last) {
+                if (++c <= max) out = out " " $4 ":" last "->" $3
+            }
+            last = $3
+        }
+        END {
+            if (!n) exit 1
+            if (c > max) out = out " +" (c - max) " more"
+            print out
+        }
+    ' "$1"
+}
+
+# keyed_samples_longest_run <file> <phase> <key>
+# Print "<samples> <span-ms> <value> <start-ms>" for the longest run of
+# unchanged values of <key> in <phase> of a "<phase> <key> <value> <ms>"
+# sample file, by span and then by sample count, so a caller can tell a
+# value that was held for a while from one that kept changing. Returns 1
+# when the key has no sample in <phase>, 3 for an unreadable file.
+keyed_samples_longest_run() {
+    [ -r "${1:-}" ] && [ -n "${2:-}" ] && [ -n "${3:-}" ] || return 3
+    awk -v phase="$2" -v key="$3" '
+        function close_run() {
+            if (rn && (t1 - t0 > bs || (t1 - t0 == bs && rn > bn))) {
+                bn = rn
+                bs = t1 - t0
+                bv = rv
+                bt = t0
+            }
+        }
+        $1 == phase && $2 == key && NF >= 4 && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ {
+            if (!rn || $3 != rv) {
+                close_run()
+                rn = 0
+                rv = $3
+                t0 = $4 + 0
+            }
+            rn++
+            t1 = $4 + 0
+            n++
+        }
+        END {
+            if (!n) exit 1
+            close_run()
+            printf "%d %.0f %s %.0f\n", bn, bs, bv, bt
+        }
+    ' "$1"
 }
 
 # memory_load_size_mib <workers> <max-MiB>
