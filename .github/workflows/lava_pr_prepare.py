@@ -162,6 +162,10 @@ def check_download(url, access=None, download_path=None):
             parsed.port not in {None, 443} or parsed.fragment or
             (parsed.hostname != "qli-prod-artifacts.qualcomm.com" and not public)):
         raise ValueError("Artifact URL is outside the configured HTTPS artifact service")
+    if parsed.query:
+        # Configured and pinned URLs are token-authenticated object URLs. A
+        # query string would carry a pre-signed S3/CDN credential, refuse it.
+        raise ValueError(f"Artifact URL must be a token-authenticated object URL, not a pre-signed URL: {parsed.path}")
     access = {} if access is None else access
     headers = {}
     if not public:

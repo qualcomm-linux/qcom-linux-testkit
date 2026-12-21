@@ -1302,6 +1302,11 @@ class ModelBundleTests(unittest.TestCase):
             with self.subTest(members=members), self.assertRaisesRegex(ValueError, message):
                 self.inspect(members)
 
+    def test_presigned_urls_are_refused(self):
+        for query in ("X-Amz-Signature=abc&X-Amz-Credential=x", "Expires=1&Signature=s&Key-Pair-Id=k"):
+            with self.subTest(query=query), self.assertRaisesRegex(ValueError, "not a pre-signed URL"):
+                preparation.check_download(QLI_MEDIA + "AI_ML/classification.tar.gz?" + query, {"qli_token": "t"})
+
     def test_rerun_without_a_pinned_bundle_needs_a_new_run(self):
         with self.assertRaisesRegex(ValueError, "No aiml media bundle is pinned"):
             self.inspect(["model.tflite"], urls={})
