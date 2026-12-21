@@ -9,6 +9,7 @@ from pathlib import Path, PurePosixPath
 import json
 import os
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -1211,6 +1212,104 @@ class FlashVariantTests(unittest.TestCase):
                 config = dict(self.config, flash_variants={group: {"rb3gen2-core-kit": name}})
                 with self.assertRaisesRegex(ValueError, "Invalid flash variant"):
                     preparation.resolve_flash_variants(Mock(), config, {"sha": "f" * 40}, "rb3gen2-core-kit")
+
+
+AIML_CPU = "Runner/suites/AI_ML/TFLite_Benchmark_CPU/AI_ML_Tflite_Benchmark_CPU_3_thread_inception_v3_quant.tflite.yaml"
+AIML_HTP = "Runner/suites/AI_ML/TFLite_Benchmark_QNNHTP/AI_ML_Tflite_Benchmark_QNNHTP_1_thread_yolov8_det_quantized.tflite.yaml"
+AIML_GRAPH = "/home/testkit-media/aiml/classification/inception-v3-w8a8.tflite"
+
+
+def aiml_documents(steps=None, assets=("inception-v3-w8a8.tflite", "missing-graph.tflite")):
+    """Benchmark YAMLs as PR #769 shapes them, each naming its bundled graph."""
+    documents = {}
+    for path, asset in zip((AIML_CPU, AIML_HTP), assets):
+        documents[path] = {
+            "metadata": {"name": PurePosixPath(path).stem, "format": "Lava-Test Test Definition 1.0"},
+            "params": {"TFLITE_TIMEOUT": "120", "TFLITE_MODEL": None, "TFLITE_MODEL_ASSET": asset},
+            "run": {"steps": steps or [
+                f"cd {PurePosixPath(path).parent}",
+                './run.sh --timeout "${TFLITE_TIMEOUT:-120}" ${TFLITE_MODEL:+--model "$TFLITE_MODEL"} || true']}}
+    return documents | {DEFINITION: {"metadata": {"name": "Example"}, "run": {"steps": ["./run.sh"]}}}
+
+
+class ModelStagingTests(unittest.TestCase):
+    def stage(self, documents, params=None):
+        job = template_jobs()["pre-merge-basic"]
+        job["actions"][0]["deploy"]["rootfs_image"] = "image/rootfs.img"
+        definitions = job["actions"][-1]["test"]["definitions"]
+        for path in (AIML_CPU, AIML_HTP):
+            definitions.append({"name": PurePosixPath(path).stem, "path": path, "repository": SOURCE_URL,
+                                "from": "url", "params": dict(params or {})})
+        bundles = {"aiml": dict(url=QLI_MEDIA + "AI_ML/classification.tar.gz", sha256sum="3" * 64,
+                                models={"inception-v3-w8a8.tflite": AIML_GRAPH})}
+        resolve = Mock(side_effect=bundles.__getitem__)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            preparation.stage_media(job, documents, resolve, "fixture-token-name")
+        return job, {item["name"]: item.get("params", {}) for item in definitions}, resolve, output.getvalue()
+
+    def test_named_graph_is_staged_and_unknown_graph_is_left_unset(self):
+        job, params, resolve, output = self.stage(aiml_documents())
+        resolve.assert_called_once_with("aiml")
+        overlay = job["actions"][0]["deploy"]["qcomflash"]["overlays"]["testkit-aiml"]
+        self.assertEqual(overlay, dict(url=QLI_MEDIA + "AI_ML/classification.tar.gz", sha256sum="3" * 64,
+                                       headers={"QLIAuthorization": "fixture-token-name"},
+                                       format="tar", compression="gz", path="/home/testkit-media/aiml"))
+        self.assertEqual(params[PurePosixPath(AIML_CPU).stem], {"TFLITE_MODEL": AIML_GRAPH})
+        self.assertEqual(params[PurePosixPath(AIML_HTP).stem], {})
+        self.assertIn("names missing-graph.tflite, the AI/ML bundle has inception-v3-w8a8.tflite", output)
+
+    def test_explicit_model_or_no_asset_is_not_staged(self):
+        for documents, override in ((aiml_documents(), {"TFLITE_MODEL": "/opt/models/own.tflite"}),
+                                    (aiml_documents(assets=(None, "")), {})):
+            with self.subTest(override=override):
+                job, params, resolve, output = self.stage(documents, override)
+                resolve.assert_not_called()
+                self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+                self.assertEqual(params[PurePosixPath(AIML_CPU).stem], override)
+
+    def test_yaml_must_consume_the_model_parameter(self):
+        with self.assertRaisesRegex(ValueError, "does not consume TFLITE_MODEL"):
+            self.stage(aiml_documents(steps=['./run.sh --timeout "${TFLITE_TIMEOUT:-120}"']))
+
+
+class ModelBundleTests(unittest.TestCase):
+    def inspect(self, members, saved=None, urls=None):
+        def download(url, access, download_path=None):
+            with tarfile.open(download_path, "w:gz") as archive:
+                for member in members:
+                    info = tarfile.TarInfo(member)
+                    info.size = 4
+                    archive.addfile(info, io.BytesIO(b"TFL3"))
+            return dict(sha256sum="4" * 64, bytes=Path(download_path).stat().st_size)
+        cache = {}
+        access = {}
+        with patch.object(preparation, "check_download", side_effect=download), redirect_stdout(io.StringIO()):
+            return preparation.media_asset("aiml", urls if urls is not None else {"aiml": QLI_MEDIA + "AI_ML/classification.tar.gz"},
+                                           saved, cache, access, access)
+
+    def test_graph_names_map_to_staged_paths(self):
+        metadata = self.inspect(["classification/inception-v3-w8a8.tflite", "./googlenet-w8a8.tflite",
+                                 "classification/labels.txt"])
+        self.assertEqual(metadata["models"], {
+            "googlenet-w8a8.tflite": "/home/testkit-media/aiml/googlenet-w8a8.tflite",
+            "inception-v3-w8a8.tflite": AIML_GRAPH})
+
+    def test_rejects_bundles_without_unique_graphs(self):
+        for members, message in ((["classification/labels.txt"], "no .tflite graphs"),
+                                 (["a/model.tflite", "b/model.tflite"], "model.tflite is ambiguous"),
+                                 (["a b/model.tflite"], "not a portable shell path")):
+            with self.subTest(members=members), self.assertRaisesRegex(ValueError, message):
+                self.inspect(members)
+
+    def test_presigned_urls_are_refused(self):
+        for query in ("X-Amz-Signature=abc&X-Amz-Credential=x", "Expires=1&Signature=s&Key-Pair-Id=k"):
+            with self.subTest(query=query), self.assertRaisesRegex(ValueError, "not a pre-signed URL"):
+                preparation.check_download(QLI_MEDIA + "AI_ML/classification.tar.gz?" + query, {"qli_token": "t"})
+
+    def test_rerun_without_a_pinned_bundle_needs_a_new_run(self):
+        with self.assertRaisesRegex(ValueError, "No aiml media bundle is pinned"):
+            self.inspect(["model.tflite"], urls={})
 
 
 if __name__ == "__main__":

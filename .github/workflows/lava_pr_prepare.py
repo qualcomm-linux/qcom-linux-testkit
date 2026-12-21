@@ -162,6 +162,10 @@ def check_download(url, access=None, download_path=None):
             parsed.port not in {None, 443} or parsed.fragment or
             (parsed.hostname != "qli-prod-artifacts.qualcomm.com" and not public)):
         raise ValueError("Artifact URL is outside the configured HTTPS artifact service")
+    if parsed.query:
+        # Configured and pinned URLs are token-authenticated object URLs. A
+        # query string would carry a pre-signed S3/CDN credential, refuse it.
+        raise ValueError(f"Artifact URL must be a token-authenticated object URL, not a pre-signed URL: {parsed.path}")
     access = {} if access is None else access
     headers = {}
     if not public:
@@ -284,7 +288,9 @@ def media_asset(name, urls, saved, cache, access, dispatcher_access):
     if name not in cache:
         try:
             pinned = (saved or {}).get(name)
-            url = pinned["url"] if pinned else urls[name]
+            url = pinned["url"] if pinned else urls.get(name)
+            if not url:
+                raise ValueError(f"No {name} media bundle is pinned for this request, start a new workflow run")
             if dispatcher_access is not access and dispatcher_access.get("qli_token") != access.get("qli_token"):
                 check_download(url, dispatcher_access)
             with tempfile.TemporaryDirectory(prefix="testkit-media-") as temporary:
@@ -294,6 +300,7 @@ def media_asset(name, urls, saved, cache, access, dispatcher_access):
                 files = 0
                 wav_parents = set()
                 video_apps = []
+                models = {}
                 deadline = time.monotonic() + 120
                 with gzip.open(archive_path, "rb") as payload:
                     with tarfile.open(fileobj=payload, mode="r|") as archive:
@@ -309,6 +316,8 @@ def media_asset(name, urls, saved, cache, access, dispatcher_access):
                                 files += 1
                                 if path.suffix.lower() == ".wav":
                                     wav_parents.add(path.parent.as_posix())
+                                if name == "aiml" and path.suffix == ".tflite":
+                                    models.setdefault(path.name, []).append(path.as_posix())
                                 if name == "test_binaries" and path.name == "iris_v4l2_test":
                                     # Inspect ELF metadata, never execute a downloaded
                                     # tool on the controller. All selected boards are ARM64.
@@ -337,9 +346,21 @@ def media_asset(name, urls, saved, cache, access, dispatcher_access):
                     if len(video_apps) != 1 or not re.fullmatch(r"[A-Za-z0-9_./-]+", video_apps[0]):
                         raise ValueError("Test_binaries archive must contain one ARM64 iris_v4l2_test at an unambiguous path")
                     metadata["directory"] = str(PurePosixPath("/home/testkit-media/tools") / PurePosixPath(video_apps[0]).parent)
+                elif name == "aiml":
+                    # Definitions name their graph by file name, so each name
+                    # must resolve to exactly one staged path.
+                    if not models:
+                        raise ValueError("AI/ML archive contains no .tflite graphs")
+                    for model, paths in models.items():
+                        if len(paths) != 1 or not re.fullmatch(r"[A-Za-z0-9_./-]+", paths[0]):
+                            raise ValueError(f"AI/ML archive graph {model} is ambiguous or not a portable shell path")
+                    metadata["models"] = {model: str(PurePosixPath("/home/testkit-media/aiml") / paths[0])
+                                          for model, paths in sorted(models.items())}
                 if pinned and metadata != pinned:
                     raise ValueError(f"{name} media changed since the original attempt, start a new workflow run")
                 print(f"Media verified: {name}, {metadata['bytes']} bytes, SHA256 {metadata['sha256sum']}")
+                if name == "aiml":
+                    print(f"AI/ML graphs: {', '.join(metadata['models'])}")
                 cache[name] = metadata
         except (ValueError, RuntimeError, OSError, tarfile.TarError, EOFError, zlib.error) as error:
             # Avoid retrying a bad bundle for every board or image variant.
@@ -386,6 +407,11 @@ def stage_media(job, documents, resolve, token_name):
                 required.append((definition, "test_binaries", "APP_FALLBACK_DIR"))
             if params.get("STREAMS", "") in {"", "/home/testkit-media/video_clips_iris.tar.gz"}:
                 name, parameter = "video", "STREAMS"
+        elif suite.startswith("Runner/suites/AI_ML/") and params.get("TFLITE_MODEL_ASSET"):
+            # TFLITE_MODEL_ASSET names a graph in the AI/ML bundle. An explicit
+            # TFLITE_MODEL is a path the job provisions itself and is kept.
+            if not params.get("TFLITE_MODEL"):
+                name, parameter = "aiml", "TFLITE_MODEL"
         if not name:
             continue
         required.append((definition, name, parameter))
@@ -428,13 +454,24 @@ def stage_media(job, documents, resolve, token_name):
             overlay.update(format="tar", compression="gz", path="/home/testkit-media/audio")
         elif name == "test_binaries":
             overlay.update(format="tar", compression="gz", path="/home/testkit-media/tools")
+        elif name == "aiml":
+            overlay.update(format="tar", compression="gz", path="/home/testkit-media/aiml")
         else:
             overlay.update(format="file", path="/home/testkit-media/video_clips_iris.tar.gz")
         overlays[key] = overlay
     images[0].clear()
     images[0].update(image)
     for definition, name, parameter in required:
-        destination = bundles[name].get("directory", "/home/testkit-media/video_clips_iris.tar.gz")
+        if name == "aiml":
+            asset = effective_params(definition, documents)["TFLITE_MODEL_ASSET"]
+            destination = bundles[name]["models"].get(asset)
+            if not destination:
+                # Leave the model unset, the runner reports an actionable SKIP.
+                print(f"Media not staged: {definition['name']} names {asset}, "
+                      f"the AI/ML bundle has {', '.join(bundles[name]['models'])}")
+                continue
+        else:
+            destination = bundles[name].get("directory", "/home/testkit-media/video_clips_iris.tar.gz")
         definition.setdefault("params", {})[parameter] = destination
         print(f"Media staged: {definition['name']} uses {parameter}={destination}")
 

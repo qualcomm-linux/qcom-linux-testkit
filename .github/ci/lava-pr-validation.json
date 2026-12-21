@@ -29,7 +29,8 @@
   "media_urls": {
     "audio": "https://qli-prod-artifacts.qualcomm.com/qli-prd-kernel-gh-artifacts/test/Audio/AudioClips.tar.gz",
     "video": "https://qli-prod-artifacts.qualcomm.com/qli-prd-kernel-gh-artifacts/test/test-media-assets/video_clips_iris.tar.gz",
-    "test_binaries": "https://qli-prod-artifacts.qualcomm.com/qli-prd-kernel-gh-artifacts/test/Test_binaries.tar.gz"
+    "test_binaries": "https://qli-prod-artifacts.qualcomm.com/qli-prd-kernel-gh-artifacts/test/Test_binaries.tar.gz",
+    "aiml": "https://qli-prod-artifacts.qualcomm.com/qli-prd-kernel-gh-artifacts/test/AI_ML/classification.tar.gz"
   },
   "postprocess_image": "ghcr.io/mwasilew/docker-mkbootimage:master",
   "groups": ["pre-merge-basic", "pre-merge-audio", "pre-merge-bt", "pre-merge-camera", "pre-merge-display-gfx", "pre-merge-gstr-video"],
