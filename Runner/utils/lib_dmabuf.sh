@@ -187,3 +187,92 @@ dmabuf_heap_find_python() {
 
     return 1
 }
+
+# dmabuf_cma_heap_paths [device-root]
+# Print the path of every DMA-BUF heap below DEVICE_ROOT (default
+# /dev/dma_heap) that exports a CMA area: the kernel default area under its
+# default_cma_region name or a legacy reserved, linux,cma or default-pool
+# name, and each other CMA area, whose heap carries the area name listed in
+# /sys/kernel/mm/cma or /sys/kernel/debug/cma. Returns 1 when none is a
+# character device.
+dmabuf_cma_heap_paths() {
+    dmabuf_cma_found=1
+    for dmabuf_cma_path in "${1:-/dev/dma_heap}"/*; do
+        [ -c "$dmabuf_cma_path" ] || continue
+        dmabuf_cma_name=${dmabuf_cma_path##*/}
+        case "$(dmabuf_heap_classify "$dmabuf_cma_name")" in
+            linux-default-cma|linux-legacy-default-cma) ;;
+            *)
+                [ -d "/sys/kernel/mm/cma/$dmabuf_cma_name" ] || [ -d "/sys/kernel/debug/cma/$dmabuf_cma_name" ] || continue
+                ;;
+        esac
+        printf '%s\n' "$dmabuf_cma_path"
+        dmabuf_cma_found=0
+    done
+    return "$dmabuf_cma_found"
+}
+
+# dmabuf_heap_names [device-root]
+# Print the entry names below DEVICE_ROOT (default /dev/dma_heap) on one line
+# for messages, or "none".
+dmabuf_heap_names() {
+    dmabuf_names=""
+    for dmabuf_names_path in "${1:-/dev/dma_heap}"/*; do
+        [ -e "$dmabuf_names_path" ] && dmabuf_names="$dmabuf_names ${dmabuf_names_path##*/}"
+    done
+    printf '%s\n' "${dmabuf_names# }" | sed 's/^$/none/'
+}
+
+# dmabuf_cycle_clients_start <work-dir> <python> <heap> <size-bytes> <clients>
+# Start <clients> concurrent dmabuf_heap_cycle.py processes that allocate,
+# verify and release <size-bytes> buffers from <heap> until
+# dmabuf_cycle_clients_stop. Latencies go to <work-dir>/client-<n>.ns.
+# Sets DMABUF_CYCLE_DIR and DMABUF_CYCLE_PIDS. Returns 1
+# when the work directory cannot be created.
+dmabuf_cycle_clients_start() {
+    DMABUF_CYCLE_DIR="$1"
+    DMABUF_CYCLE_PIDS=""
+    rm -rf "$DMABUF_CYCLE_DIR"
+    mkdir -p "$DMABUF_CYCLE_DIR" || return 1
+    dmabuf_cycle_i=1
+    while [ "$dmabuf_cycle_i" -le "$5" ]; do
+        "$2" "$TOOLS/dmabuf_heap_cycle.py" --heap "$3" --size "$4" --id "$dmabuf_cycle_i" \
+            --stop-file "$DMABUF_CYCLE_DIR/stop" --latency-out "$DMABUF_CYCLE_DIR/client-$dmabuf_cycle_i.ns" \
+            --ready "$DMABUF_CYCLE_DIR/client-$dmabuf_cycle_i.ready" \
+            --result "$DMABUF_CYCLE_DIR/client-$dmabuf_cycle_i.res" >"$DMABUF_CYCLE_DIR/client-$dmabuf_cycle_i.log" 2>&1 &
+        DMABUF_CYCLE_PIDS="$DMABUF_CYCLE_PIDS $!"
+        dmabuf_cycle_i=$((dmabuf_cycle_i + 1))
+    done
+    return 0
+}
+
+# dmabuf_cycle_clients_stop <timeout-seconds>
+# Ask the clients to finish their current cycle, wait for each of them with
+# wait_pids_bounded and print one line per client that did not report "ok"
+# ("client <n>: <result or exit status>"). Sets DMABUF_CYCLE_TOTAL to the
+# completed cycles of all clients. Returns 1 when any client failed or none
+# completed a cycle, 0 when all succeeded or none was started.
+dmabuf_cycle_clients_stop() {
+    DMABUF_CYCLE_TOTAL=0
+    [ -n "${DMABUF_CYCLE_PIDS:-}" ] || return 0
+    : >"$DMABUF_CYCLE_DIR/stop"
+    # shellcheck disable=SC2086 # One word per pid.
+    wait_pids_bounded "$1" "$DMABUF_CYCLE_DIR/exit-status" $DMABUF_CYCLE_PIDS
+    DMABUF_CYCLE_PIDS=""
+    dmabuf_cycle_bad=0
+    dmabuf_cycle_i=0
+    while read -r _dmabuf_cycle_pid dmabuf_cycle_rc; do
+        dmabuf_cycle_i=$((dmabuf_cycle_i + 1))
+        dmabuf_cycle_res=$(cat "$DMABUF_CYCLE_DIR/client-$dmabuf_cycle_i.res" 2>/dev/null)
+        case "$dmabuf_cycle_rc:$dmabuf_cycle_res" in
+            "0:ok cycles="[1-9]*)
+                DMABUF_CYCLE_TOTAL=$((DMABUF_CYCLE_TOTAL + ${dmabuf_cycle_res#ok cycles=}))
+                ;;
+            *)
+                printf 'client %s: exit %s, %s\n' "$dmabuf_cycle_i" "$dmabuf_cycle_rc" "${dmabuf_cycle_res:-no result}"
+                dmabuf_cycle_bad=1
+                ;;
+        esac
+    done <"$DMABUF_CYCLE_DIR/exit-status"
+    [ "$dmabuf_cycle_bad" -eq 0 ]
+}
