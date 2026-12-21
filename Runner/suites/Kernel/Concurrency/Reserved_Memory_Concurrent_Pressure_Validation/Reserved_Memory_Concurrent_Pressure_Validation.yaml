@@ -1,0 +1,25 @@
+metadata:
+  name: Reserved_Memory_Concurrent_Pressure_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Concurrency validation of the reserved-memory map: verifying anonymous memory clients, CMA DMA-BUF allocators and /proc/iomem readers run together while the carveout and CMA placement, System RAM and reserved ranges stay unchanged, every client's data stays intact and no OOM kill, CMA failure or kernel fault is logged"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  WORKERS: null  # Anonymous memory clients, default min(nproc, 4)
+  PRESSURE_PCT: "60"  # Share of MemAvailable the memory clients fill together
+  MAX_MB: "3072"  # Upper bound of that memory in MiB
+  CMA_CLIENTS: "2"  # Concurrent CMA heap allocators, 0 disables them
+  CMA_BUFFER_KB: "1024"  # Allocator buffer size in KiB, capped to fit CmaTotal
+  READERS: "2"  # Concurrent /proc/iomem readers
+  HOLD_SECONDS: "40"  # How long the load is held
+  SAMPLES: "4"  # Map checks while the load is held
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Concurrency/Reserved_Memory_Concurrent_Pressure_Validation
+    - ./run.sh ${WORKERS:+--workers "$WORKERS"} --pressure-pct "${PRESSURE_PCT}" --max-mb "${MAX_MB}" --cma-clients "${CMA_CLIENTS}" --cma-buffer-kb "${CMA_BUFFER_KB}" --readers "${READERS}" --hold-seconds "${HOLD_SECONDS}" --samples "${SAMPLES}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Reserved_Memory_Concurrent_Pressure_Validation.res || true
