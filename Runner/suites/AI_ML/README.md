@@ -5,10 +5,11 @@ an independent result.
 
 - Config 1/base supports only `TFLite_Benchmark_CPU`.
 - Config 2/overlay supports `TFLite_Benchmark_CPU`, `TFLite_Benchmark_GPU`,
-  and `TFLite_Benchmark_QNNHTP`. `QNN_Net_Run_Version` separately validates
-  QNN tool readiness.
+  `TFLite_Benchmark_QNNHTP` and `TFLite_Benchmark_QNNGPU`.
+  `QNN_Net_Run_Version` separately validates QNN tool readiness.
 - `TFLite_Benchmark_GPU` uses TFLite's built-in GPU delegate and is not
-  reported as QNN coverage.
+  reported as QNN coverage. `TFLite_Benchmark_QNNGPU` runs the QNN GPU backend
+  through the QNN TFLite delegate.
 - Model variant definitions reuse a runner with another graph and publish
   their own result name through `--result-name`, for example
   `AI_ML_Tflite_Benchmark_GPU_1_thread_googlenet_quantized.tflite` and
@@ -181,6 +182,7 @@ empty, the workflow sets it to the staged file:
 | QNN HTP, one thread | `yolov8_det_w8a8.tflite` |
 | GPU, one thread, GoogLeNet | `googlenet-w8a8.tflite` |
 | QNN HTP, one thread, FCN-ResNet50 | `fcn-resnet50-w8a8.tflite` |
+| QNN GPU, one thread | `yolov8_det_float.tflite` |
 
 An explicit `TFLITE_MODEL` is kept and nothing is staged for that definition.
 A file name that is not in the bundle is logged with the available graphs and
