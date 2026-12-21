@@ -13891,6 +13891,43 @@ cpu_is_schedulable() {
     return 1
 }
 
+# cpuidle_hold_shallow <cpu> <restore-file>
+# Disable every cpuidle state of <cpu> deeper than state0 (WFI), so the CPU
+# and its cluster stay powered, for example while tracing it. Each previous
+# disable value is recorded in <restore-file> before it is changed, for
+# cpuidle_restore. Return 0 when deeper states are now disabled, 2 when the
+# CPU exposes no deeper state, 1 when a state could not be read or disabled.
+cpuidle_hold_shallow() {
+    ch_cpu=$1
+    ch_file=$2
+    : >"$ch_file" || return 1
+    ch_rc=2
+    for ch_state in /sys/devices/system/cpu/cpu"$ch_cpu"/cpuidle/state*; do
+        [ -e "$ch_state/disable" ] || continue
+        [ "${ch_state##*/}" = state0 ] && continue
+        ch_old=$(cat "$ch_state/disable" 2>/dev/null) || return 1
+        printf '%s %s\n' "$ch_state/disable" "$ch_old" >>"$ch_file" || return 1
+        if [ "$ch_old" != 1 ]; then
+            printf '1\n' 2>/dev/null >"$ch_state/disable" || return 1
+        fi
+        ch_rc=0
+    done
+    return "$ch_rc"
+}
+
+# cpuidle_restore <restore-file>
+# Write back the disable values recorded by cpuidle_hold_shallow. A missing
+# or empty file restores nothing. Return 1 when a value could not be written.
+cpuidle_restore() {
+    cr_rc=0
+    [ -s "$1" ] || return 0
+    while read -r cr_attr cr_value; do
+        [ -n "$cr_attr" ] || continue
+        printf '%s\n' "$cr_value" 2>/dev/null >"$cr_attr" || cr_rc=1
+    done <"$1"
+    return "$cr_rc"
+}
+
 # Return CPU online control path.
 # shellcheck disable=SC2317
 cpu_hotplug_control_file() {
