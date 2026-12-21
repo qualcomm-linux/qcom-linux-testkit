@@ -1,0 +1,25 @@
+metadata:
+  name: CMA_Heap_Allocation_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Measure CMA DMA-BUF heap allocation latency (median/min/max us) on an idle system and while verifying memory clients hold most of MemAvailable; every allocation must succeed with zeroed, intact data, with optional maximum medians"
+  os:
+    - linux
+  scope:
+    - performance
+
+params:
+  KPI_SAMPLES: "30"  # measured allocations per phase
+  KPI_WARMUP: "3"  # unmeasured allocations first
+  CMA_BUFFER_KB: "4096"  # allocation size, lowered to an eighth of CmaTotal
+  PRESSURE_PCT: "70"  # share of MemAvailable held in the pressure phase
+  PRESSURE_MAX_MB: "4096"  # upper bound of that memory in MiB
+  CMA_HEAP: null  # heap device, default the first CMA heap found
+  MAX_IDLE_MEDIAN_US: null  # fail when the idle median is above this, in us
+  MAX_PRESSURE_MEDIAN_US: null  # fail when the pressure median is above this, in us
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/KPI/CMA_Heap_Allocation_KPI
+    - ./run.sh ${KPI_SAMPLES:+--samples "${KPI_SAMPLES}"} ${KPI_WARMUP:+--warmup "${KPI_WARMUP}"} ${CMA_BUFFER_KB:+--buffer-kb "${CMA_BUFFER_KB}"} ${PRESSURE_PCT:+--pressure-pct "${PRESSURE_PCT}"} ${PRESSURE_MAX_MB:+--max-mb "${PRESSURE_MAX_MB}"} ${CMA_HEAP:+--heap "${CMA_HEAP}"} ${MAX_IDLE_MEDIAN_US:+--max-idle-median-us "${MAX_IDLE_MEDIAN_US}"} ${MAX_PRESSURE_MEDIAN_US:+--max-pressure-median-us "${MAX_PRESSURE_MEDIAN_US}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CMA_Heap_Allocation_KPI.res || true
