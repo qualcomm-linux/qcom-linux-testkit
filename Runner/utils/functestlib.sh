@@ -15202,6 +15202,45 @@ kernel_config_is_enabled() {
     esac
 }
 
+# memdump_spr_config_entries <spr_config-file>
+# Print one "<cpu> <spr>" line per SPR the Memory Dump V2 driver collects, in
+# list order, from a saved msm_mem_dump spr_config. The driver prints a
+# "spr data for CPU[<n>] below:" header for each CPU with an SPR dump region,
+# followed by one decimal SPR value per line. Returns 1 when the file is
+# unreadable or has no CPU header.
+# shellcheck disable=SC2317
+memdump_spr_config_entries() {
+    [ -r "$1" ] || return 1
+    awk '
+        /^spr data for CPU\[[0-9]+\] below:/ {
+            cpu = $0
+            sub(/^spr data for CPU\[/, "", cpu)
+            sub(/\].*/, "", cpu)
+            headers++
+            next
+        }
+        cpu != "" && /^-?[0-9]+$/ { print cpu, $0 }
+        END { exit headers ? 0 : 1 }
+    ' "$1"
+}
+
+# memdump_spr_format_versions <sprs_format_version-file>
+# Print one "<cpu> <version>" line per CPU with an SPR dump region from a
+# saved msm_mem_dump sprs_format_version. Returns 1 when no CPU is listed.
+# shellcheck disable=SC2317
+memdump_spr_format_versions() {
+    [ -r "$1" ] || return 1
+    awk '
+        /^SPR data format version for cpu[0-9]+ is -?[0-9]+$/ {
+            cpu = $6
+            sub(/^cpu/, "", cpu)
+            print cpu, $8
+            n++
+        }
+        END { exit n ? 0 : 1 }
+    ' "$1"
+}
+
 # kernel_page_size
 # Print the kernel base page size in bytes, from getconf or, when getconf is
 # absent as on BusyBox images, from the KernelPageSize of this shell's mappings.
