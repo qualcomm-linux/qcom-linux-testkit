@@ -1,0 +1,20 @@
+metadata:
+  name: Memlat_Devfreq_Sysfs_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "SCMI memlat devfreq (ddr, llcc, ddr-qos) sysfs interface: attributes and values, the immutable remote governor, malformed writes rejected with EINVAL and state kept, trans_stat table and reset, polling_interval and timer, monitor stop and restart, repeated"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  CYCLES: "3"  # Repetitions of each lifecycle transition
+  LOAD_MS: "4000"  # Pointer-chase load window that moves the vote
+  SIZE_MIB: "64"  # Pointer-chase buffer per worker, one worker per online CPU
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/Memlat_Devfreq_Sysfs_Validation
+    - ./run.sh ${CYCLES:+--cycles "${CYCLES}"} ${LOAD_MS:+--load-ms "${LOAD_MS}"} ${SIZE_MIB:+--size-mib "${SIZE_MIB}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Memlat_Devfreq_Sysfs_Validation.res || true
