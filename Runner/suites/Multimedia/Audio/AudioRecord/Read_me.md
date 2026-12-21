@@ -206,6 +206,9 @@ permission change is performed by these diagnostics.
 
 Explicit overlay selection or runtime-detected AudioReach modules require
 PipeWire. Base ALSA fallback is disabled during discovery and recording.
+On runtime-detected modules without `--overlay`, `--backend alsa` reports
+SKIP, because the ALSA backend validates base images; with `--overlay` it
+fails.
 Detection alone does not request package installation. An already provisioned
 CQS/IQS overlay can use the normal capture command without `--overlay`:
 
@@ -469,7 +472,7 @@ state never changes the result.
 
 | Dependency | Result when it is missing |
 |------------|---------------------------|
-| Base image (no `audioreach` kernel module loaded) | FAIL: the AudioReach runtime requires the PipeWire backend |
+| Base image (no `audioreach` kernel module loaded) | SKIP: the ALSA backend applies to base images |
 | Headset microphone: a UCM HiFi capture device for the headset-mic route | FAIL: the explicit source cannot be discovered and opened |
 | Microphone: a UCM HiFi capture device, else a capture device in the ALSA inventory | FAIL when neither is found |
 | `alsaucm` | Headset-mic definitions FAIL (no UCM route); mic definitions use the ALSA inventory |

@@ -166,7 +166,9 @@ On a prepared Yocto image, with a non-silent WAV already under `/home/AudioClips
 ```
 
 Both `--overlay` and runtime-detected AudioReach modules select PipeWire,
-without ALSA or PulseAudio fallback. An incompatible explicit backend fails.
+without ALSA or PulseAudio fallback. An incompatible explicit backend fails,
+except that `--backend alsa` on runtime-detected modules without `--overlay`
+reports SKIP, because the ALSA backend validates base images.
 Detection alone does not request package installation. On an already provisioned
 CQS/IQS overlay image, the normal playback command works without `--overlay`:
 
@@ -440,7 +442,7 @@ the result.
 
 | Dependency | Result when it is missing |
 |------------|---------------------------|
-| Base image (no `audioreach` kernel module loaded) | FAIL: the AudioReach runtime requires the PipeWire backend |
+| Base image (no `audioreach` kernel module loaded) | SKIP: the ALSA backend applies to base images |
 | Headphones: a UCM HiFi playback device for the headphones route | FAIL: the explicit sink cannot be discovered |
 | Speaker: a UCM HiFi playback device, else a playback device in the ALSA inventory | FAIL when neither is found |
 | `alsaucm` | Headphones definitions FAIL (no UCM route); speaker definitions use the ALSA inventory |

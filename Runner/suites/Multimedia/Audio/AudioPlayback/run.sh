@@ -712,6 +712,15 @@ export SINK_CHOICE AUDIO_PLAYBACK_ROUTE_EXPLICIT AUDIO_PLAYBACK_ROUTE_SOURCE
 # Resolve the effective runtime independently of explicit package preparation.
 audio_detect_runtime_mode "$AUDIO_OVERLAY_REQUESTED"
 
+# The ALSA backend validates base images. On runtime-detected AudioReach
+# modules without --overlay, an ALSA request is not applicable.
+if [ "$AUDIO_BACKEND" = "alsa" ] && [ "$AUDIO_OVERLAY_ACTIVE" -eq 1 ] &&
+   [ "$AUDIO_OVERLAY_REQUESTED" -eq 0 ]; then
+  test_result_init "$RESULT_TESTNAME" "$RES_FILE" || exit 1
+  test_result_record SKIP "$TESTNAME SKIP - the ALSA backend applies to base images, the AudioReach runtime is active"
+  test_result_finish
+fi
+
 # Preserve an explicit backend request. Automatic fallback is only appropriate
 # when backend selection was left in auto mode.
 AUDIO_BACKEND="$(audio_backend_for_mode "$AUDIO_BACKEND" "$AUDIO_OVERLAY_ACTIVE")" || {
