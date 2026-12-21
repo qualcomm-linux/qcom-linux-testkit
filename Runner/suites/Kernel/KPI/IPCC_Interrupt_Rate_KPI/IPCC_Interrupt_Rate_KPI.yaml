@@ -1,0 +1,24 @@
+metadata:
+  name: IPCC_Interrupt_Rate_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Measure the Qualcomm IPCC child interrupt rate (irq/s) while back-to-back QRTR lookups drive GLINK traffic to the remote processors, reporting median, min and max over several windows. FAIL when a window has no glink-smem IPCC interrupt, an IPCRTR edge stops counting, the generator is blocked by a GLINK intent request that timed out, or new IPCC/GLINK/QRTR kernel errors appear. Base build."
+  os:
+    - linux
+  scope:
+    - performance
+
+params:
+  SAMPLES: "5"
+  WINDOW: "3"
+  WARMUP: "1"
+  MIN_RATE: null
+  BURST: "1000"
+  LOOKUP_TIMEOUT: "5"
+  REQUIRED: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/KPI/IPCC_Interrupt_Rate_KPI
+    - ./run.sh --samples "${SAMPLES}" --window "${WINDOW}" --warmup "${WARMUP}" ${MIN_RATE:+--min-rate "${MIN_RATE}"} --burst "${BURST}" --lookup-timeout "${LOOKUP_TIMEOUT}" --required "${REQUIRED}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IPCC_Interrupt_Rate_KPI.res
