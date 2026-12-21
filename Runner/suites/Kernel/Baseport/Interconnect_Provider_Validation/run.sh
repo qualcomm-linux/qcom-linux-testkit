@@ -93,6 +93,11 @@ bound_count=0
 synced_count=0
 state_missing_count=0
 
+# One kernel log snapshot for the diagnostics of every unsynced provider.
+KERNEL_LOG="$SCRIPT_DIR/icc_kernel_log.log"
+kernel_log_since 0 "$KERNEL_LOG" 2>/dev/null || : >"$KERNEL_LOG"
+[ -s "$KERNEL_LOG" ] || log_warn "The kernel log is not readable, the probe results of unbound consumers cannot be shown"
+
 while IFS= read -r node_dir; do
     [ -n "$node_dir" ] || continue
     provider_count=$((provider_count + 1))
@@ -119,7 +124,65 @@ while IFS= read -r node_dir; do
             synced_count=$((synced_count + 1))
             test_result_record "PASS" "ICC provider reached synchronized state: $device_name"
         else
-            test_result_record "FAIL" "ICC provider did not reach synchronized state: device=$device_name state_synced=${state_synced:-unknown}"
+            # sync_state() waits for every consumer to bind: name the ones
+            # that did not, and why (device_unbound_reason). Until every
+            # provider has synced, icc_sync_state never runs and every ICC
+            # node stays at its boot floor, so an unsynchronised provider
+            # FAILs whatever the cause. A consumer the image has no driver for
+            # is named as such: the DT enables hardware this image cannot
+            # drive, for example a camera DT overlay on a base image.
+            blockers=$(device_sync_state_blockers "$device_dir" || true)
+            if [ -n "$blockers" ]; then
+                blocker_count=0
+                no_driver_count=0
+                first_fail=""
+                first_no_driver=""
+                while IFS= read -r line; do
+                    [ -n "$line" ] || continue
+                    blocker_count=$((blocker_count + 1))
+                    consumer=${line%% *}
+                    consumer_dir=${line##* dev=}
+                    log_warn "[ICC-SYNC] $device_name waits for consumer ${line% dev=*}"
+                    case "$line" in
+                        *driver=none*)
+                            why=$(device_unbound_reason "$consumer_dir" "$KERNEL_LOG" "$device_dir" 2>/dev/null) || why="unknown its sysfs device was not found"
+                            detail=${why#* }
+                            case "${why%% *}" in
+                                bound) reason="it is bound now ($detail), its device link is not active yet" ;;
+                                deferred) reason="probe deferred: $detail" ;;
+                                probe-failed) reason="probe failed: $detail" ;;
+                                driver-not-bound) reason="its driver ($detail) is in the image but did not bind, and no probe failure was logged" ;;
+                                no-driver) reason="no driver for it in this image: no probe was attempted and its modalias $detail matches no built-in or module alias" ;;
+                                *) reason="no probe was attempted and the image's driver for it could not be resolved: $detail" ;;
+                            esac
+                            ;;
+                        *)
+                            reason="it is bound, its device link is not active yet"
+                            ;;
+                    esac
+                    log_warn "[ICC-SYNC] $consumer: $reason"
+                    case "$reason" in
+                        "no driver for it in this image:"*)
+                            no_driver_count=$((no_driver_count + 1))
+                            [ -n "$first_no_driver" ] || first_no_driver="$consumer, $reason"
+                            ;;
+                        *)
+                            [ -n "$first_fail" ] || first_fail="$consumer, $reason"
+                            ;;
+                    esac
+                done <<EOF
+$blockers
+EOF
+                pending=$(grep -F "$device_name: sync_state() pending due to" "$KERNEL_LOG" | sed 's/.*pending due to //' | sort -u | tr '\n' ' ')
+                [ -z "$pending" ] || log_warn "[ICC-SYNC] $device_name kernel log: sync_state() pending due to $pending"
+                if [ -z "$first_fail" ]; then
+                    test_result_record "FAIL" "ICC provider did not reach synchronized state: device=$device_name state_synced=${state_synced:-unknown}, it waits only for $no_driver_count consumer(s) this image has no driver for, first: $first_no_driver; the DT enables hardware the image cannot drive (e.g. a camera DT overlay on an image without its driver), so icc_sync_state never runs and every interconnect node stays at its boot floor bandwidth"
+                else
+                    test_result_record "FAIL" "ICC provider did not reach synchronized state: device=$device_name state_synced=${state_synced:-unknown}, $blocker_count consumer(s) not bound ($no_driver_count without a driver in this image), first: $first_fail"
+                fi
+            else
+                test_result_record "FAIL" "ICC provider did not reach synchronized state: device=$device_name state_synced=${state_synced:-unknown}, every consumer link is active (sync_state still pending in the provider)"
+            fi
         fi
     else
         state_missing_count=$((state_missing_count + 1))
