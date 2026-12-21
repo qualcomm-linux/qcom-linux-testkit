@@ -444,8 +444,10 @@ def free_validation_slot(gh, run_id, run_number):
             # The validate job name carries the queue it waits on or holds.
             for job in gh.pages(f"{endpoint}/runs/{run['id']}/jobs", key="jobs", per_page=100):
                 match = VALIDATE_JOB.fullmatch(job.get("name", ""))
-                if match and match.group(1) and job.get("status") != "completed":
-                    busy.add(int(match.group(1)))
+                if match and job.get("status") != "completed":
+                    # Runs started before queue-named jobs used the run-number queue.
+                    busy.add(int(match.group(1)) if match.group(1) else
+                             (int(run["run_number"]) - 1) % VALIDATION_SLOTS + 1)
     except (APIError, KeyError, TypeError) as error:
         print(f"Validation queue lookup failed ({error}), using queue {fallback}")
         return fallback

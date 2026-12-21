@@ -205,12 +205,19 @@ class ValidationSlotTests(OfflineTest):
                 "123": [{"name": "validate (slot 2)", "status": "queued"}]}
         self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "381"), 2)
 
-    def test_finished_jobs_and_legacy_names_do_not_hold_a_queue(self):
-        runs = [{"id": 1, "status": "in_progress"}]
+    def test_finished_jobs_do_not_hold_a_queue(self):
+        runs = [{"id": 1, "status": "in_progress", "run_number": 380}]
         jobs = {"1": [{"name": "request", "status": "in_progress"},
-                      {"name": "validate", "status": "in_progress"},
                       {"name": "validate (slot 1)", "status": "completed"}]}
         self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "381"), 1)
+
+    def test_legacy_validate_job_holds_its_run_number_queue(self):
+        # Run 380 started before queue-named jobs, so it holds queue 2.
+        runs = [{"id": 1, "status": "in_progress", "run_number": 380},
+                {"id": 2, "status": "in_progress", "run_number": 383}]
+        jobs = {"1": [{"name": "validate", "status": "in_progress"}],
+                "2": [{"name": "validate (slot 1)", "status": "in_progress"}]}
+        self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "384"), 3)
 
     def test_busy_or_unreadable_queues_fall_back_to_the_run_number(self):
         runs = [{"id": slot, "status": "in_progress"} for slot in (1, 2, 3)]
