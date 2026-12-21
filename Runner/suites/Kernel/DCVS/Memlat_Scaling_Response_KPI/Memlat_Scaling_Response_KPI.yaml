@@ -1,0 +1,25 @@
+metadata:
+  name: Memlat_Scaling_Response_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "KPI: memory-latency (memlat) scaling response per CPU cluster under a pinned pointer-chase load, the L3/LLCC/DDR vote ramp time to 90% of its rise, steady level and drop time after the load, on the SCMI memlat devfreq path or the CPU OPP bandwidth path, with optional ramp and drop goals"
+  os:
+    - linux
+  scope:
+    - performance
+
+params:
+  SAMPLES: "5"  # Measurements per CPUFreq policy, 3 to 50
+  IDLE_MS: "1500"  # Idle sampling before each load
+  LOAD_MS: "4000"  # Load window
+  DROP_MS: "4000"  # Sampling window after the load stops
+  INTERVAL_MS: "50"  # Vote sampling interval
+  SIZE_MIB: "64"  # Pointer-chase buffer per worker
+  MAX_RAMP_MS: null  # Optional goal for the median ramp time
+  MAX_DROP_MS: null  # Optional goal for the median drop time
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/Memlat_Scaling_Response_KPI
+    - ./run.sh ${SAMPLES:+--samples "${SAMPLES}"} ${IDLE_MS:+--idle-ms "${IDLE_MS}"} ${LOAD_MS:+--load-ms "${LOAD_MS}"} ${DROP_MS:+--drop-ms "${DROP_MS}"} ${INTERVAL_MS:+--interval-ms "${INTERVAL_MS}"} ${SIZE_MIB:+--size-mib "${SIZE_MIB}"} ${MAX_RAMP_MS:+--max-ramp-ms "${MAX_RAMP_MS}"} ${MAX_DROP_MS:+--max-drop-ms "${MAX_DROP_MS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Memlat_Scaling_Response_KPI.res || true
