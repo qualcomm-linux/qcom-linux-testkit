@@ -1,0 +1,20 @@
+metadata:
+  name: BWMON_Driver_Rebind_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Disruptive: unbind and bind every qcom-bwmon monitor CYCLES times, check the vote and IRQ are released, invalid unbind and bind are rejected, and the rebound monitor votes an OPP again and rises under memory load. Run on a fresh boot"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  CYCLES: "3"
+  SETTLE_SECONDS: "3"
+  LOAD_SECONDS: "4"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/BWMON_Driver_Rebind_Validation
+    - ./run.sh --cycles "${CYCLES}" --settle-seconds "${SETTLE_SECONDS}" --load-seconds "${LOAD_SECONDS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh BWMON_Driver_Rebind_Validation.res || true
