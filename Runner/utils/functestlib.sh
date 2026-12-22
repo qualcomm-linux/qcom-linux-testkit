@@ -16606,6 +16606,43 @@ worker_barrier_close() {
     WORKER_BARRIER_FIFO=""
 }
 
+# worker_time_window <time-file>...
+# Read "<start> <end>" in seconds (for example /proc/uptime values) from the
+# first line of every worker time file and print
+#   "<workers> <last-start> <first-end> <common-window> <min-runtime> <max-runtime> <start-spread>"
+# with two decimals. common-window is first-end less last-start, the time
+# during which every worker was running (0 or less when some workers never
+# ran together), and start-spread is the latest less the earliest start.
+# Returns 1 when no file is given or a file is unreadable or has no numeric
+# start and end.
+# shellcheck disable=SC2317
+worker_time_window() {
+    [ "$#" -gt 0 ] || return 1
+    for wtw_file in "$@"; do
+        [ -r "$wtw_file" ] || return 1
+    done
+    awk -v want="$#" '
+        FNR == 1 {
+            files++
+            if ($1 !~ /^[0-9]+(\.[0-9]+)?$/ || $2 !~ /^[0-9]+(\.[0-9]+)?$/) {
+                bad = 1
+                next
+            }
+            s = $1 + 0
+            e = $2 + 0
+            if (files == 1 || s > ls) ls = s
+            if (files == 1 || s < fs) fs = s
+            if (files == 1 || e < fe) fe = e
+            if (files == 1 || e - s < mind) mind = e - s
+            if (files == 1 || e - s > maxd) maxd = e - s
+        }
+        END {
+            if (bad || files != want) exit 1
+            printf "%d %.2f %.2f %.2f %.2f %.2f %.2f\n", files, ls, fe, fe - ls, mind, maxd, ls - fs
+        }
+    ' "$@"
+}
+
 # kernel_log_new_errors <before-dir> <after-dir> <module-regex> <output> [fault-regex]
 # Report kernel errors logged since a baseline. <before-dir> holds a
 # scan_dmesg_errors capture taken before the operation with the same module
