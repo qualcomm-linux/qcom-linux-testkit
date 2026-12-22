@@ -16745,6 +16745,97 @@ system_resource_slope() {
         }' "$2"
 }
 
+# system_resource_series_from <series-file> <from-count> <out-file>
+# Select the part of a series of "<count> <system_resource_snapshot>" lines,
+# in increasing count, that starts at the last sample taken at or before
+# <from-count>, for example the second half of a stability run. Writes that
+# sample and every later one to <out-file> and prints the start sample.
+# Lines whose count is not a number, such as "end", are ignored. Returns 1
+# when no sample is at or before <from-count>.
+# shellcheck disable=SC2317
+system_resource_series_from() {
+    awk -v from="$2" -v out="$3" '
+        $1 ~ /^[0-9]+$/ { n++; c[n] = $1; line[n] = $0 }
+        END {
+            s = 0
+            for (i = 1; i <= n; i++) if (c[i] + 0 <= from + 0) s = i
+            printf "" > out
+            if (!s) exit 1
+            for (i = s; i <= n; i++) print line[i] > out
+            print line[s]
+        }' "$1"
+}
+
+# system_resource_step_rate <counter> <series-file>
+# Print "<median> <trimmed mean> <intervals> <count span>" for a kB counter
+# of a "<count> <system_resource_snapshot>" series, such as sunreclaim_kb,
+# in bytes per count. The median is taken over consecutive samples of the
+# counter increment divided by the count increment. The trimmed mean is the
+# growth per count of all intervals but the one with the largest rate. A
+# single step of another kernel user changes one interval and neither
+# statistic, while a leak raises the median when it shows in most
+# intervals and the trimmed mean when it shows in more than one. A second
+# step of another kernel user does enter the trimmed mean. Samples with an
+# unreadable counter (not an unsigned number, such as -1) are skipped and
+# do not count as intervals. Returns 1 when fewer than 2 intervals remain.
+# shellcheck disable=SC2317
+system_resource_step_rate() {
+    awk -v c="$1" '
+        $1 ~ /^[0-9]+$/ {
+            for (f = 2; f <= NF; f++) {
+                if (split($f, kv, "=") == 2 && kv[1] == c) {
+                    if (kv[2] !~ /^[0-9]+$/) break
+                    if (have && $1 > px) {
+                        n++
+                        dy[n] = (kv[2] - py) * 1024
+                        dx[n] = $1 - px
+                        r[n] = dy[n] / dx[n]
+                        sy += dy[n]
+                        span += dx[n]
+                    }
+                    if (!have || $1 > px) {
+                        px = $1
+                        py = kv[2]
+                    }
+                    have = 1
+                    break
+                }
+            }
+        }
+        END {
+            if (n < 2) exit 1
+            top = 1
+            for (i = 2; i <= n; i++) if (r[i] > r[top]) top = i
+            trim = (sy - dy[top]) / (span - dx[top])
+            for (i = 1; i <= n; i++) s[i] = r[i]
+            for (i = 2; i <= n; i++) {
+                v = s[i]
+                for (j = i - 1; j >= 1 && s[j] > v; j--) s[j + 1] = s[j]
+                s[j + 1] = v
+            }
+            m = (n % 2) ? s[(n + 1) / 2] : (s[n / 2] + s[n / 2 + 1]) / 2
+            printf "%.1f %.1f %d %d\n", m, trim, n, span
+        }' "$2"
+}
+
+# system_resource_series_field <series-file> <counter>
+# Print one counter of a "<count> <system_resource_snapshot>" series on one
+# line, as "<count>:<value>" pairs, for the console log of a stability run.
+# shellcheck disable=SC2317
+system_resource_series_field() {
+    awk -v c="$2" '
+        $1 ~ /^[0-9]+$/ {
+            for (f = 2; f <= NF; f++) {
+                if (split($f, kv, "=") == 2 && kv[1] == c) {
+                    out = out sep $1 ":" kv[2]
+                    sep = " "
+                    break
+                }
+            }
+        }
+        END { print out }' "$1"
+}
+
 # cpu_load_start <cpu>...
 # Start one busy-loop process per listed CPU, pinned with taskset when it is
 # available, and append the PIDs to CPU_LOAD_PIDS. Stop them with
