@@ -333,6 +333,17 @@ test_result_finish_unavailable() {
     test_result_finish SKIP "$2"
 }
 
+# test_result_finish_skip_unless_failed <reason>
+# Finish a test whose central check did not run. Inventory PASS records made
+# before it must not turn the result into PASS, so finish with SKIP and
+# <reason>, or with FAIL when a FAIL was recorded.
+test_result_finish_skip_unless_failed() {
+    if [ "${TEST_RESULT_FAIL_COUNT:-0}" -gt 0 ]; then
+        test_result_finish FAIL
+    fi
+    test_result_finish SKIP "$1"
+}
+
 # --- Kernel Log Collection ---
 get_kernel_log() {
     if command -v journalctl >/dev/null 2>&1; then
