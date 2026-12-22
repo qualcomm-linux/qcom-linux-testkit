@@ -202,8 +202,10 @@ test_result_record PASS "$eud_name is bound to qcom_eud"
 # result, so a board without one still logs "failed to get controller node
 # for port 1" (eud_parse_dt_port in qcom_eud.c). The message is expected
 # only when the device tree has no port@2 link to an enabled controller.
+EUD_SECONDARY=1
 if ! dt_graph_port_connected "$eud_node" port@2; then
-    EUD_EXPECTED_MSG="$EUD_EXPECTED_MSG|failed to get controller node for port 1"
+    EUD_SECONDARY=0
+    EUD_EXPECTED_MSG="$EUD_EXPECTED_MSG|failed to get controller node for port 1|EUD not supported on selected port"
     log_info "Secondary EUD port not described: ${eud_node##*/} has no port@2 link to an enabled USB controller, the probe message 'failed to get controller node for port 1' is expected"
 fi
 
@@ -266,6 +268,20 @@ else
             test_result_record FAIL "A rejected port write changed port from $port_value"
         else
             test_result_record PASS "port rejects out-of-range port 2 ($(head -n 1 "$OUT_DIR/write-port-2.err"))"
+        fi
+        # Without a port@2 link to an enabled controller the driver has no
+        # PHY for port 1, and port_store refuses it with EOPNOTSUPP before
+        # touching the hardware.
+        if [ "$EUD_SECONDARY" -eq 0 ]; then
+            if sysfs_attr_write "$EUD_PORT_FILE" 1 "$OUT_DIR/write-port-1.err"; then
+                test_result_record FAIL "$EUD_PORT_FILE accepted port 1, although ${eud_node##*/} has no port@2 link to an enabled secondary USB controller"
+                sysfs_attr_write "$EUD_PORT_FILE" "$port_value" "$OUT_DIR/write-port-restore.err" ||
+                    log_fail "Could not restore EUD port=$port_value"
+            elif [ "$(sysfs_attr_read "$EUD_PORT_FILE" || true)" != "$port_value" ]; then
+                test_result_record FAIL "A rejected port 1 write changed port from $port_value"
+            else
+                test_result_record PASS "port rejects port 1 without a secondary port ($(head -n 1 "$OUT_DIR/write-port-1.err"))"
+            fi
         fi
     fi
 
