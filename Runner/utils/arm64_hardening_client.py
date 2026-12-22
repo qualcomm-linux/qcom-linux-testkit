@@ -291,6 +291,11 @@ ROUTINES = {
         0xd5380620,  # mrs x0, id_aa64isar1_el1
         0xd65f03c0,  # ret
     ),
+    "read_isar2": (
+        0xd503245f,  # bti c
+        0xd5380640,  # mrs x0, id_aa64isar2_el1
+        0xd65f03c0,  # ret
+    ),
 }
 
 # Routine contracts (AAPCS64 arguments x0, x1, x2, result x0):
@@ -321,8 +326,9 @@ ROUTINES = {
 #   kpi_indirect(n, target)               n BLR calls of target
 #   leaf_bti()                            landing pad and RET
 #   sig_handler(sig, info, ctx)           exit_group(16 * sig + si_code)
-#   read_isar1()                          MRS ID_AA64ISAR1_EL1, emulated by
-#                                         the kernel for EL0
+#   read_isar1(), read_isar2()            MRS ID_AA64ISAR1_EL1 or
+#                                         ID_AA64ISAR2_EL1, emulated by the
+#                                         kernel for EL0
 
 PROT_READ = 0x1
 PROT_WRITE = 0x2
@@ -529,18 +535,32 @@ def stats(values):
 
 # --------------------------------------------------------------- probe, elf
 
+def pauth_level(isar1, isar2):
+    """Return the address authentication level and the ID register field it
+    came from: the highest of ID_AA64ISAR1_EL1.APA (bits 7:4, QARMA5),
+    ID_AA64ISAR1_EL1.API (bits 11:8, IMPLEMENTATION DEFINED) and
+    ID_AA64ISAR2_EL1.APA3 (bits 15:12, QARMA3). The levels are the same in
+    every field: 1 PAuth, 2 EPAC, 3 PAuth2, 4 FPAC, 5 FPACCOMBINE."""
+    fields = (("ID_AA64ISAR1_EL1.APA", (isar1 >> 4) & 0xF),
+              ("ID_AA64ISAR1_EL1.API", (isar1 >> 8) & 0xF),
+              ("ID_AA64ISAR2_EL1.APA3", (isar2 >> 12) & 0xF))
+    name, level = max(fields, key=lambda item: item[1])
+    return level, (name if level else "none")
+
+
 def cmd_probe(args):
     cap, cap2 = hwcaps()
     level = "unknown"
+    field = "unknown"
     code = Code(args.workdir)
     if code.fn(FN_U64, "ret42")() != 42:
         raise ClientError("the mapped test routine did not return 42")
     if cap & HWCAP_CPUID:
-        isar1 = code.fn(FN_U64, "read_isar1")()
-        level = str(max((isar1 >> 4) & 0xF, (isar1 >> 8) & 0xF))
-    print("hwcap atomics=%d paca=%d pacg=%d bti=%d cpuid=%d pauth_level=%s" % (
+        value, field = pauth_level(code.fn(FN_U64, "read_isar1")(), code.fn(FN_U64, "read_isar2")())
+        level = str(value)
+    print("hwcap atomics=%d paca=%d pacg=%d bti=%d cpuid=%d pauth_level=%s pauth_field=%s" % (
         bool(cap & HWCAP_ATOMICS), bool(cap & HWCAP_PACA), bool(cap & HWCAP_PACG),
-        bool(cap2 & HWCAP2_BTI), bool(cap & HWCAP_CPUID), level))
+        bool(cap2 & HWCAP2_BTI), bool(cap & HWCAP_CPUID), level, field))
     print("native ok")
     return 0
 

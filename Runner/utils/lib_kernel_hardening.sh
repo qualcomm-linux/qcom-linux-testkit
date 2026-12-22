@@ -343,7 +343,8 @@ hardening_kv() {
 # hardening_native_ready <work-dir>
 # Check that the bundled client can map and run its routines from a file in
 # <work-dir>. Sets HARDENING_PROBE to its hwcap line, for example
-# "hwcap atomics=1 paca=1 pacg=1 bti=1 cpuid=1 pauth_level=3", and
+# "hwcap atomics=1 paca=1 pacg=1 bti=1 cpuid=1 pauth_level=3
+# pauth_field=ID_AA64ISAR1_EL1.APA", and
 # HARDENING_REASON. Returns 0 ready, 2 when python3, its ctypes module or an
 # executable file mapping in <work-dir> is unavailable.
 hardening_native_ready() {

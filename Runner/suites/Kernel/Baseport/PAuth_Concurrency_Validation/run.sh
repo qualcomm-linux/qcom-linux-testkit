@@ -113,9 +113,10 @@ if [ "$(hardening_kv "$HARDENING_PROBE" paca)" != 1 ]; then
     test_result_finish SKIP "No Armv8.3 address authentication for user space (no paca hwcap): $HARDENING_REASON. The pointer authentication workers cannot run"
 fi
 level=$(hardening_kv "$HARDENING_PROBE" pauth_level)
+field=$(hardening_kv "$HARDENING_PROBE" pauth_field)
 case "$level" in
-    [4-9]) log_info "ID_AA64ISAR1_EL1 address authentication level $level: FPAC, a failed AUT instruction traps itself" ;;
-    *) log_info "ID_AA64ISAR1_EL1 address authentication level $level: a failed AUT instruction corrupts the pointer, which then faults" ;;
+    [4-9]) log_info "Address authentication level $level (${field:-ID_AA64ISAR1_EL1}): FPAC, a failed AUT instruction traps itself" ;;
+    *) log_info "Address authentication level $level (${field:-ID_AA64ISAR1_EL1}): a failed AUT instruction corrupts the pointer, which then faults" ;;
 esac
 for exe in python3 cat; do
     path=$(command -v "$exe" 2>/dev/null) || continue
