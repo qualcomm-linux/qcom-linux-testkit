@@ -14867,6 +14867,76 @@ cpu_hotplug_capable_cpus() {
     return "$chcc_found"
 }
 
+# cpu_hotplug_boot_cpu_last <cpu>...
+# Print the CPUs space separated in the given order, with the boot CPU moved
+# to the end. Logical CPU 0 is the boot CPU (arm64 smp_setup_processor_id()
+# maps the booting core to it). Cycling it last keeps a boot CPU that fails
+# to come back from ending a pass before the other CPUs were cycled.
+# Returns 0.
+# shellcheck disable=SC2317
+cpu_hotplug_boot_cpu_last() {
+    chbl_rest=""
+    chbl_boot=""
+    for chbl_cpu in "$@"; do
+        if [ "$chbl_cpu" = 0 ]; then
+            chbl_boot=0
+        else
+            chbl_rest="${chbl_rest:+$chbl_rest }$chbl_cpu"
+        fi
+    done
+    printf '%s\n' "$chbl_rest${chbl_boot:+${chbl_rest:+ }$chbl_boot}"
+}
+
+# cpu_hotplug_without_boot_cpu <cpu>...
+# Print the CPUs space separated in the given order without the boot CPU
+# (logical CPU 0), for a suite that leaves it out unless selected. Returns 0
+# when the boot CPU was in the list, 1 when it was not.
+# shellcheck disable=SC2317
+cpu_hotplug_without_boot_cpu() {
+    chwb_rest=""
+    chwb_found=1
+    for chwb_cpu in "$@"; do
+        if [ "$chwb_cpu" = 0 ]; then
+            chwb_found=0
+        else
+            chwb_rest="${chwb_rest:+$chwb_rest }$chwb_cpu"
+        fi
+    done
+    printf '%s\n' "$chwb_rest"
+    return "$chwb_found"
+}
+
+# cpu_hotplug_boot_cpu_lost [cpu]...
+# Print why the run left the system degraded and return 0 when the boot CPU
+# (logical CPU 0) has an online control that reads 0. Call it after restoring
+# the CPUs, with the CPUs the run cycled: a boot CPU the run did not cycle
+# was not lost by it. Returns 1 when the boot CPU is online, not
+# hot-pluggable, or not among the given CPUs.
+# shellcheck disable=SC2317
+cpu_hotplug_boot_cpu_lost() {
+    if [ "$#" -gt 0 ]; then
+        case " $* " in
+            *" 0 "*) ;;
+            *) return 1 ;;
+        esac
+    fi
+    [ -e "$(cpu_hotplug_control_file 0)" ] || return 1
+    [ "$(cpu_hotplug_read_state 0)" = 0 ] || return 1
+    printf 'the boot CPU0 is still offline, it stays offline until reboot and later tests in this boot run without it\n'
+}
+
+# cpu_hotplug_boot_cpu_offline_note <online-cpu-list>
+# Print a note and return 0 when the boot CPU (logical CPU 0) has an online
+# control but is not in <online-cpu-list>, the online mask at the start of a
+# run: an earlier test of this boot left it offline, and this run cannot
+# cycle it. Returns 1 otherwise.
+# shellcheck disable=SC2317
+cpu_hotplug_boot_cpu_offline_note() {
+    [ -e "$(cpu_hotplug_control_file 0)" ] || return 1
+    ! expand_cpu_list "$1" | grep -qx 0 || return 1
+    printf 'the boot CPU0 is offline before the run (online CPUs %s): it was taken offline earlier in this boot, and this run does not cycle it\n' "$1"
+}
+
 # cpu_hotplug_timed_write <cpu> <0|1> <result-file> <timeout-seconds> [control-file]
 # Write the CPU online control in a bounded child shell that reads the clock
 # right before and after the write, so the 1 s polling of the timeout helper
