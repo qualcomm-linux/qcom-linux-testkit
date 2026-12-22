@@ -151,12 +151,17 @@ if [ -n "$SEL_CPUS" ]; then
 else
     SELECTED=$CAPABLE
 fi
+# shellcheck disable=SC2086 # Split the CPU list.
+SELECTED=$(cpu_hotplug_boot_cpu_last $SELECTED)
 sel_count=$(printf '%s\n' "$SELECTED" | wc -w | tr -d '[:space:]')
 if [ "$sel_count" -ge "$online_count" ]; then
     log_info "Every online CPU is hot-pluggable, they are cycled one at a time so $((online_count - 1)) stay online"
 fi
 log_info "Kernel: $(uname -r) cpuidle driver: $(read_first_line /sys/devices/system/cpu/cpuidle/current_driver || true) online: $BASE_ONLINE"
-log_info "Hot-pluggable CPUs: $CAPABLE, cycled: $SELECTED"
+log_info "Hot-pluggable CPUs: $CAPABLE, cycled in order: $SELECTED (boot CPU last)"
+if boot_off=$(cpu_hotplug_boot_cpu_offline_note "$BASE_ONLINE"); then
+    log_warn "$boot_off"
+fi
 
 cpu_hotplug_reset_registry
 # cleanup
@@ -225,6 +230,7 @@ while :; do
         [ "$iter" -le "$ITERATIONS" ] || break
     fi
     mark=$(kernel_log_mark 2>/dev/null || printf '0\n')
+    iter_ok=""
     for hp_cpu in $SELECTED; do
         now_s=$(get_monotonic_seconds)
         if [ "$now_s" -ge "$deadline" ]; then
@@ -237,6 +243,10 @@ while :; do
             first_fail="$iter: run deadline of $TIMEOUT s reached before CPU$hp_cpu"
             break
         fi
+        # The console log is the only evidence left when the boot CPU does
+        # not come back or the kernel panics bringing it online.
+        [ "$hp_cpu" != 0 ] ||
+            log_info "Iteration $iter: CPUs ${iter_ok:-none} passed in this iteration, $cycles_ok cycles so far, cycling the boot CPU0 now"
         base_freq=$(cpufreq_cpu_policy_state "$hp_cpu" || true)
         base_idle=$(cpuidle_cpu_state_signature "$hp_cpu" || true)
         cpu_hotplug_record_offlined_cpu "$hp_cpu"
@@ -291,6 +301,7 @@ while :; do
         fi
         printf '%s\t%s\tPASS\t%s\n' "$iter" "$hp_cpu" "${detail# }" >>"$CYCLES"
         cycles_ok=$((cycles_ok + 1))
+        iter_ok="${iter_ok:+$iter_ok }$hp_cpu"
     done
     if kernel_log_since "$mark" "$OUT_DIR/kernel-iter$iter.log" 2>/dev/null; then
         if cpu_hotplug_scan_kernel_faults "$OUT_DIR/kernel-iter$iter.log" "$OUT_DIR/kernel-faults-iter$iter.log" "$OUT_DIR/kernel-other-iter$iter.log"; then
@@ -323,8 +334,13 @@ iter_done=$iter
 [ -n "$first_fail" ] || iter_done=$((iter - 1))
 elapsed_s=$(($(get_monotonic_seconds) - start_s))
 
+# Restore before the verdict, so it can say whether the boot CPU came back.
+restore_ok=1
+cpu_hotplug_cleanup_registered || restore_ok=0
+# shellcheck disable=SC2086 # Split the CPU list.
+boot_lost=$(cpu_hotplug_boot_cpu_lost $SELECTED || true)
 if [ -n "$first_fail" ]; then
-    test_result_record FAIL "First failing iteration $first_fail, see $CYCLES"
+    test_result_record FAIL "First failing iteration $first_fail${boot_lost:+, $boot_lost}, see $CYCLES"
 else
     test_result_record PASS "$iter_done iterations in $elapsed_s s$short, $cycles_ok offline/online cycles on CPUs $SELECTED: each CPU left and rejoined the online mask, ran a pinned task again and got its CPUFreq policy and cpuidle states back"
 fi
@@ -361,12 +377,17 @@ if [ "$iter_done" -ge 2 ] && [ -n "$warm" ]; then
     fi
 fi
 
-if ! cpu_hotplug_cleanup_registered; then
-    test_result_record FAIL "Not every CPU could be brought back online"
+if [ "$restore_ok" -eq 0 ]; then
+    test_result_record FAIL "Not every CPU could be brought back online${boot_lost:+, $boot_lost}"
 fi
 final_online=$(read_first_line /sys/devices/system/cpu/online)
 if [ "$final_online" != "$BASE_ONLINE" ]; then
     test_result_record FAIL "Online CPUs are '$final_online' after the run, expected '$BASE_ONLINE'"
 fi
 
+if [ "$restore_ok" -eq 0 ]; then
+    # The failed restore makes shared finalization replace the verdict line,
+    # keep the first failure, which names a lost boot CPU, in it instead.
+    test_result_finish FAIL "$(test_result_default_message FAIL)"
+fi
 test_result_finish

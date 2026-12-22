@@ -20,6 +20,12 @@ covers the longest iteration so far plus that margin; when that stops the run
 before the duration, the PASS line says so. When the timeout is reached after
 the duration has passed, the run ends there without a FAIL.
 
+The boot CPU (CPU0) is cycled last in every iteration, so a boot CPU that does
+not come back online does not stop the other CPUs being cycled, and the FAIL
+line then says that it stays offline until reboot. Before the boot CPU is
+cycled, the log names the CPUs that passed in that iteration, so a kernel
+panic while bringing it online leaves that record on the console.
+
 Each cycle checks:
 
 - offline: `cpuN/online` reads 0, the CPU leaves the online mask, a task
