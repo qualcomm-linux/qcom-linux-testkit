@@ -25,13 +25,33 @@ Stability test for the Qualcomm socinfo interface (`drivers/soc/qcom/socinfo.c`)
   because it removes the soc device briefly.
   [SoCinfo_Driver_Rebind_Validation](../SoCinfo_Driver_Rebind_Validation)
   runs this path as its own test.
-- File handles, tasks (`/proc/loadavg`), Slab and kernel-held memory must
-  not grow beyond a small allowance over the run, sampled every 50
-  iterations. Kernel-held memory is MemTotal less MemFree, Buffers, Cached,
-  AnonPages, KReclaimable and the free pages on the per-CPU page lists: it
-  covers unreclaimable slab, kernel stacks, page tables, vmalloc and pages
-  drivers allocate directly. MemAvailable is only recorded, because page
-  cache, per-CPU lists and unrelated processes move it.
+- File handles and tasks (`/proc/loadavg`) must not grow by more than 128
+  and 32 over the run.
+- Unreclaimable slab (SUnreclaim) is sampled every 10 iterations and judged
+  over the second half of the run, so that one-time allocations of the
+  first iterations do not count:
+  - the median of its increments between consecutive samples and their
+    mean without the largest increment must both stay within 128 bytes per
+    attribute read, about 16 kB per iteration: for example 120 bytes leaked
+    on every read of every entry. A page leaked on every read of a single
+    entry stays below it. One step of another kernel user changes one
+    increment and neither figure, a leak that shows in only some intervals
+    raises the trimmed mean. Three runs on x7181 and kaanapali, sampled
+    every 50 iterations, had a median of 4 to 7 bytes per read over the
+    second half. Slow boards grew by 23 to 38 bytes per read over whole
+    runs, start-up included, and are not measured yet at the 10-iteration
+    sampling. The rate needs 70 iterations and 5 intervals in the second
+    half, otherwise it is reported as SKIP: raise `--duration` on slow
+    boards;
+  - SUnreclaim and kernel-held memory must not grow by more than 4096 kB and
+    16384 kB from the middle to the end of the run, a gross bound.
+    Kernel-held memory is MemTotal less MemFree, Buffers, Cached, AnonPages,
+    KReclaimable and the free pages on the per-CPU page lists: it covers
+    unreclaimable slab, kernel stacks, page tables, vmalloc and pages
+    drivers allocate directly.
+  The second-half SUnreclaim samples are logged on every run.
+- Total Slab, which includes the reclaimable dentry and inode caches that
+  other kernel users move over a run, and MemAvailable are logged only.
 - The driver is still bound afterwards, and no new socinfo or smem error and
   no kernel fault whose header or stack names socinfo, smem or the soc device
   code is logged. Faults from unrelated subsystems are not judged.
@@ -42,7 +62,9 @@ Stability test for the Qualcomm socinfo interface (`drivers/soc/qcom/socinfo.c`)
 - FAIL: a changed or missing value (with the first failing iteration), fewer
   than `--min-iterations` iterations before the duration limit, a failed
   rebind, resource growth, an unbound driver or new kernel errors.
-- SKIP: no enabled `qcom,smem` node or missing image tools.
+- SKIP: no enabled `qcom,smem` node or missing image tools. A run too short
+  for the SUnreclaim rate reports that check as SKIP and keeps the other
+  verdicts.
 
 Evidence is written to `./results/SoCinfo_Attribute_Stability_Validation/run-*`.
 

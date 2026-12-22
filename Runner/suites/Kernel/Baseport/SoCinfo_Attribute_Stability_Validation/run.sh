@@ -4,8 +4,8 @@
 # Validate socinfo stability over many iterations: every iteration reads every
 # soc device attribute and debugfs qcom_socinfo entry and must see the
 # reference values, optionally after unbinding and rebinding the driver,
-# while file handles, tasks, slab and kernel-held memory do not grow and no
-# new kernel errors are logged.
+# while file handles, tasks, unreclaimable slab and kernel-held memory do
+# not grow and no new kernel errors are logged.
 
 SCRIPT_DIR="$(
     cd "$(dirname "$0")" || exit 1
@@ -44,15 +44,38 @@ DURATION=240
 REBIND=0
 SOCINFO_LOG_REGEX='socinfo|qcom-socinfo|qcom_smem|smem'
 SOCINFO_FAULT_REGEX='socinfo|qcom_smem|smem|soc_device_'
-# Growth allowed across the run for unrelated system activity. A leak of one
-# slab object per iteration exceeds the Slab limit over the default iteration
-# count. Kernel-held memory also moves with per-CPU free page lists and
-# deferred vmalloc frees, so its limit catches page allocations kept per
-# iteration.
+# Leak gates. File handles and tasks are exact counts, their growth over
+# the whole run is limited to MAX_FILE_HANDLE_GROWTH and MAX_TASK_GROWTH.
+# Total slab includes the reclaimable dentry and inode caches, which other
+# kernel users move over a run, so it is logged only. Unreclaimable slab
+# (SUnreclaim) is sampled every RESOURCE_EVERY iterations and judged over
+# the second half of the run, after the one-time allocations of the first
+# iterations:
+# - the median of its increments between consecutive samples and their
+#   mean without the largest one (system_resource_step_rate), per
+#   attribute read, must both stay within MAX_UNRECLAIM_BYTES_PER_READ.
+#   That is about 16 kB per iteration of 123 to 154 reads, for example 120
+#   bytes leaked on every read of every entry. A page leaked on every read
+#   of a single entry stays below it. One step of another kernel user
+#   changes one increment and neither statistic, a leak that shows in only
+#   some intervals raises the trimmed mean. Three runs on x7181 and
+#   kaanapali, sampled every 50 iterations, had a median of 4 to 7 bytes
+#   per read over the second half. Slow boards grew by 23 to 38 bytes per
+#   read over whole runs, start-up included, and are not measured yet at
+#   this sampling. The rate is only judged over MIN_RATE_ITERATIONS
+#   iterations and MIN_RATE_INTERVALS intervals;
+# - SUnreclaim and kernel-held memory must not grow by more than
+#   MAX_UNRECLAIM_GROWTH_KB and MAX_KERNEL_MEM_GROWTH_KB from the middle to
+#   the end of the run, a gross bound. Kernel-held memory also moves with
+#   deferred vmalloc frees, its limit catches pages kept per iteration.
 MAX_FILE_HANDLE_GROWTH=128
 MAX_TASK_GROWTH=32
-MAX_SLAB_GROWTH_KB=4096
-MAX_KERNEL_MEM_GROWTH_KB=65536
+RESOURCE_EVERY=10
+MAX_UNRECLAIM_BYTES_PER_READ=128
+MIN_RATE_ITERATIONS=70
+MIN_RATE_INTERVALS=5
+MAX_UNRECLAIM_GROWTH_KB=4096
+MAX_KERNEL_MEM_GROWTH_KB=16384
 
 usage() {
     cat <<EOF
@@ -216,7 +239,7 @@ while [ "$i" -le "$ITERATIONS" ]; do
         fi
     fi
     done_iter=$i
-    if [ $((i % 50)) -eq 0 ]; then
+    if [ $((i % RESOURCE_EVERY)) -eq 0 ]; then
         printf '%s %s\n' "$i" "$(system_resource_snapshot)" >>"$OUT_DIR/resources.log"
     fi
     i=$((i + 1))
@@ -246,13 +269,54 @@ if [ "$image_changes" -gt 0 ]; then
 fi
 
 RES_AFTER=$(system_resource_snapshot)
+# The last iterations count in the second half even when they end between
+# two samples.
+if [ $((done_iter % RESOURCE_EVERY)) -ne 0 ]; then
+    printf '%s %s\n' "$done_iter" "$RES_AFTER" >>"$OUT_DIR/resources.log"
+fi
 printf 'end %s\n' "$RES_AFTER" >>"$OUT_DIR/resources.log"
 log_info "Resources after: $RES_AFTER"
-if growth=$(system_resource_growth "$RES_BEFORE" "$RES_AFTER" "$MAX_FILE_HANDLE_GROWTH" "$MAX_TASK_GROWTH" "$MAX_SLAB_GROWTH_KB" "$MAX_KERNEL_MEM_GROWTH_KB"); then
-    test_result_record PASS "No resource growth over $done_iter iterations: $(system_resource_summary "$RES_BEFORE" "$RES_AFTER")"
+log_info "Resources over the whole run: $(system_resource_summary "$RES_BEFORE" "$RES_AFTER"), sunreclaim_kb $(system_resource_field "$RES_BEFORE" sunreclaim_kb) -> $(system_resource_field "$RES_AFTER" sunreclaim_kb). Total slab is logged only"
+if growth=$(system_resource_growth "$RES_BEFORE" "$RES_AFTER" "$MAX_FILE_HANDLE_GROWTH" "$MAX_TASK_GROWTH" - -); then
+    test_result_record PASS "File handles $(system_resource_field "$RES_BEFORE" file_handles) -> $(system_resource_field "$RES_AFTER" file_handles) and tasks $(system_resource_field "$RES_BEFORE" tasks) -> $(system_resource_field "$RES_AFTER" tasks) over $done_iter iterations, within +$MAX_FILE_HANDLE_GROWTH and +$MAX_TASK_GROWTH"
 else
-    log_file_with_label "resources" "$OUT_DIR/resources.log" 20
-    test_result_record FAIL "Resources grew over $done_iter iterations: $(printf '%s' "$growth" | tr '\n' ',') see $OUT_DIR/resources.log"
+    test_result_record FAIL "File handles or tasks grew over $done_iter iterations: $(printf '%s\n' "$growth" | tr '\n' ';' | sed 's/;$//'), see $OUT_DIR/resources.log"
+fi
+# The second half, from the last sample at or before the middle of the
+# completed iterations.
+HALF="$OUT_DIR/resources-second-half.txt"
+if start=$(system_resource_series_from "$OUT_DIR/resources.log" $((done_iter / 2)) "$HALF"); then
+    half=${start%% *}
+    RES_MID=${start#* }
+else
+    half=0
+    RES_MID=$RES_BEFORE
+fi
+window="iterations $((half + 1))-$done_iter"
+log_info "Unreclaimable slab from iteration $half, iteration:kB: $(system_resource_series_field "$HALF" sunreclaim_kb)"
+if growth=$(system_resource_growth "$RES_MID" "$RES_AFTER" - - - "$MAX_KERNEL_MEM_GROWTH_KB" "$MAX_UNRECLAIM_GROWTH_KB"); then
+    test_result_record PASS "Unreclaimable slab $(system_resource_field "$RES_MID" sunreclaim_kb) -> $(system_resource_field "$RES_AFTER" sunreclaim_kb) kB and kernel-held memory $(system_resource_field "$RES_MID" kernel_kb) -> $(system_resource_field "$RES_AFTER" kernel_kb) kB over $window, within +$MAX_UNRECLAIM_GROWTH_KB and +$MAX_KERNEL_MEM_GROWTH_KB kB"
+else
+    log_file_with_label "resources" "$OUT_DIR/resources.log" 60
+    test_result_record FAIL "Resources grew over $window: $(printf '%s\n' "$growth" | tr '\n' ';' | sed 's/;$//'), see $OUT_DIR/resources.log"
+fi
+if rate=$(system_resource_step_rate sunreclaim_kb "$HALF"); then
+    # Median and trimmed mean per iteration, converted to bytes per read.
+    bpr=$(printf '%s\n' "$rate" | awk -v n="$N_ATTR" '{ printf "%.1f", $1 / n }')
+    tpr=$(printf '%s\n' "$rate" | awk -v n="$N_ATTR" '{ printf "%.1f", $2 / n }')
+    intervals=$(printf '%s\n' "$rate" | awk '{ print $3 }')
+    span=${rate##* }
+    rate_text="median $bpr and trimmed mean $tpr bytes per attribute read ($N_ATTR reads per iteration) over $intervals intervals spanning $span iterations"
+    if [ "$span" -lt "$MIN_RATE_ITERATIONS" ] || [ "$intervals" -lt "$MIN_RATE_INTERVALS" ]; then
+        test_result_record SKIP "Unreclaimable slab growth rate in $window is not judged, $rate_text: it needs $MIN_RATE_ITERATIONS iterations and $MIN_RATE_INTERVALS intervals, raise --duration or --iterations"
+    elif awk -v s="$bpr" -v t="$tpr" -v l="$MAX_UNRECLAIM_BYTES_PER_READ" 'BEGIN { exit !(s > l || t > l) }'; then
+        log_file_with_label "resources" "$HALF" 60
+        test_result_record FAIL "Unreclaimable slab grew at a $rate_text in $window, one of them above $MAX_UNRECLAIM_BYTES_PER_READ: socinfo reads may leak, see $HALF"
+    else
+        test_result_record PASS "Unreclaimable slab growth in $window: $rate_text, both within $MAX_UNRECLAIM_BYTES_PER_READ"
+    fi
+else
+    test_result_record SKIP "Unreclaimable slab growth rate in $window is not judged: fewer than 3 readable samples, raise --duration or --iterations"
 fi
 
 drv=$(platform_device_driver_name "$SOCINFO_PLATFORM_DEVICE" 2>/dev/null || printf 'none\n')
