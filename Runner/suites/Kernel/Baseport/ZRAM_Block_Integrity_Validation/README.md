@@ -37,8 +37,8 @@ The Yocto YAML exposes the same options as `ALGORITHMS`, `SIZE_MB` and
 - Root, and a kernel with `CONFIG_ZRAM` (built in or as a module)
 - Image-provided `dd`, `awk`, `head` and a digest tool (`sha256sum`, `md5sum`
   or `cksum`). No packages are installed at runtime.
-- Twice the dataset size of free memory and the dataset size of free space in
-  the current directory
+- `MemAvailable` of at least three times `--size-mb`, and the dataset size of
+  free space in the current directory
 
 ## Results
 
@@ -49,5 +49,11 @@ is under `./results/ZRAM_Block_Integrity_Validation/run-*`.
 - PASS: every selected algorithm stored and returned the data intact with
   consistent accounting
 - FAIL: a selected algorithm was rejected, data or accounting was wrong, the
-  kernel logged zram faults, or the test-owned device could not be removed
-- SKIP: zram is not available in this kernel and `--required` is `0`
+  kernel logged zram faults, or the test-owned device could not be removed.
+  Kernel faults are zram or zsmalloc errors, swap-device errors, BUG/WARNING
+  splats whose header or stack is in zram, zsmalloc, the swap code or bio
+  submission, and crash, oops, hung task or lockup reports of any task.
+  Other WARNING splats, for example from a Wi-Fi driver, a shrinker run by
+  kswapd or a blk-mq storage driver, are logged as warnings only.
+- SKIP: zram is not available in this kernel and `--required` is `0`, or
+  `MemAvailable` is below three times `--size-mb`

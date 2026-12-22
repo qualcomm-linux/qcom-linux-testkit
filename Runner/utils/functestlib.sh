@@ -16318,6 +16318,27 @@ keyed_samples_range() {
     ' "$1"
 }
 
+# meminfo_kb <field>
+# Print one /proc/meminfo value in kB, for example meminfo_kb MemAvailable.
+# Returns 1 when the field is missing or not a number.
+# shellcheck disable=SC2317
+meminfo_kb() {
+    mik_v=$(awk -v f="$1:" '$1 == f { print $2; exit }' /proc/meminfo 2>/dev/null)
+    is_unsigned_number "$mik_v" || return 1
+    printf '%s\n' "$mik_v"
+}
+
+# dir_free_kb <dir>
+# Print the free space in kB of the file system that holds <dir>, as df
+# reports it to unprivileged users. Returns 1 when df fails or prints no
+# number.
+# shellcheck disable=SC2317
+dir_free_kb() {
+    dfk_v=$(df -Pk "$1" 2>/dev/null | awk 'NR == 2 { print $4 }')
+    is_unsigned_number "$dfk_v" || return 1
+    printf '%s\n' "$dfk_v"
+}
+
 # memory_load_size_mib <workers> <max-MiB>
 # Print a per-worker buffer size in MiB for <workers> memory load workers: at
 # most <max-MiB>, so that all buffers together stay within a quarter of
