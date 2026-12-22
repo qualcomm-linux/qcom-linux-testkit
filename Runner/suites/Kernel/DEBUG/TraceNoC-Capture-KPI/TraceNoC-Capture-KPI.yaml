@@ -1,0 +1,21 @@
+metadata:
+  name: TraceNoC-Capture-KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of TraceNoC route test duration (whole inner run, not capture alone): WARMUP discarded and SAMPLES measured TPDM-through-TraceNoC captures, median/min/max seconds reported in results/TraceNoC-Capture-KPI/kpi-table.txt. MAX_MEDIAN_S is an optional goal."
+  os:
+    - linux
+  scope:
+    - kpi
+
+params:
+  SAMPLES: "5"
+  WARMUP: "1"
+  TPDM: ""
+  MAX_MEDIAN_S: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TraceNoC-Capture-KPI
+    - ./run.sh --samples "${SAMPLES}" --warmup "${WARMUP}" ${TPDM:+--tpdm "${TPDM}"} ${MAX_MEDIAN_S:+--max-median-s "${MAX_MEDIAN_S}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TraceNoC-Capture-KPI.res || true
