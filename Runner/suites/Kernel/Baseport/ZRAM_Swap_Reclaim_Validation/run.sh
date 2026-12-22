@@ -136,10 +136,8 @@ COMP_PAGES=$((PAGES * 3 / 4))
 RAND_PAGES=$((PAGES - COMP_PAGES))
 SWAP_BYTES=$((WORK_BYTES * 2))
 
-avail_kb=$(awk '$1 == "MemAvailable:" { print $2 }' /proc/meminfo 2>/dev/null)
-case "$avail_kb" in
-    ''|*[!0-9]*) test_result_finish FAIL "Cannot read MemAvailable from /proc/meminfo" ;;
-esac
+avail_kb=$(meminfo_kb MemAvailable) ||
+    test_result_finish FAIL "Cannot read MemAvailable from /proc/meminfo"
 if [ "$avail_kb" -lt $((WORK_MB * 3 * 1024)) ]; then
     not_applicable "MemAvailable is ${avail_kb} kB, at least $((WORK_MB * 3 * 1024)) kB is needed for --work-mb $WORK_MB, lower --work-mb"
 fi
@@ -334,10 +332,12 @@ if ! cleanup; then
 fi
 
 if kernel_log_since "$LOG_MARK" "$OUT_DIR/kernel-during-test.log"; then
-    zram_scan_kernel_faults "$OUT_DIR/kernel-during-test.log" "$OUT_DIR/kernel-faults.log"
-    grep -Ei 'swap.*(error|fail)' "$OUT_DIR/kernel-during-test.log" >>"$OUT_DIR/kernel-faults.log" 2>/dev/null
-    if [ -s "$OUT_DIR/kernel-faults.log" ]; then
+    if zram_scan_kernel_faults "$OUT_DIR/kernel-during-test.log" "$OUT_DIR/kernel-faults.log" "$OUT_DIR/kernel-other-faults.log"; then
+        log_file_with_label_escaped KERNEL-FAULT "$OUT_DIR/kernel-faults.log" 20
         test_result_record FAIL "Kernel logged zram, swap or fault messages during the test, see $OUT_DIR/kernel-faults.log: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
+    fi
+    if [ -s "$OUT_DIR/kernel-other-faults.log" ]; then
+        log_warn "The kernel logged $(wc -l <"$OUT_DIR/kernel-other-faults.log") WARNING lines outside the zram, swap and bio submission paths, not counted against zram: $(head -n 1 "$OUT_DIR/kernel-other-faults.log")"
     fi
 else
     log_warn "Kernel log is unavailable, zram and swap messages during the test were not checked"
