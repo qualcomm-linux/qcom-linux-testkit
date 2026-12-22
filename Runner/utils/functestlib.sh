@@ -4962,6 +4962,25 @@ dt_graph_unconnected_ports() {
     done
     return "$dgup_found"
 }
+
+# dt_graph_port_connected <node> <port>
+# Return 0 when the OF graph port <port> ("port@2" for example) of a DT node,
+# directly under the node or under its ports child, has an endpoint whose
+# remote-endpoint resolves to an enabled device, as of_graph_get_remote_node()
+# requires: the remote endpoint's port parent, above a "ports" node when there
+# is one, must be available. Return 1 otherwise.
+dt_graph_port_connected() {
+    for dgpc_ep in "$1/$2"/endpoint* "$1/ports/$2"/endpoint*; do
+        [ -s "$dgpc_ep/remote-endpoint" ] || continue
+        dgpc_phandle=$(dt_property_hex "$dgpc_ep" remote-endpoint) || continue
+        dgpc_remote=$(dt_phandle_node "$dgpc_phandle") || continue
+        dgpc_dev=${dgpc_remote%/*}
+        dgpc_dev=${dgpc_dev%/*}
+        [ "${dgpc_dev##*/}" = ports ] && dgpc_dev=${dgpc_dev%/*}
+        dt_node_enabled "$dgpc_dev" && return 0
+    done
+    return 1
+}
 # dt_list_compatible_nodes <compatible-pattern> [fixed|regex]
 # Prints one enabled device-tree node directory per line from both standard DT
 # roots. The default mode performs a fixed substring match. Returns 0 when at
