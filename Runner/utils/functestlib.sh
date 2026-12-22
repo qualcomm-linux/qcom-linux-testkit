@@ -14211,6 +14211,20 @@ cpu_list_common() {
     done
 }
 
+# kernel_isolation_expected_cpus <cpu-list> [boot-cpu]
+# Print, one per line, the CPUs that isolcpus= or nohz_full= with <cpu-list>
+# takes out of housekeeping on arm64: the list without the boot CPU (default
+# 0, the logical boot CPU). housekeeping_setup() (kernel/sched/isolation.c)
+# runs as a __setup handler from start_kernel(), before smp_prepare_cpus()
+# marks the secondary CPUs present, so a list that holds the boot CPU leaves
+# no present housekeeping CPU and the kernel keeps the boot CPU, warning
+# "using boot CPU". For nohz_full, tick_nohz_init() also clears the boot CPU
+# with CONFIG_PM_SLEEP_SMP ("NO_HZ: Clearing <cpu> from nohz_full range").
+# shellcheck disable=SC2317
+kernel_isolation_expected_cpus() {
+    expand_cpu_list "$1" | grep -vx "${2:-0}" || true
+}
+
 # cpu_mask_to_list <hex-mask>
 # Print, one per line in ascending order, the CPUs set in a kernel hexadecimal
 # CPU mask such as /proc/irq/default_smp_affinity ("7f", "1,00000000").
@@ -14244,6 +14258,98 @@ percpu_kthread_missing() {
     [ -n "$pkm_missing" ] || return 0
     printf '%s\n' "$pkm_missing"
     return 1
+}
+
+# irq_thread_inventory <comm-file> <interrupts-file>
+# For every numbered row of <interrupts-file>, a copy of /proc/interrupts,
+# print "<irq><TAB>threaded|unthreaded<TAB><actions>", threaded when
+# <comm-file> (task command names such as /proc/[0-9]*/comm) has an
+# "irq/<irq>-<name>" handler thread. <actions> is the full action name
+# column, such as "q6v5 fatal" or "ufshcd, foo", or "-" for a row without
+# one: show_interrupts() prints the per-CPU counts (one per CPUn header
+# column), the chip, the hwirq, Level or Edge and an optional "-<flow>"
+# name before it. Forced threading gives every handler a thread except
+# IRQF_NO_THREAD, IRQF_PERCPU and IRQF_ONESHOT ones
+# (irq_setup_forced_threading), and a handler nested in its parent
+# interrupt's thread (SMP2P, PMIC and GPIO expander children) never gets
+# one (__setup_irq), while any kernel threads handlers requested with
+# request_threaded_irq(). This is an inventory, not proof of forced
+# threading. Returns 1 when <interrupts-file> has no numbered row.
+# shellcheck disable=SC2317
+irq_thread_inventory() {
+    awk -v comm="$1" '
+        FILENAME == comm {
+            if ($0 ~ /^irq\/[0-9]+-/) {
+                n = $0
+                sub(/^irq\//, "", n)
+                sub(/-.*/, "", n)
+                threaded[n] = 1
+            }
+            next
+        }
+        !header_seen {
+            header_seen = 1
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^CPU[0-9]+$/) ncpu++
+            }
+            if (ncpu) next
+        }
+        $1 ~ /^[0-9]+:$/ {
+            irq = $1
+            sub(/:$/, "", irq)
+            # Skip the per-CPU counts, then the chip, hwirq, trigger and
+            # flow-handler columns that precede the action names.
+            i = 2
+            if (ncpu) {
+                i += ncpu
+            } else {
+                while (i <= NF && $i ~ /^[0-9]+$/) i++
+            }
+            i++
+            if (i <= NF && $i ~ /^[0-9]+$/) i++
+            if (i <= NF && ($i == "Level" || $i == "Edge")) i++
+            if (i <= NF && $i ~ /^-/) i++
+            actions = ""
+            gap = ""
+            for (; i <= NF; i++) {
+                actions = actions gap $i
+                gap = " "
+            }
+            printf "%s\t%s\t%s\n", irq, ((irq in threaded) ? "threaded" : "unthreaded"),
+                (actions == "" ? "-" : actions)
+            rows++
+        }
+        END {
+            exit !rows
+        }
+    ' "$1" "$2"
+}
+
+# irq_thread_inventory_summary <inventory-file> [max-listed]
+# Summarise irq_thread_inventory output on one line: "<threaded> of <rows>
+# numbered interrupts have an irq/<n>-<name> thread; without one:
+# <irq>(<actions>) ...", listing at most [max-listed] (default 20)
+# unthreaded rows followed by "and N more". Returns 1 when the file has no
+# row.
+# shellcheck disable=SC2317
+irq_thread_inventory_summary() {
+    awk -F '\t' -v max="${2:-20}" '
+        NF >= 2 {
+            rows++
+            if ($2 == "threaded") {
+                threaded++
+            } else if (++n <= max) {
+                list = list sep $1 "(" $3 ")"
+                sep = " "
+            }
+        }
+        END {
+            if (!rows) exit 1
+            printf "%d of %d numbered interrupts have an irq/<n>-<name> thread", threaded, rows
+            if (n) printf "; without one: %s%s", list, (n > max) ? " and " (n - max) " more" : ""
+            printf "\n"
+        }
+    ' "$1"
 }
 
 # Return online CPUs, one CPU index per line.
