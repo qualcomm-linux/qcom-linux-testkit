@@ -445,6 +445,9 @@ gpio_count_events() {
 
 # gpio_stop_pid <pid>
 # Stop a background line request process and reap it. Safe on an empty pid.
+# A process that survives SIGKILL for 2 s, typically blocked in the kernel
+# releasing its line, is logged and left unreaped, so that the caller still
+# finishes; returns 1 then.
 gpio_stop_pid() {
     [ -n "$1" ] || return 0
     if kill -0 "$1" 2>/dev/null; then
@@ -455,6 +458,15 @@ gpio_stop_pid() {
             gsp_i=$((gsp_i + 1))
         done
         kill -KILL "$1" 2>/dev/null || true
+        gsp_i=0
+        while kill -0 "$1" 2>/dev/null && [ "$gsp_i" -lt 20 ]; do
+            sleep 0.1 2>/dev/null || sleep 1
+            gsp_i=$((gsp_i + 1))
+        done
+        if kill -0 "$1" 2>/dev/null; then
+            log_warn "Line request process $1 survived SIGKILL, it is blocked in the kernel and left unreaped"
+            return 1
+        fi
     fi
     wait "$1" 2>/dev/null || true
     return 0
@@ -852,6 +864,55 @@ gpio_cdev_start() {
     GPIO_CDEV_PID=$!
 }
 
+# gpio_cdev_bounded <seconds> <log-file> <command> [args...]
+# Run the bundled client with stdin from /dev/null and its output in
+# <log-file> through run_with_bounded_timeout_capture, polling every 20 ms
+# (BOUNDED_TIMEOUT_POLL_INTERVAL) so that short calls in a loop keep their
+# pace. While it runs, the client is BOUNDED_TIMEOUT_PID, which a cleanup
+# callback stops with bounded_timeout_cancel. A client still running at the
+# deadline, for example blocked in the kernel on a line release, has its
+# process state and kernel stack saved in <log-file>.process and replayed to
+# the console, is stopped with TERM, then KILL, and a "gpio_cdev: ..." line
+# naming the deadline is appended to <log-file>.
+# Returns the client's exit status, 124 when it was stopped at the deadline
+# and 125 when it survived KILL or could not be started. A survivor,
+# typically in an uninterruptible kernel wait, is left unreaped in
+# GPIO_CDEV_PID so that the caller still finishes and publishes its result.
+# The client is started as an executable rather than through
+# gpio_cdev_start: a backgrounded shell function is a subshell, whose PID is
+# not the client's, so TERM, KILL and the state capture would miss it.
+gpio_cdev_bounded() {
+    gcb_secs=$1
+    gcb_log=$2
+    shift 2
+    gcb_poll=${BOUNDED_TIMEOUT_POLL_INTERVAL:-}
+    BOUNDED_TIMEOUT_POLL_INTERVAL=0.02
+    BOUNDED_TIMEOUT_EXPIRED=0
+    GPIO_CDEV_PID=""
+    run_with_bounded_timeout_capture "$gcb_secs" "$gcb_log.process" \
+        python3 "$TOOLS/gpio_cdev.py" "$@" </dev/null >"$gcb_log" 2>&1
+    gcb_rc=$?
+    BOUNDED_TIMEOUT_POLL_INTERVAL=$gcb_poll
+    if [ "$BOUNDED_TIMEOUT_EXPIRED" -ne 1 ]; then
+        if [ "$gcb_rc" -eq 125 ] && [ ! -s "$gcb_log" ]; then
+            printf 'gpio_cdev: %s was not started, the deadline %s is invalid or bounded command pid %s is still running\n' \
+                "$1" "$gcb_secs" "${BOUNDED_TIMEOUT_PID:--}" >>"$gcb_log"
+        fi
+        return "$gcb_rc"
+    fi
+    if [ -n "${BOUNDED_TIMEOUT_PID:-}" ]; then
+        GPIO_CDEV_PID=$BOUNDED_TIMEOUT_PID
+        BOUNDED_TIMEOUT_PID=""
+        printf 'gpio_cdev: %s did not finish within %s s and survived SIGKILL (pid %s), it is blocked in the kernel, process state in %s\n' \
+            "$1" "$gcb_secs" "$GPIO_CDEV_PID" "$gcb_log.process" >>"$gcb_log"
+    else
+        printf 'gpio_cdev: %s did not finish within %s s and was stopped, process state in %s\n' \
+            "$1" "$gcb_secs" "$gcb_log.process" >>"$gcb_log"
+    fi
+    bounded_timeout_log_wait_state "gpio_cdev $1" "$gcb_log.process"
+    return "$gcb_rc"
+}
+
 # gpio_debugfs_pin_states <chip> [debugfs-gpio-file]
 # Print "<offset> <in|out> <0|1> <gpio|other> <pull> <msm|spmi>" for each
 # line of a chip
@@ -1164,15 +1225,76 @@ gpio_irq_count() {
 # kernel log window to <output-file>, matched on their message prefixes,
 # followed by the fault reports (BUG, Oops, WARNING) that
 # kernel_log_filter_faults attributes to GPIO code through their header or
-# stack, so faults of unrelated drivers in the same window do not match.
-# Returns 0 when such lines were found.
+# stack, and by the hang reports of the hung-task detector ("INFO: task ...
+# blocked for more than N seconds"), the lockup watchdogs ("soft lockup",
+# "hard LOCKUP") and RCU ("detected stalls") whose header or stack names GPIO
+# code, such as a line release blocked in free_irq. Each hang report is
+# written as its header and the first GPIO frame. Faults of unrelated
+# drivers in the same window do not match. Returns 0 when such lines were
+# found.
 gpio_scan_kernel_faults() {
+    gsk_re='gpio|pinctrl|msm_gpio|pmic_gpio|linereq|lineevent|edge_irq'
     {
         grep -E 'gpio-[0-9]+ \(|gpiochip[0-9]+:|gpiolib|pinctrl|msm_gpio|spmi-gpio|spmi spmi-[0-9]+:|genirq:|irq [0-9]+: nobody cared' "$1" 2>/dev/null |
             grep -v 'Modules linked in'
-        kernel_log_filter_faults "$1" 'gpio|pinctrl|msm_gpio|pmic_gpio|linereq|edge_irq' 2>/dev/null
+        kernel_log_filter_faults "$1" "$gsk_re" 2>/dev/null
+        awk -v re="$gsk_re" '
+            function flush() {
+                if (hdr != "" && hit != "") {
+                    print hdr
+                    if (hit != hdr) print hit
+                }
+                hdr = ""
+                hit = ""
+                n = 0
+                trace = 0
+            }
+            /INFO: task .* blocked for more than|soft lockup|hard LOCKUP|rcu: .*detected stall|rcu_[a-z]+ detected stall/ {
+                flush()
+                hdr = $0
+                if (tolower($0) ~ re) hit = $0
+                next
+            }
+            # Another fault report, or the end of the first call trace,
+            # closes the hang report.
+            /(BUG:|WARNING:|Oops|Unable to handle|Kernel panic)/ {
+                flush()
+                next
+            }
+            hdr != "" {
+                if (++n > 256) {
+                    flush()
+                    next
+                }
+                if ($0 ~ /Call [Tt]race:/) {
+                    trace = 1
+                } else if ($0 ~ /\+0x/) {
+                    if (hit == "" && tolower($0) ~ re) hit = $0
+                } else if (trace && $0 !~ /<\/?TASK>/) {
+                    flush()
+                }
+            }
+            END {
+                flush()
+            }' "$1" 2>/dev/null
     } >"$2"
     [ -s "$2" ]
+}
+
+# gpio_log_hang_kernel_faults <kernel-log-mark> <output-dir> <label>
+# After a client call that blocked in the kernel, save the kernel log since
+# <kernel-log-mark> as <output-dir>/kernel-during-test.log, scan it with
+# gpio_scan_kernel_faults into <output-dir>/kernel-faults.log and log the
+# first two matches as "Kernel log during the <label>: ...". It reads only
+# the kernel log, because line requests, line info and releases could block
+# the same way. Returns 0 when it logged matches.
+gpio_log_hang_kernel_faults() {
+    if kernel_log_since "$1" "$2/kernel-during-test.log" &&
+       gpio_scan_kernel_faults "$2/kernel-during-test.log" "$2/kernel-faults.log"; then
+        log_fail "Kernel log during the $3: $(head -n 2 "$2/kernel-faults.log" | tr '\n' ' ')"
+        return 0
+    fi
+    return 1
 }
 
 # gpio_cdev_wait_ready <timeout-seconds> <log-file>...
