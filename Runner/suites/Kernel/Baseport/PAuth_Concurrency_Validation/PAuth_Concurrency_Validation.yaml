@@ -1,0 +1,21 @@
+metadata:
+  name: PAuth_Concurrency_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate user-space pointer authentication for many tasks: executed workers on every online CPU under an exec and context-switch load sign and authenticate on every CPU, keep keys across fork, get new keys from PR_PAC_RESET_KEYS, trap a forged pointer and a corrupted return address, and each have their own keys"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  WORKERS_PER_CPU: "1"
+  PASSES: "3"
+  LOAD_SECONDS: "30"
+  TIMEOUT: "300"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/PAuth_Concurrency_Validation
+    - ./run.sh --workers-per-cpu "${WORKERS_PER_CPU}" --passes "${PASSES}" --load-seconds "${LOAD_SECONDS}" --timeout "${TIMEOUT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh PAuth_Concurrency_Validation.res || true

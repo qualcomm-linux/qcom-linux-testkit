@@ -18,7 +18,7 @@ Camera_RDI_FrameCapture/
 
 ## 🧠 How It Works
 
-1. Detects media device node dynamically
+1. Selects media character devices bound to `qcom-camss` through sysfs
 2. Dumps the topology to a temporary file
 3. Parses pipeline details using `parse_media_topology.py`
 4. For each detected pipeline:
@@ -85,7 +85,26 @@ commands and skip cleanly when recovery is unavailable.
 ## ❌ Fail/Skip Criteria
 
 - If pipeline configuration fails or no frames captured, it is marked FAIL
-- If no working pipelines are found or prerequisites are unmet, test is SKIPPED
+- Expected sensors come from the device tree media graph: every enabled node
+  whose `remote-endpoint` links to a CAMSS endpoint. No SoC, bus, sensor or
+  module names are hardcoded, so new targets and sensors need no script change
+- An expected sensor is marked FAIL when no device was created for its node
+  (the parent controller is reported), when its device has no bound driver,
+  or when it is bound but missing from the CAMSS media graph. This applies
+  even when another sensor pipeline passes
+- An unbound sensor is explained from sysfs: `waiting_for_supplier`, each
+  supplier link and whether that supplier has a driver, and whether a module
+  alias matches the device modalias and that module is loaded. It is reported
+  as a blocked probe, a missing driver, an unloaded module, or a probe failure
+- If no working pipelines are found or prerequisites are unmet, test is SKIPPED.
+  A loaded sensor module alone does not count as an attached sensor. Each
+  linked node is logged with `[SENSOR]` and matching kernel errors with
+  `[dmesg]`. On a sensor fault, recent kernel lines from the sensor, its
+  module and its bus controller driver are logged with `[SENSOR-KLOG]`,
+  including bus timeouts and missing supplies, and readable debugfs state with
+  `[ASYNC]` (pending V4L2 async subdevices) and `[DEFERRED]` (deferred probes).
+  debugfs is never mounted by the test. TPG routes are covered by
+  `Camera_TPG_RDI_FrameCapture`.
 
 ## 🧼 Cleanup
 

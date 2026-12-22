@@ -1,0 +1,19 @@
+metadata:
+  name: DDR_Stats_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate qcom_stats DDR statistics: binding, well-formed ddr_stats, monotonic counters and frequency residency bounded by elapsed time"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  INTERVAL_SECONDS: "5"  # Seconds between the two ddr_stats samples, 2 to 600
+  REQUIRED: "0"  # 1 reports FAIL instead of SKIP when the target has no DDR statistics interface
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/DDR_Stats_Validation
+    - ./run.sh --interval-seconds "${INTERVAL_SECONDS}" --required "${REQUIRED}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh DDR_Stats_Validation.res

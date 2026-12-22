@@ -6711,3 +6711,540 @@ display_kmscube_has_initialization_evidence() {
         END { exit(have_egl && have_gl ? 0 : 1) }
     ' "$dkhie_log"
 }
+
+# display_client_resolve <command> [explicit-file]
+# Print the selected executable, with diagnostics on stderr. Return 2 for an
+# unavailable image/package client and 1 for an invalid explicit override.
+# Only missing commands use distro recovery, respecting image-only policy.
+display_client_resolve() {
+    dcr_name="$1"
+    dcr_override="${2:-}"
+    if [ -n "$dcr_override" ]; then
+        dcr_path="$(readlink -f "$dcr_override" 2>/dev/null)" || return 1
+        if [ ! -f "$dcr_path" ] || [ ! -r "$dcr_path" ]; then
+            log_error "Client override is not a readable regular file: $dcr_override" >&2
+            return 1
+        fi
+        if [ ! -x "$dcr_path" ]; then
+            if [ "$(stat -c %u "$dcr_path")" != "$(id -u)" ] ||
+               ! chmod u+x "$dcr_path"; then
+                log_error "Cannot enable execution on the user-owned client: $dcr_path" >&2
+                return 1
+            fi
+            log_info "Enabled owner execution: $dcr_path" >&2
+        fi
+    else
+        dcr_path="$(command -v "$dcr_name" 2>/dev/null || true)"
+        if [ -z "$dcr_path" ] && pkg_check_dependencies_recover_enabled; then
+            display_ensure_weston_test_dependencies "$dcr_name" >&2 || true
+            dcr_path="$(command -v "$dcr_name" 2>/dev/null || true)"
+        fi
+        if [ -z "$dcr_path" ] || [ ! -f "$dcr_path" ] || [ ! -x "$dcr_path" ]; then
+            log_warn "Required client unavailable: $dcr_name, supply an installed client or an explicit binary path" >&2
+            return 2
+        fi
+        dcr_path="$(readlink -f "$dcr_path")" || return 1
+    fi
+    printf '%s\n' "$dcr_path"
+}
+
+# display_process_identity <pid>
+# Print Linux process start ticks only for a live, non-zombie process. The
+# greedy comm-field removal also handles spaces and parentheses in its name.
+display_process_identity() {
+    case "$1" in
+        ''|*[!0-9]*)
+            return 1
+            ;;
+    esac
+    sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null |
+        awk 'NF >= 20 && $1 != "Z" && $1 != "X" { print $20; ok = 1 }
+             END { exit(ok ? 0 : 1) }'
+}
+
+# display_observe_weston <state-directory> [socket]
+# Observe an existing Weston without starting/stopping a service. Honor an
+# explicit socket or Wayland environment before discovering live listeners.
+# Pin the socket inode and its Weston listener PID/start ticks for later checks.
+# Return 2 if the runtime cannot be identified, 1 for an artifact-write failure.
+display_observe_weston() {
+    dow_dir="$1"
+    dow_socket="${2:-}"
+    if [ -z "$dow_socket" ] && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        case "$WAYLAND_DISPLAY" in
+            /*)
+                dow_socket="$WAYLAND_DISPLAY"
+                ;;
+            *)
+                if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+                    log_warn "Relative WAYLAND_DISPLAY requires XDG_RUNTIME_DIR"
+                    return 2
+                fi
+                dow_socket="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+                ;;
+        esac
+    fi
+    dow_selected=""
+    if [ -n "$dow_socket" ]; then
+        if [ ! -S "$dow_socket" ]; then
+            log_warn "Selected Wayland socket is absent or not a socket: $dow_socket"
+            return 2
+        fi
+        dow_selected="$(readlink -f "$dow_socket")" || return 2
+    fi
+    if [ ! -r /proc/net/unix ]; then
+        log_warn "Cannot read /proc/net/unix to identify the Weston listener"
+        return 2
+    fi
+    # Inspect listening sockets, not the first filesystem entry. A stale
+    # socket or another compositor must not hide a usable Weston listener.
+    # Canonicalize both paths, the kernel may retain a /var/run alias.
+    dow_pid=""
+    while read -r dow_num dow_ref dow_proto dow_flags dow_type dow_state dow_inode dow_path; do
+        if [ "$dow_flags" != 00010000 ] || [ "$dow_type" != 0001 ] ||
+           [ "$dow_state" != 01 ]; then
+            continue
+        fi
+        case "$dow_path" in
+            /*)
+                ;;
+            *)
+                continue
+                ;;
+        esac
+        if [ -z "$dow_selected" ]; then
+            case "${dow_path##*/}" in
+                wayland-*)
+                    ;;
+                *)
+                    continue
+                    ;;
+            esac
+        fi
+        [ -S "$dow_path" ] || continue
+        dow_socket="$(readlink -f "$dow_path")" || continue
+        [ -z "$dow_selected" ] || [ "$dow_socket" = "$dow_selected" ] || continue
+        for dow_proc in /proc/[0-9]*; do
+            [ "$(cat "$dow_proc/comm" 2>/dev/null)" = weston ] || continue
+            for dow_fd in "$dow_proc"/fd/*; do
+                if [ "$(readlink "$dow_fd" 2>/dev/null)" = "socket:[$dow_inode]" ]; then
+                    dow_pid="${dow_proc##*/}"
+                    break 2
+                fi
+            done
+        done
+        [ -z "$dow_pid" ] || break
+        log_warn "Listener $dow_path inode=$dow_inode has no readable Weston owner"
+    done </proc/net/unix
+    if [ -z "$dow_pid" ]; then
+        log_warn "No live Weston listener identified, selected=${dow_selected:-automatic}"
+        for dow_proc in /proc/[0-9]*; do
+            [ "$(cat "$dow_proc/comm" 2>/dev/null)" = weston ] || continue
+            log_info "Weston process present pid=${dow_proc##*/}, inspect socket ownership and /proc access"
+        done
+        return 2
+    fi
+    dow_start="$(display_process_identity "$dow_pid")" || return 2
+    mkdir -p "$dow_dir" || return 1
+    printf '%s\n' "$dow_socket" >"$dow_dir/socket" || return 1
+    printf '%s\n' "$dow_pid" >"$dow_dir/pid" || return 1
+    printf '%s\n' "$dow_start" >"$dow_dir/start" || return 1
+    stat -c '%d:%i' "$dow_socket" >"$dow_dir/socket-id" || return 1
+    adopt_wayland_env_from_socket "$dow_socket" || return 1
+    log_info "Observed Weston pid=$dow_pid start=$dow_start socket=$dow_socket"
+    log_info "Existing compositor and renderer are reused unchanged, no scanout claim"
+    display_weston_diagnostics "$dow_dir" before-workload ||
+        log_warn "Could not retain optional Weston diagnostics before the workload"
+}
+
+# display_weston_diagnostics <observed-runtime-directory> <phase>
+# Save and replay selected compositor identity, service exit state and recent
+# current-boot journal evidence. Discover the system unit from the original
+# process cgroup, retaining it after process exit. User sessions and non-systemd
+# images still get process evidence and a PID journal query when available.
+# Commands are bounded and read-only. Missing diagnostics do not alter verdicts.
+# Return 1 on artifact failure, otherwise 0. Isolate diagnostic helper variables.
+display_weston_diagnostics() (
+    dwd_runtime="$1"
+    dwd_phase="$2"
+    [ -s "$dwd_runtime/pid" ] || return 0
+    dwd_pid=$(cat "$dwd_runtime/pid") || return 1
+    dwd_start=$(cat "$dwd_runtime/start") || return 1
+    dwd_dir="$dwd_runtime/$dwd_phase"
+    mkdir -p "$dwd_dir" || return 1
+    dwd_current=$(display_process_identity "$dwd_pid" || true)
+    {
+        printf 'phase=%s pid=%s expected_start=%s current_start=%s\n' \
+            "$dwd_phase" "$dwd_pid" "$dwd_start" "${dwd_current:-absent-or-unreadable}"
+        printf 'uptime='
+        cat /proc/uptime 2>/dev/null || true
+        printf 'socket=%s\n' "$(cat "$dwd_runtime/socket")"
+        printf 'expected_socket_id=%s\n' "$(cat "$dwd_runtime/socket-id")"
+        stat -c 'current_socket_id=%d:%i' "$(cat "$dwd_runtime/socket")" 2>&1 || true
+        if [ -n "$dwd_current" ] && [ "$dwd_current" = "$dwd_start" ]; then
+            sed -n '/^Name:/p; /^State:/p; /^Pid:/p; /^PPid:/p; /^Uid:/p; /^Threads:/p' \
+                "/proc/$dwd_pid/status" 2>&1 || true
+            printf 'exe=%s\n' "$(readlink "/proc/$dwd_pid/exe" 2>/dev/null || true)"
+            printf 'stdout=%s\nstderr=%s\n' \
+                "$(readlink "/proc/$dwd_pid/fd/1" 2>/dev/null || true)" \
+                "$(readlink "/proc/$dwd_pid/fd/2" 2>/dev/null || true)"
+            cat "/proc/$dwd_pid/cgroup" 2>&1 || true
+        else
+            printf 'Original Weston process no longer identifiable, no unrelated PID inspected\n'
+        fi
+    } >"$dwd_dir/process.log" || return 1
+    log_info "Weston diagnostics phase=$dwd_phase, artifacts=$dwd_dir"
+    log_file_with_label "WESTON-PROCESS" "$dwd_dir/process.log"
+    # Do not extend the live workload while querying the service manager.
+    [ "$dwd_phase" != before-cleanup ] || return 0
+    if [ "$dwd_phase" = before-workload ] && [ "$dwd_current" = "$dwd_start" ]; then
+        # Match the cgroup v2 or systemd v1 hierarchy, not a similarly named
+        # service in a controller-specific hierarchy. Do not query a user unit
+        # against the system manager or switch user/session credentials.
+        awk -F: '$1 == "0" || $2 == "name=systemd" {
+            if ($3 ~ /\/user.slice\//) next
+            n = split($3, parts, "/")
+            for (i = n; i > 0; i--) {
+                if (parts[i] ~ /\.service$/) { print parts[i]; exit }
+            }
+        }' "/proc/$dwd_pid/cgroup" >"$dwd_runtime/system-unit" 2>/dev/null || true
+    fi
+    dwd_unit=$(cat "$dwd_runtime/system-unit" 2>/dev/null || true)
+    if [ -n "$dwd_unit" ]; then
+        display_weston_diagnostic_command "$dwd_dir/service.log" systemctl \
+            --no-pager show --property=Id,LoadState,ActiveState,SubState,MainPID,Result,ExecMainCode,ExecMainStatus,NRestarts,ControlGroup \
+            -- "$dwd_unit" || return 1
+    else
+        log_warn "No selected system service identified, service exit status is unavailable"
+    fi
+    [ "$dwd_phase" = after-cleanup ] || return 0
+    # A short-monotonic timestamp remains useful on targets with an unset RTC.
+    # Unit logs include manager exit/signal messages, PID logs cover direct runs.
+    if [ -n "$dwd_unit" ]; then
+        display_weston_diagnostic_command "$dwd_dir/unit-journal.log" journalctl \
+            -b --no-pager -o short-monotonic -n 80 -u "$dwd_unit" || return 1
+    fi
+    display_weston_diagnostic_command "$dwd_dir/pid-journal.log" journalctl \
+        -b --no-pager -o short-monotonic -n 80 "_PID=$dwd_pid" || return 1
+    return 0
+)
+
+# display_weston_diagnostic_command <log> <executable> [arguments...]
+# Save bounded optional diagnostic output/status and replay it without changing
+# the functional result. Never install tools, run an unbounded fallback or mutate
+# services. Return 1 only when evidence cannot be written, otherwise 0.
+display_weston_diagnostic_command() (
+    dwdc_log="$1"
+    shift
+    # The subshell owns only its diagnostic child, never a caller's watchdog.
+    BOUNDED_TIMEOUT_PID=""
+    BOUNDED_TIMEOUT_DIAGNOSTIC_FILE=""
+    if ! command -v "$1" >/dev/null 2>&1; then
+        printf 'Diagnostic unavailable, %s is not installed\n' "$1" >"$dwdc_log" || return 1
+        log_warn "Diagnostic unavailable, $1 is not installed"
+        return 0
+    fi
+    trap 'bounded_timeout_cancel || true' 0
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP
+    dwdc_rc=0
+    run_with_bounded_timeout 5 "$@" >"$dwdc_log" 2>&1 || dwdc_rc=$?
+    printf 'diagnostic_exit_status=%s\n' "$dwdc_rc" >>"$dwdc_log" || return 1
+    log_file_with_label "WESTON-DIAGNOSTIC" "$dwdc_log"
+    if [ "$dwdc_rc" -ne 0 ]; then
+        log_warn "Optional $1 diagnostic failed or timed out, status=$dwdc_rc"
+    fi
+    return 0
+)
+
+# display_observed_weston_alive <state-directory>
+# Reject compositor restart, exit or replacement of the selected socket.
+display_observed_weston_alive() {
+    dowa_dir="$1"
+    [ "$(display_process_identity "$(cat "$dowa_dir/pid")")" = \
+      "$(cat "$dowa_dir/start")" ] || return 1
+    dowa_socket="$(cat "$dowa_dir/socket")"
+    [ -S "$dowa_socket" ] || return 1
+    [ "$(stat -c '%d:%i' "$dowa_socket" 2>/dev/null)" = \
+      "$(cat "$dowa_dir/socket-id")" ]
+}
+
+# display_client_start <client-directory> <binary> [argument...]
+# Launch one owned direct child with Wayland protocol output retained. Store
+# PID immediately so cleanup still owns a child which fails during startup.
+display_client_start() {
+    dcs_dir="$1"
+    shift
+    mkdir -p "$dcs_dir" || return 1
+    printf '%s\n' "$@" >"$dcs_dir/command" || return 1
+    WAYLAND_DEBUG=1 "$@" >"$dcs_dir/client.log" 2>&1 &
+    dcs_pid=$!
+    printf '%s\n' "$dcs_pid" >"$dcs_dir/pid" || return 1
+    display_process_identity "$dcs_pid" >"$dcs_dir/start" || return 1
+    log_info "Started client pid=$dcs_pid command=$* log=$dcs_dir/client.log"
+}
+
+# display_client_alive <client-directory>
+# Require the same live process, not merely a reused PID.
+display_client_alive() {
+    dca_dir="$1"
+    [ -s "$dca_dir/start" ] || return 1
+    [ "$(display_process_identity "$(cat "$dca_dir/pid")")" = \
+      "$(cat "$dca_dir/start")" ]
+}
+
+# display_clients_observe <run-directory> <seconds>
+# Observe all launched clients simultaneously. Bound trace volume and require
+# the pinned compositor and every child to remain alive through the deadline.
+display_clients_observe() {
+    dcob_run="$1"
+    dcob_elapsed=0
+    while [ "$dcob_elapsed" -le "$2" ]; do
+        if ! display_observed_weston_alive "$dcob_run/runtime"; then
+            log_error "Selected Weston exited/restarted or its socket was replaced"
+            return 1
+        fi
+        dcob_count=0
+        for dcob_client in "$dcob_run"/clients/*; do
+            [ -f "$dcob_client/pid" ] || continue
+            dcob_count=$((dcob_count + 1))
+            if ! display_client_alive "$dcob_client"; then
+                log_error "Client ${dcob_client##*/} exited before completing observation"
+                return 1
+            fi
+            if [ "$(wc -c <"$dcob_client/client.log")" -gt 33554432 ]; then
+                log_error "Client ${dcob_client##*/} protocol log exceeded the 32 MiB safety limit"
+                return 1
+            fi
+        done
+        [ "$dcob_count" -gt 0 ] || return 1
+        [ "$dcob_elapsed" -lt "$2" ] || break
+        sleep 1
+        dcob_elapsed=$((dcob_elapsed + 1))
+    done
+    log_info "$dcob_count clients and the selected Weston survived the $2 second observation interval"
+}
+
+# display_clients_stop <clients-directory>
+# Stop only children recorded by display_client_start. Bound TERM/KILL waits,
+# retain their exit statuses, and return failure if any owned child survives.
+display_clients_stop() {
+    dcst_root="$1"
+    dcst_failed=0
+    for dcst_dir in "$dcst_root"/*; do
+        [ -f "$dcst_dir/pid" ] || continue
+        if display_client_alive "$dcst_dir"; then
+            log_info "Client ${dcst_dir##*/} pid=$(cat "$dcst_dir/pid") alive before cleanup, requesting TERM"
+            kill -TERM "$(cat "$dcst_dir/pid")" 2>/dev/null || true
+        else
+            log_info "Client ${dcst_dir##*/} pid=$(cat "$dcst_dir/pid") already exited before cleanup"
+        fi
+    done
+    dcst_wait=0
+    while [ "$dcst_wait" -lt 3 ]; do
+        dcst_live=0
+        for dcst_dir in "$dcst_root"/*; do
+            [ -f "$dcst_dir/pid" ] || continue
+            if display_client_alive "$dcst_dir"; then
+                dcst_live=1
+            fi
+        done
+        [ "$dcst_live" -eq 1 ] || break
+        sleep 1
+        dcst_wait=$((dcst_wait + 1))
+    done
+    for dcst_dir in "$dcst_root"/*; do
+        [ -f "$dcst_dir/pid" ] || continue
+        if display_client_alive "$dcst_dir"; then
+            log_warn "Client ${dcst_dir##*/} still alive after TERM, requesting KILL"
+            kill -KILL "$(cat "$dcst_dir/pid")" 2>/dev/null || true
+            sleep 1
+        fi
+        if display_client_alive "$dcst_dir"; then
+            log_error "Owned client still alive: $(cat "$dcst_dir/pid")"
+            dcst_failed=1
+        else
+            dcst_rc=0
+            wait "$(cat "$dcst_dir/pid")" 2>/dev/null || dcst_rc=$?
+            printf '%s\n' "$dcst_rc" >"$dcst_dir/exit-status"
+            log_info "Client ${dcst_dir##*/} pid=$(cat "$dcst_dir/pid") wait_status=$dcst_rc, cleanup signals are logged above"
+        fi
+    done
+    return "$dcst_failed"
+}
+
+# display_wayland_toplevel_validate <log> [fullscreen|opaque|normal]
+# Correlate an xdg toplevel to its wl_surface, acknowledged configure serial
+# and subsequent non-null buffer commit. Optionally require the fullscreen
+# request or an opaque region on that same window. WAYLAND_DEBUG hides state
+# arrays, so this does not certify granted fullscreen state or scanout.
+display_wayland_toplevel_validate() {
+    awk -v mode="${2:-normal}" '
+        function object(text, type, token) {
+            if (!match(text, type "[@#][0-9]+")) return ""
+            token = substr(text, RSTART, RLENGTH)
+            sub(/^.*[@#]/, "", token)
+            return token
+        }
+        /xdg_wm_base[@#][0-9]+\.get_xdg_surface\(/ {
+            x = object($0, "xdg_surface")
+            surfaces[x] = object($0, "wl_surface")
+        }
+        /xdg_surface[@#][0-9]+\.get_toplevel\(/ {
+            x = object($0, "xdg_surface")
+            t = object($0, "xdg_toplevel")
+            tops[t] = x
+            windows[surfaces[x]] = x
+        }
+        /xdg_toplevel[@#][0-9]+\.set_fullscreen\(/ {
+            fullscreen[tops[object($0, "xdg_toplevel")]] = 1
+        }
+        /wl_subcompositor[@#][0-9]+\.get_subsurface\(/ {
+            rest = $0
+            child = object(rest, "wl_surface")
+            sub(/^.*wl_subsurface[@#][0-9]+, /, "", rest)
+            sub(/wl_surface[@#][0-9]+, /, "", rest)
+            parents[child] = object(rest, "wl_surface")
+        }
+        /xdg_surface[@#][0-9]+\.(configure|ack_configure)\(/ {
+            x = object($0, "xdg_surface")
+            serial = $0
+            sub(/^.*\(/, "", serial)
+            sub(/\).*$/, "", serial)
+            if ($0 ~ /\.configure\(/) configured[x] = serial
+            else if (x in configured && configured[x] == serial) acked[x] = 1
+        }
+        /wl_surface[@#][0-9]+\.attach\(/ {
+            s = object($0, "wl_surface")
+            attached[s] = ($0 ~ /wl_buffer[@#][0-9]+/)
+        }
+        /wl_surface[@#][0-9]+\.set_opaque_region\(/ {
+            opaque[object($0, "wl_surface")] = ($0 ~ /wl_region[@#][0-9]+/)
+        }
+        /wl_surface[@#][0-9]+\.commit\(/ {
+            s = object($0, "wl_surface")
+            x = windows[s]
+            if (s in parents && attached[s]) children[parents[s]] = 1
+            if (s in windows && acked[x] && attached[s] &&
+                (mode != "fullscreen" || fullscreen[x]) &&
+                (mode != "opaque" || opaque[s])) {
+                committed[s] = x
+            }
+        }
+        END {
+            for (s in committed) {
+                if (mode == "subsurfaces" && !children[s]) continue
+                print "xdg_surface=" committed[s] " wl_surface=" s " buffer committed after configure, mode=" mode
+                ok = 1
+            }
+            exit(ok ? 0 : 1)
+        }
+    ' "$1"
+}
+
+# display_client_evidence <log> <normal|fullscreen|opaque|damage|presentation|subsurfaces>
+# Validate retained client traffic and print decisive evidence. Return 2 only
+# for an unadvertised presentation extension, 1 for a functional failure.
+display_client_evidence() {
+    dce_log="$1"
+    dce_mode="$2"
+    if grep -Ei 'wl_display[@#][0-9]+\.error\(|protocol error|segmentation fault|assertion .*failed|failed to (create|initialize|connect)|EGL_(BAD|NOT_INITIALIZED)' "$dce_log"; then
+        return 1
+    fi
+    display_wayland_toplevel_validate "$dce_log" "$dce_mode" || return 1
+    case "$dce_mode" in
+        presentation)
+            if ! grep -Eq 'global\([^,]+, "wp_presentation"' "$dce_log"; then
+                log_warn "Compositor did not advertise wp_presentation"
+                return 2
+            fi
+            display_wayland_presentation_validate "$dce_log" || return 1
+            grep -E 'wp_presentation_feedback[@#][0-9]+\.presented\(' "$dce_log" | head -n 3
+            ;;
+        damage)
+            display_wayland_damage_validate "$dce_log" || return 1
+            grep -E 'wl_surface[@#][0-9]+\.(damage|damage_buffer|frame)\(|wl_callback[@#][0-9]+\.done\(' "$dce_log" | head -n 12
+            ;;
+        subsurfaces)
+            grep -E 'wl_subcompositor[@#][0-9]+\.get_subsurface\(' "$dce_log" | head -n 3
+            grep -Eq 'wl_subcompositor[@#][0-9]+\.get_subsurface\(' "$dce_log" || return 1
+            ;;
+    esac
+    return 0
+}
+
+# display_kernel_error_delta <before-directory> <after-directory> <output>
+# Compare scanner captures as multisets so repeated errors remain visible.
+# Return 0 for new matching errors, 1 for none, 2 for unavailable captures.
+display_kernel_error_delta() {
+    if [ ! -s "$1/dmesg_snapshot.log" ] || [ ! -s "$2/dmesg_snapshot.log" ]; then
+        return 2
+    fi
+    awk 'FILENAME == ARGV[1] { count[$0]++; next }
+         count[$0] > 0 { count[$0]--; next }
+         { print }' "$1/dmesg_errors.log" "$2/dmesg_errors.log" >"$3" || return 2
+    [ -s "$3" ]
+}
+
+# display_client_test_cleanup
+# Shared result-finalizer callback for observed-runtime client suites. The
+# caller sets DISPLAY_CLIENT_RUN and registers this through TEST_RESULT_CLEANUP.
+# Stop owned children, replay their log tails and check new kernel faults.
+display_client_test_cleanup() {
+    [ -n "${DISPLAY_CLIENT_RUN:-}" ] || return 0
+    dctc_failed=0
+    display_weston_diagnostics "$DISPLAY_CLIENT_RUN/runtime" before-cleanup ||
+        log_warn "Could not retain optional Weston diagnostics before cleanup"
+    display_clients_stop "$DISPLAY_CLIENT_RUN/clients" || dctc_failed=1
+    if [ -s "$DISPLAY_CLIENT_RUN/runtime/socket-id" ]; then
+        if display_observed_weston_alive "$DISPLAY_CLIENT_RUN/runtime"; then
+            log_info "Selected Weston and its socket survived client cleanup"
+        else
+            log_error "Selected Weston exited/restarted or its socket changed during client cleanup"
+            dctc_failed=1
+        fi
+    fi
+    display_weston_diagnostics "$DISPLAY_CLIENT_RUN/runtime" after-cleanup ||
+        log_warn "Could not retain optional Weston diagnostics after cleanup"
+    for dctc_dir in "$DISPLAY_CLIENT_RUN"/clients/*; do
+        [ -f "$dctc_dir/client.log" ] || continue
+        log_info "Client ${dctc_dir##*/}, evidence=$dctc_dir/client.log"
+        tail -n 20 "$dctc_dir/client.log" |
+            while IFS= read -r dctc_line; do
+                log_info "[CLIENT] $dctc_line"
+            done
+    done
+    if [ -d "$DISPLAY_CLIENT_RUN/kernel-before" ]; then
+        scan_dmesg_errors "$DISPLAY_CLIENT_RUN/kernel-after" \
+            'drm|msm|dpu|adreno|gpu|kgsl' || true
+        dctc_delta=0
+        display_kernel_error_delta "$DISPLAY_CLIENT_RUN/kernel-before" \
+            "$DISPLAY_CLIENT_RUN/kernel-after" \
+            "$DISPLAY_CLIENT_RUN/kernel-new-errors.log" || dctc_delta=$?
+        case "$dctc_delta" in
+            0)
+                log_error "New display/GPU kernel errors during this workload"
+                log_file_with_label "DISPLAY-KERNEL" "$DISPLAY_CLIENT_RUN/kernel-new-errors.log"
+                dctc_failed=1
+                ;;
+            2)
+                log_warn "Kernel health delta unavailable, client protocol results do not certify kernel health"
+                ;;
+        esac
+    fi
+    return "$dctc_failed"
+}
+
+# display_client_test_exit <exit-status>
+# Chain result publication and the init_env stdout drain for these suites.
+display_client_test_exit() {
+    dcte_status="$1"
+    trap - 0 HUP INT TERM
+    if [ "${TEST_RESULT_FINALIZED:-0}" -ne 1 ]; then
+        test_result_finalize FAIL "Client validation interrupted or exited before completion" || dcte_status=1
+    fi
+    if [ "${__RUN_STDOUT_ACTIVE:-0}" = 1 ]; then
+        _runner_stdout_cleanup "$dcte_status"
+    fi
+    exit "$dcte_status"
+}

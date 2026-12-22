@@ -9,11 +9,11 @@ metadata:
 
 params:
   QNN_VERSION_TIMEOUT: "10"
-  QNN_NET_RUN_BINARY: ""
+  QNN_NET_RUN_BINARY: null
 
 run:
   steps:
     - REPO_PATH=$PWD
     - cd Runner/suites/AI_ML/QNN_Net_Run_Version
-    - ./run.sh || true
-    - $REPO_PATH/Runner/utils/send-to-lava.sh AI_ML_QNN_Net_Run_Version.res
+    - ./run.sh --timeout "${QNN_VERSION_TIMEOUT:-10}" ${QNN_NET_RUN_BINARY:+--qnn-net-run "$QNN_NET_RUN_BINARY"} || true
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" AI_ML_QNN_Net_Run_Version.res'

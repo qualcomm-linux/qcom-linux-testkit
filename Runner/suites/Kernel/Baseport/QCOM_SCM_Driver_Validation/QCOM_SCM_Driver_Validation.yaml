@@ -1,0 +1,15 @@
+metadata:
+  name: QCOM_SCM_Driver_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate that qcom_scm probed the qcom,scm firmware node, negotiated an SCM calling convention and registered its waitqueue interrupt"
+  os:
+    - linux
+  scope:
+    - functional
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/QCOM_SCM_Driver_Validation
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh QCOM_SCM_Driver_Validation.res || true

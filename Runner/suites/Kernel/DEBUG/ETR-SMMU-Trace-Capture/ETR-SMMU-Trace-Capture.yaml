@@ -1,0 +1,18 @@
+metadata:
+  name: ETR-SMMU-Trace-Capture
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of CoreSight TMC-ETR trace capture behind the SMMU: IOMMU group and DMA domain of each ETR with iommus, CPU trace captured into a user-sized buffer in flat and scatter-gather modes, and no SMMU context fault for the ETR stream IDs"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  BUFFER_SIZE: null  # ETR buffer size in bytes, decimal or 0x hex, page aligned; the runner default is 0x400000
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/ETR-SMMU-Trace-Capture
+    - ./run.sh ${BUFFER_SIZE:+--buffer-size "${BUFFER_SIZE}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ETR-SMMU-Trace-Capture.res || true

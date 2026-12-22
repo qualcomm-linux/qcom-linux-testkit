@@ -5702,6 +5702,24 @@ perf_mem_collect_all() {
 }
 
 
+# cpufreq_cpu_root
+# Print the CPU sysfs root holding cpuN/ and cpufreq/policyN/,
+# CPUFREQ_SYS_CPU_ROOT when set (e.g. for a test fixture).
+cpufreq_cpu_root() {
+    printf '%s\n' "${CPUFREQ_SYS_CPU_ROOT:-/sys/devices/system/cpu}"
+}
+
+# cpufreq_online_cpus
+# Print online CPUs below cpufreq_cpu_root, one CPU index per line.
+cpufreq_online_cpus() {
+    coc_list=$(read_first_line "$(cpufreq_cpu_root)/online")
+    if [ -n "$coc_list" ]; then
+        expand_cpu_list "$coc_list"
+    elif [ -z "${CPUFREQ_SYS_CPU_ROOT:-}" ]; then
+        get_online_cpus
+    fi
+}
+
 # cpufreq_policy_cpu <policy-path>
 # Print one online CPU in this policy. Return 4 for an inactive policy and 1
 # for malformed evidence. This helper does not change online/affinity state.
@@ -5712,7 +5730,7 @@ cpufreq_policy_cpu() (
     else
         cpp_members=$(cat "$cpp_policy/related_cpus") || exit 1
     fi
-    cpp_online=$(get_online_cpus)
+    cpp_online=$(cpufreq_online_cpus)
     [ -n "$cpp_online" ] || exit 1
     for cpp_cpu in $cpp_members; do
         is_unsigned_number "$cpp_cpu" || exit 1
@@ -5723,6 +5741,49 @@ cpufreq_policy_cpu() (
     done
     exit 4
 )
+
+# cpufreq_dt_expected_cpu
+# Print the first devicetree CPU node declaring DVFS and the property found:
+# an OPP table, a Qualcomm frequency domain, a performance domain or a "perf"
+# power domain (e.g. SCMI performance domains). Such a CPU should have a
+# CPUFreq policy. CPU nodes are matched by device_type, whatever their node
+# name (cpu@0, cpu0@0...). Like the kernel's of_get_next_cpu_node(), only CPU
+# nodes with a "fail" or "fail-*" status are excluded; "disabled" CPUs may be
+# brought up later and still count. The devicetree root is CPUFREQ_DT_ROOT when
+# set, else the runtime one. Read-only. Return 0 when found, 1 otherwise,
+# including on non-devicetree systems.
+cpufreq_dt_expected_cpu() {
+    if [ -n "${CPUFREQ_DT_ROOT:-}" ]; then
+        cdec_root="$CPUFREQ_DT_ROOT"
+    else
+        cdec_root=$(dt_runtime_root) || return 1
+    fi
+    [ -d "$cdec_root/cpus" ] || return 1
+    for cdec_type_file in "$cdec_root"/cpus/*/device_type; do
+        [ -r "$cdec_type_file" ] || continue
+        cdec_node=${cdec_type_file%/*}
+        [ "$(dt_property_text "$cdec_node" device_type 2>/dev/null)" = cpu ] || continue
+        case "$(dt_property_text "$cdec_node" status 2>/dev/null)" in
+            fail|fail-*)
+                continue
+                ;;
+        esac
+        for cdec_prop in operating-points-v2 operating-points qcom,freq-domain performance-domains; do
+            if dt_node_has_property "$cdec_node" "$cdec_prop"; then
+                printf '%s %s\n' "${cdec_node##*/}" "$cdec_prop"
+                return 0
+            fi
+        done
+        cdec_pd_names=$(dt_property_text "$cdec_node" power-domain-names 2>/dev/null) || continue
+        case " $cdec_pd_names " in
+            *" perf "*)
+                printf '%s %s\n' "${cdec_node##*/}" "power-domain-names perf"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
 
 # cpufreq_write <attribute-path> <value>
 # Write and verify a control. No stdout, return 1 on rejection/readback mismatch.
@@ -5779,7 +5840,7 @@ cpufreq_validate_policy() (
         # Choose any schedulable member, not necessarily the first online CPU.
         cpufreq_cpu=""
         cpufreq_members=$(cat "$cpufreq_policy/affected_cpus" 2>/dev/null || cat "$cpufreq_policy/related_cpus") || exit 1
-        cpufreq_online=$(get_online_cpus)
+        cpufreq_online=$(cpufreq_online_cpus)
         for cpufreq_member in $cpufreq_members; do
             is_unsigned_number "$cpufreq_member" || exit 1
             printf '%s\n' "$cpufreq_online" | grep -qx "$cpufreq_member" || continue

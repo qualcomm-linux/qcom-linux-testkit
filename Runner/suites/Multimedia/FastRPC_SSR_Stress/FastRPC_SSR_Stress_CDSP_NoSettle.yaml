@@ -1,0 +1,34 @@
+metadata:
+  name: fastrpc-ssr-stress-cdsp-no-settle
+  format: "Lava-Test Test Definition 1.0"
+  description: |
+    Restarts the CDSP repeatedly without a delay between cycles, to expose
+    races, checking that a FastRPC transaction succeeds within a bounded
+    time after each restart. Reports FastRPC_SSR_Stress_CDSP_NoSettle.
+    Disruptive: meant for dedicated stress or nightly jobs, on a boot without
+    earlier DSP crashes.
+  os:
+    - linux
+  scope:
+    - functional
+    - stress
+
+params:
+  DOMAIN_NAME: cdsp # DSP to restart, adsp or cdsp
+  CYCLES: 10 # restart cycles
+  BOOT_TO: 30 # boot readiness deadline before the baseline (s)
+  STOP_TO: 10 # remoteproc stop timeout (s)
+  START_TO: 20 # remoteproc start timeout (s)
+  RECOVERY_TO: 30 # deadline for a FastRPC transaction after a restart (s)
+  TIMEOUT: 60 # timeout of each fastrpc_test transaction, capped by RECOVERY_TO after a restart (s)
+  SETTLE: 0 # delay between cycles (s), none to stop the DSP right after it recovered
+  BIN_DIR: /usr/bin # directory containing fastrpc_test
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_SSR_Stress
+    # LAVA sets the parameters as shell variables of this script only, so
+    # pass each of them on to run.sh. Publish only when this invocation
+    # completed and wrote its own result.
+    - if ./run.sh --result-name FastRPC_SSR_Stress_CDSP_NoSettle --domain-name "${DOMAIN_NAME}" --cycles "${CYCLES}" --boot-to "${BOOT_TO}" --stop-to "${STOP_TO}" --start-to "${START_TO}" --recovery-to "${RECOVERY_TO}" --timeout "${TIMEOUT}" --settle "${SETTLE}" --bin-dir "${BIN_DIR}"; then $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_SSR_Stress_CDSP_NoSettle.res || true; else echo "[ERROR] FastRPC_SSR_Stress_CDSP_NoSettle aborted before writing a result, nothing published"; fi

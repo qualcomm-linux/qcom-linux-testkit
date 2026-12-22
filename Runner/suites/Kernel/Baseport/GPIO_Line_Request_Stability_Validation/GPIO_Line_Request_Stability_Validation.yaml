@@ -1,0 +1,25 @@
+metadata:
+  name: GPIO_Line_Request_Stability_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate GPIO character-device stability: request, reconfigure (input, bias, active-low, edge detection, output at the resting level) and release cycles on safe lines of every gpiochip for ITERATIONS or DURATION, with per-iteration checks, file handle, slab and task health, driver binding and kernel log, reporting the first failing iteration"
+  os:
+    - linux
+  scope:
+    - functional
+    - stress
+
+params:
+  ITERATIONS: "0"
+  DURATION: "180"
+  CYCLES: "5"
+  LINES_PER_CHIP: "4"
+  DRIVE_OUTPUT: "1"
+  GPIO_LINE_LIST: null
+  HEALTH_EVERY: "10"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/GPIO_Line_Request_Stability_Validation
+    - ./run.sh --iterations "${ITERATIONS}" --duration "${DURATION}" --cycles "${CYCLES}" --lines-per-chip "${LINES_PER_CHIP}" --drive-output "${DRIVE_OUTPUT}" ${GPIO_LINE_LIST:+--lines "${GPIO_LINE_LIST}"} --health-every "${HEALTH_EVERY}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh GPIO_Line_Request_Stability_Validation.res || true
