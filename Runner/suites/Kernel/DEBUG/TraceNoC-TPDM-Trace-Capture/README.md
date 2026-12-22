@@ -29,9 +29,14 @@ The test:
    exactly one trace ID must have grown by that amount.
    Only the first route with a readable sink is exercised, or the route
    chosen with `--tpdm`. Enabling further TPDMs one after another has
-   reset Glymur and SM8750 boards.
-6. Restores the source and sink controls it changed. Fails on trace errors,
-   oopses or `BUG:` lines in the kernel log.
+   reset Glymur and SM8750 boards, so a failed capture on that route is a
+   FAIL and no other route is tried. Only routes whose TPDM or sink is
+   already in use are passed over.
+6. Restores the source and sink controls it changed. Fails on warnings,
+   oopses or `BUG:` blocks attributed to a CoreSight driver, or on
+   CoreSight device errors, in the kernel log. The `timeout while waiting
+   for TMC to be Ready` message of an ETF is qualcomm-linux/kernel#1726 and
+   is reported as a warning.
 
 ```sh
 cd Runner
@@ -58,10 +63,11 @@ cd Runner/suites/Kernel/DEBUG/TraceNoC-TPDM-Trace-Capture
 - `PASS`: every TraceNoC node is registered and TPDM data crossed one
   TraceNoC with the expected trace ID.
 - `FAIL`: a TraceNoC node is not registered, the route did not deliver the
-  test data volume over the control run for its trace ID, or `--tpdm` names
-  no TPDM that feeds a TraceNoC.
+  test data volume over the control run for its trace ID, its capture
+  failed, or `--tpdm` names no TPDM that feeds a TraceNoC.
 - `SKIP`: the device tree has no TraceNoC, no TPDM feeds a TraceNoC, no
-  readable sink is reachable, or other tracing is using every route.
+  readable sink is reachable, or other tracing is using every route. The
+  registration checks alone never give `PASS`.
 
 Raw captures and decoded trace IDs are kept under
 `results/TraceNoC-TPDM-Trace-Capture/`.

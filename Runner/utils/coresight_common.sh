@@ -753,18 +753,36 @@ coresight_frame_id_summary() {
     '
 }
 
-# coresight_kernel_faults <kernel-log> <output-file>
+# Known kernel issues that coresight_kernel_faults reports as a warning, not
+# as a fault. qualcomm-linux/kernel#1726: tmc_flush_and_stop() waits only
+# about 100 us for TMCReady (tmc_wait_for_tmcready, coresight-tmc-core.c), so
+# an ETF used as a link in front of an SMMU-backed ETR logs this timeout on
+# most path disables, also from the idle task, while the capture still works.
+# A TMC that then fails to enable still logs "Failed to enable", a fault.
+CORESIGHT_KNOWN_FAULT_REGEX='(^|[] ])coresight tmc_etf[0-9]+: timeout while waiting for TMC to be Ready'
+CORESIGHT_KNOWN_FAULT_ISSUE='qualcomm-linux/kernel#1726'
+
+# coresight_kernel_faults <kernel-log> <output-file> [known-file]
 # Save CoreSight fault evidence from a kernel log window: fault blocks
 # (WARNING, BUG, Oops) whose header or stack names a CoreSight driver, and
 # error, failure or timeout messages printed by a CoreSight device. Messages
 # are anchored on the device prefix ("coresight <dev>: " or
 # "coresight-<driver> <dev>: "), so other drivers and module lists do not
-# match. Return 0 when evidence was found.
+# match. Lines matching CORESIGHT_KNOWN_FAULT_REGEX are never saved as faults;
+# they are counted in one warning that names CORESIGHT_KNOWN_FAULT_ISSUE and,
+# with [known-file], saved there. Return 0 when fault evidence was found.
 coresight_kernel_faults() {
     {
         kernel_log_filter_faults "$1" 'coresight|tmc_|etm4|etm_|ete_|stm_|tpdm|tpda|tnoc|ctcu|funnel|replicator' 2>/dev/null
-        grep -E '(^|[] ])coresight(-[a-z0-9-]+)? [^ :]+: .*([Ee]rror|[Ff]ail|[Tt]imeout|[Uu]nable)' "$1" 2>/dev/null
+        grep -E '(^|[] ])coresight(-[a-z0-9-]+)? [^ :]+: .*([Ee]rror|[Ff]ail|[Tt]imeout|[Uu]nable)' "$1" 2>/dev/null |
+            grep -vE -- "$CORESIGHT_KNOWN_FAULT_REGEX"
     } >"$2"
+    [ -z "${3:-}" ] || { grep -E -- "$CORESIGHT_KNOWN_FAULT_REGEX" "$1" >"$3" 2>/dev/null || : >"$3"; }
+    ckf_known=$(grep -cE -- "$CORESIGHT_KNOWN_FAULT_REGEX" "$1" 2>/dev/null) || ckf_known=0
+    if [ "$ckf_known" -gt 0 ]; then
+        ckf_first=$(grep -E -- "$CORESIGHT_KNOWN_FAULT_REGEX" "$1" 2>/dev/null | head -n 1)
+        log_warn "Known kernel issue $CORESIGHT_KNOWN_FAULT_ISSUE, not counted as a test failure: $ckf_known 'timeout while waiting for TMC to be Ready' messages from an ETF, the end of a capture can be truncated; first: $ckf_first${3:+, see $3}"
+    fi
     [ -s "$2" ]
 }
 
@@ -797,4 +815,30 @@ coresight_etr_restore_buffers() {
     done <"$1"
     : >"$1"
     return "$cerb_rc"
+}
+
+# coresight_etr_allocated_mode <kernel-log> <etr-name>
+# Print the buffer mode name (flat, tmc-sg, catu or resrv) of the last ETR
+# buffer <etr-name> allocated in a kernel log window. buf_mode_preferred is
+# only tried first: tmc_alloc_etr_buf() (coresight-tmc-etr.c) falls back to
+# flat, tmc-sg or catu without an error, and names the mode it used only in
+# the dynamic debug message "allocated buffer of size <n>KB in mode <m>",
+# where <m> is enum etr_mode. Enable that message with
+# kernel_dynamic_debug_enable coresight-tmc-etr.c. Return 1 when the window
+# has no allocation message for <etr-name>.
+coresight_etr_allocated_mode() {
+    awk -v etr="$2" '
+        index($0, "coresight " etr ": allocated buffer of size ") {
+            m = $0
+            sub(/.* in mode /, "", m)
+            sub(/[^0-9].*$/, "", m)
+            if (m != "") last = m
+        }
+        END {
+            if (last == "") exit 1
+            split("flat tmc-sg catu resrv", names, " ")
+            name = names[last + 1]
+            print (name != "" ? name : "mode-" last)
+        }
+    ' "$1"
 }

@@ -7,10 +7,10 @@ For reset safety the test never enables every trace source at once. By default i
 
 ## Test Goals
 - Trace the STM and several CPU trace sources at the same time into one sink.
-- Decode the CoreSight formatter frames and check each source's trace ID: a CPU source must have data with an alignment synchronization packet, and the STM at least the bytes written to `/dev/stm0` (any data when the sink buffer wrapped).
+- Decode the CoreSight formatter frames and check each source's trace ID: a CPU source must have data with an alignment synchronization packet, and the STM at least the bytes written to `/dev/stm0` (when the sink buffer wrapped, at least the 1024 bytes written after the CPU sources stopped).
 - When a wrapped sink (such as a 64 KiB ETF) holds no data of a CPU source because newer trace overwrote it, capture that source alone into the same sink: SKIP for that sink when it traces alone, FAIL when it does not.
 - Check that concurrent sources have distinct trace IDs.
-- Check that the kernel logs no CoreSight errors during the captures.
+- Check that the kernel logs no CoreSight errors during the captures. The `timeout while waiting for TMC to be Ready` message of an ETF is qualcomm-linux/kernel#1726 and is reported as a warning.
 - Restore every source, sink, ETR buffer size, cpuidle state and STP policy the test changed.
 
 ## Prerequisites
@@ -28,7 +28,7 @@ A SoC whose device tree describes no CoreSight (no enabled `arm,coresight-*` nod
 ```
 - `--etm-count N`: CPU trace sources traced with the STM (default 2, and always fewer than every CPU source).
 - `--etms LIST`: comma-separated CPU trace source names, for example `etm0,etm4`, instead of the runtime selection.
-- `--sink NAME`: test only this sink. By default every TMC sink that the STM and the CPU sources reach, except `tmc_etf1`.
+- `--sink NAME`: test only this sink. By default every TMC sink that the STM and the CPU sources reach.
 - `--workload N`: shell loop iterations of each pinned CPU workload (default 2000).
 - `--stm-messages N`: 32-byte messages written to the STM while the CPU workloads run (default 200). 32 more follow once the CPU sources stop, so the newest part of a wrapped sink always holds STM data.
 - `--buffer-size BYTES`: ETR buffer size during the captures, decimal or 0x hex, a multiple of the page size (default 0x1000000). The previous size and mode are restored afterwards.

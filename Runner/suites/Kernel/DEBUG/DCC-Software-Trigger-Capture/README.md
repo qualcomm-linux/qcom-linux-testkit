@@ -20,9 +20,11 @@ The test:
    ever read, because reading an unclocked register can hang the bus.
 4. Disables the kernel default lists for the capture. They are meant for
    crash-time capture, and a software trigger with them enabled reset
-   lemans, monaco, kodiak, pakala and shikra boards. With no list enabled,
-   the driver refills the SRAM with its 0xdededede poison when the test list
-   is enabled.
+   lemans, monaco, kodiak, pakala and shikra boards. A disabled list keeps
+   its SRAM space (qualcomm-linux/kernel#1722), so the test then writes
+   `config_reset`, which frees the SRAM and clears every list. With no list
+   enabled, the driver refills the SRAM with its 0xdededede poison when the
+   test list is enabled.
 5. Programs `R <address> <words> <bus>`, checks that the driver reads it back in its
    normalized form, enables the list and checks `ready`.
 6. Fires the software trigger and checks that the SRAM changed and that at
@@ -46,7 +48,8 @@ Direct options:
 ```
 
 `--words` accepts 1 to 127 with `--address` and defaults to 1. The GCC
-register is always captured as one word.
+register is always captured as one word, so `--words` greater than 1
+without `--address` is rejected with `FAIL`.
 
 ## Prerequisites
 
@@ -64,10 +67,9 @@ register is always captured as one word.
 - `FAIL`: an instruction, enable, trigger or restore failed, the SRAM did not
   change, or the kernel logged DCC errors.
 - `SKIP`: DCC is not built, this SoC has no DCC configuration, no link list is
-  free, no GCC node is found and `--address` was not given, or the SRAM
-  reserved by the default lists leaves no room for the test list (the driver
-  clears the SRAM on that enable; the lists are restored before `SKIP` is
-  reported).
+  free, no GCC node is found and `--address` was not given, or the SRAM has
+  no room for the test list even after `config_reset` (the driver clears the
+  SRAM on that enable; the lists are restored before `SKIP` is reported).
 
 Evidence is written under `results/DCC-Software-Trigger-Capture/`. It includes
 the saved list configuration and SRAM dumps taken before and after the trigger.
