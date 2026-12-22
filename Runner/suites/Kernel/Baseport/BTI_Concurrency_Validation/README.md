@@ -14,10 +14,12 @@ then:
 2. calls a routine without a landing pad in the unguarded mapping (control);
 3. migrates through every online CPU `--passes` times; on each CPU it makes
    an indirect call (`BLR`) to a `BTI c` landing pad in the guarded mapping,
-   and in a child process pinned to that CPU an indirect call to the routine
-   without a landing pad, which must trap with `SIGILL/ILL_ILLOPC`
-   (`do_el0_bti` in `arch/arm64/kernel/traps.c`). The child exits from its
-   own signal handler, so no core dump or unhandled-signal report is produced.
+   and an indirect call to the routine without a landing pad, which must trap
+   with `SIGILL/ILL_ILLOPC` (`do_el0_bti` in `arch/arm64/kernel/traps.c`).
+
+The calls of steps 2 and 3 run in child processes pinned to the CPU, which
+exit from their own signal handler, so no core dump or unhandled-signal
+report is produced and a wrong trap is reported as a named failure.
 
 Meanwhile a background load of exec loops and `stress-ng --switch` (when
 installed) runs on every CPU. The test passes when every worker passed, the

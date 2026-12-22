@@ -34,9 +34,11 @@ through ctypes:
   bti-kpi                  time indirect calls into guarded and unguarded pages
 
 Trap children install a handler that exits with 16 * signal + si_code, so an
-expected trap leaves no core dump or unhandled-signal kernel report. Workers
-started with --go print "ready" and wait for that file before the measured
-work, so a caller can start them together. The atomic counters are 64-bit.
+expected trap leaves no core dump or unhandled-signal kernel report. Checks
+whose instructions must not trap run in such a child too, so a wrong trap is
+reported by name instead of killing the worker. Workers started with --go
+print "ready" and wait for that file before the measured work, so a caller
+can start them together. The atomic counters are 64-bit.
 
 Errors are printed to stderr with "arm64_hardening_client:" and exit 1. Check
 failures are printed as "FAIL: ..." lines and exit 1.
@@ -344,7 +346,9 @@ SLOT_BYTES = 128
 ARRIVE_SLOT = COUNTER_BYTES // SLOT_BYTES - 1
 
 # Exit status of a trap child: 16 * signal + si_code from sig_handler, 0 when
-# the call returned, 3 when the child could not run the call.
+# the call returned (the expected value, when one was given), 3 when the
+# child could not run the call, WRONG_VALUE when it returned another value.
+WRONG_VALUE = 4
 TRAP_NAMES = {
     16 * SIGILL + 1: "SIGILL/ILL_ILLOPC",
     16 * SIGILL + 2: "SIGILL/ILL_ILLOPN",
@@ -460,8 +464,11 @@ def install_trap_handlers(code):
             raise fail_errno("sigaction %d" % sig)
 
 
-def run_trap_child(code, call, cpu):
-    """Run call() in a child on cpu, return its exit status (see TRAP_NAMES)."""
+def run_trap_child(code, call, cpu, expect=None):
+    """Run call() in a child on cpu, return its exit status (see TRAP_NAMES).
+
+    With expect, a call that returns another value exits WRONG_VALUE, so a
+    check whose instructions may trap runs without killing the caller."""
     sys.stdout.flush()
     sys.stderr.flush()
     pid = os.fork()
@@ -471,8 +478,9 @@ def run_trap_child(code, call, cpu):
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
             pin(cpu)
             install_trap_handlers(code)
-            call()
-            status = 0
+            result = call()
+            status = 0 if expect is None or result == expect else WRONG_VALUE
+            sys.stdout.flush()
         except BaseException:  # pylint: disable=broad-except
             status = 3
         os._exit(status)
@@ -487,6 +495,8 @@ def trap_name(status):
         return "returned normally"
     if status == 3:
         return "child setup failed"
+    if status == WRONG_VALUE:
+        return "returned a wrong value"
     if status >= 1000:
         return "killed by signal %d" % (status - 1000)
     return TRAP_NAMES.get(status, "exit status %d" % status)
@@ -845,6 +855,26 @@ def pac_vectors(sign, generic):
             [generic(p, m) for p, m in zip(PAC_PTRS, PAC_MODS)])
 
 
+class Failures(list):
+    """Check failures, each printed as a FAIL line as soon as it is found, so
+    the reason reaches the log even if a later step kills the worker. Only
+    the first FAIL_LINES are printed."""
+
+    def add(self, text):
+        self.append(text)
+        if len(self) <= FAIL_LINES:
+            print("FAIL: " + text, flush=True)
+        elif len(self) == FAIL_LINES + 1:
+            print("FAIL: further failures are counted but not printed", flush=True)
+
+    def summary(self):
+        if len(self) > FAIL_LINES:
+            print("FAIL: %d failures in total, the first %d are printed above" % (len(self), FAIL_LINES))
+
+
+FAIL_LINES = 20
+
+
 def cmd_pac_worker(args):
     cap, _ = hwcaps()
     if not cap & HWCAP_PACA:
@@ -859,30 +889,46 @@ def cmd_pac_worker(args):
     home = pin(args.cpu)
     go_barrier(args.go, args.go_timeout)
     start = time.monotonic_ns()
-    fails = []
+    fails = Failures()
     signed, gen = pac_vectors(sign, generic)
+
+    def auth_mismatches():
+        """AUTIA the signed pointers, print and count the wrong results."""
+        bad = 0
+        for s, p, m in zip(signed, PAC_PTRS, PAC_MODS):
+            got = auth(s, m)
+            if got != p:
+                bad += 1
+                print("auth-mismatch cpu=%d signed=0x%x modifier=0x%x got=0x%x want=0x%x" % (
+                    LIBC.sched_getcpu(), s, m, got, p))
+        return bad
+
+    # AUTIA traps on FPAC CPUs when the keys are wrong, so every AUT check
+    # that must succeed runs in a child and a trap becomes a named status.
     if all(s == p for s, p in zip(signed, PAC_PTRS)):
-        fails.append("PACIA returned all 8 pointers unchanged on CPU%d, the kernel did not enable the IA key for this task" % home)
-    for s, p, m in zip(signed, PAC_PTRS, PAC_MODS):
-        if auth(s, m) != p:
-            fails.append("AUTIA of 0x%x signed with modifier 0x%x on CPU%d gave 0x%x, not 0x%x" % (s, m, home, auth(s, m), p))
+        fails.add("PACIA returned all 8 pointers unchanged on CPU%d, the kernel did not enable the IA key for this task" % home)
+    status = run_trap_child(code, auth_mismatches, home, expect=0)
+    if status != 0:
+        fails.add("AUTIA of the 8 pointers signed on CPU%d did not return them on CPU%d: %s" % (home, home, trap_name(status)))
+    for s, p in zip(signed, PAC_PTRS):
         if strip(s) != p:
-            fails.append("XPACI of 0x%x gave 0x%x, not 0x%x" % (s, strip(s), p))
+            fails.add("XPACI of 0x%x gave 0x%x, not 0x%x" % (s, strip(s), p))
     visited = 0
     for _ in range(args.passes):
         for cpu in cpus:
             now = pin(cpu)
             if now != cpu:
-                fails.append("migration to CPU%d ran on CPU%d" % (cpu, now))
+                fails.add("migration to CPU%d ran on CPU%d" % (cpu, now))
                 continue
             visited += 1
             again, gen_again = pac_vectors(sign, generic)
             if again != signed:
-                fails.append("the IA signatures on CPU%d differ from CPU%d, the task's keys are not restored on every CPU" % (cpu, home))
+                fails.add("the IA signatures on CPU%d differ from CPU%d, the task's keys are not restored on every CPU" % (cpu, home))
             if gen_again != gen:
-                fails.append("the PACGA results on CPU%d differ from CPU%d" % (cpu, home))
-            if any(auth(s, m) != p for s, p, m in zip(signed, PAC_PTRS, PAC_MODS)):
-                fails.append("AUTIA of a pointer signed on CPU%d failed on CPU%d" % (home, cpu))
+                fails.add("the PACGA results on CPU%d differ from CPU%d" % (cpu, home))
+            status = run_trap_child(code, auth_mismatches, cpu, expect=0)
+            if status != 0:
+                fails.add("AUTIA of the pointers signed on CPU%d failed on CPU%d: %s" % (home, cpu, trap_name(status)))
     pin(home)
 
     # Fork inheritance and key reset, in a child that never returns through
@@ -904,36 +950,41 @@ def cmd_pac_worker(args):
     before = list(struct.unpack_from("<8Q", shared, 64))
     prctl_rc = struct.unpack_from("<q", shared, 128)[0]
     if not os.WIFEXITED(wstatus) or os.WEXITSTATUS(wstatus) != 0:
-        fails.append("the key reset child did not exit cleanly (wait status 0x%x)" % wstatus)
+        fails.add("the key reset child did not exit cleanly (wait status 0x%x)" % wstatus)
     elif before != signed:
-        fails.append("a forked child signs differently from its parent, fork did not inherit the keys")
+        fails.add("a forked child signs differently from its parent, fork did not inherit the keys")
     elif prctl_rc != 0:
-        fails.append("prctl(PR_PAC_RESET_KEYS) failed with %d" % prctl_rc)
+        fails.add("prctl(PR_PAC_RESET_KEYS) failed with %d" % prctl_rc)
     elif after == before:
-        fails.append("the signatures did not change after prctl(PR_PAC_RESET_KEYS)")
+        fails.add("the signatures did not change after prctl(PR_PAC_RESET_KEYS)")
     del shared
 
     # Authentication failures must trap.
     buf = U64(0x5A5A5A5A)
     target = ctypes.addressof(buf)
     good = sign(target, 0x77)
-    if auth_load(good, 0x77) != 0x5A5A5A5A:
-        fails.append("loading through a correctly signed pointer failed")
-    wrong = next(m for m in range(0x78, 0x78 + 4096) if sign(target, m) != good)
-    forged = run_trap_child(code, lambda: auth_load(good, wrong), home)
-    if forged not in (16 * SIGILL + 2, 16 * SIGSEGV + 1, 16 * SIGSEGV + 2):
-        fails.append("a load through a pointer authenticated with the wrong modifier did not trap on CPU%d: %s" % (home, trap_name(forged)))
-    if code.fn(FN_U64, "pac_ret_ok")() != 1:
-        fails.append("a pac-ret function did not return")
+    status = run_trap_child(code, lambda: auth_load(good, 0x77), home, expect=0x5A5A5A5A)
+    if status != 0:
+        fails.add("loading through a correctly signed pointer failed on CPU%d: %s" % (home, trap_name(status)))
+    forged = ret = None
+    wrong = next((m for m in range(0x78, 0x78 + 4096) if sign(target, m) != good), None)
+    if wrong is None:
+        fails.add("PACIA gave the same signature for modifiers 0x77 to 0x%x on CPU%d, no forged pointer can be built" % (0x78 + 4095, home))
+    else:
+        forged = run_trap_child(code, lambda: auth_load(good, wrong), home)
+        if forged not in (16 * SIGILL + 2, 16 * SIGSEGV + 1, 16 * SIGSEGV + 2):
+            fails.add("a load through a pointer authenticated with the wrong modifier did not trap on CPU%d: %s" % (home, trap_name(forged)))
+    status = run_trap_child(code, code.fn(FN_U64, "pac_ret_ok"), home, expect=1)
+    if status != 0:
+        fails.add("a pac-ret function did not return on CPU%d: %s" % (home, trap_name(status)))
     ret = run_trap_child(code, code.fn(FN_U64, "pac_ret_corrupt"), home)
     if ret not in (16 * SIGILL + 2, 16 * SIGSEGV + 1, 16 * SIGSEGV + 2):
-        fails.append("a return through a corrupted signed return address did not trap on CPU%d: %s" % (home, trap_name(ret)))
+        fails.add("a return through a corrupted signed return address did not trap on CPU%d: %s" % (home, trap_name(ret)))
 
     print("span start_ns=%d end_ns=%d" % (start, time.monotonic_ns()))
     print("keys cpu=%d %s" % (home, "".join("%016x" % v for v in signed + gen)))
-    for line in fails:
-        print("FAIL: " + line)
     if fails:
+        fails.summary()
         return 1
     print("result ok cpu=%d cpus=%d visits=%d forged_pointer=%s corrupted_return=%s" % (
         home, len(cpus), visited, trap_name(forged), trap_name(ret)))
@@ -999,13 +1050,16 @@ def cmd_bti_worker(args):
     home = pin(args.cpu)
     go_barrier(args.go, args.go_timeout)
     start = time.monotonic_ns()
-    fails = []
+    fails = Failures()
     if "bt" not in smaps_flags(code.guarded):
-        fails.append("the PROT_BTI mapping at 0x%x has no bt VmFlag" % code.guarded)
+        fails.add("the PROT_BTI mapping at 0x%x has no bt VmFlag" % code.guarded)
     if "bt" in smaps_flags(code.base):
-        fails.append("the mapping at 0x%x without PROT_BTI has the bt VmFlag" % code.base)
-    if code.fn(FN_U64, "nolanding42")() != 42:
-        fails.append("the routine without a landing pad failed in an unguarded mapping")
+        fails.add("the mapping at 0x%x without PROT_BTI has the bt VmFlag" % code.base)
+    # Calls that must not trap run in a child too, so a wrong trap becomes a
+    # named status instead of killing this worker.
+    status = run_trap_child(code, code.fn(FN_U64, "nolanding42"), home, expect=42)
+    if status != 0:
+        fails.add("the routine without a landing pad failed in an unguarded mapping on CPU%d: %s" % (home, trap_name(status)))
     landing = code.fn(FN_U64, "ret42", guarded=True)
     bad = code.fn(FN_U64, "nolanding42", guarded=True)
     traps = {}
@@ -1014,20 +1068,20 @@ def cmd_bti_worker(args):
         for cpu in cpus:
             now = pin(cpu)
             if now != cpu:
-                fails.append("migration to CPU%d ran on CPU%d" % (cpu, now))
+                fails.add("migration to CPU%d ran on CPU%d" % (cpu, now))
                 continue
             visited += 1
-            if landing() != 42:
-                fails.append("an indirect call to a BTI landing pad in a guarded page failed on CPU%d" % cpu)
+            status = run_trap_child(code, landing, cpu, expect=42)
+            if status != 0:
+                fails.add("an indirect call to a BTI landing pad in a guarded page failed on CPU%d: %s" % (cpu, trap_name(status)))
             status = run_trap_child(code, bad, cpu)
             traps[trap_name(status)] = traps.get(trap_name(status), 0) + 1
             if status != 16 * SIGILL + 1:
-                fails.append("an indirect call to a non-landing-pad instruction in a guarded page did not trap with SIGILL/ILL_ILLOPC on CPU%d: %s" % (cpu, trap_name(status)))
+                fails.add("an indirect call to a non-landing-pad instruction in a guarded page did not trap with SIGILL/ILL_ILLOPC on CPU%d: %s" % (cpu, trap_name(status)))
     pin(home)
     print("span start_ns=%d end_ns=%d" % (start, time.monotonic_ns()))
-    for line in fails:
-        print("FAIL: " + line)
     if fails:
+        fails.summary()
         return 1
     print("result ok cpu=%d cpus=%d visits=%d traps=%s" % (
         home, len(cpus), visited, ",".join("%s:%d" % item for item in sorted(traps.items()))))

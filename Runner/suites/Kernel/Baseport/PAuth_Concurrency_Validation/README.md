@@ -25,6 +25,10 @@ executed process, waits for a common start and then:
 Meanwhile a background load of exec loops and `stress-ng --switch` (when
 installed) keeps new processes with their own keys switching on every CPU.
 
+Every `AUTIA` that must succeed runs in a child process too, so a wrong
+trap is reported as a named failure, and every failure is printed as soon as
+it is found.
+
 The test passes when every worker passed, the workers overlapped, every
 worker's signature set differs from all others (exec gives each process its
 own keys), the background load ran without a failure and the kernel log has
