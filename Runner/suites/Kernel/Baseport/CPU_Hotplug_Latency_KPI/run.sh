@@ -212,12 +212,18 @@ log_file_with_label PROVENANCE "$PROV"
 # The clock and child shell overhead, measured on a regular file with the
 # same timed write, is subtracted from every sample.
 CAL_TARGET="$OUT_DIR/calibration-target"
+if ! evid=$(file_create_error "$OUT_DIR/calibration.err"); then
+    test_result_finish FAIL "Calibration not run: the evidence directory $OUT_DIR is not writable (${evid:-unknown error})"
+fi
 : >"$OUT_DIR/calibration-ns.txt"
 c=1
 while [ "$c" -le 7 ]; do
-    if ! cal_ns=$(cpu_hotplug_timed_write cal 1 "$WRITE_DIR/calibration" 6 "$CAL_TARGET" 2>"$OUT_DIR/calibration.err"); then
-        test_result_finish SKIP "The image cannot time a write in nanoseconds: $(head -n 1 "$OUT_DIR/calibration.err"), coreutils date with %N is needed"
-    fi
+    cal_ns=$(cpu_hotplug_timed_write cal 1 "$WRITE_DIR/calibration" 6 "$CAL_TARGET" 2>"$OUT_DIR/calibration.err")
+    case $? in
+        0) ;;
+        2) test_result_finish FAIL "Calibration write not made: $(head -n 1 "$OUT_DIR/calibration.err")" ;;
+        *) test_result_finish SKIP "The image cannot time a write in nanoseconds: $(head -n 1 "$OUT_DIR/calibration.err"), coreutils date with %N is needed" ;;
+    esac
     printf '%s\n' "$cal_ns" >>"$OUT_DIR/calibration-ns.txt"
     c=$((c + 1))
 done
@@ -233,12 +239,17 @@ mark=$(kernel_log_mark 2>/dev/null || printf '0\n')
 SAMPLES_TSV="$OUT_DIR/samples.tsv"
 printf 'cpu\tcluster\tpolicy\tsample\toffline_ms\tonline_ms\n' >"$SAMPLES_TSV"
 first_fail=""
+# The CPUs with all their samples, counted as they are recorded: the
+# evidence files cannot tell after the filesystem went read-only.
+measured=0
+MEASURED_CPUS=""
 
 # summarize <tsv-column> <awk-filter-column> <key>
 # Print "count min median max" of one latency column for rows whose filter
-# column equals key, from the samples table.
+# column equals key, from the samples table. Returns 1 when the column file
+# cannot be written, so no other CPU's column is read instead.
 summarize() {
-    awk -F '\t' -v col="$1" -v fc="$2" -v key="$3" 'NR > 1 && $fc == key { print $col }' "$SAMPLES_TSV" >"$OUT_DIR/column.tmp"
+    awk -F '\t' -v col="$1" -v fc="$2" -v key="$3" 'NR > 1 && $fc == key { print $col }' "$SAMPLES_TSV" >"$OUT_DIR/column.tmp" || return 1
     numeric_min_median_max "$OUT_DIR/column.tmp"
 }
 
@@ -249,6 +260,7 @@ for hp_cpu in $SELECTED; do
     cpu_hotplug_record_offlined_cpu "$hp_cpu"
     s=$((1 - WARMUP))
     busy=0
+    recorded=0
     while [ "$s" -le "$SAMPLES" ]; do
         if [ "$(get_monotonic_seconds)" -ge "$deadline" ]; then
             first_fail="run deadline of $TIMEOUT s reached at CPU$hp_cpu"
@@ -260,6 +272,12 @@ for hp_cpu in $SELECTED; do
             cycle=$s
             [ "$s" -ge 1 ] || cycle="warm-up $((s + WARMUP))/$WARMUP"
             log_info "Boot CPU0 cycle $cycle: offline request"
+        fi
+        # A redirect into an evidence directory that went read-only fails
+        # before the write is made, which would read as a rejected request.
+        if ! evid=$(file_create_error "$WRITE_DIR/cpu$hp_cpu-off.why"); then
+            first_fail="CPU$hp_cpu offline request not made: the evidence directory $WRITE_DIR is not writable (${evid:-unknown error})"
+            break 2
         fi
         if ! off_ns=$(cpu_hotplug_timed_write "$hp_cpu" 0 "$WRITE_DIR/cpu$hp_cpu-off" 6 2>"$WRITE_DIR/cpu$hp_cpu-off.why"); then
             if grep -qi 'resource busy' "$WRITE_DIR/cpu$hp_cpu-off.why" && [ "$busy" -lt 3 ]; then
@@ -277,6 +295,10 @@ for hp_cpu in $SELECTED; do
         fi
         [ "$hp_cpu" != 0 ] ||
             log_info "Boot CPU0 cycle $cycle: offline took $(ns_delta_ms "$off_ns" "$OVERHEAD_NS") ms, online request"
+        if ! evid=$(file_create_error "$WRITE_DIR/cpu$hp_cpu-on.why"); then
+            first_fail="CPU$hp_cpu online request not made: the evidence directory $WRITE_DIR is not writable (${evid:-unknown error})"
+            break 2
+        fi
         if ! on_ns=$(cpu_hotplug_timed_write "$hp_cpu" 1 "$WRITE_DIR/cpu$hp_cpu-on" 6 2>"$WRITE_DIR/cpu$hp_cpu-on.why"); then
             first_fail="CPU$hp_cpu online request failed: $(head -n 1 "$WRITE_DIR/cpu$hp_cpu-on.why")"
             break 2
@@ -289,14 +311,30 @@ for hp_cpu in $SELECTED; do
             first_fail="A task pinned to CPU$hp_cpu ran on CPU${ran:-none} after online, scheduling did not resume on it"
             break 2
         fi
+        # A realtime clock step during a write gives a negative interval,
+        # which has no latency to record.
+        off_ms=$(ns_delta_ms "$off_ns" "$OVERHEAD_NS" || true)
+        on_ms=$(ns_delta_ms "$on_ns" "$OVERHEAD_NS" || true)
         if [ "$s" -ge 1 ]; then
-            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$hp_cpu" "$cluster" "${policy:-none}" "$s" \
-                "$(ns_delta_ms "$off_ns" "$OVERHEAD_NS")" "$(ns_delta_ms "$on_ns" "$OVERHEAD_NS")" >>"$SAMPLES_TSV"
+            if [ -z "$off_ms" ] || [ -z "$on_ms" ]; then
+                first_fail="CPU$hp_cpu sample $s has no valid latency (offline '$off_ns' ns, online '$on_ns' ns, the realtime clock may have stepped)"
+                break 2
+            fi
+            if ! printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$hp_cpu" "$cluster" "${policy:-none}" "$s" \
+                "$off_ms" "$on_ms" >>"$SAMPLES_TSV"; then
+                first_fail="CPU$hp_cpu sample $s could not be recorded: $SAMPLES_TSV is not writable"
+                break 2
+            fi
+            recorded=$((recorded + 1))
         fi
         [ "$hp_cpu" != 0 ] ||
-            log_info "Boot CPU0 cycle $cycle: online took $(ns_delta_ms "$on_ns" "$OVERHEAD_NS") ms, a pinned task ran on it"
+            log_info "Boot CPU0 cycle $cycle: online took $on_ms ms, a pinned task ran on it"
         s=$((s + 1))
     done
+    if [ "$recorded" -ge "$SAMPLES" ]; then
+        measured=$((measured + 1))
+        MEASURED_CPUS="${MEASURED_CPUS:+$MEASURED_CPUS }$hp_cpu"
+    fi
     # Logged as soon as the CPU is done, so a later CPU that takes the
     # system down cannot lose it.
     if off=$(summarize 5 1 "$hp_cpu") && on=$(summarize 6 1 "$hp_cpu"); then
@@ -309,14 +347,17 @@ done
 SUMMARY="$OUT_DIR/cpu_hotplug_latency_kpi.tsv"
 printf 'scope\tsamples\toffline_min_ms\toffline_median_ms\toffline_max_ms\tonline_min_ms\tonline_median_ms\tonline_max_ms\n' >"$SUMMARY"
 goal_bad=""
-measured=0
+unsummarized=""
 for hp_cpu in $SELECTED; do
-    off=$(summarize 5 1 "$hp_cpu") || continue
-    on=$(summarize 6 1 "$hp_cpu") || continue
+    if ! off=$(summarize 5 1 "$hp_cpu") || ! on=$(summarize 6 1 "$hp_cpu"); then
+        case " $MEASURED_CPUS " in
+            *" $hp_cpu "*) unsummarized="$unsummarized CPU$hp_cpu" ;;
+        esac
+        continue
+    fi
     # shellcheck disable=SC2086 # Split "count min median max".
     set -- $off $on
     printf 'cpu%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$hp_cpu" "$1" "$2" "$3" "$4" "$6" "$7" "$8" >>"$SUMMARY"
-    [ "$1" -lt "$SAMPLES" ] || measured=$((measured + 1))
     if [ -n "$MAX_OFFLINE_MS" ] && decimal_greater_than "$3" "$MAX_OFFLINE_MS"; then
         goal_bad="$goal_bad CPU$hp_cpu offline median $3 ms > $MAX_OFFLINE_MS;"
     fi
@@ -350,18 +391,22 @@ cpu_hotplug_cleanup_registered || restore_ok=0
 # shellcheck disable=SC2086 # Split the CPU list.
 boot_lost=$(cpu_hotplug_boot_cpu_lost $SELECTED || true)
 if [ -n "$first_fail" ]; then
-    test_result_record FAIL "$first_fail, $measured of $sel_count CPUs were measured${boot_lost:+, $boot_lost}"
+    test_result_record FAIL "$first_fail, $measured of $sel_count CPUs were measured (${MEASURED_CPUS:-none})${boot_lost:+, $boot_lost}"
 elif [ "$measured" -ne "$sel_count" ]; then
-    test_result_record FAIL "Only $measured of $sel_count CPUs have all $SAMPLES samples, see $SAMPLES_TSV"
+    test_result_record FAIL "Only $measured of $sel_count CPUs have all $SAMPLES samples (${MEASURED_CPUS:-none}), see $SAMPLES_TSV"
 else
     test_result_record PASS "Offline and online latency measured on CPUs $SELECTED ($measured), $SAMPLES samples each${boot_note:-}"
 fi
 if [ -n "$MAX_OFFLINE_MS$MAX_ONLINE_MS" ]; then
-    if [ -n "$goal_bad" ]; then
+    if [ -n "$unsummarized" ]; then
+        test_result_record FAIL "Hotplug latency limits not checked on$unsummarized: their samples could not be summarized into $OUT_DIR/column.tmp${goal_bad:+; above the limit:$goal_bad}"
+    elif [ -n "$goal_bad" ]; then
         test_result_record FAIL "Hotplug latency above the limit:$goal_bad"
     else
         test_result_record PASS "Every measured CPU is within${MAX_OFFLINE_MS:+ --max-offline-ms $MAX_OFFLINE_MS}${MAX_ONLINE_MS:+ --max-online-ms $MAX_ONLINE_MS}"
     fi
+elif [ -n "$unsummarized" ]; then
+    log_warn "No KPI row for$unsummarized: their samples could not be summarized into $OUT_DIR/column.tmp, see $SAMPLES_TSV"
 fi
 if [ "$restore_ok" -eq 0 ]; then
     test_result_record FAIL "Not every CPU could be brought back online${boot_lost:+, $boot_lost}"
