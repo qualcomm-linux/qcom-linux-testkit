@@ -56,6 +56,8 @@ cd Runner
   is empty or has no alignment packet.
 - `SKIP`: no `ete` source is registered and every CPU trace source reports
   ETMv4 in `TRCDEVARCH` (ETMv4 CPU trace is covered by `etm_trace`), the SoC
-  has no CoreSight, or no idle ETE route reaches a readable sink.
+  has no CoreSight, or no idle ETE route reaches a readable sink, for example
+  when another trace session is active. The architecture checks alone never
+  give `PASS`.
 
 Evidence is kept under `results/ETE-Trace-Capture/`.
