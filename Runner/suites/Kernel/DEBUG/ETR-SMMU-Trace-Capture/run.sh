@@ -101,12 +101,22 @@ RESTORE_LIST="$OUT_DIR/etr-restore.txt"
 : >"$RESTORE_LIST" || test_result_finish FAIL "Cannot write $RESTORE_LIST"
 
 CTCU_LOADED=0
+DYNDBG_SAVED="$OUT_DIR/dyndbg-tmc-etr.txt"
+DYNDBG_ON=0
 
 # cleanup
-# Restore the buffer mode and size of every ETR this test changed, then unload
+# Restore the buffer mode and size of every ETR this test changed, the
+# coresight-tmc-etr.c dynamic debug sites it enabled, then unload
 # coresight_ctcu only when this test loaded it.
 cleanup() {
     cleanup_rc=0
+    if [ "$DYNDBG_ON" -eq 1 ]; then
+        DYNDBG_ON=0
+        if ! kernel_dynamic_debug_restore coresight-tmc-etr.c "$DYNDBG_SAVED"; then
+            log_fail "Could not restore the coresight-tmc-etr.c dynamic debug sites saved in $DYNDBG_SAVED"
+            cleanup_rc=1
+        fi
+    fi
     [ -e "$RESTORE_LIST" ] || : >"$RESTORE_LIST"
     while IFS='|' read -r r_etr r_mode r_size; do
         [ -n "$r_etr" ] || continue
@@ -169,6 +179,18 @@ if dt_list_compatible_nodes '(^|[[:space:]])qcom,[a-z0-9]+-ctcu([[:space:]]|$)' 
         log_info "TMC control units ($ctcu_nodes) are registered: ${ctcu_devs% }"
     fi
 fi
+
+# buf_mode_preferred is only the first mode tmc_alloc_etr_buf() tries, it
+# falls back silently. Its dynamic debug message names the mode allocated.
+kernel_dynamic_debug_enable coresight-tmc-etr.c "$DYNDBG_SAVED"
+case $? in
+    0)
+        DYNDBG_ON=1
+        log_info "Enabled the coresight-tmc-etr.c dynamic debug messages to verify the allocated buffer mode"
+        ;;
+    2) log_info "Dynamic debug for coresight-tmc-etr.c is unavailable, the buffer mode is reported as buf_mode_preferred only" ;;
+    *) log_warn "Enabling the coresight-tmc-etr.c dynamic debug messages failed, the buffer mode is reported as buf_mode_preferred only" ;;
+esac
 
 smmu_etrs=0
 no_trace=0
@@ -250,6 +272,7 @@ while IFS= read -r etr; do
             test_result_record FAIL "$etr_name rejected buffer_size=$BUFFER_SIZE"
             continue
         fi
+        cap_mark=$(kernel_log_mark || printf '0\n')
         coresight_capture "$CS_DEVICES" /dev "$cap_dir" "" "$etr" >"$cap_dir/capture.log" 2>&1
         cap_rc=$?
         cat "$cap_dir/capture.log"
@@ -258,12 +281,27 @@ while IFS= read -r etr; do
                 captures=$((captures + 1))
                 cap_bytes=$(wc -c <"$cap_dir/trace.bin" | tr -d '[:space:]')
                 cap_source=$(cut -d'|' -f1 "$cap_dir/route.txt")
+                mode_desc="with buf_mode_preferred=$mode (allocated mode not verified)"
+                if [ "$DYNDBG_ON" -eq 1 ]; then
+                    if kernel_log_since "$cap_mark" "$cap_dir/kernel.log" &&
+                       used_mode=$(coresight_etr_allocated_mode "$cap_dir/kernel.log" "$etr_name"); then
+                        log_info "$etr_name allocated its trace buffer in $used_mode mode: $(grep -F "coresight $etr_name: allocated buffer" "$cap_dir/kernel.log" | tail -n 1)"
+                        if [ "$used_mode" = "$mode" ]; then
+                            mode_desc="in $mode mode"
+                        else
+                            mode_desc="with buf_mode_preferred=$mode, allocated in $used_mode mode"
+                            test_result_record FAIL "$etr_name allocated its trace buffer in $used_mode mode although buf_mode_preferred=$mode and buf_modes_available lists $mode: the driver fell back after the $mode allocation of $BUFFER_SIZE bytes failed, so $mode mode was not exercised, see $cap_dir/kernel.log"
+                        fi
+                    else
+                        log_warn "$etr_name: no 'allocated buffer ... in mode' message in the capture window, the allocated buffer mode is not verified, see $cap_dir/kernel.log"
+                    fi
+                fi
                 # A non-empty buffer can hold only formatter padding, so the
                 # source's own trace ID must carry decodable trace.
                 if cap_detail=$(coresight_source_stream_check "$cap_dir"); then
-                    test_result_record PASS "$etr_name captured trace from ${cap_source##*/} through the SMMU in $mode mode with a $BUFFER_SIZE buffer: $cap_bytes bytes, $cap_detail"
+                    test_result_record PASS "$etr_name captured trace from ${cap_source##*/} through the SMMU $mode_desc with a $BUFFER_SIZE buffer: $cap_bytes bytes, $cap_detail"
                 else
-                    test_result_record FAIL "$etr_name read $cap_bytes bytes in $mode mode with a $BUFFER_SIZE buffer, but they hold no trace from ${cap_source##*/}: $cap_detail, see $cap_dir"
+                    test_result_record FAIL "$etr_name read $cap_bytes bytes $mode_desc with a $BUFFER_SIZE buffer, but they hold no trace from ${cap_source##*/}: $cap_detail, see $cap_dir"
                     no_trace=1
                 fi
                 ;;

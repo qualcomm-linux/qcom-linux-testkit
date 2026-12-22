@@ -31,6 +31,13 @@ For every ETR (a CoreSight device with `buf_modes_available`) whose DT node has
   ETR's output connections, for example a TMC control unit (CTCU) that filters
   the trace IDs the ETR accepts, whether a CTCU is registered and the kernel's
   CoreSight messages during the test.
+- `buf_mode_preferred` is only the first mode the driver tries: when that
+  allocation fails it falls back to another mode silently. When dynamic debug
+  is available (`/proc/dynamic_debug/control` or debugfs), the suite enables
+  the `coresight-tmc-etr.c` messages for the run and reads the mode from
+  `allocated buffer of size <n>KB in mode <m>`. A capture in another mode than
+  the one requested fails. Without dynamic debug the result names only
+  `buf_mode_preferred`. The dynamic debug state is restored on exit.
 - When the device tree has a TMC control unit (`qcom,*-ctcu`), a registered
   CTCU is required. The CTCU filters the trace IDs each ETR accepts and its
   driver opens the filter for every enabled path, so without it the ETR
