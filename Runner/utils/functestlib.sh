@@ -252,6 +252,8 @@ test_result_default_message() {
 
 # test_result_finalize [PASS|FAIL|SKIP] [message]
 # Write the final result without exiting, for signal and cleanup handlers.
+# Runs TEST_RESULT_CLEANUP once first; when it fails the result is FAIL, with
+# the caller's FAIL message or else the first recorded FAIL reason.
 test_result_finalize() {
     if [ -n "${TEST_RESULT_CLEANUP:-}" ] &&
        [ "${TEST_RESULT_CLEANUP_DONE:-0}" -ne 1 ]; then
@@ -259,11 +261,14 @@ test_result_finalize() {
         if ! "$TEST_RESULT_CLEANUP"; then
             test_result_record FAIL "Test-owned state restoration failed"
             # A requested PASS/SKIP must not replace cleanup failure. Keep a
-            # caller's FAIL reason, and do not repeat the line just logged.
+            # caller's FAIL reason. Otherwise the default line repeats the
+            # first recorded FAIL, so a test FAIL found before cleanup stays
+            # the reason and the restoration failure, logged just above,
+            # counts among the "more"; alone, it becomes the reason.
             if [ "${1:-}" = FAIL ] && [ -n "${2:-}" ]; then
                 set -- FAIL "$2"
             else
-                set -- FAIL "${TEST_RESULT_NAME:-test} FAIL: test-owned state restoration failed"
+                set -- FAIL ""
             fi
         fi
     fi
