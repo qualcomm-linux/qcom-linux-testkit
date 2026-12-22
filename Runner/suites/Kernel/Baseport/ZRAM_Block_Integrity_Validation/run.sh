@@ -111,6 +111,15 @@ ZERO_PAGES=$((PAGES / 4))
 RAND_PAGES=$((PAGES - COMP_PAGES - ZERO_PAGES))
 DATA_BYTES=$((PAGES * PAGE_SIZE))
 log_info "Dataset: $PAGES pages of $PAGE_SIZE bytes, compressible=$COMP_PAGES zero=$ZERO_PAGES random=$RAND_PAGES digest=$DIGEST"
+# The dataset file, its page cache and the zram copy are all in memory at
+# once, so require three times the dataset in MemAvailable.
+avail_kb=$(meminfo_kb MemAvailable) ||
+    test_result_finish FAIL "Cannot read MemAvailable from /proc/meminfo"
+need_kb=$((SIZE_MB * 3 * 1024))
+log_info "MemAvailable ${avail_kb} kB, $need_kb kB needed for --size-mb $SIZE_MB"
+if [ "$avail_kb" -lt "$need_kb" ]; then
+    test_result_finish SKIP "MemAvailable is ${avail_kb} kB, $need_kb kB is needed for --size-mb $SIZE_MB, lower --size-mb"
+fi
 
 # cleanup
 # Release every test-owned zram device and delete the generated dataset, its
@@ -247,8 +256,12 @@ else
 fi
 
 if kernel_log_since "$LOG_MARK" "$OUT_DIR/kernel-during-test.log"; then
-    if zram_scan_kernel_faults "$OUT_DIR/kernel-during-test.log" "$OUT_DIR/kernel-faults.log"; then
-        test_result_record FAIL "Kernel logged zram or fault messages during the test, see $OUT_DIR/kernel-faults.log: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
+    if zram_scan_kernel_faults "$OUT_DIR/kernel-during-test.log" "$OUT_DIR/kernel-faults.log" "$OUT_DIR/kernel-other-faults.log"; then
+        log_file_with_label_escaped KERNEL-FAULT "$OUT_DIR/kernel-faults.log" 20
+        test_result_record FAIL "Kernel logged zram, block or fault messages during the test, see $OUT_DIR/kernel-faults.log: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
+    fi
+    if [ -s "$OUT_DIR/kernel-other-faults.log" ]; then
+        log_warn "The kernel logged $(wc -l <"$OUT_DIR/kernel-other-faults.log") WARNING lines outside the zram, swap and bio submission paths, not counted against zram: $(head -n 1 "$OUT_DIR/kernel-other-faults.log")"
     fi
 else
     log_warn "Kernel log is unavailable, zram driver messages during the test were not checked"
