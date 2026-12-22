@@ -12756,6 +12756,23 @@ isroot() { uid="$(id -u 2>/dev/null || echo 1)"; [ "$uid" -eq 0 ]; }
 
 iswritabledir() { d="$1"; [ -d "$d" ] && [ -w "$d" ]; }
 
+# file_create_error <file>
+# Create or truncate <file> the way a shell redirect does, which also fails on
+# a filesystem the kernel remounted read-only after an I/O error, where
+# "test -w" on the directory can still pass. A redirect that fails runs
+# nothing, so call this before a command whose stderr or result goes to
+# <file>, to tell an evidence directory that cannot be written from a failed
+# command. Prints nothing and returns 0 when <file> could be created, else
+# prints the shell's error text (e.g. "Read-only file system") and returns 1.
+# shellcheck disable=SC2317
+file_create_error() {
+    if fce_err=$( { : >"$1"; } 2>&1 ); then
+        return 0
+    fi
+    printf '%s\n' "${fce_err##*: }"
+    return 1
+}
+
 mountpointfor() {
   p="$1"
   awk -v p="$p" '
@@ -14448,6 +14465,9 @@ cpu_hotplug_read_state() {
 # $2 - state: 0 or 1
 # $3 - action tag
 # $4 - output directory
+# Returns 0 for an accepted write, 1 for a rejected or timed-out write (its
+# error text on stdout), 2 when the error file cannot be created in out_dir
+# and the write was not made (the reason on stdout).
 # shellcheck disable=SC2317
 cpu_hotplug_write_state() {
     cpu_index="$1"
@@ -14458,6 +14478,12 @@ cpu_hotplug_write_state() {
     err_file="$out_dir/hotplug_cpu${cpu_index}_${action_tag}.err"
 
     rm -f "$err_file" 2>/dev/null
+    # The redirect below would fail before the write is made, which would
+    # read as a rejected request.
+    if ! cpu_evid_err=$(file_create_error "$err_file"); then
+        printf 'the evidence directory %s is not writable (%s)\n' "$out_dir" "${cpu_evid_err:-unknown error}"
+        return 2
+    fi
 
     cpu_write_timeout=6
     if [ "$cpu_state" = 0 ] && [ -n "${CPU_HOTPLUG_DEADLINE:-}" ]; then
@@ -14559,7 +14585,9 @@ cpu_hotplug_cleanup_registered() {
 #
 # Return:
 # 0 - offline request accepted
-# 1 - offline failed with non-EBUSY error
+# 1 - offline failed with a non-EBUSY error, the run deadline was reached, or
+#     the request was not made because the evidence directory is not
+#     writable (logged with log_fail)
 # 2 - offline returned EBUSY after retries; caller may defer and retry later
 # shellcheck disable=SC2317
 cpu_hotplug_try_offline_with_retry() {
@@ -14583,6 +14611,10 @@ cpu_hotplug_try_offline_with_retry() {
         if [ "$offline_rc" -eq 0 ]; then
             log_info "CPU$cpu_index offline request accepted on attempt $attempt"
             return 0
+        fi
+        if [ "$offline_rc" -eq 2 ]; then
+            log_fail "CPU$cpu_index offline request not made: $offline_output"
+            return 1
         fi
  
         log_warn "CPU$cpu_index offline attempt $attempt failed: ${offline_output:-<no stderr>}"
@@ -14944,13 +14976,19 @@ cpu_hotplug_boot_cpu_offline_note() {
 # calibrate the clock and shell overhead against a regular file.
 # Stdout: elapsed nanoseconds. Stderr: the write error text.
 # Returns: 0 for an accepted write, 1 for a rejected write or a missing
-# nanosecond clock, 124 when the write did not return within the timeout.
+# nanosecond clock, 2 when <result-file>.err cannot be created (the
+# evidence directory is not writable) and the write was not made, 124 when
+# the write did not return within the timeout.
 # Side effects: replaces <result-file> and <result-file>.err/.process.
 # shellcheck disable=SC2317
 cpu_hotplug_timed_write() {
     chtw_file="${5:-$(cpu_hotplug_control_file "$1")}"
     chtw_result="$3"
     rm -f "$chtw_result" "$chtw_result.err"
+    if ! chtw_evid=$(file_create_error "$chtw_result.err"); then
+        printf 'the evidence directory %s is not writable (%s), the write of %s to %s was not made\n' "$(dirname "$chtw_result")" "${chtw_evid:-unknown error}" "$2" "$chtw_file" >&2
+        return 2
+    fi
     # shellcheck disable=SC2016 # Positional arguments belong to the child shell.
     run_with_bounded_timeout_capture "$4" "$chtw_result.process" sh -c '
         t0=$(date +%s%N)
@@ -15016,6 +15054,10 @@ cpu_hotplug_cycle_once() {
     chco_log="$chco_dir/cpu$chco_cpu-offline.log"
     chco_pol=$(readlink -f "/sys/devices/system/cpu/cpu$chco_cpu/cpufreq" 2>/dev/null || true)
     chco_midr=$(cpu_midr_el1 "$chco_cpu" || true)
+    if ! chco_evid=$(file_create_error "$chco_log"); then
+        printf 'offline request not made: the evidence directory %s is not writable (%s)\n' "$chco_dir" "${chco_evid:-unknown error}"
+        return 1
+    fi
     if ! cpu_hotplug_try_offline_with_retry "$chco_cpu" 3 1 "$chco_dir" >"$chco_log" 2>&1; then
         printf 'offline request failed: %s\n' "$(grep -E 'FAIL|WARN' "$chco_log" | tail -n 1 | sed 's/^.*\] *//')"
         return 1
@@ -15042,10 +15084,18 @@ cpu_hotplug_cycle_once() {
                 ;;
         esac
     fi
-    if ! chco_out=$(cpu_hotplug_write_state "$chco_cpu" 1 online "$chco_dir" 2>&1); then
-        printf 'online request failed: %s\n' "${chco_out:-no error text}"
-        return 1
-    fi
+    chco_out=$(cpu_hotplug_write_state "$chco_cpu" 1 online "$chco_dir" 2>&1)
+    case $? in
+        0) ;;
+        2)
+            printf 'online request not made: %s\n' "$chco_out"
+            return 1
+            ;;
+        *)
+            printf 'online request failed: %s\n' "${chco_out:-no error text}"
+            return 1
+            ;;
+    esac
     chco_state=$(cpu_hotplug_read_state "$chco_cpu")
     if [ "$chco_state" != 1 ]; then
         printf 'cpu%s/online reads "%s" after online\n' "$chco_cpu" "$chco_state"
