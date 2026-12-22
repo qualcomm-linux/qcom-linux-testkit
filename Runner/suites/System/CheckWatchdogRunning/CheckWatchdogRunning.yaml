@@ -4,7 +4,7 @@
 metadata:
   name: CheckWatchdogRunning
   format: "Lava-Test Test Definition 1.0"
-  description: "Verify an msm_watchdog process with effective UID 0 is running"
+  description: "Verify a root-owned msm_watchdog process or registered watchdog device is available"
   maintainer:
     - "Qualcomm Linux Testkit"
 

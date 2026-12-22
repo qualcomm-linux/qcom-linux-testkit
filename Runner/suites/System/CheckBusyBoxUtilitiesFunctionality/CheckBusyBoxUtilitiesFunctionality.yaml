@@ -4,7 +4,7 @@
 metadata:
   name: CheckBusyBoxUtilitiesFunctionality
   format: "Lava-Test Test Definition 1.0"
-  description: "Validate selected BusyBox applet links and basic command behavior"
+  description: "Validate selected BusyBox applets and basic command behavior"
   maintainer:
     - "Qualcomm Linux Testkit"
 

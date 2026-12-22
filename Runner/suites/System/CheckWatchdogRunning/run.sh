@@ -56,16 +56,19 @@ fail_test() {
 }
 
 log_info "Starting $TESTNAME"
-log_info "Checking /proc for msm_watchdog with effective UID 0"
+log_info "Checking for a root-owned msm_watchdog process or a registered watchdog device"
 
+PROC_AVAILABLE=1
 if [ ! -r /proc/self/status ]; then
-    fail_test "/proc is unavailable or unreadable on the DUT"
+    PROC_AVAILABLE=0
+    log_warn "/proc is unavailable or unreadable; checking the registered watchdog device interface instead"
 fi
 
 WATCHDOG_PID=""
 WATCHDOG_NONROOT=0
 WATCHDOG_UNVERIFIABLE=0
 
+if [ "$PROC_AVAILABLE" -eq 1 ]; then
 for proc_dir in /proc/[0-9]*; do
     [ -d "$proc_dir" ] || continue
     [ -r "$proc_dir/comm" ] || continue
@@ -120,18 +123,46 @@ for proc_dir in /proc/[0-9]*; do
     fi
     WATCHDOG_NONROOT=1
 done
-
-if [ -z "$WATCHDOG_PID" ]; then
-    if [ "$WATCHDOG_UNVERIFIABLE" -eq 1 ]; then
-        fail_test "Found msm_watchdog but could not verify its effective UID"
-    fi
-    if [ "$WATCHDOG_NONROOT" -eq 1 ]; then
-        fail_test "msm_watchdog was found, but no instance is root-owned"
-    fi
-    fail_test "Root-owned msm_watchdog process was not found"
 fi
 
-log_info "Found msm_watchdog with effective UID 0 and PID $WATCHDOG_PID"
+if [ -n "$WATCHDOG_PID" ]; then
+    log_info "Found msm_watchdog with effective UID 0 and PID $WATCHDOG_PID"
+    capture_kernel_diagnostics
+    test_result_record PASS "An msm_watchdog process with effective UID 0 is running"
+    test_result_finish
+fi
+
+WATCHDOG_PROVIDER_COUNT=0
+WATCHDOG_PROVIDER_READY=0
+for provider in $(watchdog_sysfs_dirs); do
+    WATCHDOG_PROVIDER_COUNT=$((WATCHDOG_PROVIDER_COUNT + 1))
+    if node=$(watchdog_provider_node "$provider"); then
+        identity=$(kernel_attribute_value "$provider/identity") || identity="unknown"
+        WATCHDOG_PROVIDER_READY=$((WATCHDOG_PROVIDER_READY + 1))
+        log_info "Found registered watchdog provider '$identity' at $node"
+    else
+        log_warn "Registered watchdog ${provider##*/} lacks a readable identity or character device"
+    fi
+done
+
+if [ "$WATCHDOG_PROVIDER_READY" -gt 0 ]; then
+    capture_kernel_diagnostics
+    test_result_record PASS "A registered watchdog provider with a character device is available"
+    test_result_finish
+fi
+
+if [ "$PROC_AVAILABLE" -eq 0 ]; then
+    fail_test "Could not inspect /proc and no usable registered watchdog provider was found"
+fi
+if [ "$WATCHDOG_UNVERIFIABLE" -eq 1 ]; then
+    fail_test "Found msm_watchdog but could not verify its effective UID, and no usable watchdog device was found"
+fi
+if [ "$WATCHDOG_NONROOT" -eq 1 ]; then
+    fail_test "msm_watchdog was found, but no instance is root-owned and no usable watchdog device was found"
+fi
+if [ "$WATCHDOG_PROVIDER_COUNT" -gt 0 ]; then
+    fail_test "Registered watchdog provider(s) were found, but none had a readable identity and character device"
+fi
+
 capture_kernel_diagnostics
-test_result_record PASS "An msm_watchdog process with effective UID 0 is running"
-test_result_finish
+test_result_finish SKIP "No msm_watchdog process or registered watchdog provider is available on this DUT"

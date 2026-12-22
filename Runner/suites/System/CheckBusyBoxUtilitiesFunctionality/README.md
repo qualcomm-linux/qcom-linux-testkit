@@ -3,22 +3,23 @@
 
 # CheckBusyBoxUtilitiesFunctionality
 
-Checks that selected BusyBox applets are installed as executable symlinks and perform basic operations on the DUT. The runner uses the local filesystem and does not use adb.
+Checks that selected BusyBox applets are available and perform basic operations on the DUT. An applet may be exposed as an executable symlink or invoked through the BusyBox multi-call binary. The runner uses the local filesystem and does not use adb.
 
 ## Requirements
 
-- BusyBox applet links for rm, date, uname, ping, and echo must be available in /bin or /usr/bin and point to an executable BusyBox binary.
+- An executable BusyBox binary link must be available in /bin or /usr/bin.
+- BusyBox must include the rm, date, uname, ping, and echo applets. Per-applet symlinks are used when present; otherwise the applets are invoked through the multi-call binary.
 - The testkit Runner directory, including init_env and shared utilities, must be available.
 - The suite directory must be writable for the result file and diagnostics.
 - Loopback networking must be available for the ping check.
 
 ## Test procedure
 
-The test checks each applet link, then verifies that date returns output, uname -s returns Linux, echo returns the input token, rm removes a test-owned temporary file, and ping receives a loopback response. Ping has a five-second process deadline.
+The test uses an applet symlink when available, then verifies that date returns output, uname -s returns Linux, echo returns the input token, rm removes a test-owned temporary file, and ping receives a loopback response. Ping has a five-second process deadline.
 
 ## Outcome
 
-PASS requires all five BusyBox links and their command checks to succeed, including a loopback ping response. FAIL means a required applet is missing, a command fails, or the expected behavior is absent. This runner has no SKIP path.
+PASS requires all five BusyBox applets and their command checks to succeed, including a loopback ping response. FAIL means a required applet is missing, a command fails, or the expected behavior is absent. This runner has no SKIP path.
 
 ## Results
 

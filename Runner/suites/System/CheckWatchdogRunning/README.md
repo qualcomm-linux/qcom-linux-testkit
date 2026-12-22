@@ -3,24 +3,24 @@
 
 # CheckWatchdogRunning
 
-Validates that the DUT exposes an msm_watchdog process with effective UID 0 through /proc.
+Validates watchdog availability through either a root-owned `msm_watchdog` process or a registered Linux watchdog provider with a character device.
 
 ## Requirements
 
-- /proc must be mounted, readable, and expose process comm and status entries.
-- The target kernel must provide a process named msm_watchdog.
+- When using the process check, /proc must expose process comm and status entries.
+- Alternatively, the target kernel may expose a registered provider in /sys/class/watchdog and its corresponding character device under /dev.
 - The testkit Runner directory, including init_env and shared utilities, must be available.
 - The suite directory must be writable for the result file and diagnostics.
 
 ## Test procedure
 
-The runner scans numeric /proc entries, matches the process name exactly, and reads the effective UID from the Uid field. It passes only when an instance with effective UID 0 is found. If a matching process is visible but its UID cannot be read, the test fails with an evidence error.
+The runner first checks numeric /proc entries for an `msm_watchdog` process with effective UID 0. If that process is not available, it checks registered watchdog providers for a readable identity and matching character device. The test does not open or arm the watchdog device. If neither interface is exposed, the test is skipped; a registered but incomplete provider fails.
 
 The test runs locally on the DUT and does not use adb or ps.
 
 ## Outcome
 
-PASS requires a visible msm_watchdog process whose effective UID is 0. FAIL means /proc is unavailable, the process is absent, or its UID cannot be verified. This runner has no SKIP path.
+PASS requires either a root-owned `msm_watchdog` process or a usable registered watchdog provider. FAIL means an exposed process/provider is malformed or cannot be validated. SKIP means neither watchdog interface is exposed on the DUT.
 
 ## Results
 

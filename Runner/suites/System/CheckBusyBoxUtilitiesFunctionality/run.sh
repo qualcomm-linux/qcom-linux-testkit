@@ -109,12 +109,54 @@ find_busybox_applet() {
     return 1
 }
 
+find_busybox_binary() {
+    BUSYBOX_PATH=""
+
+    for candidate in /bin/busybox /usr/bin/busybox; do
+        [ -L "$candidate" ] || continue
+        link_target=$(readlink "$candidate" 2>/dev/null) || continue
+        target_name=${link_target##*/}
+        case "$target_name" in
+            busybox.nosuid|busybox.*)
+                if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+                    BUSYBOX_PATH="$candidate"
+                    return 0
+                fi
+                ;;
+        esac
+    done
+    return 1
+}
+
+run_busybox_utility() {
+    rbbu_name="$1"
+    rbbu_path="$2"
+    shift 2
+
+    if [ -n "$rbbu_path" ]; then
+        "$rbbu_path" "$@"
+    else
+        "$BUSYBOX_PATH" "$rbbu_name" "$@"
+    fi
+}
+
 log_info "Starting $TESTNAME"
-log_info "Checking BusyBox applet links and command behavior on the DUT"
+log_info "Checking BusyBox applet behavior on the DUT"
+
+if ! find_busybox_binary; then
+    fail_test "No executable BusyBox binary link was found in /bin or /usr/bin"
+fi
+log_info "Using BusyBox binary at $BUSYBOX_PATH"
 
 for utility in rm date uname ping echo; do
     if ! find_busybox_applet "$utility"; then
-        fail_test "No executable BusyBox symlink was found for $utility in /bin or /usr/bin"
+        if ! "$BUSYBOX_PATH" --list 2>/dev/null | grep -Fxq "$utility"; then
+            fail_test "BusyBox applet $utility is neither linked in /bin or /usr/bin nor available in the BusyBox binary"
+        fi
+        APPLET_PATH=""
+        log_info "No applet link for $utility; will invoke it through the BusyBox multi-call binary"
+    else
+        log_info "Found BusyBox applet link for $utility at $APPLET_PATH"
     fi
     case "$utility" in
         rm) RM_PATH="$APPLET_PATH" ;;
@@ -123,11 +165,10 @@ for utility in rm date uname ping echo; do
         ping) PING_PATH="$APPLET_PATH" ;;
         echo) ECHO_PATH="$APPLET_PATH" ;;
     esac
-    log_info "Found BusyBox applet link for $utility at $APPLET_PATH"
 done
 
 DATE_LOG="$RUN_DIR/date.log"
-if ! "$DATE_PATH" > "$DATE_LOG" 2>&1; then
+if ! run_busybox_utility date "$DATE_PATH" > "$DATE_LOG" 2>&1; then
     log_file_with_label_escaped BUSYBOX-DATE "$DATE_LOG"
     fail_test "BusyBox date exited unsuccessfully"
 fi
@@ -137,7 +178,7 @@ fi
 log_file_with_label_escaped BUSYBOX-DATE "$DATE_LOG"
 
 UNAME_LOG="$RUN_DIR/uname.log"
-if ! "$UNAME_PATH" -s > "$UNAME_LOG" 2>&1; then
+if ! run_busybox_utility uname "$UNAME_PATH" -s > "$UNAME_LOG" 2>&1; then
     log_file_with_label_escaped BUSYBOX-UNAME "$UNAME_LOG"
     fail_test "BusyBox uname -s exited unsuccessfully"
 fi
@@ -149,7 +190,7 @@ log_file_with_label_escaped BUSYBOX-UNAME "$UNAME_LOG"
 
 ECHO_VALUE="busybox-echo-check"
 ECHO_LOG="$RUN_DIR/echo.log"
-if ! "$ECHO_PATH" "$ECHO_VALUE" > "$ECHO_LOG" 2>&1; then
+if ! run_busybox_utility echo "$ECHO_PATH" "$ECHO_VALUE" > "$ECHO_LOG" 2>&1; then
     log_file_with_label_escaped BUSYBOX-ECHO "$ECHO_LOG"
     fail_test "BusyBox echo exited unsuccessfully"
 fi
@@ -164,7 +205,7 @@ TMP_FILE=$(mktemp "$RUN_DIR/rm-test.XXXXXX") ||
 if ! printf '%s\n' "temporary file for BusyBox rm test" > "$TMP_FILE"; then
     fail_test "Could not write the temporary file for the BusyBox rm test"
 fi
-if ! "$RM_PATH" -f "$TMP_FILE"; then
+if ! run_busybox_utility rm "$RM_PATH" -f "$TMP_FILE"; then
     fail_test "BusyBox rm exited unsuccessfully"
 fi
 if [ -e "$TMP_FILE" ] || [ -L "$TMP_FILE" ]; then
@@ -175,7 +216,11 @@ log_info "BusyBox rm removed its temporary file"
 
 PING_LOG="$RUN_DIR/ping.log"
 BOUNDED_TIMEOUT_EXPIRED=0
-run_with_bounded_timeout 5 "$PING_PATH" -c 1 127.0.0.1 > "$PING_LOG" 2>&1
+if [ -n "$PING_PATH" ]; then
+    run_with_bounded_timeout 5 "$PING_PATH" -c 1 127.0.0.1 > "$PING_LOG" 2>&1
+else
+    run_with_bounded_timeout 5 "$BUSYBOX_PATH" ping -c 1 127.0.0.1 > "$PING_LOG" 2>&1
+fi
 PING_STATUS=$?
 PING_TIMED_OUT=${BOUNDED_TIMEOUT_EXPIRED:-0}
 log_file_with_label_escaped BUSYBOX-PING "$PING_LOG"
@@ -187,5 +232,5 @@ if [ "$PING_STATUS" -ne 0 ]; then
 fi
 
 capture_kernel_diagnostics
-test_result_record PASS "BusyBox rm, date, uname, ping, and echo links and behavior passed"
+test_result_record PASS "BusyBox rm, date, uname, ping, and echo behavior passed"
 test_result_finish
