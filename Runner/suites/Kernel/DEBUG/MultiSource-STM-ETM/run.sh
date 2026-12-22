@@ -490,6 +490,9 @@ for sink in $sinks; do
     fi
     silent=""
     overwritten=""
+    # The tail messages follow the stopped CPU sources, so even a wrapped
+    # sink keeps them.
+    stm_tail=$((STM_TAIL_MESSAGES * 32))
     while read -r name id cpu; do
         if [ "$id" = - ]; then
             test_result_record FAIL "$sink: $name reported no trace ID (mgmt/trctraceid or traceid) while enabled with the other sources"
@@ -510,8 +513,10 @@ for sink in $sinks; do
             fi
         elif [ "$partial" -eq 0 ] && [ "$bytes" -ge "$stm_written" ]; then
             test_result_record PASS "$sink: $name (trace ID $id) carried $bytes bytes for the $stm_written bytes written to /dev/$name during the CPU traces"
-        elif [ "$partial" -eq 1 ] && [ "$bytes" -gt 0 ]; then
-            test_result_record PASS "$sink: $name (trace ID $id) carried $bytes bytes during the CPU traces; the sink wrapped or only its newest 4 MiB were decoded, so only part of the $stm_written bytes written to /dev/$name can remain"
+        elif [ "$partial" -eq 1 ] && [ "$bytes" -ge "$stm_tail" ]; then
+            test_result_record PASS "$sink: $name (trace ID $id) carried $bytes bytes, at least the $stm_tail bytes written to /dev/$name after the CPU sources stopped; the sink wrapped or only its newest 4 MiB were decoded, so only part of the $stm_written bytes written can remain"
+        elif [ "$partial" -eq 1 ]; then
+            test_result_record FAIL "$sink: $name (trace ID $id) has $bytes bytes in the newest part of the wrapped capture, fewer than the $stm_tail bytes written to /dev/$name after the CPU sources stopped, so the newest STM data was lost, see $CAP"
         else
             test_result_record FAIL "$sink: $name (trace ID $id) has $bytes bytes for the $stm_written bytes written to /dev/$name (sink wrapped=$wrapped, newest part only=$partial), the STM data was lost while tracing together with the CPU sources"
         fi

@@ -7,7 +7,7 @@ For reset safety the test never enables every trace source at once. By default i
 
 ## Test Goals
 - Trace the STM and several CPU trace sources at the same time into one sink.
-- Decode the CoreSight formatter frames and check each source's trace ID: a CPU source must have data with an alignment synchronization packet, and the STM at least the bytes written to `/dev/stm0` (any data when the sink buffer wrapped).
+- Decode the CoreSight formatter frames and check each source's trace ID: a CPU source must have data with an alignment synchronization packet, and the STM at least the bytes written to `/dev/stm0` (when the sink buffer wrapped, at least the 1024 bytes written after the CPU sources stopped).
 - When a wrapped sink (such as a 64 KiB ETF) holds no data of a CPU source because newer trace overwrote it, capture that source alone into the same sink: SKIP for that sink when it traces alone, FAIL when it does not.
 - Check that concurrent sources have distinct trace IDs.
 - Check that the kernel logs no CoreSight errors during the captures. The `timeout while waiting for TMC to be Ready` message of an ETF is qualcomm-linux/kernel#1726 and is reported as a warning.
