@@ -198,6 +198,14 @@ if [ "$eud_drv" != qcom_eud ]; then
     test_result_finish FAIL "$eud_name is bound to unexpected driver $eud_drv"
 fi
 test_result_record PASS "$eud_name is bound to qcom_eud"
+# Probe parses the secondary port, port@2 of the graph, but ignores the
+# result, so a board without one still logs "failed to get controller node
+# for port 1" (eud_parse_dt_port in qcom_eud.c). The message is expected
+# only when the device tree has no port@2 link to an enabled controller.
+if ! dt_graph_port_connected "$eud_node" port@2; then
+    EUD_EXPECTED_MSG="$EUD_EXPECTED_MSG|failed to get controller node for port 1"
+    log_info "Secondary EUD port not described: ${eud_node##*/} has no port@2 link to an enabled USB controller, the probe message 'failed to get controller node for port 1' is expected"
+fi
 
 EUD_ENABLE_FILE="$eud_dev/enable"
 EUD_PORT_FILE="$eud_dev/port"

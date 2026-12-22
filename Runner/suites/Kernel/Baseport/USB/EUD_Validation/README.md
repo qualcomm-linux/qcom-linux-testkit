@@ -23,7 +23,10 @@ a `qcom,eud` device-tree node, for example `eud@88e0000` on QCS6490 and
   is restored and checked on exit. If the USB port entered host mode during
   the test, the driver refuses to re-enable EUD; this is logged as a warning
   and EUD must be re-enabled after the port leaves host mode.
-- No new `qcom_eud` errors or faults are logged during the test.
+- No new `qcom_eud` errors or faults are logged during the test. On a board
+  whose EUD graph has no `port@2` link to an enabled secondary USB
+  controller, the probe message `failed to get controller node for port 1`
+  is expected: the driver parses that optional port and ignores the result.
 
 ## Results
 
