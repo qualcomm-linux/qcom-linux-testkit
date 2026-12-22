@@ -9177,18 +9177,47 @@ qcom_scm_device() {
 ###############################################################################
 # qcom_scm_trace_calls <trace-file>
 # Summarizes the qcom_scm tracepoints in a text trace, one record per line:
-#   CALL <cpu> <smc_id> <owner> <svc>:<cmd> <ret> <status>
+#   CALL <cpu> <smc_id> <owner> <svc>:<cmd> <ret> <status> <fast|std>
 #     a completed call (scm_smc_done): ret is the kernel's call result and
-#     status the firmware's result register (res_to_callee), 0 or its hex value
+#     status the firmware's result register (res_to_callee), 0 or its hex
+#     value; fast is an atomic call, which does not take qcom_scm_lock
 #   PENDING <smc_id> <owner> <svc>:<cmd>
-#     a request (scm_smc_request) with no later scm_smc_done for its smc_id
+#     a request (scm_smc_request) whose task logged no later scm_smc_done for
+#     that smc_id
 #   UNRESUMED <smc_call_ctx>
 #     a scm_waitq_sleep with no later scm_waitq_resume for its call context
-#   WAITQ <sleeps> <resumes>
-# The smc_id is the SMCCC function ID: owner in bits 29:24, the Qualcomm
-# service in bits 15:8 and the command in bits 7:0; svc and cmd are printed as
-# two hex digits. A request whose smc_id is 1 (QCOM_SCM_INTERRUPTED) resumes
-# an earlier call and is not a new call. Returns 1 when the file is unreadable.
+#   WAITQ <sleeps> <resumes> <resume-requests> <get-wq-ctx-requests>
+#   OVERLAP <max-in-flight> <overlapped> <first-seconds|->
+#           <owner/svc:cmd,...|-> <std-overlapped> <std-max-in-flight>
+#     concurrency with an atomic call among the calls in flight: the most
+#     calls in flight at once, the number of calls that started while another
+#     was in flight, and when the first one started with the calls then in
+#     flight (owner in decimal: 2 SIP, 48 QSEECOM, 50 QTEE); every caller
+#     counts, so a QTEE invocation (qcom_scm_qtee_invoke_smc(), owner 50,
+#     svc 0x06) overlaps an atomic call like a QSEECOM call (owner 48) does;
+#     then the standard calls that started while only standard calls
+#     were in flight, and the most of them at once. qcom_scm_lock serializes
+#     standard calls, but scm_smc_done is traced after the unlock, so the next
+#     caller's request can come first: standard-only overlap is the lock
+#     handoff, not concurrent calls
+#   OPPORTUNITY <atomic-requests> <span-seconds> <busy-seconds>
+#     the atomic requests made between the first standard request and the
+#     last standard done, the length of that span and the time in it with a
+#     standard call in flight; atomic calls landing at random in the span
+#     would overlap atomic-requests * busy / span times
+# The smc_id is the SMCCC function ID: bit 31 set for a fast call, owner in
+# bits 29:24, the Qualcomm service in bits 15:8 and the command in bits 7:0;
+# svc and cmd are printed as two hex digits. A call is in flight from its
+# first scm_smc_request to the scm_smc_done that the same task logs for the
+# same smc_id (qcom_scm-smc.c traces both in __scm_smc_call() context), so a
+# request repeated for EBUSY is the same call. A request whose smc_id is 1
+# (QCOM_SCM_INTERRUPTED) resumes an interrupted call, and two waitqueue
+# service 0x24 requests are continuations without a done record of their own:
+# WAITQ_RESUME (cmd 0x02) resumes a call that slept, and WAITQ_GET_WQ_CTX
+# (cmd 0x03) is sent from the "qcom-scm" interrupt thread. None of them is a
+# new call. WAITQ_GET_INFO (cmd 0x04), which qcom_scm makes at probe, is an
+# ordinary atomic call and is counted like any other. Returns 1 when the file
+# is unreadable.
 ###############################################################################
 qcom_scm_trace_calls() {
     [ -r "${1:-}" ] || return 1
@@ -9215,29 +9244,109 @@ qcom_scm_trace_calls() {
             v = hex(id)
             return sprintf("%d %02x:%02x", int(v / 16777216) % 64, int(v / 256) % 256, v % 256)
         }
+        function ownsvccmd(id,    v) {
+            v = hex(id)
+            return sprintf("%d/%02x:%02x", int(v / 16777216) % 64, int(v / 256) % 256, v % 256)
+        }
         {
+            # ftrace pads the CPU to three digits; strip the zeros as text,
+            # busybox awk reads "010" + 0 as octal.
             cpu = ""
-            if (match($0, /\[[0-9]+\]/))
-                cpu = substr($0, RSTART + 1, RLENGTH - 2) + 0
+            if (match($0, /\[[0-9]+\]/)) {
+                cpu = substr($0, RSTART + 1, RLENGTH - 2)
+                sub(/^0+/, "", cpu)
+                if (cpu == "")
+                    cpu = "0"
+            }
+            # "<comm>-<pid> [cpu]": the task that issued the call.
+            task = "-"
+            if (match($0, /-[0-9]+ +\[[0-9]+\]/)) {
+                task = substr($0, RSTART + 1, RLENGTH - 1)
+                sub(/ .*/, "", task)
+            }
+            ts = "-"
+            if (match($0, / [0-9]+\.[0-9]+: /))
+                ts = substr($0, RSTART + 1, RLENGTH - 3)
         }
         / scm_smc_request: / {
             id = field("smc_id:")
-            if (id == "" || hex(id) == 1)
+            if (id == "")
                 next
-            req[id] = NR
+            v = hex(id)
+            if (v == 1)
+                next
+            # WAITQ_RESUME and WAITQ_GET_WQ_CTX continue a parked call;
+            # WAITQ_GET_INFO (cmd 0x04) is a call of its own.
+            if (int(v / 256) % 256 == 36 && v % 256 == 2) {
+                wq_resume_req++
+                next
+            }
+            if (int(v / 256) % 256 == 36 && v % 256 == 3) {
+                wq_ctx_req++
+                next
+            }
+            k = task SUBSEP id
+            if (k in open)
+                next
+            open[k] = id
+            inflight++
+            if (v >= 2147483648) {
+                fast_open++
+                fast_req[++fast_reqs] = ts + 0
+            } else {
+                if (std_open == 0)
+                    std_from = ts + 0
+                if (std_first == "")
+                    std_first = ts + 0
+                std_open++
+            }
+            if (fast_open == 0) {
+                if (inflight >= 2) {
+                    std_overlapped++
+                    if (inflight > std_max)
+                        std_max = inflight
+                }
+                next
+            }
+            if (inflight > max_inflight)
+                max_inflight = inflight
+            if (inflight >= 2) {
+                overlapped++
+                if (first_ts == "") {
+                    first_ts = ts
+                    first_set = ""
+                    for (o in open) {
+                        sep = (first_set == "") ? "" : ","
+                        first_set = first_set sep ownsvccmd(open[o])
+                    }
+                }
+            }
             next
         }
         / scm_smc_done: / {
             id = field("smc_id:")
             if (id == "")
                 next
-            done[id] = NR
+            k = task SUBSEP id
+            if (k in open) {
+                delete open[k]
+                inflight--
+                if (hex(id) >= 2147483648)
+                    fast_open--
+                else {
+                    std_open--
+                    if (std_open == 0) {
+                        std_busy += ts - std_from
+                        std_last = ts + 0
+                    }
+                }
+            }
             st = tolower(field("res_to_callee:"))
             rest = st
             sub(/^0x0*/, "", rest)
             if (rest == "")
                 st = "0"
-            printf "CALL %s %s %s %d %s\n", cpu, id, fn(id), field("ret:"), st
+            printf "CALL %s %s %s %d %s %s\n", cpu, id, fn(id), field("ret:"), st, (hex(id) >= 2147483648 ? "fast" : "std")
             next
         }
         / scm_waitq_sleep: / {
@@ -9251,13 +9360,19 @@ qcom_scm_trace_calls() {
             next
         }
         END {
-            for (id in req)
-                if (!(id in done) || done[id] < req[id])
-                    printf "PENDING %s %s\n", id, fn(id)
+            for (k in open)
+                printf "PENDING %s %s\n", open[k], fn(open[k])
             for (c in sleep_at)
                 if (!(c in resume_at) || resume_at[c] < sleep_at[c])
                     printf "UNRESUMED %s\n", c
-            printf "WAITQ %d %d\n", sleeps, resumes
+            printf "WAITQ %d %d %d %d\n", sleeps, resumes, wq_resume_req, wq_ctx_req
+            printf "OVERLAP %d %d %s %s %d %d\n", max_inflight, overlapped, (first_ts == "" ? "-" : first_ts), (first_set == "" ? "-" : first_set), std_overlapped, std_max
+            in_span = 0
+            if (std_last != "")
+                for (i = 1; i <= fast_reqs; i++)
+                    if (fast_req[i] >= std_first && fast_req[i] <= std_last)
+                        in_span++
+            printf "OPPORTUNITY %d %.6f %.6f\n", in_span, (std_last == "" ? 0 : std_last - std_first), std_busy
         }
     ' "$1"
 }
@@ -9316,29 +9431,74 @@ qcom_scm_log_errors() {
 }
 
 ###############################################################################
-# qcom_uefisecapp_efivar
-# Prints an EFI variable file whose reads go to the TrustZone uefisecapp
-# through qcom_qseecom, for SCM calls on the QSEECOM path. The variable is not
-# read here, so a failing read stays visible to the caller. Returns 1 when the
-# qcom_qseecom_uefisecapp driver is not bound and 2 when it is bound but
-# efivarfs lists no variable.
+# qcom_uefisecapp_efivar [qtee]
+# Prints an EFI variable file whose reads go to the TrustZone uefisecapp, for
+# SCM calls on the uefisecapp path. Without an argument only the QSEECOM
+# client counts; with "qtee" the QTEE client qcom-tee-uefisecapp counts too,
+# whose reads are QTEE object invocations (qcom_scm_qtee_invoke_smc(), owner
+# TRUSTED_OS 50, svc 0x06). The variable is not read here, so a failing read
+# stays visible to the caller. Returns:
+#   0  qcom_qseecom_uefisecapp is bound, the variable path is printed
+#   1  no uefisecapp client serves efivarfs and none is waiting for it (no
+#      client device or no driver); without "qtee" also when the QTEE client
+#      qcom-tee-uefisecapp serves efivarfs
+#   2  a uefisecapp client is bound but efivarfs lists no variable
+#   3  a TrustZone uefisecapp client device exists, qcom_qseecom.uefisecapp.N
+#      on the auxiliary bus or the QTEE service qtee-svc-<UEFISECAPP_UUID> on
+#      the tee bus, and its driver is registered but bound neither: the probe
+#      failed, normally efivars_register() -EBUSY (-16) because the EFI runtime
+#      services registered efivars first, so efivarfs is served by them
+#   4  with "qtee": qcom-tee-uefisecapp is bound, the variable path is printed
 ###############################################################################
 qcom_uefisecapp_efivar() {
-    qve_bound=1
+    qve_found=1
     # Bound devices are links with a subsystem; the module link has none.
     for qve_link in /sys/bus/auxiliary/drivers/qcom_qseecom_uefisecapp/*; do
         if [ -L "$qve_link" ] && [ -e "$qve_link/subsystem" ]; then
-            qve_bound=0
+            qve_found=0
             break
         fi
     done
-    [ "$qve_bound" -eq 0 ] || return 1
+    if [ "$qve_found" -ne 0 ]; then
+        # qcom_qseecom names its client KBUILD_MODNAME.uefisecapp.<id>;
+        # qcomtee names its service qtee-svc-%pUb of the uefisecapp UUID.
+        qve_rc=1
+        for qve_dev in /sys/bus/auxiliary/devices/qcom_qseecom.uefisecapp.* \
+            /sys/bus/tee/devices/qtee-svc-01f95dcd-2d7e-58be-a143-8132a172db7d; do
+            [ -e "$qve_dev" ] || continue
+            if [ -e "$qve_dev/driver" ]; then
+                # Only the QTEE client can be bound here; it owns efivarfs,
+                # not the EFI runtime services.
+                [ "${1:-}" = qtee ] || return 1
+                qve_found=4
+                break
+            fi
+            case "$qve_dev" in
+                /sys/bus/auxiliary/*) qve_drv=/sys/bus/auxiliary/drivers/qcom_qseecom_uefisecapp ;;
+                *) qve_drv=/sys/bus/tee/drivers/qcom-tee-uefisecapp ;;
+            esac
+            [ ! -d "$qve_drv" ] || qve_rc=3
+        done
+        [ "$qve_found" -eq 4 ] || return "$qve_rc"
+    fi
     for qve_var in /sys/firmware/efi/efivars/*; do
         [ -f "$qve_var" ] || continue
         printf '%s\n' "$qve_var"
-        return 0
+        return "$qve_found"
     done
     return 2
+}
+
+###############################################################################
+# qcom_qtee_bound
+# Returns 0 when the qcomtee driver is bound to the "qcomtee" platform device
+# that qcom_scm registers once QTEE answers its smcinvoke probe call
+# (qcom_scm_qtee_init()), so QTEE object invocations from the tee device are
+# SCM calls made through qcom_scm_qtee_invoke_smc() and
+# qcom_scm_qtee_callback_response() (owner TRUSTED_OS 50, svc 0x06).
+###############################################################################
+qcom_qtee_bound() {
+    [ -e /sys/bus/platform/drivers/qcomtee/qcomtee ]
 }
 
 # Find the remoteproc path for a given firmware substring (e.g., "adsp", "cdsp", "gdsp").
@@ -11541,6 +11701,39 @@ minkipc_prepare_test_packages() {
 
     log_pass "MinkIPC package set is ready on os=$mptp_os_id"
     return 0
+}
+
+###############################################################################
+# minkipc_smcinvoke_client_path [path]
+# Prints the MinkIPC smcinvoke_client to run. A non-empty path must itself be
+# executable, it is not replaced by another copy. Otherwise PATH is searched,
+# then the directories the MinkIPC packages install it in. Returns 1 when no
+# executable smcinvoke_client is found.
+###############################################################################
+minkipc_smcinvoke_client_path() {
+    if [ -n "${1:-}" ]; then
+        [ -f "$1" ] && [ -x "$1" ] || return 1
+        printf '%s\n' "$1"
+        return 0
+    fi
+    mscp_path=$(command -v smcinvoke_client 2>/dev/null) || mscp_path=""
+    case "$mscp_path" in
+        /*)
+            if [ -x "$mscp_path" ]; then
+                printf '%s\n' "$mscp_path"
+                return 0
+            fi
+            ;;
+    esac
+    for mscp_path in /usr/bin/smcinvoke_client /usr/sbin/smcinvoke_client \
+        /usr/local/bin/smcinvoke_client /usr/lib/minkipc/smcinvoke_client \
+        /usr/libexec/minkipc/smcinvoke_client; do
+        if [ -f "$mscp_path" ] && [ -x "$mscp_path" ]; then
+            printf '%s\n' "$mscp_path"
+            return 0
+        fi
+    done
+    return 1
 }
 
 # qrtr_runtime_present
