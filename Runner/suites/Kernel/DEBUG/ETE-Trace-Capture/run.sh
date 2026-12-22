@@ -215,12 +215,9 @@ case "$capture_rc" in
 esac
 
 if kernel_log_since "$LOG_MARK" "$OUT_DIR/kernel-during-test.log"; then
-    {
-        grep -E 'Unable to handle kernel|Oops|BUG:' "$OUT_DIR/kernel-during-test.log"
-        grep -Ei '(coresight|ete[0-9]|etm4|tmc).*(error|fail|timeout)' "$OUT_DIR/kernel-during-test.log"
-    } >"$OUT_DIR/kernel-faults.log"
-    if [ -s "$OUT_DIR/kernel-faults.log" ]; then
-        test_result_record FAIL "Kernel logged trace errors during the test, see $OUT_DIR/kernel-faults.log: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
+    if coresight_kernel_faults "$OUT_DIR/kernel-during-test.log" "$OUT_DIR/kernel-faults.log" "$OUT_DIR/kernel-known-issues.log"; then
+        test_result_record FAIL "Kernel logged CoreSight errors during the test, see $OUT_DIR/kernel-faults.log: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
+        log_file_with_label "kernel-fault" "$OUT_DIR/kernel-faults.log" 40
     fi
 else
     log_warn "Kernel log is unavailable, trace driver messages during the test were not checked"

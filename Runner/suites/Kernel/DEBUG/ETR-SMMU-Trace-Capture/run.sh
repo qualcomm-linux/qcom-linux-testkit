@@ -314,9 +314,8 @@ if kernel_log_since "$LOG_MARK" "$OUT_DIR/kernel-during-test.log"; then
        [ "$(wc -l <"$OUT_DIR/smmu-faults-all.log")" -gt "$(wc -l <"$OUT_DIR/etr-smmu-faults.log")" ]; then
         log_warn "The SMMU reported context faults for other stream IDs during the test, not attributed to an ETR, see $OUT_DIR/smmu-faults-all.log"
     fi
-    kernel_log_filter_faults "$OUT_DIR/kernel-during-test.log" 'coresight|tmc_etr|coresight_tmc' >"$OUT_DIR/kernel-faults.log" || true
-    if [ -s "$OUT_DIR/kernel-faults.log" ]; then
-        test_result_record FAIL "The kernel logged a CoreSight fault during the capture: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
+    if coresight_kernel_faults "$OUT_DIR/kernel-during-test.log" "$OUT_DIR/kernel-faults.log" "$OUT_DIR/kernel-known-issues.log"; then
+        test_result_record FAIL "The kernel logged a CoreSight fault or device error during the capture: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
         # Replay the fault block, which names the device and the call path.
         log_file_with_label "kernel-fault" "$OUT_DIR/kernel-faults.log" 40
     fi

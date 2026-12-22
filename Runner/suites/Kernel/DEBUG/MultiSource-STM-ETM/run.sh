@@ -546,7 +546,7 @@ done
     test_result_finish SKIP "No TMC sink is reached by both $STM and a CPU trace source${SINK_SEL:+ (--sink $SINK_SEL)}${ETM_LIST:+ (--etms $ETM_LIST)}, sinks:$sinks"
 
 if kernel_log_since "$LOG_MARK" "$OUT_DIR/kernel-during-test.log"; then
-    if coresight_kernel_faults "$OUT_DIR/kernel-during-test.log" "$OUT_DIR/kernel-faults.log"; then
+    if coresight_kernel_faults "$OUT_DIR/kernel-during-test.log" "$OUT_DIR/kernel-faults.log" "$OUT_DIR/kernel-known-issues.log"; then
         test_result_record FAIL "Kernel logged CoreSight errors during the captures, see $OUT_DIR/kernel-faults.log: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
         log_file_with_label "kernel-fault" "$OUT_DIR/kernel-faults.log" 40
     fi

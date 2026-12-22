@@ -38,10 +38,12 @@ For every ETR (a CoreSight device with `buf_modes_available`) whose DT node has
   `coresight_ctcu` itself so the ETR captures are still exercised, unloading
   it again at the end.
 - The kernel log during the test must have no arm-smmu context fault whose
-  `cbfrsynra`/`SID` matches the ETR's DT stream ID, and no CoreSight warning
-  or fault. Faults from other stream IDs are only logged. A failure replays
-  the kernel's fault block to the console, so the LAVA log names the device
-  and call path.
+  `cbfrsynra`/`SID` matches the ETR's DT stream ID, and no CoreSight warning,
+  fault or device error such as a TMC flush or enable timeout. Faults from
+  other stream IDs are only logged. The `timeout while waiting for TMC to be
+  Ready` message of an ETF is qualcomm-linux/kernel#1726 and is reported
+  as a warning. A failure replays the kernel's fault block to the console,
+  so the LAVA log names the device and call path.
 
 The original buffer mode and size are restored on exit, and every trace source
 and sink the capture enabled is disabled again. The suite does not touch TPDM

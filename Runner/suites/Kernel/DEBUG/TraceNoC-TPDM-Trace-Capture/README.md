@@ -30,8 +30,11 @@ The test:
    Only the first route with a readable sink is exercised, or the route
    chosen with `--tpdm`. Enabling further TPDMs one after another has
    reset Glymur and SM8750 boards.
-6. Restores the source and sink controls it changed. Fails on trace errors,
-   oopses or `BUG:` lines in the kernel log.
+6. Restores the source and sink controls it changed. Fails on warnings,
+   oopses or `BUG:` blocks attributed to a CoreSight driver, or on
+   CoreSight device errors, in the kernel log. The `timeout while waiting
+   for TMC to be Ready` message of an ETF is qualcomm-linux/kernel#1726 and
+   is reported as a warning.
 
 ```sh
 cd Runner
