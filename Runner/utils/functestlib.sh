@@ -16019,21 +16019,79 @@ kernel_cmdline_param() {
     ' /proc/cmdline
 }
 
-# kernel_boot_log_capture <output-file>
-# Save the kernel log of the current boot with "[seconds.fraction]" monotonic
-# timestamps. Prefers journalctl -k -b -o short-monotonic, which keeps early
-# boot after the dmesg ring buffer wraps, then dmesg. Returns 0 when the saved
-# log reaches the boot banner, 2 when it is unavailable or no longer covers
-# early boot.
-# shellcheck disable=SC2317
+# kernel_boot_log_capture <output-file> [printk]
+# Save the kernel log of the current boot with "[seconds.fraction]" leading
+# timestamps and set KERNEL_BOOT_LOG_SOURCE to the source used.
+# Default mode: prefers journalctl -k -b -o short-monotonic, which keeps early
+# boot after the dmesg ring buffer wraps, then dmesg. short-monotonic prints
+# when journald received each message, not its printk time, so use this mode
+# only for message content.
+# "printk" mode: the timestamps are the kernel printk times. Prefers dmesg
+# when its boot banner is timestamped, then the journal's
+# _SOURCE_BOOTTIME_TIMESTAMP (or the older _SOURCE_MONOTONIC_TIMESTAMP) of
+# each kernel record, which journald copies from /dev/kmsg. Use this mode to
+# measure intervals between boot messages.
+# Returns 0 when the saved log reaches the boot banner, 2 when it is
+# unavailable or no longer covers early boot.
+# shellcheck disable=SC2317,SC2034 # KERNEL_BOOT_LOG_SOURCE is read by the caller.
 kernel_boot_log_capture() {
+    KERNEL_BOOT_LOG_SOURCE=none
     : >"$1" 2>/dev/null || return 2
     kblc_banner='Booting Linux on physical CPU|Linux version '
+    if [ "${2:-}" = "printk" ]; then
+        kblc_stamped="^\\[ *[0-9]+\\.[0-9]+\\] .*($kblc_banner)"
+        if command -v dmesg >/dev/null 2>&1; then
+            dmesg >"$1" 2>/dev/null || : >"$1"
+            if grep -Eq "$kblc_stamped" "$1" 2>/dev/null; then
+                KERNEL_BOOT_LOG_SOURCE=dmesg
+                return 0
+            fi
+        fi
+        command -v journalctl >/dev/null 2>&1 || return 2
+        for kblc_fields in \
+            --output-fields=_SOURCE_BOOTTIME_TIMESTAMP,_SOURCE_MONOTONIC_TIMESTAMP,MESSAGE ""; do
+            # shellcheck disable=SC2086 # empty kblc_fields drops the option
+            journalctl -k -b -o export --no-pager $kblc_fields 2>/dev/null |
+                awk '
+                    function flush(t, n) {
+                        if (have_msg) {
+                            t = (boot != "") ? boot : mono
+                            if (t ~ /^[0-9]+$/) {
+                                n = length(t)
+                                if (n < 7) {
+                                    t = substr("0000000", 1, 7 - n) t
+                                    n = 7
+                                }
+                                printf "[%5s.%s] %s\n", substr(t, 1, n - 6), substr(t, n - 5), msg
+                            } else {
+                                print msg
+                            }
+                        }
+                        boot = ""
+                        mono = ""
+                        msg = ""
+                        have_msg = 0
+                    }
+                    $0 == "" { flush(); next }
+                    index($0, "_SOURCE_BOOTTIME_TIMESTAMP=") == 1 { boot = substr($0, 28); next }
+                    index($0, "_SOURCE_MONOTONIC_TIMESTAMP=") == 1 { mono = substr($0, 29); next }
+                    index($0, "MESSAGE=") == 1 { msg = substr($0, 9); have_msg = 1; next }
+                    END { flush() }
+                ' >"$1" 2>/dev/null || : >"$1"
+            if grep -Eq "$kblc_stamped" "$1" 2>/dev/null; then
+                KERNEL_BOOT_LOG_SOURCE=journal-printk
+                return 0
+            fi
+        done
+        return 2
+    fi
     if command -v journalctl >/dev/null 2>&1; then
         journalctl -k -b -o short-monotonic --no-pager >"$1" 2>/dev/null || : >"$1"
+        KERNEL_BOOT_LOG_SOURCE=journal-receive
     fi
     if ! grep -Eq "$kblc_banner" "$1" 2>/dev/null && command -v dmesg >/dev/null 2>&1; then
         dmesg >"$1" 2>/dev/null || : >"$1"
+        KERNEL_BOOT_LOG_SOURCE=dmesg
     fi
     grep -Eq "$kblc_banner" "$1" 2>/dev/null || return 2
     return 0
