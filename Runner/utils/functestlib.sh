@@ -16290,34 +16290,6 @@ values_summary_stats() {
     '
 }
 
-# keyed_samples_range <file> <phase>
-# Read "<phase> <key> <value>" sample lines and print "<key> <min> <max>
-# <count>" for every key sampled in <phase>, in first-seen order, so a test
-# can compare the range of one signal between phases. Non-numeric values are
-# ignored. Returns 1 when <phase> has no sample, 3 for an unreadable file.
-keyed_samples_range() {
-    [ -r "${1:-}" ] && [ -n "${2:-}" ] || return 3
-    awk -v phase="$2" '
-        $1 == phase && NF >= 3 && $3 ~ /^[0-9]+$/ {
-            if (!($2 in cnt)) {
-                order[++n] = $2
-                min[$2] = $3
-                max[$2] = $3
-            }
-            if ($3 + 0 < min[$2] + 0) min[$2] = $3
-            if ($3 + 0 > max[$2] + 0) max[$2] = $3
-            cnt[$2]++
-        }
-        END {
-            for (i = 1; i <= n; i++) {
-                k = order[i]
-                print k, min[k], max[k], cnt[k]
-            }
-            exit !n
-        }
-    ' "$1"
-}
-
 # keyed_samples_rise <file> <idle-phase> <load-phase> <key> [top]
 # Decide whether the value of <key> rose from <idle-phase> to <load-phase>,
 # reading "<phase> <key> <value> [...]" sample lines (fields after the value,
