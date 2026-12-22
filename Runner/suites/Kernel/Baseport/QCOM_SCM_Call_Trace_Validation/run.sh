@@ -50,17 +50,31 @@ The download mode is never changed.
 USAGE
 }
 
+# Returns 1 when the trace instance or download_mode could not be restored,
+# so the shared finalization records the FAIL. The state is cleared once
+# handled, so the EXIT trap run after test_result_finish repeats nothing.
 cleanup() {
+    cleanup_rc=0
     if [ -n "$TRACE_INSTANCE" ]; then
-        tracefs_instance_remove "$TRACE_INSTANCE" || log_warn "Could not remove trace instance $TRACE_INSTANCE"
+        if ! tracefs_instance_remove "$TRACE_INSTANCE"; then
+            log_warn "Could not remove trace instance $TRACE_INSTANCE"
+            cleanup_rc=1
+        fi
+        TRACE_INSTANCE=""
     fi
     if [ -n "$DLOAD_ORIG" ] && [ "$(cat "$QCOM_SCM_PARAM_DIR/download_mode" 2>/dev/null)" != "$DLOAD_ORIG" ]; then
-        printf '%s\n' "$DLOAD_ORIG" >"$QCOM_SCM_PARAM_DIR/download_mode" 2>/dev/null ||
+        if ! printf '%s\n' "$DLOAD_ORIG" >"$QCOM_SCM_PARAM_DIR/download_mode" 2>/dev/null; then
             log_warn "Could not restore download_mode $DLOAD_ORIG"
+            cleanup_rc=1
+        fi
     fi
+    DLOAD_ORIG=""
+    return "$cleanup_rc"
 }
+# shellcheck disable=SC2034 # Consumed by shared finalization.
+TEST_RESULT_CLEANUP=cleanup
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+trap 'test_result_finish FAIL "SCM call trace validation interrupted before the calls were checked"' HUP INT TERM
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
