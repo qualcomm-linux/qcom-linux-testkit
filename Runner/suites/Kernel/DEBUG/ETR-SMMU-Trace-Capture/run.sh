@@ -172,6 +172,8 @@ fi
 
 smmu_etrs=0
 no_trace=0
+captures=0
+capture_skip=""
 ETR_SIDS="$OUT_DIR/etr-stream-ids.txt"
 : >"$ETR_SIDS"
 while IFS= read -r etr; do
@@ -253,6 +255,7 @@ while IFS= read -r etr; do
         cat "$cap_dir/capture.log"
         case "$cap_rc" in
             0)
+                captures=$((captures + 1))
                 cap_bytes=$(wc -c <"$cap_dir/trace.bin" | tr -d '[:space:]')
                 cap_source=$(cut -d'|' -f1 "$cap_dir/route.txt")
                 # A non-empty buffer can hold only formatter padding, so the
@@ -265,6 +268,7 @@ while IFS= read -r etr; do
                 fi
                 ;;
             4)
+                [ -n "$capture_skip" ] || capture_skip="$etr_name: $(tail -n 1 "$cap_dir/capture.log")"
                 test_result_record SKIP "$etr_name was not exercised: $(tail -n 1 "$cap_dir/capture.log")"
                 break
                 ;;
@@ -323,4 +327,8 @@ else
     log_warn "Kernel log is unavailable, SMMU context faults during the capture were not checked"
 fi
 
+# The IOMMU group PASS records alone do not validate capture through the SMMU.
+if [ "$captures" -eq 0 ]; then
+    test_result_finish_skip_unless_failed "No ETR trace capture ran through the SMMU: ${capture_skip:-no ETR with iommus offers the $(printf '%s' "$ETR_MODES" | sed 's/ / or /') buffer mode}"
+fi
 test_result_finish

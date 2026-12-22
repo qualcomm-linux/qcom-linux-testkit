@@ -51,6 +51,7 @@ or TraceNoC routes.
 
 SKIP when there is no CoreSight bus, no ETR, no ETR with `iommus`, no idle CPU
 trace source connected to an ETR, when another trace session is active, or
-without root. Evidence (capture logs, raw trace, IOMMU groups, stream IDs and
+without root. When no ETR capture ran, the IOMMU group checks alone never give
+`PASS`: the result is `SKIP`, or `FAIL` when a check failed. Evidence (capture logs, raw trace, IOMMU groups, stream IDs and
 the kernel log window) is kept under `results/ETR-SMMU-Trace-Capture/` in the
 current directory.
