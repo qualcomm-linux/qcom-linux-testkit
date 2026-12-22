@@ -10,11 +10,21 @@ Stability test for the Qualcomm socinfo interface (`drivers/soc/qcom/socinfo.c`)
   attribute is read again and must equal the reference. The first failing
   iteration and every failing snapshot are kept. Image version entries are
   written by the remote images and are logged, not judged.
+- When `--duration` stops the run early, the result line says so, and at
+  least `--min-iterations` (default 100, at most `--iterations`) must have
+  completed.
+- Without `--rebind`, this checks read-path consistency. The soc device
+  attributes and the numeric debugfs entries are copies that
+  `qcom_socinfo_probe()` took at boot. Only `build_id`, `chip_id`,
+  `pmic_model`, `pmic_die_rev` and `pmic_model_array` read SMEM on every
+  read, and the log lists them.
 - With `--rebind 1`, each iteration first unbinds `qcom-socinfo`, requires
   the soc device and `qcom_socinfo` debugfs directory to disappear, binds it
   again and requires the soc device back. `qcom_socinfo_probe()` re-reads SMEM
   on every bind, so the values must be identical. This is disabled by default
-  because it removes the soc device briefly: run it on a fresh boot.
+  because it removes the soc device briefly.
+  [SoCinfo_Driver_Rebind_Validation](../SoCinfo_Driver_Rebind_Validation)
+  runs this path as its own test.
 - File handles, tasks (`/proc/loadavg`), Slab and kernel-held memory must
   not grow beyond a small allowance over the run, sampled every 50
   iterations. Kernel-held memory is MemTotal less MemFree, Buffers, Cached,
@@ -29,8 +39,9 @@ Stability test for the Qualcomm socinfo interface (`drivers/soc/qcom/socinfo.c`)
 ## Results
 
 - PASS: every iteration read the reference values with no resource growth.
-- FAIL: a changed or missing value (with the first failing iteration), a
-  failed rebind, resource growth, an unbound driver or new kernel errors.
+- FAIL: a changed or missing value (with the first failing iteration), fewer
+  than `--min-iterations` iterations before the duration limit, a failed
+  rebind, resource growth, an unbound driver or new kernel errors.
 - SKIP: no enabled `qcom,smem` node or missing image tools.
 
 Evidence is written to `./results/SoCinfo_Attribute_Stability_Validation/run-*`.
@@ -40,5 +51,6 @@ Evidence is written to `./results/SoCinfo_Attribute_Stability_Validation/run-*`.
 ```sh
 ./run.sh
 ./run.sh --iterations 2000 --duration 0
+./run.sh --iterations 500 --min-iterations 300 --duration 600
 ./run.sh --iterations 50 --rebind 1
 ```

@@ -39,7 +39,7 @@ test_result_init "$TESTNAME" "$RES_FILE" || exit 1
 CHECK_DEPS_RECOVER=0
 
 SAMPLES=15
-BATCH=200
+BATCH=1000
 MAX_MEDIAN_US=""
 
 usage() {
@@ -49,7 +49,9 @@ Usage: $0 [--samples N] [--batch N] [--max-median-us US] [--help]
   --samples        Timed batches per attribute after one warm-up batch,
                    5 to 200 (default $SAMPLES).
   --batch          Reads per batch, 10 to 100000 (default $BATCH). At least
-                   2000 is used when the clock has only 10 ms resolution.
+                   10000 is used when the clock has only 10 ms resolution.
+                   Each batch runs in one awk process, whose start-up time
+                   is measured and subtracted.
   --max-median-us  Optional goal: every attribute's median read latency must
                    not exceed this many microseconds.
 EOF
@@ -137,9 +139,11 @@ N_ATTR=$(grep -c . "$LIST" || true)
 [ "$N_ATTR" -gt 0 ] || test_result_finish FAIL "No readable attribute under $SOC_DIR"
 
 RESOLUTION=$(clock_ns_resolution)
-if [ "$RESOLUTION" = cs ] && [ "$BATCH" -lt 2000 ]; then
-    log_info "date has no nanosecond output, the clock falls back to /proc/uptime (10 ms), using batches of 2000 reads"
-    BATCH=2000
+# A batch must span many 10 ms ticks to give a per-read figure on the
+# /proc/uptime fallback clock.
+if [ "$RESOLUTION" = cs ] && [ "$BATCH" -lt 10000 ]; then
+    log_info "date has no nanosecond output, the clock falls back to /proc/uptime (10 ms), using batches of 10000 reads"
+    BATCH=10000
 fi
 CONTROL="$OUT_DIR/control.value"
 printf '0x00000000\n' >"$CONTROL"
@@ -150,8 +154,10 @@ GOV=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || p
 FREQ=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null || printf unknown)
 log_info "Kernel $KREL, machine $(cat "$SOC_DIR/machine" 2>/dev/null), soc_id $(cat "$SOC_DIR/soc_id" 2>/dev/null), cpu0 governor $GOV at $FREQ kHz"
 log_info "Workload: $N_ATTR attributes, 1 warm-up and $SAMPLES timed batches of $BATCH open/read/close each, clock resolution $RESOLUTION"
+log_info "Each read is one open(), a buffered read() of the whole value and close() in one awk process per batch, so it takes the kernel sysfs or debugfs show path once per read. The regular-file control takes the page-cache path the same way"
 
-# Clock overhead of one batch with no reads, subtracted from every sample.
+# Clock and awk start-up overhead of one batch with no reads, subtracted
+# from every sample.
 k=0
 : >"$OUT_DIR/clock-overhead.ns"
 while [ "$k" -lt "$SAMPLES" ]; do
@@ -160,7 +166,7 @@ while [ "$k" -lt "$SAMPLES" ]; do
     k=$((k + 1))
 done
 OVERHEAD_NS=$(values_summary_stats <"$OUT_DIR/clock-overhead.ns" | awk '{ printf "%.0f\n", $3 }')
-log_info "Clock overhead per batch: median ${OVERHEAD_NS} ns"
+log_info "Clock and awk start-up overhead per batch: median ${OVERHEAD_NS} ns"
 
 KPI="$OUT_DIR/kpi.tsv"
 printf 'attribute\tsamples\tmin_us\tmedian_us\tmax_us\n' >"$KPI"
@@ -186,16 +192,16 @@ while IFS= read -r entry; do
     ref=$(head -n 1 "$file" 2>/dev/null) || ref="<read-error>"
     file_read_batch_ns "$file" "$BATCH" || test_result_finish FAIL "The clock cannot be read through date or /proc/uptime"
     : >"$OUT_DIR/samples.us"
-    value_ok=1
+    mismatches=0
     k=0
     while [ "$k" -lt "$SAMPLES" ]; do
-        file_read_batch_ns "$file" "$BATCH" || test_result_finish FAIL "The clock cannot be read through date or /proc/uptime"
-        [ "$FILE_READ_LAST_VALUE" = "$ref" ] || value_ok=0
+        file_read_batch_ns "$file" "$BATCH" "$ref" || test_result_finish FAIL "The clock cannot be read through date or /proc/uptime"
+        mismatches=$((mismatches + ${FILE_READ_MISMATCHES:-$BATCH}))
         awk -v t="$FILE_READ_BATCH_NS" -v o="$OVERHEAD_NS" -v n="$BATCH" 'BEGIN { printf "%.3f\n", (t - o) / n / 1000 }' >>"$OUT_DIR/samples.us"
         k=$((k + 1))
     done
-    if [ "$value_ok" -ne 1 ]; then
-        bad_values="$bad_values $name"
+    if [ "$mismatches" -ne 0 ]; then
+        bad_values="$bad_values $name($mismatches of $((SAMPLES * BATCH)) reads differed from '$ref', last read '$FILE_READ_LAST_VALUE')"
         continue
     fi
     stats=$(values_summary_stats <"$OUT_DIR/samples.us") || {
@@ -216,17 +222,48 @@ while IFS= read -r entry; do
     esac
 done <"$OUT_DIR/measure.list"
 
-log_info "socinfo read latency per open/read/close (microseconds):"
-awk -F '\t' '{ printf "  %-36s %8s %10s %10s %10s\n", $1, $2, $3, $4, $5 }' "$KPI" | while IFS= read -r row; do
+# Report every attribute against the regular-file control: the difference is
+# the cost of the sysfs or debugfs show path over a page-cache read.
+CTRL_STATS=$(awk -F '\t' '$1 == "control(regular file)" { print $3, $4, $5; exit }' "$KPI")
+CTRL_MIN=${CTRL_STATS%% *}
+CTRL_MAX=${CTRL_STATS##* }
+CTRL_MEDIAN=${CTRL_STATS#* }
+CTRL_MEDIAN=${CTRL_MEDIAN%% *}
+if [ -z "$CTRL_STATS" ]; then
+    test_result_finish FAIL "The regular-file control $CONTROL could not be measured, see $OUT_DIR"
+fi
+awk -F '\t' -v OFS='\t' -v cm="$CTRL_MEDIAN" -v cx="$CTRL_MAX" '
+    NR == 1 { print $0, "over_control_us", "vs_control"; next }
+    $1 == "control(regular file)" { print $0, "0.000", "control"; next }
+    { print $0, sprintf("%.3f", $4 - cm), ($4 <= cx ? "within-control-spread" : "slower") }
+' "$KPI" >"$KPI.tmp" && mv "$KPI.tmp" "$KPI"
+
+log_info "socinfo read latency per open/read/close (microseconds), over_control_us is the median less the control median:"
+awk -F '\t' '{ printf "  %-36s %8s %10s %10s %10s %16s %s\n", $1, $2, $3, $4, $5, $6, $7 }' "$KPI" | while IFS= read -r row; do
     log_info "$row"
 done
 log_info "KPI table: $KPI"
+within=$(awk -F '\t' '$7 == "within-control-spread" { printf " %s", $1 }' "$KPI")
+if [ -n "$within" ]; then
+    log_info "Median within the control's ${CTRL_MIN} to ${CTRL_MAX} us range, not distinguishable from a page-cache read:$within"
+fi
 
+# A control at or below zero means the subtracted overhead swamps the batch,
+# so no per-read figure is meaningful.
+# On the 10 ms fallback clock that is a resolution limit, reported as SKIP.
+if ! awk -v m="$CTRL_MEDIAN" 'BEGIN { exit !(m > 0) }'; then
+    if [ "$RESOLUTION" = cs ]; then
+        test_result_record SKIP "The regular-file control measured ${CTRL_MEDIAN} us per read on the 10 ms /proc/uptime clock (date has no %N), the latency figures cannot be resolved, raise --batch or provide a date with nanoseconds"
+    else
+        test_result_record FAIL "The regular-file control measured ${CTRL_MEDIAN} us per read after subtracting the ${OVERHEAD_NS} ns batch overhead, the batch is too short to time a read, raise --batch"
+    fi
+fi
 if [ -n "$bad_values" ]; then
     test_result_record FAIL "These attributes did not return their reference value during timing, so their latency is not of a successful read:$bad_values"
 fi
 if [ "$measured" -eq "$N_ATTR" ]; then
-    test_result_record PASS "Read latency measured for all $N_ATTR socinfo attributes ($SAMPLES samples of $BATCH reads each)"
+    over_range=$(awk -F '\t' 'NR > 1 && $7 != "control" { if (n++ == 0 || $6 < lo) lo = $6; if (n == 1 || $6 > hi) hi = $6 } END { if (n) printf "%s to %s", lo, hi }' "$KPI")
+    test_result_record PASS "All $N_ATTR socinfo attributes read back their reference value in every timed read ($SAMPLES samples of $BATCH reads each), median over the regular-file control ${over_range} us, KPI in $KPI"
 else
     test_result_record FAIL "Read latency was measured for $measured of $N_ATTR socinfo attributes"
 fi

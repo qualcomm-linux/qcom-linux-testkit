@@ -39,6 +39,7 @@ test_result_init "$TESTNAME" "$RES_FILE" || exit 1
 CHECK_DEPS_RECOVER=0
 
 ITERATIONS=500
+MIN_ITERATIONS=100
 DURATION=240
 REBIND=0
 SOCINFO_LOG_REGEX='socinfo|qcom-socinfo|qcom_smem|smem'
@@ -55,25 +56,30 @@ MAX_KERNEL_MEM_GROWTH_KB=65536
 
 usage() {
     cat <<EOF
-Usage: $0 [--iterations N] [--duration S] [--rebind 0|1] [--help]
+Usage: $0 [--iterations N] [--min-iterations N] [--duration S] [--rebind 0|1] [--help]
 
-  --iterations  Full attribute read iterations, 1 to 100000 (default $ITERATIONS).
-  --duration    Stop after S seconds even if iterations remain, 0 for no
-                limit (default $DURATION).
-  --rebind      1 unbinds and rebinds the qcom-socinfo driver before every
-                iteration and requires the same values after each probe.
-                Root only, and it removes the soc device briefly
-                (default $REBIND).
+  --iterations      Full attribute read iterations, 1 to 100000 (default $ITERATIONS).
+  --min-iterations  Iterations that must complete when --duration stops the
+                    run early, 1 to 100000, at most --iterations
+                    (default $MIN_ITERATIONS).
+  --duration        Stop after S seconds even if iterations remain, 0 for no
+                    limit (default $DURATION).
+  --rebind          1 unbinds and rebinds the qcom-socinfo driver before every
+                    iteration and requires the same values after each probe.
+                    Root only, and it removes the soc device briefly
+                    (default $REBIND). SoCinfo_Driver_Rebind_Validation runs
+                    this path as its own test.
 EOF
 }
 
 parse_args() {
     while [ "$#" -gt 0 ]; do
         case "$1" in
-            --iterations|--duration|--rebind)
+            --iterations|--min-iterations|--duration|--rebind)
                 [ "$#" -ge 2 ] || test_result_finish FAIL "$1 needs a value"
                 case "$1" in
                     --iterations) ITERATIONS=$2 ;;
+                    --min-iterations) MIN_ITERATIONS=$2 ;;
                     --duration) DURATION=$2 ;;
                     --rebind) REBIND=$2 ;;
                 esac
@@ -94,6 +100,11 @@ parse_args "$@"
 if ! is_unsigned_number "$ITERATIONS" || [ "$ITERATIONS" -lt 1 ] || [ "$ITERATIONS" -gt 100000 ]; then
     test_result_finish FAIL "--iterations must be an integer from 1 to 100000, got '$ITERATIONS'"
 fi
+if ! is_unsigned_number "$MIN_ITERATIONS" || [ "$MIN_ITERATIONS" -lt 1 ] || [ "$MIN_ITERATIONS" -gt 100000 ]; then
+    test_result_finish FAIL "--min-iterations must be an integer from 1 to 100000, got '$MIN_ITERATIONS'"
+fi
+# A run asked for fewer iterations than the floor must complete all of them.
+[ "$MIN_ITERATIONS" -gt "$ITERATIONS" ] && MIN_ITERATIONS=$ITERATIONS
 if ! is_unsigned_number "$DURATION"; then
     test_result_finish FAIL "--duration must be a whole number of seconds, got '$DURATION'"
 fi
@@ -110,27 +121,14 @@ OUT_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") ||
 log_info "Evidence: $OUT_DIR"
 
 SOCINFO_DRIVER_DIR="/sys/bus/platform/drivers/qcom-socinfo"
-REBIND_PENDING=0
+# shellcheck disable=SC2034 # Set by socinfo_driver_rebind, read by socinfo_driver_restore.
+SOCINFO_REBIND_PENDING=0
 
 # cleanup
 # Rebind socinfo if this test left it unbound, and unload the module only
 # when this test loaded it.
 cleanup() {
-    cleanup_failed=0
-    if [ "$REBIND_PENDING" -eq 1 ]; then
-        if printf 'qcom-socinfo\n' >"$SOCINFO_DRIVER_DIR/bind" 2>/dev/null ||
-           [ -L "$SOCINFO_PLATFORM_DEVICE/driver" ]; then
-            REBIND_PENDING=0
-        else
-            log_fail "Could not rebind qcom-socinfo to its driver"
-            cleanup_failed=1
-        fi
-    fi
-    if [ "$cleanup_failed" -eq 0 ] && [ "${SOCINFO_MODULE_LOADED:-0}" -eq 1 ]; then
-        SOCINFO_MODULE_LOADED=0
-        modprobe -r socinfo >/dev/null 2>&1 || log_warn "The socinfo module loaded by this test could not be unloaded"
-    fi
-    return "$cleanup_failed"
+    socinfo_driver_restore "$SOCINFO_DRIVER_DIR"
 }
 # shellcheck disable=SC2034 # Consumed by shared finalization.
 TEST_RESULT_CLEANUP=cleanup
@@ -168,7 +166,12 @@ if [ -n "$unreadable" ]; then
     test_result_finish FAIL "socinfo attributes cannot be read: $unreadable"
 fi
 log_info "Reference: $N_ATTR attributes, soc_id=$(cat "$SOC_DIR/soc_id" 2>/dev/null) revision=$(cat "$SOC_DIR/revision" 2>/dev/null)"
-log_info "Iterations: $ITERATIONS, duration limit: ${DURATION}s, rebind: $REBIND"
+log_info "Iterations: $ITERATIONS (at least $MIN_ITERATIONS within the duration limit), duration limit: ${DURATION}s, rebind: $REBIND"
+# Only the seq_file debugfs entries read SMEM on every read. The soc device
+# attributes and the u32/x32 debugfs entries are copies qcom_socinfo_probe()
+# took, which only --rebind 1 makes the driver read from SMEM again.
+LIVE=$(socinfo_live_smem_entries "$LIST" "$SOCDBG")
+log_info "Entries read from SMEM on every read: ${LIVE:-none}. The other values are probe-time copies$([ "$REBIND" -eq 1 ] && printf ', read from SMEM again by every rebind')"
 
 scan_dmesg_errors "$OUT_DIR/kernel-before" "$SOCINFO_LOG_REGEX" "" "$SOCINFO_FAULT_REGEX" >/dev/null 2>&1 || true
 RES_BEFORE=$(system_resource_snapshot)
@@ -176,6 +179,7 @@ printf '0 %s\n' "$RES_BEFORE" >"$OUT_DIR/resources.log"
 log_info "Resources before: $RES_BEFORE"
 
 start_s=$(get_monotonic_seconds)
+duration_stop=0
 i=1
 done_iter=0
 fail_iter=0
@@ -184,32 +188,16 @@ rebind_fail=""
 image_changes=0
 while [ "$i" -le "$ITERATIONS" ]; do
     if [ "$DURATION" -gt 0 ] && [ $(($(get_monotonic_seconds) - start_s)) -ge "$DURATION" ]; then
-        log_info "Duration limit of ${DURATION}s reached after $done_iter iterations"
+        log_warn "Duration limit of ${DURATION}s reached after $done_iter of $ITERATIONS iterations"
+        duration_stop=1
         break
     fi
     if [ "$REBIND" -eq 1 ]; then
-        if ! printf 'qcom-socinfo\n' >"$SOCINFO_DRIVER_DIR/unbind" 2>/dev/null; then
-            rebind_fail="iteration $i: unbinding qcom-socinfo failed"
+        if ! socinfo_driver_rebind "$SOCINFO_DRIVER_DIR" "$SOCDBG"; then
+            rebind_fail="iteration $i: $SOCINFO_REASON"
             break
         fi
-        REBIND_PENDING=1
-        if socinfo_find_soc_device /sys/bus/soc/devices >/dev/null; then
-            rebind_fail="iteration $i: the Snapdragon soc device remained after unbinding qcom-socinfo"
-            break
-        fi
-        if [ -n "$SOCDBG" ] && [ -e "$SOCDBG" ]; then
-            rebind_fail="iteration $i: $SOCDBG remained after unbinding qcom-socinfo"
-            break
-        fi
-        if ! printf 'qcom-socinfo\n' >"$SOCINFO_DRIVER_DIR/bind" 2>/dev/null; then
-            rebind_fail="iteration $i: rebinding qcom-socinfo failed"
-            break
-        fi
-        REBIND_PENDING=0
-        if ! SOC_DIR=$(socinfo_find_soc_device /sys/bus/soc/devices); then
-            rebind_fail="iteration $i: no Snapdragon soc device was registered after rebinding qcom-socinfo"
-            break
-        fi
+        SOC_DIR=$SOCINFO_SOC_DIR
         socinfo_attribute_files "$SOC_DIR" "$SOCDBG" >"$LIST"
     fi
     {
@@ -240,12 +228,18 @@ if [ -n "$rebind_fail" ]; then
 elif [ "$REBIND" -eq 1 ]; then
     test_result_record PASS "qcom-socinfo was unbound and rebound $done_iter times, the soc device and debugfs were removed and registered again each time"
 fi
+what="read-path consistency, live SMEM entries: ${LIVE:-none}"
+[ "$REBIND" -eq 1 ] && what="every value re-read from SMEM by a rebind"
+shortfall=""
+[ "$duration_stop" -eq 1 ] && shortfall=", stopped by the ${DURATION}s duration limit before the $ITERATIONS requested"
 if [ "$done_iter" -eq 0 ]; then
     test_result_record FAIL "No iteration completed"
-elif [ "$fail_iter" -eq 0 ]; then
-    test_result_record PASS "$done_iter iterations in ${elapsed}s read all $N_ATTR socinfo attributes with the reference values"
-else
+elif [ "$fail_iter" -ne 0 ]; then
     test_result_record FAIL "$fail_iter of $done_iter iterations read changed or missing socinfo values, first failing $first_fail (evidence $OUT_DIR/failed-*.mismatch)"
+elif [ -z "$rebind_fail" ] && [ "$done_iter" -lt "$MIN_ITERATIONS" ]; then
+    test_result_record FAIL "Only $done_iter of $ITERATIONS iterations completed in ${elapsed}s$shortfall, at least $MIN_ITERATIONS are required: raise --duration or lower --iterations"
+else
+    test_result_record PASS "$done_iter of $ITERATIONS iterations in ${elapsed}s read all $N_ATTR socinfo attributes with the reference values$shortfall ($what)"
 fi
 if [ "$image_changes" -gt 0 ]; then
     log_warn "$image_changes image version entry reads differed from the reference. The remote images write SMEM_IMAGE_VERSION_TABLE themselves, so this is reported but not judged"

@@ -160,6 +160,10 @@ seq_bad=$(socinfo_snapshot_mismatches "$REF" "$OUT_DIR/sequential.snapshot" "$SO
 if [ "$seq_bad" -ne 0 ]; then
     test_result_finish FAIL "Two sequential socinfo snapshots differ in $seq_bad attributes before the concurrent phase, see $OUT_DIR/sequential.snapshot"
 fi
+# Only the seq_file debugfs entries read SMEM on every read, the other values
+# are copies qcom_socinfo_probe() took.
+LIVE=$(socinfo_live_smem_entries "$LIST" "$SOCDBG")
+log_info "Entries read from SMEM on every read: ${LIVE:-none}. The other values are probe-time copies, SoCinfo_Driver_Rebind_Validation covers the probe path"
 log_info "Reference identity: soc_id=$(cat "$SOC_DIR/soc_id" 2>/dev/null) revision=$(cat "$SOC_DIR/revision" 2>/dev/null) machine=$(cat "$SOC_DIR/machine" 2>/dev/null)"
 
 CPUS=$(get_online_cpus | tr '\n' ' ')
@@ -237,7 +241,7 @@ while [ "$r" -lt "$READERS" ]; do
     r=$((r + 1))
 done
 if [ "$bad_count" -eq 0 ]; then
-    test_result_record PASS "$READERS concurrent readers each read all $N_ATTR socinfo attributes $LOOPS times and saw the reference values"
+    test_result_record PASS "$READERS concurrent readers each read all $N_ATTR socinfo attributes $LOOPS times and saw the reference values (read-path consistency, live SMEM entries: ${LIVE:-none}, the others are probe-time copies)"
 else
     test_result_record FAIL "$bad_count of $READERS concurrent readers saw incomplete or changed socinfo values, first:$bad_readers (evidence $OUT_DIR/reader-*.mismatch)"
 fi
@@ -246,24 +250,20 @@ if [ "$image_changes" -gt 0 ]; then
 fi
 
 # The readers must really have overlapped.
-overlap=$(cat "$OUT_DIR"/reader-*.time 2>/dev/null | awk '
-    NR == 1 || $1 > s { s = $1 }
-    NR == 1 || $2 < e { e = $2 }
-    END { if (NR == 0) print "none"; else printf "%.2f %.2f\n", s, e }')
-case "$overlap" in
-    none)
-        test_result_record FAIL "No reader recorded its start and end time"
-        ;;
-    *)
-        last_start=${overlap% *}
-        first_end=${overlap#* }
-        if awk -v s="$last_start" -v e="$first_end" 'BEGIN { exit !(s < e) }'; then
-            test_result_record PASS "All $READERS readers ran at the same time: the last started at ${last_start}s, before the first finished at ${first_end}s (uptime)"
-        else
-            test_result_record FAIL "Readers did not overlap: the last started at ${last_start}s, after the first finished at ${first_end}s, raise --loops"
-        fi
-        ;;
-esac
+window=$(worker_time_window "$OUT_DIR"/reader-*.time) || window=""
+if [ -n "$window" ] && [ "${window%% *}" -eq "$READERS" ]; then
+    # shellcheck disable=SC2086 # Fixed-format numeric fields.
+    set -- $window
+    last_start=$2 first_end=$3 common=$4 min_run=$5 max_run=$6 spread=$7
+    log_info "Reader timing (uptime s): last start $last_start, first end $first_end, common window ${common}s, runtime ${min_run}s to ${max_run}s, start spread ${spread}s"
+    if awk -v c="$common" 'BEGIN { exit !(c > 0) }'; then
+        test_result_record PASS "All $READERS readers ran at the same time for ${common}s: the last started at ${last_start}s, before the first finished at ${first_end}s (uptime)"
+    else
+        test_result_record FAIL "Readers did not overlap: the last started at ${last_start}s, after the first finished at ${first_end}s, raise --loops"
+    fi
+else
+    test_result_record FAIL "Not every reader recorded its start and end time in $OUT_DIR/reader-*.time"
+fi
 
 # The driver stays bound and the values unchanged after the concurrent phase.
 {
