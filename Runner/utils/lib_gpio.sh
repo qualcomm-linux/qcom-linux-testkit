@@ -640,6 +640,34 @@ gpio_debugfs_line_state() {
     return 1
 }
 
+# gpio_lines_same_chip <line-file> [max]
+# Print the "<chip> <offset> ..." lines of a gpio_find_safe_lines file that
+# belong to the chip with the most lines, the first such chip on a tie, at
+# most [max] of them when it is given and not 0. Lines of one chip share its
+# gpio_device and pin-controller register path, so concurrent requests on
+# them contend in the same driver. Returns 1 when the file has no line.
+gpio_lines_same_chip() {
+    awk -v max="${2:-0}" '
+        NF >= 2 {
+            if (!($1 in n)) {
+                order[++chips] = $1
+            }
+            line[$1, ++n[$1]] = $0
+        }
+        END {
+            best = ""
+            for (i = 1; i <= chips; i++) {
+                if (best == "" || n[order[i]] > n[best]) best = order[i]
+            }
+            if (best == "") {
+                exit 1
+            }
+            k = n[best]
+            if (max > 0 && k > max) k = max
+            for (j = 1; j <= k; j++) print line[best, j]
+        }' "$1"
+}
+
 # gpio_debugfs_idle_inputs <chip>
 # Print the offsets of lines that the pin-controller debugfs format
 # "gpioN : in low func0 2mA pull down" (pinctrl-msm) shows as inputs muxed
@@ -1084,22 +1112,33 @@ gpio_chip_driver() {
     printf '%s %s\n' "${gcd_dev##*/}" "${gcd_drv##*/}"
 }
 
-# gpio_workers_overlap <log-file>...
-# Print "<latest start ns> <earliest end ns> <overlap us>" from the "start N"
-# and "end N" lines of concurrent gpio_cdev workers. Returns 1 when a log has
-# no start or end, or the workers did not all run at the same time.
+# gpio_workers_overlap [--min-percent P] <log-file>...
+# Print "<latest start ns> <earliest end ns> <shortest run us> <overlap us>"
+# from the "start N" and "end N" lines of concurrent gpio_cdev workers, the
+# overlap being the time all of them ran at once and the shortest run that
+# of the quickest worker. Returns 1 when a log has no start or end, or the
+# workers did not all run at the same time, and 2 when they overlapped for
+# less than P percent of the shortest run, so that one worker finished
+# before the others got going.
 gpio_workers_overlap() {
-    awk '
+    gwo_min=0
+    if [ "${1:-}" = --min-percent ]; then
+        gwo_min=$2
+        shift 2
+    fi
+    awk -v minpct="$gwo_min" '
         FNR == 1 {
             files++
         }
         $1 == "start" && $2 ~ /^[0-9]+$/ {
             starts++
+            s[FILENAME] = $2
             if (!seen_s || $2 > max_s) max_s = $2
             seen_s = 1
         }
         $1 == "end" && $2 ~ /^[0-9]+$/ {
             ends++
+            e[FILENAME] = $2
             if (!seen_e || $2 < min_e) min_e = $2
             seen_e = 1
         }
@@ -1107,8 +1146,16 @@ gpio_workers_overlap() {
             if (!files || starts != files || ends != files) {
                 exit 1
             }
-            printf "%.0f %.0f %.1f\n", max_s, min_e, (min_e - max_s) / 1000
-            exit !(min_e > max_s)
+            shortest = -1
+            for (f in s) {
+                if ((f in e) && (shortest < 0 || e[f] - s[f] < shortest)) shortest = e[f] - s[f]
+            }
+            ov = min_e - max_s
+            printf "%.0f %.0f %.1f %.1f\n", max_s, min_e, shortest / 1000, ov / 1000
+            if (!(min_e > max_s)) {
+                exit 1
+            }
+            exit (minpct > 0 && ov * 100 < minpct * shortest) ? 2 : 0
         }' "$@"
 }
 
