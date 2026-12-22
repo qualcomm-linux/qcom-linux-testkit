@@ -249,10 +249,7 @@ for dev in "$CS_ROOT"/*; do
     if [ ! -r "$dev/enable_sink" ] || [ ! -c "/dev/${dev##*/}" ]; then
         continue
     fi
-    if [ -z "$SINK_SEL" ]; then
-        # tmc_etf1 was never tested by this suite, keep it out by default.
-        [ "${dev##*/}" = tmc_etf1 ] && continue
-    elif [ "${dev##*/}" != "$SINK_SEL" ]; then
+    if [ -n "$SINK_SEL" ] && [ "${dev##*/}" != "$SINK_SEL" ]; then
         continue
     fi
     sinks="$sinks ${dev##*/}"
@@ -262,6 +259,7 @@ if [ -z "$sinks" ]; then
         test_result_finish FAIL "--sink $SINK_SEL is not a CoreSight sink with a readable character device"
     test_result_finish SKIP "No CoreSight TMC sink with a sysfs-readable character device under $CS_ROOT"
 fi
+log_info "Candidate sinks with a readable character device:$sinks"
 
 tested=0
 for sink in $sinks; do

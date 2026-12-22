@@ -28,7 +28,7 @@ A SoC whose device tree describes no CoreSight (no enabled `arm,coresight-*` nod
 ```
 - `--etm-count N`: CPU trace sources traced with the STM (default 2, and always fewer than every CPU source).
 - `--etms LIST`: comma-separated CPU trace source names, for example `etm0,etm4`, instead of the runtime selection.
-- `--sink NAME`: test only this sink. By default every TMC sink that the STM and the CPU sources reach, except `tmc_etf1`.
+- `--sink NAME`: test only this sink. By default every TMC sink that the STM and the CPU sources reach.
 - `--workload N`: shell loop iterations of each pinned CPU workload (default 2000).
 - `--stm-messages N`: 32-byte messages written to the STM while the CPU workloads run (default 200). 32 more follow once the CPU sources stop, so the newest part of a wrapped sink always holds STM data.
 - `--buffer-size BYTES`: ETR buffer size during the captures, decimal or 0x hex, a multiple of the page size (default 0x1000000). The previous size and mode are restored afterwards.
