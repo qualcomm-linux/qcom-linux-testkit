@@ -208,7 +208,9 @@ MIN_DELTA=$((CORESIGHT_TPDM_TEST_WRITES * CORESIGHT_TPDM_TEST_BYTES_PER_WRITE))
 # Exercise only the first route with a readable sink, or the one selected by
 # --tpdm. integration_test checks that route's path and links, so a route
 # without the data fails; enabling TPDMs route after route has also reset
-# some SoCs.
+# some SoCs. Once a route was enabled, a capture error ends the loop too,
+# so a systematic error cannot walk every TPDM. Only routes without a
+# readable sink or with a busy source or sink are passed over.
 captured=0
 attempted=0
 busy=0
@@ -233,8 +235,9 @@ while read -r src tnoc _; do
             continue
             ;;
         *)
-            log_warn "Control capture through $src -> $tnoc -> ${sink##*/} failed, see $run_dir"
-            continue
+            captured=3
+            test_result_record FAIL "Control capture through $src -> $tnoc -> ${sink##*/} failed: $(tail -n 1 "$run_dir/control.log"), no further route is tried, see $run_dir"
+            break
             ;;
     esac
     coresight_frame_id_bytes "$run_dir/control/trace.bin" >"$run_dir/control/trace-ids.txt"
@@ -288,8 +291,9 @@ while read -r src tnoc _; do
         log_info "No test data from $src through $tnoc with integration_test=$mode"
     done
     if [ "$result" = error ]; then
-        log_warn "Capture through $src -> $tnoc -> ${sink##*/} failed, see $run_dir"
-        continue
+        captured=3
+        test_result_record FAIL "Test capture through $src -> $tnoc -> ${sink##*/} failed: $(tail -n 1 "$cap_dir/capture.log"), no further route is tried, see $run_dir"
+        break
     fi
     captured=1
     if [ "$result" != pass ]; then
@@ -303,14 +307,15 @@ while read -r src tnoc _; do
     break
 done <"$OUT_DIR/candidates.txt"
 
+# captured: 0 no route ran, 1 test data passed, 2 no test data, 3 error.
+route_skip=""
 if [ "$captured" -eq 0 ]; then
     if [ "$attempted" -eq 0 ]; then
-        test_result_record SKIP "No TPDM to TraceNoC route reaches a readable trace sink"
-    elif [ "$busy" -eq "$attempted" ]; then
-        test_result_record SKIP "Every TraceNoC route is in use by other tracing, leave existing sessions untouched"
+        route_skip="No TPDM to TraceNoC route reaches a readable trace sink, the TraceNoC data path was not exercised"
     else
-        test_result_record FAIL "No TPDM to TraceNoC route delivered framed trace data to its sink, $attempted routes tried, see $OUT_DIR"
+        route_skip="Every TraceNoC route with a readable sink is in use by other tracing ($busy routes busy), leave existing sessions untouched"
     fi
+    test_result_record SKIP "$route_skip"
 fi
 
 if kernel_log_since "$LOG_MARK" "$OUT_DIR/kernel-during-test.log"; then
@@ -322,4 +327,6 @@ else
     log_warn "Kernel log is unavailable, trace driver messages during the test were not checked"
 fi
 
+# The TraceNoC registration PASS alone does not validate the data path.
+[ -z "$route_skip" ] || test_result_finish_skip_unless_failed "$route_skip"
 test_result_finish
