@@ -2,7 +2,7 @@
 
 Validates atomic operations under contention from every CPU. Workers are
 pinned one per online CPU (`--workers-per-cpu` for more), wait for a common
-start and then increment one shared 32-bit counter. A worker repeats its
+start and then increment one shared 64-bit counter. A worker repeats its
 batch of increments until every worker has started, so all of them contend
 however fast the CPUs are and however late one of them is scheduled. The
 rounds are:
@@ -19,7 +19,9 @@ Each round passes when:
 
 - every worker exits successfully and ran on its CPU;
 - the workers ran at the same time (their measured windows overlap);
-- the counter holds exactly the sum of the increments the workers report;
+- the counter holds exactly the sum of the increments the workers report
+  (with futex workers modulo 2^32, because `FUTEX_WAKE_OP` adds to the low
+  32-bit word);
 - for rounds without futex workers, the values the increments read are
   0 to total-1 each once (sum and sum of squares), so no two increments read
   the same value.

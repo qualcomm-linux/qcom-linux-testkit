@@ -557,10 +557,11 @@ hardening_workers_overlap_ms() {
 # <futex-iterations> for futex, repeated until every worker has started so
 # that all of them increment at the same time however fast the CPUs are. The
 # workers are released together and waited for at most <timeout-seconds>.
-# The round then needs the exact total of the increments the workers report,
-# overlapping workers and, without futex workers, every increment reading a
-# distinct previous value. Sets HARDENING_ROUND_SUMMARY on success, HARDENING_REASON
-# otherwise. Returns 0 when the round passed, 1 when it failed.
+# The round then needs the exact total of the increments the workers report
+# (modulo 2^32 with futex workers, whose FUTEX_WAKE_OP adds to the low 32-bit
+# word), overlapping workers and, without futex workers, every increment
+# reading a distinct previous value. Sets HARDENING_ROUND_SUMMARY on success,
+# HARDENING_REASON otherwise. Returns 0 when the round passed, 1 when it failed.
 hardening_atomic_round() {
     har_dir=$1
     har_cpus=$2
@@ -632,6 +633,9 @@ hardening_atomic_round() {
     har_ops=$(sed -n 's/^worker op=\([a-z]*\) .*/\1/p' $HARDENING_WORKER_LOGS | sort | uniq -c |
         awk '{ printf "%s%s x%s", (NR > 1 ? ", " : ""), $2, $1 }')
     HARDENING_ROUND_SUMMARY="$har_w workers ($har_ops) overlapped for $har_overlap ms, the shared counter reached exactly $har_total"
+    if grep -q '^counter exact modulo' "$har_dir/verify.log"; then
+        HARDENING_ROUND_SUMMARY="$HARDENING_ROUND_SUMMARY modulo 2^32"
+    fi
     if grep -q '^fetched values distinct' "$har_dir/verify.log"; then
         HARDENING_ROUND_SUMMARY="$HARDENING_ROUND_SUMMARY and every increment read a distinct previous value"
     fi

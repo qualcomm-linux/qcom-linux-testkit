@@ -136,7 +136,7 @@ COUNTS="$COUNTS $NCPU"
         [ -r "$policy/scaling_governor" ] || continue
         printf 'cpufreq_%s\t%s %s kHz\n' "${policy##*/}" "$(cat "$policy/scaling_governor")" "$(cat "$policy/scaling_cur_freq" 2>/dev/null)"
     done
-    printf 'workload\t%s warm-up and %s measured samples, %s increments per worker, workers pinned to the first N online CPUs and released together, one 32-bit counter (shared) or one 128-byte line per worker (private)\n' \
+    printf 'workload\t%s warm-up and %s measured samples, %s increments per worker, workers pinned to the first N online CPUs and released together, one 64-bit counter (shared) or one 128-byte line per worker (private)\n' \
         "$WARMUP" "$SAMPLES" "$KPI_ITERATIONS"
 } >"$OUT_DIR/provenance.tsv"
 while IFS="$(printf '\t')" read -r k v; do log_info "[provenance] $k: $v"; done <"$OUT_DIR/provenance.tsv"

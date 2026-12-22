@@ -36,7 +36,7 @@ through ctypes:
 Trap children install a handler that exits with 16 * signal + si_code, so an
 expected trap leaves no core dump or unhandled-signal kernel report. Workers
 started with --go print "ready" and wait for that file before the measured
-work, so a caller can start them together.
+work, so a caller can start them together. The atomic counters are 64-bit.
 
 Errors are printed to stderr with "arm64_hardening_client:" and exit 1. Check
 failures are printed as "FAIL: ..." lines and exit 1.
@@ -68,10 +68,10 @@ ROUTINES = {
     ),
     "atomic_ldadd": (
         0xd503245f,  # bti c
-        0x52800024,  # mov w4, #0x1
+        0xd2800024,  # mov x4, #0x1
         0xd2800006,  # mov x6, #0x0
         0xd2800007,  # mov x7, #0x0
-        0xb8e40003,  # ldaddal w4, w3, [x0]
+        0xf8e40003,  # ldaddal x4, x3, [x0]
         0x8b0300c6,  # add x6, x6, x3
         0x9b031c67,  # madd x7, x3, x3, x7
         0xf1000421,  # subs x1, x1, #0x1
@@ -84,16 +84,16 @@ ROUTINES = {
         0xd503245f,  # bti c
         0xd2800006,  # mov x6, #0x0
         0xd2800007,  # mov x7, #0x0
-        0xb9400003,  # ldr w3, [x0]
-        0x11000464,  # add w4, w3, #0x1
-        0x2a0303e5,  # mov w5, w3
-        0x88e5fc04,  # casal w5, w4, [x0]
-        0x6b0300bf,  # cmp w5, w3
-        0x2a0503e3,  # mov w3, w5
+        0xf9400003,  # ldr x3, [x0]
+        0x91000464,  # add x4, x3, #0x1
+        0xaa0303e5,  # mov x5, x3
+        0xc8e5fc04,  # casal x5, x4, [x0]
+        0xeb0300bf,  # cmp x5, x3
+        0xaa0503e3,  # mov x3, x5
         0x54ffff61,  # b.ne .-20
         0x8b0500c6,  # add x6, x6, x5
         0x9b051ca7,  # madd x7, x5, x5, x7
-        0x2a0403e3,  # mov w3, w4
+        0xaa0403e3,  # mov x3, x4
         0xf1000421,  # subs x1, x1, #0x1
         0x54fffec1,  # b.ne .-40
         0xa9001c46,  # stp x6, x7, [x2]
@@ -104,9 +104,9 @@ ROUTINES = {
         0xd503245f,  # bti c
         0xd2800006,  # mov x6, #0x0
         0xd2800007,  # mov x7, #0x0
-        0x885ffc03,  # ldaxr w3, [x0]
-        0x11000464,  # add w4, w3, #0x1
-        0x8805fc04,  # stlxr w5, w4, [x0]
+        0xc85ffc03,  # ldaxr x3, [x0]
+        0x91000464,  # add x4, x3, #0x1
+        0xc805fc04,  # stlxr w5, x4, [x0]
         0x35ffffa5,  # cbnz w5, .-12
         0x8b0300c6,  # add x6, x6, x3
         0x9b031c67,  # madd x7, x3, x3, x7
@@ -291,11 +291,12 @@ ROUTINES = {
 
 # Routine contracts (AAPCS64 arguments x0, x1, x2, result x0):
 #   ret42, nolanding42()                  -> 42, nolanding42 has no landing pad
-#   atomic_ldadd|cas|llsc(addr, n, out)   n increments of the u32 at addr,
+#   atomic_ldadd|cas|llsc(addr, n, out)   n increments of the u64 at addr,
 #                                         out[0] sum and out[1] sum of squares
 #                                         of the values read, -> 0
 #   atomic_futex(addr, n, word)           n FUTEX_WAKE_OP calls whose operation
-#                                         adds 1 to the u32 at addr, -> number
+#                                         adds 1 to the u32 at addr, the low
+#                                         half of the u64 counter, -> number
 #                                         of calls that failed
 #   pac_sign|pac_auth(ptr, mod)           PACIA or AUTIA with the IA key
 #   pac_auth_load(ptr, mod)               AUTIA, then load from the result
@@ -636,7 +637,7 @@ def cmd_atomic_worker(args):
             squares = (squares + out[1]) & mask
         if not args.workers:
             break
-        started = struct.unpack_from("<I", area, ARRIVE_SLOT * SLOT_BYTES)[0]
+        started = struct.unpack_from("<Q", area, ARRIVE_SLOT * SLOT_BYTES)[0]
         if started >= args.workers:
             break
         if time.monotonic() > deadline:
@@ -659,33 +660,38 @@ def cmd_atomic_worker(args):
 
 def cmd_atomic_verify(args):
     area, _ = map_counter(args.counter)
-    observed = struct.unpack_from("<I", area, args.slot * SLOT_BYTES)[0]
+    observed = struct.unpack_from("<Q", area, args.slot * SLOT_BYTES)[0]
+    workers = []
+    for log in args.logs:
+        with open(log, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if line.startswith("worker "):
+                    workers.append(dict(item.split("=", 1) for item in line.split()[1:]))
     total = args.expect
     if total is None:
-        total = 0
-        for log in args.logs:
-            with open(log, "r", encoding="utf-8", errors="replace") as handle:
-                for line in handle:
-                    if line.startswith("worker "):
-                        total += int(dict(item.split("=", 1) for item in line.split()[1:])["iterations"])
+        total = sum(int(fields["iterations"]) for fields in workers)
     status = 0
     print("counter observed=%d expected=%d" % (observed, total))
-    if observed != total:
+    if any(fields.get("op") == "futex" for fields in workers):
+        # FUTEX_WAKE_OP adds to the low 32-bit futex word without a carry
+        # into the high half, so only the low 32 bits are exact.
+        if observed & 0xFFFFFFFF != total & 0xFFFFFFFF:
+            print("FAIL: the low 32 bits of the counter are %d after %d increments (%d modulo 2^32), increments were lost or duplicated" % (
+                observed & 0xFFFFFFFF, total, total & 0xFFFFFFFF))
+            status = 1
+        else:
+            print("counter exact modulo 2^32: FUTEX_WAKE_OP adds to the low 32-bit word of the counter")
+    elif observed != total:
         print("FAIL: the counter is %d after %d increments, %d increments were lost or duplicated" % (
             observed, total, total - observed))
         status = 1
     sums = [0, 0]
     readers = 0
-    for log in args.logs:
-        with open(log, "r", encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                if not line.startswith("worker "):
-                    continue
-                fields = dict(item.split("=", 1) for item in line.split()[1:])
-                if fields.get("op") in READ_OPS:
-                    readers += 1
-                    sums[0] += int(fields["sum"])
-                    sums[1] += int(fields["sumsq"])
+    for fields in workers:
+        if fields.get("op") in READ_OPS:
+            readers += 1
+            sums[0] += int(fields["sum"])
+            sums[1] += int(fields["sumsq"])
     if readers and readers == len(args.logs):
         mask = (1 << 64) - 1
         want_sum = (total * (total - 1) // 2) & mask
@@ -788,10 +794,10 @@ def cmd_atomic_kpi(args):
             status = 1
             break
         if private:
-            counts = [struct.unpack_from("<I", area, i * SLOT_BYTES)[0] for i in range(args.workers)]
+            counts = [struct.unpack_from("<Q", area, i * SLOT_BYTES)[0] for i in range(args.workers)]
             expect = [args.iterations] * args.workers
         else:
-            counts = [struct.unpack_from("<I", area, 0)[0]]
+            counts = [struct.unpack_from("<Q", area, 0)[0]]
             expect = [args.iterations * args.workers]
         if counts != expect:
             print("FAIL: sample %d counted %s, expected %s" % (sample, counts, expect))
