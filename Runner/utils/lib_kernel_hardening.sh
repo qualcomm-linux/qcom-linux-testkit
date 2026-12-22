@@ -13,6 +13,8 @@
 
 # shellcheck disable=SC2034 # HARDENING_* and LKDTM_* results are read by sourcing runners.
 HARDENING_REASON=""
+HARDENING_FEATURE_STATE=""
+HARDENING_FEATURE_SOURCE=""
 LKDTM_TRIGGER=""
 LKDTM_MODULE_LOADED=0
 LKDTM_CRASH_RAN=0
@@ -51,6 +53,27 @@ hardening_cpuinfo_flag_count() {
             printf "%d %d\n", with, total
         }
     ' /proc/cpuinfo 2>/dev/null
+}
+
+# hardening_cpu_feature_state <boot-log|""> <description-ERE> <hwcap>
+# Decide whether the CPUs implement a feature from the boot capability line,
+# or from the /proc/cpuinfo hwcap once the boot messages have left the kernel
+# log. Pass "" when no boot log could be captured. Sets
+# HARDENING_FEATURE_STATE to 1, 0 or unknown (no Features lines) and
+# HARDENING_FEATURE_SOURCE to the evidence used.
+hardening_cpu_feature_state() {
+    if [ -n "$1" ] && hardening_cpu_feature_detected "$1" "$2"; then
+        HARDENING_FEATURE_STATE=1
+        HARDENING_FEATURE_SOURCE="boot capability '$2'"
+        return 0
+    fi
+    hcfs_count=$(hardening_cpuinfo_flag_count "$3")
+    case "$hcfs_count" in
+        0\ [1-9]*) HARDENING_FEATURE_STATE=0 ;;
+        [1-9]*\ [1-9]*) HARDENING_FEATURE_STATE=1 ;;
+        *) HARDENING_FEATURE_STATE=unknown ;;
+    esac
+    HARDENING_FEATURE_SOURCE="$3 hwcap on ${hcfs_count%% *} of ${hcfs_count##* } CPUs"
 }
 
 # hardening_config_state <CONFIG_NAME>
