@@ -438,7 +438,9 @@ gpio_monitor_start() {
 # gpio_count_events <log-file>
 # Print the number of edge events recorded by gpiomon or the cdev client.
 gpio_count_events() {
-    grep -Eci 'rising|falling' "$1" 2>/dev/null || printf '0\n'
+    # grep -c prints 0 and fails when nothing matches, print one count.
+    gce_n=$(grep -Eci 'rising|falling' "$1" 2>/dev/null) || true
+    printf '%s\n' "${gce_n:-0}"
 }
 
 # gpio_stop_pid <pid>
@@ -611,33 +613,24 @@ gpio_debugfs_line_pull() {
 }
 
 # gpio_debugfs_line_state <chip> <offset>
-# Print "<in|out> <high|low>" for a line from the chip's gpiolib debugfs
-# section, using the pin-controller format "gpioN : out high func0 ...".
-# Returns 1 when debugfs is unreadable or the chip uses another format.
+# Print "<in|out> <high|low>" for a line from the chip's pin-controller
+# section of the gpiolib debugfs file, as parsed by gpio_debugfs_pin_states:
+# pinctrl-msm " gpioN : out high func0 ..." for line N and
+# pinctrl-spmi-gpio " gpioN : in high normal vin-0 ...", numbered from 1,
+# for line N-1. Returns 1 when debugfs is unreadable or the chip does not
+# list the line in one of these formats.
 gpio_debugfs_line_state() {
-    for gdls_root in /sys/kernel/debug /debug; do
-        [ -r "$gdls_root/gpio" ] || continue
-        awk -v c="$1:" -v g="gpio$2" '
-            $1 ~ /^gpiochip[0-9]+:$/ {
-                inchip = ($1 == c)
-                next
-            }
-            inchip {
-                name = $1
-                sub(/:$/, "", name)
-                if (name == g) {
-                    i = ($2 == ":") ? 3 : 2
-                    print $i, $(i + 1)
-                    found = 1
-                    exit
-                }
-            }
-            END {
-                exit !found
-            }' "$gdls_root/gpio" 2>/dev/null
-        return $?
-    done
-    return 1
+    gdls_states=$(gpio_debugfs_pin_states "$1") || return 1
+    printf '%s\n' "$gdls_states" | awk -v o="$2" '
+        $1 == o {
+            lvl = ($3 == 1) ? "high" : "low"
+            print $2, lvl
+            found = 1
+            exit
+        }
+        END {
+            exit !found
+        }'
 }
 
 # gpio_lines_same_chip <line-file> [max]
