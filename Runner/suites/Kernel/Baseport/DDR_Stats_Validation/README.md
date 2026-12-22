@@ -22,11 +22,20 @@ driver (`drivers/soc/qcom/qcom_stats.c`) at `<debugfs>/qcom_stats/ddr_stats`.
   so when the interval saw no publication the test runs a 5 s memory load
   and waits up to 15 s for one. No publication is a FAIL naming the
   device-tree change that enables freqsync when an AOSS QMP node exists, and
-  a SKIP when the SoC has none. The elapsed-time bound is then reported as
-  SKIP. Firmware that publishes only DDR LPM entries, with no
+  a SKIP when the SoC has none, and its message compares the median
+  interconnect DDR vote of the interval with that of the load (sampled once a
+  second). The load uses lmbench `bw_mem` when the image
+  has it, without timer calibration (`ENOUGH`, default 100000 us or
+  `MEMORY_LOAD_LMBENCH_ENOUGH`, `TIMING_O=0`, `LOOP_O=0`), else `dd`, and a
+  load worker that fails is a FAIL. A publication
+  under load only proves residency was published: the result names the
+  number of DDR frequencies it covers, and the elapsed-time bound is reported
+  as SKIP, because the sample before the load may be stale. Firmware that publishes only DDR LPM entries, with no
   frequency entries, also reports the residency checks as SKIP.
 - The `qcom_stats/ddr` sleep counters, when present, do not go backwards.
-- The kernel logs no `qcom_stats` or QMP errors during the test.
+- The kernel logs no `qcom_stats` or `qcom_aoss_qmp` errors (for example a
+  freqsync the always-on processor did not ack) and no fault through these
+  drivers during the test.
 
 LPM entry counts are reported but not required to advance, since DDR low-power
 modes depend on system activity.
