@@ -92,6 +92,10 @@ case "$WORDS" in
     *[!0-9]*|0) test_result_finish FAIL "--words must be an integer from 1 to 127, got '$WORDS'" ;;
     *) [ "$WORDS" -le 127 ] || test_result_finish FAIL "--words must be at most 127, got $WORDS" ;;
 esac
+# The default GCC GPLL0 mode read is always one word, so only --words 1 fits it.
+if [ -n "$WORDS" ] && [ -z "$ADDRESS" ] && [ "$WORDS" -ne 1 ]; then
+    test_result_finish FAIL "--words $WORDS needs --address: the default GCC GPLL0 mode register is captured as one word"
+fi
 
 if ! CHECK_DEPS_NO_EXIT=1 check_dependencies awk od cat cmp sort tr mkdir; then
     test_result_finish SKIP "Image-provided utilities for DCC validation are unavailable (awk od cat cmp sort tr mkdir)"

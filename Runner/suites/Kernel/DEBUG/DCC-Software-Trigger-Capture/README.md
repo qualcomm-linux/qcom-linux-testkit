@@ -48,7 +48,8 @@ Direct options:
 ```
 
 `--words` accepts 1 to 127 with `--address` and defaults to 1. The GCC
-register is always captured as one word.
+register is always captured as one word, so `--words` greater than 1
+without `--address` is rejected with `FAIL`.
 
 ## Prerequisites
 
