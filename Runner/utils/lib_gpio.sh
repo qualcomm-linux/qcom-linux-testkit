@@ -899,6 +899,87 @@ gpio_debugfs_pin_states() {
     return 1
 }
 
+# gpio_pinmux_claimed <chip>
+# Print "<offset> pinmux_<owner>" for every pin of the pin controller that
+# registered <chip> whose mux a device claimed through a pinctrl state, from
+# the pinctrl core debugfs file pinctrl/<device>[-<name>]/pinmux-pins
+# (pinmux_pins_show):
+# - strict controllers (pinctrl-msm): "pin N (GPIO_N): device <owner> ...",
+#   "pin N (GPIO_N): GPIO <owner>" or "pin N (GPIO_N): UNCLAIMED";
+# - other controllers (pinctrl-spmi-gpio): "pin N (gpioK): <owner> <gpio>",
+#   an unclaimed mux reading "(MUX UNCLAIMED)".
+# The offset is the pin number N: pinctrl-msm maps its pins 1:1 to its lines
+# (gpio-ranges = <&tlmm 0 0 ngpios>) and pinctrl-spmi-gpio adds the range
+# 0..npins-1 to its own chip, whose pins are named from gpio1. A pin claimed
+# by the controller itself is a pinctrl hog of its own default state, also a
+# board configuration. Pins requested only as GPIOs ("GPIO <owner>") are
+# reported used by line info instead. Returns 1 when the file is unreadable.
+gpio_pinmux_claimed() {
+    gpc_dev=$(gpio_chip_driver "$1") || return 1
+    gpc_dev=${gpc_dev%% *}
+    for gpc_root in /sys/kernel/debug /debug; do
+        for gpc_file in "$gpc_root/pinctrl/$gpc_dev/pinmux-pins" "$gpc_root/pinctrl/$gpc_dev"-*/pinmux-pins; do
+            [ -r "$gpc_file" ] || continue
+            awk '
+                $1 == "pin" && $2 ~ /^[0-9]+$/ && $3 ~ /^\(.*\):$/ {
+                    if ($4 == "UNCLAIMED" || $4 == "GPIO" || $4 == "(MUX") {
+                        next
+                    }
+                    owner = ($4 == "device") ? $5 : $4
+                    print $2, "pinmux_" owner
+                }' "$gpc_file" 2>/dev/null
+            return 0
+        done
+    done
+    return 1
+}
+
+# gpio_chip_board_refs <chip> <dt-node> <first> <output-file>
+# Write "<offset> <reason>" to <output-file> for every line of <chip> that
+# the board uses even when no driver requests it: gpio_cdev dtrefs (pin
+# configuration states, gpio-hog, gpio-line-names, gpio, gpios, *-gpio,
+# *-gpios and interrupt references of enabled nodes) and gpio_pinmux_claimed
+# (pins a device claimed at run time). Returns 1 and sets GPIO_REASON when
+# the DT references cannot be read, so that the caller excludes the chip
+# rather than trusting an empty list. Call it directly, not in a command
+# substitution, so that GPIO_REASON reaches the caller.
+gpio_chip_board_refs() {
+    if ! gpio_cdev dtrefs "$2" --first "$3" >"$4" 2>"$4.err"; then
+        GPIO_REASON="gpio_cdev dtrefs $2 failed: $(tail -n 1 "$4.err" 2>/dev/null)"
+        rm -f "$4.err"
+        return 1
+    fi
+    rm -f "$4.err"
+    gpio_pinmux_claimed "$1" >>"$4" || true
+    return 0
+}
+
+# gpio_line_board_use <chip> <offset> <output-file>
+# Write the board uses of one line to <output-file>, one "<reason>" per line
+# as gpio_chip_board_refs gives them, for example
+# "pin_state_pcie1-wake-n-state" or "reset-gpios_of_/soc@0/pcie@1c08000".
+# A chip without a DT node is checked through gpio_pinmux_claimed only.
+# Returns 0 when the board uses the line, 1 when nothing names it and 2 with
+# GPIO_REASON set when its board use cannot be determined. Call it directly,
+# not in a command substitution, so that GPIO_REASON reaches the caller.
+gpio_line_board_use() {
+    glbu_node=$(gpio_chip_list | awk -F '|' -v c="$1" '$1 == c { print $2; exit }')
+    glbu_first=0
+    gpio_debugfs_pin_states "$1" | awk '$6 == "spmi" { f = 1 } END { exit !f }' && glbu_first=1
+    : >"$3"
+    if [ -n "$glbu_node" ] && [ "$glbu_node" != - ]; then
+        gpio_chip_board_refs "$1" "$glbu_node" "$glbu_first" "$3.refs" || {
+            rm -f "$3.refs"
+            return 2
+        }
+    else
+        gpio_pinmux_claimed "$1" >"$3.refs" || true
+    fi
+    awk -v o="$2" '$1 == o { print $2 }' "$3.refs" >"$3"
+    rm -f "$3.refs"
+    [ -s "$3" ]
+}
+
 # gpio_find_safe_lines <max-per-chip> <chip-list-file> <log-file>
 # Print "<chip> <offset> <level> <bias>" for up to <max-per-chip> lines of
 # every chip in a gpio_chip_list file that a test can request, reconfigure
@@ -910,10 +991,12 @@ gpio_debugfs_pin_states() {
 #   function, resting at the level of its pull-up or pull-down, so nothing
 #   external drives it;
 # - line info reports it unused;
-# - the board DT neither names it in a pin configuration state of the chip
-#   nor references it from an enabled node (*-gpios, interrupts), see
-#   gpio_cdev dtrefs, because such a line is connected even when no driver
-#   requests it, such as a PCIe WAKE# input;
+# - gpio_chip_board_refs does not list it: the board DT neither names it in
+#   a pin configuration state of the chip, hogs it, names it in
+#   gpio-line-names nor references it from an enabled node (gpio, gpios,
+#   *-gpio, *-gpios, interrupts), and no device claimed its pin mux, because
+#   such a line is connected even when no driver requests it, such as a
+#   PCIe WAKE# input;
 # - it accepts an edge-detection request, so no driver has requested its
 #   interrupt. gpiolib refuses an output request on such a line with EIO.
 # <bias> is the bias that holds the level (pull-up or pull-down), or - for
@@ -938,7 +1021,13 @@ gpio_find_safe_lines() {
         gfsl_free=$(gpio_chip_line_infos "$gfsl_chip" | awk '$2 == "used=0" { printf "%s ", $1 }')
         gfsl_first=0
         printf '%s\n' "$gfsl_states" | awk '$6 == "spmi" { f = 1 } END { exit !f }' && gfsl_first=1
-        gfsl_dt=$(gpio_cdev dtrefs "$gfsl_node" --first "$gfsl_first" 2>/dev/null)
+        if ! gpio_chip_board_refs "$gfsl_chip" "$gfsl_node" "$gfsl_first" "$3.refs"; then
+            rm -f "$3.refs"
+            printf '%s: excluded, the lines the board uses cannot be determined: %s\n' "$gfsl_chip" "$GPIO_REASON" >>"$3"
+            continue
+        fi
+        gfsl_dt=$(cat "$3.refs")
+        rm -f "$3.refs"
         gfsl_conn=$(printf '%s\n' "$gfsl_dt" | awk 'NF { printf "%s ", $1 }')
         gfsl_cand=$(printf '%s\n' "$gfsl_states" | awk -v free=" $gfsl_free" -v conn=" $gfsl_conn" '
             $2 == "in" && $4 == "gpio" && index(free, " " $1 " ") && !index(conn, " " $1 " ") {
@@ -946,11 +1035,22 @@ gpio_find_safe_lines() {
                 else if ($5 == "pull-down" && $3 == 0) print $1
             }' | tr '\n' ' ')
         if [ -n "$gfsl_dt" ]; then
-            printf '%s: %s lines configured or referenced by the board DT are left out: %s\n' "$gfsl_chip" \
-                "$(printf '%s\n' "$gfsl_dt" | grep -c .)" "$(printf '%s\n' "$gfsl_dt" | head -n 8 | tr '\n' ' ')" >>"$3"
+            gfsl_uniq=$(printf '%s\n' "$gfsl_dt" | awk 'NF && !seen[$1]++')
+            printf '%s: %s lines configured, referenced, hogged, named or claimed by the board are left out: %s\n' "$gfsl_chip" \
+                "$(printf '%s\n' "$gfsl_uniq" | grep -c .)" "$(printf '%s\n' "$gfsl_uniq" | head -n 8 | tr '\n' ' ')" >>"$3"
+            # Idle-looking inputs that only the board references exclude,
+            # such as a pulled-up WAKE# input, with the reference.
+            gfsl_idle=$(printf '%s\n' "$gfsl_states" | awk -v free=" $gfsl_free" '
+                $2 == "in" && $4 == "gpio" && index(free, " " $1 " ") &&
+                ((($5 == "pull-up" || $5 == "pull-up-other") && $3 == 1) || ($5 == "pull-down" && $3 == 0)) {
+                    printf "%s ", $1
+                }')
+            gfsl_idle=$(printf '%s\n' "$gfsl_uniq" | awk -v idle=" $gfsl_idle" 'index(idle, " " $1 " ") { printf "%s ", $0 }')
+            [ -n "$gfsl_idle" ] &&
+                printf '%s: unused inputs resting at their pull that the board uses are left out: %s\n' "$gfsl_chip" "$gfsl_idle" >>"$3"
         fi
         if [ -z "$gfsl_cand" ]; then
-            printf '%s: excluded, no unused GPIO-function input that the DT leaves unconnected rests at its pull level\n' "$gfsl_chip" >>"$3"
+            printf '%s: excluded, no unused GPIO-function input that the board leaves unconnected rests at its pull level\n' "$gfsl_chip" >>"$3"
             continue
         fi
         # shellcheck disable=SC2086 # Offsets are single words.
@@ -1054,11 +1154,15 @@ gpio_cdev_wait_ready() {
     done
 }
 
-# gpio_safe_lines_from_list <chip:offset[,chip:offset...]> <log-file>
+# gpio_safe_lines_from_list <chip:offset[,chip:offset...]> <log-file> [allow-board-lines]
 # Print "<chip> <offset> <level> <bias>" for user-selected lines, after the
-# same pin-state, line-info and edge-request checks as gpio_find_safe_lines,
-# except the interrupt-controller check. Returns 1 and sets GPIO_REASON for
-# the first line that fails them.
+# same pin-state, line-info, board-use (gpio_line_board_use) and
+# edge-request checks as gpio_find_safe_lines, except the
+# interrupt-controller check. A line that the board uses, or whose board use
+# cannot be determined, is refused unless [allow-board-lines] is 1, in which
+# case the selection log notes the use. Returns 1 and sets GPIO_REASON for
+# the first line that fails a check, 2 for the first line refused because of
+# its board use.
 gpio_safe_lines_from_list() {
     for gsll_spec in $(printf '%s\n' "$1" | tr ',' ' '); do
         gsll_chip=${gsll_spec%%:*}
@@ -1082,6 +1186,26 @@ gpio_safe_lines_from_list() {
             *)
                 GPIO_REASON="Line $gsll_spec is not a GPIO-function input resting at its pull level in pin-controller debugfs (${gsll_state:-no pinctrl-msm or pinctrl-spmi-gpio state})"
                 return 1
+                ;;
+        esac
+        gpio_line_board_use "$gsll_chip" "$gsll_off" "$2.use"
+        gsll_rc=$?
+        gsll_use=$(tr '\n' ' ' <"$2.use" 2>/dev/null)
+        rm -f "$2.use"
+        case $gsll_rc in
+            0)
+                if [ "${3:-0}" != 1 ]; then
+                    GPIO_REASON="Line $gsll_spec is used by the board (${gsll_use% }), select a line that no DT node, pin state, gpio-hog, line name or device claims"
+                    return 2
+                fi
+                printf '%s: %s is used by the board (%s), selected anyway as allowed\n' "$gsll_chip" "$gsll_off" "${gsll_use% }" >>"$2"
+                ;;
+            2)
+                if [ "${3:-0}" != 1 ]; then
+                    GPIO_REASON="Line $gsll_spec: the lines the board uses on $gsll_chip cannot be determined, $GPIO_REASON"
+                    return 2
+                fi
+                printf '%s: the board use of %s cannot be determined (%s), selected anyway as allowed\n' "$gsll_chip" "$gsll_off" "$GPIO_REASON" >>"$2"
                 ;;
         esac
         gsll_info=$(gpio_line_info "$gsll_chip" "$gsll_off" 2>/dev/null || true)
