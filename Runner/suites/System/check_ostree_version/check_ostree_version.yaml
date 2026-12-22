@@ -1,0 +1,34 @@
+metadata:
+  name: check_ostree_version
+  format: "Lava-Test Test Definition 1.0"
+  description: "Verify that the installed OSTree version is 2024.x or later"
+  maintainer:
+    - "Qualcomm Linux Testkit"
+
+params: {}
+
+run:
+  steps:
+    - |
+      REPO_PATH=$PWD
+      TEST_DIR="$REPO_PATH/Runner/suites/System/check_ostree_version"
+      RESULT_FILE="$TEST_DIR/check_ostree_version.res"
+
+      if [ ! -f "$TEST_DIR/run.sh" ]; then
+          echo "Test script not found: $TEST_DIR/run.sh"
+          exit 1
+      fi
+
+      cd "$TEST_DIR" || exit 1
+      rm -f "$RESULT_FILE"
+      chmod +x ./run.sh
+      ./run.sh || true
+
+      if ! grep -Eq '^check_ostree_version (PASS|FAIL|SKIP)$' "$RESULT_FILE"; then
+          echo "Missing or invalid testcase result: $RESULT_FILE"
+          exit 1
+      fi
+
+      cat "$RESULT_FILE"
+      "$REPO_PATH/Runner/utils/send-to-lava.sh" "$RESULT_FILE" \
+          --strict --expected-testcase-id check_ostree_version

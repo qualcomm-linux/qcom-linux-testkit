@@ -14,11 +14,15 @@ params:
   POLL_I: 1 # state poll interval (s)
   PRE_STOP_DELAY: 30 # FIXED delay before stopping ADSP (seconds)
   FATAL_ON_UNSUSPENDED: 0 # 1 = abort if audio not suspended/unsupported after delay
+  SSR: 0 # 1 = stop/start each instance (SSR)
+  SSR_CYCLES: 1 # stop/start cycles per instance when SSR is 1
 
 run:
   steps:
     - REPO_PATH=$PWD
     - cd Runner/suites/Kernel/Baseport/adsp_remoteproc
-    - ./run.sh --boot-to "$BOOT_TO" || true
+    # LAVA sets the parameters as shell variables of this script only, so
+    # pass each of them on to run.sh.
+    - SSR="${SSR}" FATAL_ON_UNSUSPENDED="${FATAL_ON_UNSUSPENDED}" ./run.sh --boot-to "${BOOT_TO}" --stop-to "${STOP_TO}" --start-to "${START_TO}" --poll-i "${POLL_I}" --pre-stop-delay "${PRE_STOP_DELAY}" --ssr-cycles "${SSR_CYCLES}" || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh adsp_remoteproc.res || true
 

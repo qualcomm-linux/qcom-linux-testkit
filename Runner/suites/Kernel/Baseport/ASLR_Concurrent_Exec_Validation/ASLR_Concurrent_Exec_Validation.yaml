@@ -1,0 +1,20 @@
+metadata:
+  name: ASLR_Concurrent_Exec_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Concurrency validation of userspace ASLR: workers pinned to every online CPU execute fresh processes together while the CRNG is drained, and no region or full layout repeats beyond the expectation of the kernel randomization width"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  WORKERS_PER_CPU: "2"  # Concurrent workers per online CPU
+  LAUNCHES: "32"  # Fresh executions per worker
+  RNG_LOAD: "1"  # 1 reads /dev/urandom in the background
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/ASLR_Concurrent_Exec_Validation
+    - ./run.sh --workers-per-cpu "${WORKERS_PER_CPU}" --launches "${LAUNCHES}" --rng-load "${RNG_LOAD}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ASLR_Concurrent_Exec_Validation.res || true

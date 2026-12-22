@@ -3,11 +3,15 @@
 
 """Offline controller regression tests, no credentials, targets or PR execution."""
 
-from pathlib import Path
+from contextlib import redirect_stdout
+import io
+from pathlib import Path, PurePosixPath
 import json
 import os
 import sys
+import tarfile
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -46,6 +50,20 @@ class OfflineTest(unittest.TestCase):
         }, clear=True)
         environment.start()
         self.addCleanup(environment.stop)
+
+
+class ApprovalTests(OfflineTest):
+    def test_head_validation_state_uses_latest_controller_status(self):
+        gh = Mock()
+        gh.pages.return_value = [
+            {"context": "LAVA PR validation", "state": "pending", "creator": {"login": "contributor"}},
+            {"context": "Other", "state": "success", "creator": {"login": "github-actions[bot]"}},
+            {"context": "LAVA PR validation", "state": "success", "creator": {"login": "github-actions[bot]"}},
+            {"context": "LAVA PR validation", "state": "failure", "creator": {"login": "github-actions[bot]"}}]
+        self.assertEqual(controller.head_validation_state(gh, HEAD), "success")
+        gh.pages.assert_called_once_with(f"/repos/{controller.REPOSITORY}/commits/{HEAD}/statuses", per_page=100)
+        gh.pages.return_value = [{"context": "LAVA PR validation", "state": "pending", "creator": {"login": "someone"}}]
+        self.assertIsNone(controller.head_validation_state(gh, HEAD))
 
 
 class RevisionTests(OfflineTest):
@@ -103,6 +121,40 @@ class RevisionTests(OfflineTest):
             result = controller.test_revision(gh, stale, HEAD)
         self.assertEqual(result["base_sha"], BASE)
 
+    def test_merge_on_an_older_base_is_tested_with_its_real_base(self):
+        older = "f" * 40
+        gh = Mock()
+        gh.get.side_effect = lambda path, **params: (
+            {"object": {"sha": BASE}} if "/git/ref/" in path else
+            {"parents": [{"sha": older}, {"sha": HEAD}]} if "/git/commits/" in path else
+            {"status": "ahead"} if path.endswith(f"/compare/{older}...{BASE}") else pull_request())
+        with patch.object(controller.time, "sleep") as sleep:
+            result = controller.test_revision(gh, pull_request(), HEAD)
+        self.assertEqual(result, dict(tested_sha=MERGE, tested_repository=controller.REPOSITORY,
+                                     base_sha=older, source_mode="base-plus-pr"))
+        # The current base is still preferred while GitHub may finish rebuilding.
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_merge_on_a_base_outside_main_history_is_rejected(self):
+        older = "f" * 40
+        for status in ("diverged", "behind"):
+            with self.subTest(status=status), patch.object(controller.time, "sleep"):
+                gh = Mock()
+                gh.get.side_effect = lambda path, **params: (
+                    {"object": {"sha": BASE}} if "/git/ref/" in path else
+                    {"parents": [{"sha": older}, {"sha": HEAD}]} if "/git/commits/" in path else
+                    {"status": status} if "/compare/" in path else pull_request())
+                with self.assertRaisesRegex(ValueError, "not available"):
+                    controller.test_revision(gh, pull_request(), HEAD)
+
+    def test_older_base_merge_is_not_used_after_the_head_moves(self):
+        moved = pull_request()
+        moved["head"]["sha"] = "f" * 40
+        gh = Mock()
+        gh.get.side_effect = [{"object": {"sha": BASE}}, {"parents": [{"sha": "9" * 40}, {"sha": HEAD}]}, moved]
+        with patch.object(controller.time, "sleep"), self.assertRaisesRegex(ValueError, "not available"):
+            controller.test_revision(gh, pull_request(), HEAD)
+
     def test_historical_head_does_not_require_merge(self):
         gh = Mock()
         result = controller.test_revision(gh, pull_request(), "f" * 40)
@@ -119,19 +171,81 @@ class RevisionTests(OfflineTest):
                 if mode == "merged":
                     previous.update(pins)
                 gh = Mock()
-                gh.get.side_effect = [pull_request(), {"status": "identical"}, {"object": {"sha": BASE}},
-                                      {"parents": [{"sha": BASE}, {"sha": HEAD}]}]
+                gh.get.side_effect = [pull_request(), {"workflow_runs": []}, {"status": "identical"},
+                                      {"object": {"sha": BASE}}, {"parents": [{"sha": BASE}, {"sha": HEAD}]}]
+                if previous:
+                    gh.get.side_effect = [item for item in gh.get.side_effect if "workflow_runs" not in item]
                 with patch.object(controller, "github", return_value=gh), \
                         patch.object(controller, "previous_request", return_value=previous), \
                         patch.object(controller, "update_validation_status"):
                     controller.begin_request(self.folder)
                 saved = json.loads((self.folder / "context.json").read_text())
                 self.assertEqual(saved["sha"], HEAD)
+                # Run number 4 maps to queue 1, an idle lookup also gives queue 1.
+                self.assertEqual(saved["validation_slot"], 1)
                 if mode == "legacy":
                     self.assertNotIn("tested_sha", saved)
                 else:
                     self.assertEqual({key: saved[key] for key in pins}, pins)
 
+
+class ValidationSlotTests(OfflineTest):
+    def api(self, runs, jobs):
+        gh = Mock()
+        gh.get.return_value = {"workflow_runs": runs}
+        gh.pages.side_effect = lambda path, **params: jobs.get(path.split("/")[-2], [])
+        return gh
+
+    def test_lowest_idle_queue_is_selected(self):
+        runs = [{"id": 1, "status": "in_progress"}, {"id": 2, "status": "queued"},
+                {"id": 3, "status": "completed"}, {"id": 123, "status": "in_progress"}]
+        jobs = {"1": [{"name": "validate (slot 1)", "status": "in_progress"}],
+                "2": [{"name": "validate (slot 3)", "status": "queued"}],
+                "3": [{"name": "validate (slot 2)", "status": "completed"}],
+                "123": [{"name": "validate (slot 2)", "status": "queued"}]}
+        self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "381"), 2)
+
+    def test_finished_jobs_do_not_hold_a_queue(self):
+        runs = [{"id": 1, "status": "in_progress", "run_number": 380}]
+        jobs = {"1": [{"name": "request", "status": "in_progress"},
+                      {"name": "validate (slot 1)", "status": "completed"}]}
+        self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "381"), 1)
+
+    def test_legacy_validate_job_holds_its_run_number_queue(self):
+        # Run 380 started before queue-named jobs, so it holds queue 2.
+        runs = [{"id": 1, "status": "in_progress", "run_number": 380},
+                {"id": 2, "status": "in_progress", "run_number": 383}]
+        jobs = {"1": [{"name": "validate", "status": "in_progress"}],
+                "2": [{"name": "validate (slot 1)", "status": "in_progress"}]}
+        self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "384"), 3)
+
+    def test_busy_or_unreadable_queues_fall_back_to_the_run_number(self):
+        runs = [{"id": slot, "status": "in_progress"} for slot in (1, 2, 3)]
+        jobs = {str(slot): [{"name": f"validate (slot {slot})", "status": "in_progress"}] for slot in (1, 2, 3)}
+        self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "380"), 2)
+        gh = Mock()
+        gh.get.side_effect = controller.APIError("GET runs: HTTP 502", 502)
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(controller.free_validation_slot(gh, "123", "381"), 3)
+        self.assertIn("using queue 3", output.getvalue())
+
+    def test_rerun_keeps_its_saved_queue(self):
+        for saved_slot, expected in ((3, 3), (None, 1)):
+            with self.subTest(saved_slot=saved_slot):
+                previous = dict(pr=42, sha=HEAD, lava_url=controller.LAVA, tested_sha=MERGE, base_sha=BASE,
+                                tested_repository=controller.REPOSITORY, source_mode="base-plus-pr",
+                                controller_sha=CONTROLLER)
+                if saved_slot:
+                    previous["validation_slot"] = saved_slot
+                gh = Mock()
+                gh.get.side_effect = [pull_request(), {"status": "identical"}]
+                with patch.object(controller, "github", return_value=gh), \
+                        patch.object(controller, "previous_request", return_value=previous), \
+                        patch.object(controller, "update_validation_status"):
+                    controller.begin_request(self.folder)
+                self.assertEqual(json.loads((self.folder / "context.json").read_text())["validation_slot"], expected)
+                self.assertIn(f"validation_slot={expected}", (self.folder / "outputs").read_text())
+                gh.pages.assert_not_called()
 
 class PreparationTests(OfflineTest):
     def setUp(self):
@@ -277,6 +391,317 @@ class PreparationTests(OfflineTest):
                     self.assertEqual(definitions[0]["revision"], self.head)
                 self.assertFalse(list(output.rglob("SHOULD_NOT_RUN")))
 
+    def test_prepare_flashes_the_camera_variant_only_for_camera_jobs(self):
+        root = FlashVariantTests.ROOT
+        files = {"conf/machine/rb3gen2-core-kit.conf": FlashVariantTests.MACHINE,
+                 "classes-recipe/image_types_qcom.bbclass": FlashVariantTests.IMAGE_CLASS}
+        for saved in (None, {}, {"rb3gen2-core-kit": {}}):
+            with self.subTest(saved=saved):
+                output = self.folder / f"variant-{saved}"
+                output.mkdir()
+                controller.save_json(output / "context.json", self.pins)
+                controller.save_json(output / "target-matrix.json", {
+                    "selected": ["rb3gen2-core-kit"], "plans_revision": PLAN,
+                })
+                url = f"https://github.com/{controller.REPOSITORY}/archive/{self.merge}.tar.gz"
+
+                def render(plans, target, context, config, **kwargs):
+                    context.update(expected_device_type="qcs6490-rb3gen2", excluded_definitions=[])
+                    jobs = {}
+                    for group in ("pre-merge-basic", "pre-merge-camera"):
+                        job = qdl_job(root) | {"device_type": "qcs6490-rb3gen2",
+                                               "timeouts": {"job": {"minutes": 10}}}
+                        job["actions"][-1]["test"]["definitions"] = [
+                            {"name": "Example", "path": DEFINITION, "from": "url", "repository": url,
+                             "strip-components": 1}]
+                        jobs[group] = job
+                    return jobs, []
+
+                gh = Mock()
+                gh.get.return_value = self.pr | {"base": {"sha": self.merge, "ref": "main"}}
+                build = dict(id=456, sha="f" * 40, prefix="https://example.invalid/images/",
+                             url="https://example.invalid/run",
+                             images={"rb3gen2-core-kit": "https://example.invalid/image.tar.gz"})
+                previous = None
+                if saved is not None:
+                    # Saved requests keep their resolution, older ones flash the root.
+                    previous = dict(pr=42, sha=self.head, lava_url=controller.LAVA, selection_policy="direct-suites",
+                                    distro="qcom-distro", image_type="multimedia", plans_revision=PLAN,
+                                    repository="example/testkit", merge_base=self.base, changes=[],
+                                    test_names="", media_assets={}, media_urls={}, audio_url="",
+                                    build=build | ({"flash_variants": saved} if saved else {}),
+                                    **{key: self.pins[key] for key in ("tested_sha", "tested_repository",
+                                                                        "base_sha", "source_mode",
+                                                                        "controller_sha")})
+                stdout = io.StringIO()
+                with patch.dict(os.environ, {"PR_REVISION": self.head, "LAVA_PLANS_PATH": "/fixture-plans",
+                                             "GITHUB_RUN_ATTEMPT": "2"}), \
+                        patch.object(preparation, "github", return_value=gh), \
+                        patch.object(preparation, "previous_request", return_value=previous), \
+                        patch.object(preparation, "artifact_token_name", return_value="fixture-token-name"), \
+                        patch.object(preparation, "validate_target_templates"), \
+                        patch.object(preparation, "select_build", return_value=build), \
+                        patch.object(preparation, "check_download"), \
+                        patch.object(preparation, "producer_file",
+                                     side_effect=lambda gh, repository, revision, path: files[path]) as read, \
+                        patch.object(preparation, "render_baseline", side_effect=render), \
+                        redirect_stdout(stdout):
+                    preparation.prepare(output)
+                manifest = json.loads((output / "manifest.json").read_text())
+                paths = {row["group"]: yaml.safe_load((output / row["file"]).read_text())["actions"][1]["boot"]["path"]
+                         for row in manifest["jobs"]}
+                camera = f"{root}/variants/vision-kit" if saved is None else root
+                self.assertEqual(paths, {"pre-merge-basic": root, "pre-merge-camera": camera})
+                if saved is None:
+                    self.assertEqual(manifest["build"]["flash_variants"], {"rb3gen2-core-kit": {
+                        "pre-merge-camera": {"name": "vision-kit", "programmer": ""}}})
+                    self.assertIn("Flash variant: rb3gen2-core-kit pre-merge-camera uses variants/vision-kit",
+                                  stdout.getvalue())
+                else:
+                    read.assert_not_called()
+
+
+    def prepare_two_boards(self, unavailable):
+        """Prepare fixture-board and new-board, with the named boards lacking templates."""
+        output = self.folder / ("boards-" + "-".join(unavailable or ["none"]))
+        output.mkdir()
+        controller.save_json(output / "context.json", self.pins)
+        controller.save_json(output / "target-matrix.json", {
+            "selected": ["fixture-board", "new-board"], "plans_revision": PLAN,
+        })
+        url = f"https://github.com/{controller.REPOSITORY}/archive/{self.merge}.tar.gz"
+
+        def templates(plans, targets):
+            missing = [target for target in targets if target in unavailable]
+            if missing:
+                raise preparation.TargetUnavailable(
+                    ", ".join(f"{target}: device template is absent from the pinned lava-test-plans"
+                              for target in missing))
+
+        def render(plans, target, context, config, **kwargs):
+            context.update(expected_device_type=target, excluded_definitions=[])
+            return {"pre-merge-basic": {"device_type": target, "actions": [{"test": {"definitions": [
+                {"name": "Example", "path": DEFINITION, "from": "url", "repository": url,
+                 "strip-components": 1}]}}], "timeouts": {"job": {"minutes": 10}}}}, []
+
+        gh = Mock()
+        gh.get.return_value = self.pr | {"base": {"sha": self.merge, "ref": "main"}}
+        build = dict(id=456, prefix="https://example.invalid/images/", url="https://example.invalid/run",
+                     images={board: f"https://example.invalid/{board}.tar.gz"
+                             for board in ("fixture-board", "new-board")})
+        stdout = io.StringIO()
+        with patch.dict(os.environ, {"PR_REVISION": self.head, "LAVA_PLANS_PATH": "/fixture-plans"}), \
+                patch.object(preparation, "github", return_value=gh), \
+                patch.object(preparation, "previous_request", return_value=None), \
+                patch.object(preparation, "artifact_token_name", return_value="fixture-token-name"), \
+                patch.object(preparation, "validate_target_templates", side_effect=templates), \
+                patch.object(preparation, "select_build", return_value=build), \
+                patch.object(preparation, "check_download"), \
+                patch.object(preparation, "resolve_flash_variants", return_value={}), \
+                patch.object(preparation, "render_baseline", side_effect=render), \
+                redirect_stdout(stdout):
+            preparation.prepare(output)
+        return json.loads((output / "manifest.json").read_text()), stdout.getvalue()
+
+    def test_board_without_a_template_is_skipped_and_the_others_run(self):
+        manifest, stdout = self.prepare_two_boards(["new-board"])
+        self.assertEqual([row["target"] for row in manifest["jobs"]], ["fixture-board"])
+        self.assertEqual(len(manifest["unavailable_targets"]), 1)
+        self.assertIn("new-board", manifest["unavailable_targets"][0])
+        self.assertIn("device template is absent", manifest["unavailable_targets"][0])
+        self.assertIn("SKIP new-board", stdout)
+
+    def test_no_board_with_a_template_still_fails(self):
+        with self.assertRaisesRegex(ValueError, "No LAVA jobs prepared.*fixture-board.*new-board"):
+            self.prepare_two_boards(["fixture-board", "new-board"])
+
+    def test_missing_template_and_device_type_mismatch_mark_the_board_unavailable(self):
+        plans = self.folder / "plans"
+        (plans / "lava_test_plans/projects/meta-qcom/devices").mkdir(parents=True)
+        (plans / "lava_test_plans/projects/meta-qcom/devices/present").write_text("")
+        preparation.validate_target_templates(plans, ["present"])
+        with self.assertRaisesRegex(preparation.TargetUnavailable, "absent-board: device template is absent"):
+            preparation.validate_target_templates(plans, ["present", "absent-board"])
+        with self.assertRaisesRegex(ValueError, "literal machine names") as raised:
+            preparation.validate_target_templates(plans, ["Not A Name"])
+        self.assertNotIsInstance(raised.exception, preparation.TargetUnavailable)
+
+
+class TargetSelectionTests(OfflineTest):
+    def select(self, requested, settings, config_targets=None, excluded=None):
+        workflow = {"jobs": {"test-qcom-distro": {"with": dict(distro_name="qcom-distro",
+                                                               lava_test_plans_ref=PLAN, **settings)}}}
+        content = __import__("base64").b64encode(yaml.safe_dump(workflow).encode()).decode()
+
+        def get(url, **_):
+            if "/contents/" in url:
+                return {"content": content}
+            return {"sha": PLAN}
+
+        gh = Mock()
+        gh.get.side_effect = get
+        config = dict(artifact_repository="example/meta-qcom", target_ref="master",
+                      target_workflow=".github/workflows/test.yml",
+                      targets=config_targets or {}, excluded_targets=excluded or [])
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            matrix = preparation.select_targets(gh, config, "qcom-distro", requested)
+        return matrix, stdout.getvalue()
+
+    NIGHTLY = dict(devices="board-a,board-b,new-c,new-d,skip-x", devices_premerge="board-a,board-b")
+
+    def test_default_selection_stays_the_premerge_list(self):
+        matrix, _ = self.select("meta-qcom", self.NIGHTLY)
+        self.assertEqual(matrix["selected"], ["board-a", "board-b"])
+        self.assertEqual(matrix["nightly_targets"], ["new-c", "new-d", "skip-x"])
+
+    def test_nightly_tested_boards_are_selectable_by_name_or_device_type(self):
+        matrix, stdout = self.select("board-a,new-c,lab-d", self.NIGHTLY, config_targets={"new-d": "lab-d"})
+        self.assertEqual(matrix["selected"], ["board-a", "new-c", "new-d"])
+        self.assertIn("new-c is tested by meta-qcom test-qcom-distro nightly, not pre-merge", stdout)
+        self.assertIn("Resolved Foundries device type lab-d to meta-qcom machine new-d", stdout)
+
+    def test_unknown_and_excluded_boards_are_still_rejected(self):
+        with self.assertRaisesRegex(ValueError, "Targets not enabled.*unknown-z.*"
+                                                "Nightly-tested, by explicit name only: new-c, new-d\\."):
+            self.select("unknown-z", self.NIGHTLY, excluded=["skip-x"])
+        with self.assertRaisesRegex(ValueError, "excluded from Testkit PR validation: skip-x"):
+            self.select("skip-x", self.NIGHTLY, excluded=["skip-x"])
+
+    def test_devices_only_profile_is_unchanged(self):
+        matrix, _ = self.select("new-c", dict(devices="board-a,new-c"))
+        self.assertEqual(matrix["selected"], ["new-c"])
+        self.assertEqual(matrix["nightly_targets"], [])
+        with self.assertRaisesRegex(ValueError, "unique literal machine names"):
+            self.select("meta-qcom", dict(devices="board-a,board-a", devices_premerge="board-a"))
+
+
+class ImageSelectionTests(OfflineTest):
+    def select(self, distro, override=""):
+        repository = "example/meta-qcom"
+        config = dict(artifact_repository=repository, target_ref="master", artifact_prefix="https://bucket/",
+                      artifact_workflows=["nightly-build.yml", "extended-build.yml"])
+
+        def run(number, workflow, created):
+            return dict(id=number, run_attempt=1, status="completed", conclusion="success", event="schedule",
+                        head_branch="master", path=f".github/workflows/{workflow}", created_at=created,
+                        head_sha=HEAD, html_url=f"https://example/{number}",
+                        head_repository=dict(full_name=repository))
+
+        runs = {"nightly-build.yml": [run(2, "nightly-build.yml", "2026-12-17T00:00:00Z")],
+                "extended-build.yml": [run(1, "extended-build.yml", "2026-12-16T00:00:00Z")]}
+        steps = [dict(name=name, conclusion="success") for name in
+                 ("Kas build images", "Stage build artifacts for publishing", "Upload artifacts to S3 bucket")]
+        gh = Mock()
+        gh.get.side_effect = lambda url, **_: dict(workflow_runs=runs[url.rsplit("/", 2)[-2]])
+        gh.pages.side_effect = lambda url, *_args, **_kw: [
+            dict(name=f"build / x / board/{distro}", run_attempt=1, status="completed", conclusion="success",
+                 steps=steps, id=int(url.split("/runs/")[1].split("/")[0]), html_url="https://example/job")]
+        return preparation.select_build(gh, config, ["board"], distro, override, "qcom-multimedia-image")
+
+    def test_debug_profiles_select_the_extended_build(self):
+        for distro in ("debug", "debug_linux-qcom-6.18"):
+            build = self.select(distro)
+            self.assertEqual(build["id"], 1)
+            self.assertEqual(build["images"]["board"],
+                             f"https://bucket/1-1/{distro}/board/qcom-multimedia-image-board.rootfs.qcomflash.tar.gz")
+        self.assertEqual(self.select("qcom-distro-catchall")["id"], 2)
+
+    def fallback_select(self, boards_by_run, override="", created=None, completed=None):
+        """Producer runs 3 (extended, newest), 2 and 1 (nightlies), each publishing the listed boards."""
+        repository = "example/meta-qcom"
+        config = dict(artifact_repository=repository, target_ref="master", artifact_prefix="https://bucket/",
+                      artifact_workflows=["nightly-build.yml", "extended-build.yml"])
+        now = time.time()
+        created = created or {3: now - 3600, 2: now - 86400, 1: now - 2 * 86400}
+        completed = completed or {}
+
+        def run(number, workflow):
+            return dict(id=number, run_attempt=1, status=completed.get(number, "completed"),
+                        conclusion="failure", event="schedule", head_branch="master",
+                        path=f".github/workflows/{workflow}",
+                        created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(created[number])),
+                        head_sha=HEAD, html_url=f"https://example/{number}",
+                        head_repository=dict(full_name=repository))
+
+        runs = {"nightly-build.yml": [run(2, "nightly-build.yml"), run(1, "nightly-build.yml")],
+                "extended-build.yml": [run(3, "extended-build.yml")]}
+        by_id = {item["id"]: item for items in runs.values() for item in items}
+        steps = [dict(name=name, conclusion="success") for name in
+                 ("Kas build images", "Stage build artifacts for publishing", "Upload artifacts to S3 bucket")]
+
+        def get(url, **_):
+            if "/workflows/" in url:
+                return dict(workflow_runs=runs[url.rsplit("/", 2)[-2]])
+            return by_id[int(url.rsplit("/", 1)[-1])]
+
+        def pages(url, *_args, **_kw):
+            number = int(url.split("/runs/")[1].split("/")[0])
+            return [dict(name=f"build / x / {board}/qcom-distro", run_attempt=1, status="completed",
+                         conclusion="success", steps=steps, id=number * 100 + index, html_url="https://example/job")
+                    for index, board in enumerate(boards_by_run.get(number, []))]
+
+        gh = Mock()
+        gh.get.side_effect = get
+        gh.pages.side_effect = pages
+        with redirect_stdout(io.StringIO()):
+            return preparation.select_build(gh, config, ["board-a", "board-b"], "qcom-distro", override,
+                                            "qcom-multimedia-image")
+
+    def test_board_missing_from_newest_run_uses_last_good_images(self):
+        # The newest extended build failed before its board jobs, board-b also failed in run 2.
+        build = self.fallback_select({3: [], 2: ["board-a"], 1: ["board-a", "board-b"]})
+        self.assertEqual(build["id"], 3)
+        self.assertEqual(build["unavailable_images"], {})
+        self.assertEqual(build["images"]["board-a"],
+                         "https://bucket/2-1/qcom-distro/board-a/qcom-multimedia-image-board-a.rootfs.qcomflash.tar.gz")
+        self.assertEqual(build["prefixes"], {"board-a": "https://bucket/2-1/", "board-b": "https://bucket/1-1/"})
+        self.assertEqual({target: older["id"] for target, older in build["fallbacks"].items()},
+                         {"board-a": 2, "board-b": 1})
+        self.assertIn("0 image jobs", build["fallbacks"]["board-b"]["reason"])
+
+    def test_newest_published_board_is_not_replaced(self):
+        build = self.fallback_select({3: ["board-a", "board-b"], 2: ["board-a", "board-b"]})
+        self.assertEqual(build["fallbacks"], {})
+        self.assertEqual(set(build["prefixes"].values()), {"https://bucket/3-1/"})
+
+    def test_fallback_never_uses_images_outside_the_window(self):
+        now = time.time()
+        build = self.fallback_select({3: ["board-a"], 1: ["board-a", "board-b"]},
+                                     created={3: now - 3600, 2: now - 86400, 1: now - 15 * 86400})
+        self.assertEqual(build["fallbacks"], {})
+        self.assertIn("No completed run in the last 14 days", build["unavailable_images"]["board-b"])
+
+    def test_explicit_run_is_never_substituted(self):
+        build = self.fallback_select({2: ["board-a"], 1: ["board-a", "board-b"]}, override="2")
+        self.assertEqual(build["fallbacks"], {})
+        self.assertIn("No older images were substituted", build["unavailable_images"]["board-b"])
+        with self.assertRaisesRegex(ValueError, "leave nightly_run empty"):
+            self.fallback_select({3: ["board-a", "board-b"]}, override="3", completed={3: "in_progress"})
+
+    def test_image_types_map_to_published_yocto_images(self):
+        self.assertEqual(preparation.image_variants_for("multimedia"), {"base": "qcom-multimedia-image"})
+        self.assertEqual(preparation.image_variants_for("proprietary"),
+                         {"overlay": "qcom-multimedia-proprietary-image"})
+        self.assertEqual(preparation.image_variants_for("both"),
+                         {"base": "qcom-multimedia-image", "overlay": "qcom-multimedia-proprietary-image"})
+        self.assertEqual(preparation.image_variants_for("container-orchestration"),
+                         {"container-orchestration": "qcom-container-orchestration-image"})
+        self.assertEqual(preparation.image_variants_for("multimedia", native=True), {"native": "native"})
+        workflow = yaml.safe_load((ROOT / ".github/workflows/lava-pr-validation.yml").read_text(encoding="utf-8"))
+        options = workflow[True]["workflow_dispatch"]["inputs"]["image_type"]["options"]
+        self.assertIn("container-orchestration", options)
+
+    def test_debug_profiles_are_published_and_mapped_to_premerge_targets(self):
+        self.assertEqual(preparation.IMAGE_DISTROS["debug"], "debug")
+        self.assertEqual(preparation.PREMERGE_PROFILES["debug"], "qcom-distro")
+        self.assertEqual(preparation.PREMERGE_PROFILES["debug_linux-qcom-6.18"], "qcom-distro_linux-qcom-6.18")
+        workflow = yaml.safe_load((ROOT / ".github/workflows/lava-pr-validation.yml").read_text(encoding="utf-8"))
+        options = workflow[True]["workflow_dispatch"]["inputs"]["distro"]["options"]
+        for profile in preparation.PREMERGE_PROFILES:
+            if profile.startswith("debug"):
+                self.assertIn(profile, options)
+
 
 class ReportingTests(OfflineTest):
     def test_report_keeps_outcomes_and_warns_for_changed_base_and_head(self):
@@ -351,6 +776,602 @@ class SchedulingTests(OfflineTest):
         self.assertTrue(results[1]["skip"])
         self.assertIn("missing tags", results[1]["error"])
         api.request.assert_called_once_with("HEAD", "/api/v0.2/remote-artifact-tokens/fixture/")
+
+
+
+class CollectionTests(OfflineTest):
+    def manifest(self):
+        return dict(submit_requested=True, lava_url=controller.LAVA, run_id="123", run_attempt="1", sha=HEAD,
+                    jobs=[dict(key="fixture", target="fixture-board", group="Example")])
+
+    def finished(self, manifest, job_id=7, state="Finished"):
+        identity = controller.request_identity(manifest)
+        controller.save_json(self.folder / "execution.json", identity | dict(
+            started=True, error="", jobs={"fixture": dict(id=job_id, state=state)}))
+
+    def test_reads_retry_transient_connection_failures_and_mutations_do_not(self):
+        api = controller.API("https://lava.example", "fixture")
+        response = Mock(ok=True, status_code=200)
+        failure = controller.requests.ConnectionError("name resolution failed")
+        with patch.object(api.session, "request", side_effect=[failure] * 4 + [response]) as request, \
+                patch.object(controller.time, "sleep") as sleep:
+            self.assertIs(api.request("GET", "/api/v0.2/system/whoami/"), response)
+        self.assertEqual(request.call_count, controller.READ_ATTEMPTS)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2, 4, 8])
+        with patch.object(api.session, "request", side_effect=failure) as request, \
+                patch.object(controller.time, "sleep"), self.assertRaisesRegex(RuntimeError, "connection failed"):
+            api.request("POST", "/api/v0.2/jobs/")
+        request.assert_called_once()
+
+    def test_collection_login_retries_transient_failures_only(self):
+        api = Mock(username="fixture-user")
+        with patch.object(controller, "lava", side_effect=[RuntimeError("GET /whoami/: connection failed"), api]), \
+                patch.object(controller.time, "sleep") as sleep:
+            self.assertEqual(controller.collection_api(), (api, ""))
+        sleep.assert_called_once_with(controller.COLLECT_RETRY_SECONDS)
+        for error in (ValueError("Grant this repository access"), controller.APIError("GET /whoami/: HTTP 401", 401)):
+            with self.subTest(error=str(error)), patch.object(controller, "lava", side_effect=error) as login, \
+                    patch.object(controller.time, "sleep") as sleep:
+                self.assertEqual(controller.collection_api(), (None, str(error)))
+            login.assert_called_once()
+            sleep.assert_not_called()
+
+    def test_collection_failure_keeps_results_collected_when_the_job_finished(self):
+        manifest = self.manifest()
+        self.finished(manifest)
+        rows = [dict(target="fixture-board", group="Example", coverage="Test", name="Example",
+                     counts={"pass": 3, "fail": 1}, job=7, errors=[])]
+        observed = [{"suite": "0_Example", "cases": [{"name": "Example", "result": "fail"}]}]
+        controller.save_collected(self.folder, manifest, "fixture", dict(id=7, state="Finished"), rows, observed)
+        with patch.object(controller, "collection_api", return_value=(None, "GET /whoami/: connection failed")):
+            controller.collect_jobs(self.folder, manifest)
+        results = json.loads((self.folder / "results.json").read_text())
+        self.assertEqual(results["rows"], rows)
+        self.assertEqual(results["evidence"], [{"job": 7, "results": observed}])
+        self.assertTrue(results["cleanup_complete"])
+
+    def test_saved_results_require_the_same_request_job_and_a_finished_job(self):
+        rows = [dict(target="fixture-board", group="Example", coverage="Test", name="Example",
+                     counts={"pass": 1}, job=7, errors=[])]
+        for case in ("other job", "other request", "running"):
+            with self.subTest(case=case):
+                manifest = self.manifest()
+                self.finished(manifest, job_id=8 if case == "other job" else 7,
+                              state="Running" if case == "running" else "Finished")
+                saved = manifest | dict(sha=BASE) if case == "other request" else manifest
+                controller.save_collected(self.folder, saved, "fixture", dict(id=7), rows, [])
+                with patch.object(controller, "collection_api", return_value=(None, "connection failed")):
+                    controller.collect_jobs(self.folder, manifest)
+                results = json.loads((self.folder / "results.json").read_text())
+                self.assertEqual([row["name"] for row in results["rows"]], ["Collection"])
+                self.assertEqual(results["rows"][0]["errors"], ["connection failed"])
+                self.assertEqual(results["cleanup_complete"], case != "running")
+                (self.folder / "collected.json").unlink()
+
+
+REBOOT_SUITE = "Runner/suites/Kernel/Reboot"
+REBOOT_YAML = f"{REBOOT_SUITE}/Reboot.yaml"
+SOURCE_URL = "https://github.com/example/testkit/archive/" + MERGE + ".tar.gz"
+
+
+def template_jobs():
+    """A rendered meta-qcom style job: QDL flash, login boot and a baseline test."""
+    return {"pre-merge-basic": {"device_type": "fixture-board", "timeouts": {"job": {"minutes": 60}}, "actions": [
+        {"deploy": {"to": "qdl", "qcomflash": {"url": "https://example.invalid/image.tar.gz"}}},
+        {"boot": {"method": "qdl", "ramdump": True, "ramdump_timeout": 1800, "timeout": {"minutes": 15}}},
+        {"boot": {"method": "minimal", "prompts": ["root@fixture"], "timeout": {"minutes": 15},
+                  "auto_login": {"login_prompt": "login:", "username": "root", "login_commands": ["true"]}}},
+        {"test": {"timeout": {"minutes": 10}, "definitions": [
+            {"name": "Baseline", "path": DEFINITION, "repository": SOURCE_URL, "from": "url"}]}}]}}
+
+
+def suite_documents(mode=None, params=("PHASE", "STATE_DIR")):
+    document = {"metadata": {"name": "Reboot", "format": "Lava-Test Test Definition 1.0"},
+                "params": {name: None for name in params} | {"PHASE": "arm"},
+                "run": {"steps": ["./run.sh --phase \"${PHASE}\" --state-dir \"${STATE_DIR}\""]}}
+    if mode:
+        document["testkit"] = {"reboot": {"mode": mode, "minutes": 7}}
+    return {REBOOT_YAML: document, DEFINITION: {"metadata": {"name": "Example"}, "run": {"steps": ["./run.sh"]}}}
+
+
+class RebootPreparationTests(unittest.TestCase):
+    config = {"groups": ["pre-merge-basic"], "addition_minutes": 20, "passive_definitions": []}
+
+    def append(self, documents, selections=None, path=REBOOT_YAML, suite=REBOOT_SUITE):
+        jobs = template_jobs()
+        manifest = preparation.append_tests(jobs, {suite: [f"{suite}/run.sh", path]}, documents,
+                                            {suite: [path]}, selections or {}, self.config, SOURCE_URL,
+                                            include_meta_qcom=False)
+        return jobs, manifest
+
+    def test_warm_and_power_cycle_layouts(self):
+        for mode in ("warm", "power-cycle"):
+            with self.subTest(mode=mode):
+                jobs, manifest = self.append(suite_documents(mode))
+                self.assertEqual(len(jobs), 1)
+                job = next(iter(jobs.values()))
+                kinds = [next(iter(action)) for action in job["actions"]]
+                self.assertEqual(kinds, ["deploy", "boot", "boot", "test", "boot", "test"])
+                arm, boot, verify = job["actions"][3]["test"], job["actions"][4]["boot"], job["actions"][5]["test"]
+                self.assertEqual(arm["timeout"], {"minutes": 20, "skip": True})
+                self.assertEqual(verify["timeout"], {"minutes": 7})
+                self.assertEqual(boot["reset"], mode == "power-cycle")
+                # The reboot login keeps the template's prompts and login commands.
+                template = template_jobs()["pre-merge-basic"]["actions"][2]["boot"]
+                self.assertEqual({key: value for key, value in boot.items() if key != "reset"}, template)
+                (armed,), (checked,) = arm["definitions"], verify["definitions"]
+                self.assertTrue(armed["name"].endswith("-arm") and checked["name"].endswith("-verify"))
+                self.assertEqual(armed["name"][:-4], checked["name"][:-7])
+                state = f"{preparation.OSTREE_WORKSPACE}/testkit-state/{armed['name'][:-4]}"
+                self.assertEqual(armed["params"], {"PHASE": "arm", "STATE_DIR": state})
+                self.assertEqual(checked["params"], {"PHASE": "verify", "STATE_DIR": state})
+                self.assertEqual(job["timeouts"]["job"]["minutes"], 60 + 20 + 15 + 7)
+                self.assertEqual(manifest[0]["definitions"], [armed["name"], checked["name"]])
+                self.assertEqual(manifest[0]["disposition"], f"added with {mode} reboot")
+
+    def test_crashdump_layout_ends_with_the_arm_phase(self):
+        jobs, manifest = self.append(suite_documents("crashdump"),
+                                     {REBOOT_SUITE: {"path": REBOOT_YAML, "group": "pre-merge-basic",
+                                                     "expected": ["Reboot"]}})
+        job = next(iter(jobs.values()))
+        self.assertEqual([next(iter(action)) for action in job["actions"]], ["deploy", "boot", "boot", "test"])
+        (armed,) = job["actions"][3]["test"]["definitions"]
+        self.assertEqual(armed["params"]["PHASE"], "arm")
+        self.assertEqual(armed["expected"], ["Reboot"])
+        # Arm timeout plus the 30 minute ramdump_timeout window.
+        self.assertEqual(job["timeouts"]["job"]["minutes"], 60 + 20 + 30)
+        self.assertEqual(manifest[0]["definitions"], [armed["name"]])
+
+    def test_crashdump_requires_a_ramdump_boot(self):
+        jobs = template_jobs()
+        jobs["pre-merge-basic"]["actions"][1]["boot"].pop("ramdump")
+        with self.assertRaisesRegex(ValueError, "ramdump enabled"):
+            preparation.append_tests(jobs, {REBOOT_SUITE: [REBOOT_YAML]}, suite_documents("crashdump"),
+                                     {REBOOT_SUITE: [REBOOT_YAML]}, {}, self.config, SOURCE_URL,
+                                     include_meta_qcom=False)
+
+    def test_reboot_declarations_are_validated(self):
+        for document, message in (
+                (suite_documents("sleep"), "mode must be one of"),
+                (suite_documents("warm", params=("PHASE",)), "PHASE and STATE_DIR"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                self.append(document)
+        for choice in ({"params": {"PHASE": "verify"}}, {"fresh_boot": False}):
+            with self.subTest(choice=choice), self.assertRaisesRegex(ValueError, "always runs it in an isolated job"):
+                self.append(suite_documents("warm"),
+                            {REBOOT_SUITE: {"path": REBOOT_YAML, "group": "pre-merge-basic"} | choice})
+
+    def test_reboot_suite_is_never_reused_from_a_shared_baseline_job(self):
+        jobs = template_jobs()
+        jobs["pre-merge-basic"]["actions"][3]["test"]["definitions"][0]["path"] = REBOOT_YAML
+        with self.assertRaisesRegex(ValueError, "cannot run in a shared meta-qcom job"):
+            preparation.append_tests(jobs, {REBOOT_SUITE: [f"{REBOOT_SUITE}/run.sh"]}, suite_documents("warm"),
+                                     {REBOOT_SUITE: [REBOOT_YAML]}, {}, self.config, SOURCE_URL,
+                                     include_meta_qcom=False)
+
+    def test_legacy_suites_are_unchanged(self):
+        documents = suite_documents()
+        plain = {path.replace("Reboot", "Plain"): document for path, document in documents.items()}
+        suite, path = REBOOT_SUITE.replace("Reboot", "Plain"), REBOOT_YAML.replace("Reboot", "Plain")
+        jobs, manifest = self.append(plain, path=path, suite=suite)
+        job = jobs["pre-merge-basic"]
+        expected = template_jobs()["pre-merge-basic"]
+        name = job["actions"][3]["test"]["definitions"][0]["name"]
+        expected["actions"][3] = {"test": {"timeout": {"minutes": 20}, "definitions": [
+            {"path": path, "params": {}, "name": name, "repository": SOURCE_URL,
+             "from": "url", "strip-components": 1}]}}
+        expected["timeouts"]["job"]["minutes"] = 80
+        self.assertEqual(job, expected)
+        self.assertEqual(manifest[0]["disposition"], "appended")
+        # A risky name still needs an explicit isolated selection.
+        risky = {path.replace("Reboot", "Crash"): document for path, document in documents.items()}
+        crash = REBOOT_SUITE.replace("Reboot", "Crash")
+        with self.assertRaisesRegex(ValueError, "explicit fresh_boot"):
+            self.append(risky, path=REBOOT_YAML.replace("Reboot", "Crash"), suite=crash)
+        jobs, manifest = self.append(risky, {crash: {"path": f"{crash}/Crash.yaml", "group": "pre-merge-basic",
+                                                     "fresh_boot": True}},
+                                     path=f"{crash}/Crash.yaml", suite=crash)
+        self.assertEqual(manifest[0]["disposition"], "added with fresh boot")
+        fresh = next(iter(jobs.values()))
+        self.assertEqual([next(iter(action)) for action in fresh["actions"]], ["deploy", "boot", "boot", "test"])
+        self.assertNotIn("skip", fresh["actions"][3]["test"]["timeout"])
+
+    def test_state_directory_follows_the_job_workspace(self):
+        job = template_jobs()["pre-merge-basic"]
+        self.assertEqual(preparation.reboot_state_dir(job, "x"), "/var/lib/lava-testkit/testkit-state/x")
+        job["context"] = {"lava_test_results_dir": "/home/lava-%s"}
+        self.assertEqual(preparation.reboot_state_dir(job, "x"), "/home/testkit-state/x")
+        job = {"actions": [{"boot": {"method": "minimal"}}]}
+        self.assertEqual(preparation.reboot_state_dir(job, "x"), "/testkit-state/x")
+
+
+def lava_case(name, result, **metadata):
+    return {"name": name, "result": result, "metadata": yaml.safe_dump(metadata)}
+
+
+class RebootResultTests(unittest.TestCase):
+    def collect(self, mode, arm=(), verify=None, lava=(), health="Complete"):
+        definitions = [dict(name="pr-Reboot-abc-arm", path=REBOOT_YAML, coverage="PR addition", expected=[],
+                            reboot=dict(mode=mode, phase="arm"))]
+        actions = [{"deploy": {}}, {"boot": {}}, {"boot": {}},
+                   {"test": {"timeout": {"minutes": 5, "skip": True},
+                             "definitions": [{"name": "pr-Reboot-abc-arm"}]}}]
+        suites = {"lava": list(lava), "3_pr-Reboot-abc-arm": list(arm)}
+        if mode != "crashdump":
+            definitions.append(dict(name="pr-Reboot-abc-verify", path=REBOOT_YAML, coverage="PR addition",
+                                    expected=[], reboot=dict(mode=mode, phase="verify")))
+            actions += [{"boot": {}}, {"test": {"definitions": [{"name": "pr-Reboot-abc-verify"}]}}]
+            if verify is not None:
+                suites["5_pr-Reboot-abc-verify"] = list(verify)
+        api = Mock()
+        listing = [{"id": index, "name": name} for index, name in enumerate(suites)]
+
+        def pages(path, **kwargs):
+            if path.endswith("/suites/"):
+                return listing
+            return suites[listing[int(path.rstrip("/").split("/")[-2])]["name"]]
+
+        api.pages.side_effect = pages
+        job = dict(id=9, state="Finished", health=health, definition=yaml.safe_dump({"actions": actions}))
+        entry = dict(target="fixture-board", group="pre-merge-basic-pr-Reboot-abc", definitions=definitions)
+        rows, _ = controller.collect_results(api, job, entry)
+        return {row["name"]: row for row in rows}
+
+    def test_warm_verdict_comes_from_the_verify_phase(self):
+        reset = [lava_case("lava-test-shell", "fail", level="4.1"), lava_case("4_pr-Reboot-abc-arm", "fail")]
+        rows = self.collect("warm", arm=[lava_case("Reboot", "pass")], verify=[lava_case("Reboot", "fail")],
+                            lava=reset)
+        arm, verify = rows["pr-Reboot-abc-arm"], rows["pr-Reboot-abc-verify"]
+        self.assertEqual([case["name"] for case in arm["tests"]], ["Reboot_Arm"])
+        self.assertEqual(arm["errors"], [])
+        self.assertEqual(verify["counts"], {"fail": 1})
+        # The skipped arm timeout is not reported as an infrastructure failure.
+        self.assertNotIn("Deploy/boot/execution", rows)
+
+    def test_interrupted_arm_does_not_hide_the_verify_result(self):
+        rows = self.collect("power-cycle", verify=[lava_case("Reboot", "pass")])
+        self.assertEqual(rows["pr-Reboot-abc-arm"]["errors"], ["The arm phase published no result before the board reset"])
+        self.assertEqual(rows["pr-Reboot-abc-verify"]["counts"], {"pass": 1})
+
+    def test_missing_verify_phase_is_interrupted_with_the_reason(self):
+        rows = self.collect("warm", arm=[lava_case("Reboot", "pass")],
+                            lava=[lava_case("job", "fail", error_msg="auto-login-action timed out after 900 seconds")],
+                            health="Incomplete")
+        verify = rows["pr-Reboot-abc-verify"]
+        self.assertEqual(verify["execution_status"], "INTERRUPTED")
+        self.assertIn("did not return to a login shell after the warm reset", verify["errors"][0])
+        self.assertIn("auto-login-action timed out", verify["errors"][0])
+        self.assertIn("Deploy/boot/execution", rows)
+
+    def test_crashdump_verdict(self):
+        ramdump_pass, ramdump_fail = [lava_case("ramdump", "pass")], [lava_case("ramdump", "fail")]
+        for arm, lava, result, reason in (
+                ("pass", ramdump_pass, "pass", ""),
+                ("skip", (), "skip", ""),
+                ("fail", ramdump_pass, "fail", "arm phase failed"),
+                ("pass", ramdump_fail, "fail", "ramdump capture failed"),
+                ("pass", (), "fail", "recorded no ramdump")):
+            with self.subTest(arm=arm, lava=lava):
+                rows = self.collect("crashdump", arm=[lava_case("Reboot", arm)], lava=lava)
+                verdict = rows["pr-Reboot-abc"]
+                self.assertEqual(verdict["tests"], [{"name": "Reboot", "result": result}])
+                self.assertEqual(verdict["counts"], {result: 1})
+                self.assertIn(reason, verdict["reason"])
+                self.assertEqual([case["name"] for case in rows["pr-Reboot-abc-arm"]["tests"]], ["Reboot_Arm"])
+        rows = self.collect("crashdump")
+        self.assertIn("no crash-dump verdict", rows["pr-Reboot-abc"]["errors"][0].lower())
+
+    def test_legacy_rows_are_unchanged(self):
+        api = Mock()
+        api.pages.side_effect = lambda path, **kwargs: (
+            [{"id": 0, "name": "lava"}, {"id": 1, "name": "1_Example"}] if path.endswith("/suites/") else
+            [lava_case("Example", "pass")] if "/suites/1/" in path else [])
+        job = dict(id=9, state="Finished", health="Complete",
+                   definition=yaml.safe_dump({"actions": [{"test": {"definitions": [{"name": "Example"}]}}]}))
+        entry = dict(target="fixture-board", group="pre-merge-basic",
+                     definitions=[dict(name="Example", path=DEFINITION, coverage="PR addition", expected=[])])
+        rows, _ = controller.collect_results(api, job, entry)
+        self.assertEqual(rows, [dict(target="fixture-board", group="pre-merge-basic", coverage="PR addition",
+                                     name="Example", counts={"pass": 1}, errors=[], job=9,
+                                     tests=[lava_case("Example", "pass")], execution_status=None)])
+
+
+VIDEO_SUITES = ("Runner/suites/Multimedia/Video/Video_Runtime_PM_Validation",
+                "Runner/suites/Multimedia/Video/Video_Driver_Rebind_Validation")
+VIDEO_CLIPS = "/home/testkit-media/video_clips_iris.tar.gz"
+QLI_MEDIA = "https://qli-prod-artifacts.qualcomm.com/qli-prd-kernel-gh-artifacts/test/"
+
+
+def lifecycle_documents(steps=None):
+    """The two lifecycle YAMLs as PR #707 adds them, keyed by definition path."""
+    documents = {}
+    for suite in VIDEO_SUITES:
+        name = PurePosixPath(suite).name
+        documents[f"{suite}/{name}.yaml"] = {
+            "metadata": {"name": name, "format": "Lava-Test Test Definition 1.0"},
+            "params": {"STREAMS": VIDEO_CLIPS, "CODEC": "h264", "APP": None,
+                       "APP_FALLBACK_DIR": "/home/testkit-media/tools/Lava_binaries"},
+            "run": {"steps": steps or [
+                f"cd {suite}",
+                './run.sh ${STREAMS:+--streams "${STREAMS}"} ${APP:+--app "${APP}"} '
+                '${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} || true']}}
+    return documents | {DEFINITION: {"metadata": {"name": "Example"}, "run": {"steps": ["./run.sh"]}}}
+
+
+class MediaStagingTests(unittest.TestCase):
+    def stage(self, documents, params=None, paths=None):
+        job = template_jobs()["pre-merge-basic"]
+        job["actions"][0]["deploy"]["rootfs_image"] = "image/rootfs.img"
+        definitions = job["actions"][-1]["test"]["definitions"]
+        for path in paths if paths is not None else [path for path in documents if path != DEFINITION]:
+            definitions.append({"name": PurePosixPath(path).stem, "path": path, "repository": SOURCE_URL,
+                                "from": "url", "params": dict(params or {})})
+        bundles = {"video": dict(url=QLI_MEDIA + "test-media-assets/video_clips_iris.tar.gz", sha256sum="1" * 64),
+                   "test_binaries": dict(url=QLI_MEDIA + "Test_binaries.tar.gz", sha256sum="2" * 64,
+                                         directory="/home/testkit-media/tools/bin")}
+        resolve = Mock(side_effect=bundles.__getitem__)
+        with redirect_stdout(io.StringIO()):
+            preparation.stage_media(job, documents, resolve, "fixture-token-name")
+        return job, {item["name"]: item.get("params", {}) for item in definitions}, resolve
+
+    def test_lifecycle_defaults_stage_clips_and_tool_fallback(self):
+        job, params, resolve = self.stage(lifecycle_documents())
+        self.assertEqual(sorted(call.args[0] for call in resolve.call_args_list), ["test_binaries", "video"])
+        overlays = job["actions"][0]["deploy"]["qcomflash"]["overlays"]
+        self.assertEqual(overlays["testkit-video"]["path"], VIDEO_CLIPS)
+        self.assertEqual(overlays["testkit-video"]["format"], "file")
+        self.assertEqual(overlays["testkit-video"]["headers"], {"QLIAuthorization": "fixture-token-name"})
+        self.assertEqual(overlays["testkit-test_binaries"]["path"], "/home/testkit-media/tools")
+        for suite in VIDEO_SUITES:
+            self.assertEqual(params[PurePosixPath(suite).name],
+                             {"STREAMS": VIDEO_CLIPS, "APP_FALLBACK_DIR": "/home/testkit-media/tools/bin"})
+        self.assertEqual(params["Baseline"], {})
+
+    def test_lifecycle_overrides_are_kept(self):
+        for override, staged in (({"STREAMS": "/data/clips"}, ["test_binaries"]),
+                                 ({"APP": "/opt/iris_v4l2_test"}, ["video"]),
+                                 ({"APP_FALLBACK_DIR": "/opt/tools"}, ["video"]),
+                                 ({"STREAMS": "/data/clips", "APP": "/opt/iris_v4l2_test"}, [])):
+            with self.subTest(override=override):
+                job, params, resolve = self.stage(lifecycle_documents(), override)
+                self.assertEqual(sorted({call.args[0] for call in resolve.call_args_list}), staged)
+                for suite in VIDEO_SUITES:
+                    for key, value in override.items():
+                        self.assertEqual(params[PurePosixPath(suite).name][key], value)
+                if not staged:
+                    self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+
+    def test_lifecycle_yaml_must_consume_the_staged_parameter(self):
+        with self.assertRaisesRegex(ValueError, "does not consume STREAMS"):
+            self.stage(lifecycle_documents(steps=['./run.sh ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"}']))
+
+    def test_jobs_without_media_suites_are_unchanged(self):
+        job, params, resolve = self.stage(lifecycle_documents(), paths=[])
+        resolve.assert_not_called()
+        self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+        self.assertEqual(params, {"Baseline": {}})
+
+
+def qdl_job(root, stages=("",)):
+    """A meta-qcom QDL job, with a QDL boot per flash stage below the bundle root."""
+    boots = [{"boot": {"method": "qdl", "firehose_program": "prog_firehose_ddr.elf",
+                       "rawprogram": "rawprogram0.xml rawprogram1.xml", "patch": "patch0.xml patch1.xml",
+                       "path": f"{root}/{stage}" if stage else root, "storage": "spinor" if stage else "ufs"}}
+             for stage in stages]
+    return {"actions": [{"deploy": {"to": "qdl", "rootfs_image": f"{root}/rootfs.img",
+                                    "qcomflash": {"url": "https://example.invalid/image.tar.gz"}}},
+                        *boots, {"boot": {"method": "minimal"}}, {"test": {"definitions": []}}]}
+
+
+class FlashVariantTests(unittest.TestCase):
+    ROOT = "qcom-multimedia-image-rb3gen2-core-kit"
+    MACHINE = ('QCOM_FLASH_VARIANTS ?= "core-kit vision-kit industrial-kit industrial-mezz-kit"\n'
+               'QCOM_FLASH_VARIANT_CDT[vision-kit] = "cdt_vision_kit"\n')
+    IMAGE_CLASS = 'create_qcomflash_variants() {\n        vdir="variants/$name"\n}\n'
+
+    def setUp(self):
+        self.config = json.loads((ROOT / ".github/ci/lava-pr-validation.json").read_text(encoding="utf-8"))
+
+    def resolve(self, target="rb3gen2-core-kit", machine=None, image_class=None, build=None):
+        # None keeps the fixture file, False removes it from the commit.
+        files = {f"conf/machine/{target}.conf": self.MACHINE if machine is None else machine or None,
+                 "classes-recipe/image_types_qcom.bbclass":
+                     self.IMAGE_CLASS if image_class is None else image_class or None}
+
+        def read(gh, repository, revision, path):
+            self.assertEqual(repository, "qualcomm-linux/meta-qcom")
+            self.reads.append((revision, path))
+            if files.get(path) is None:
+                raise controller.APIError("Not Found", 404)
+            return files[path]
+
+        self.reads = []
+        output = io.StringIO()
+        with patch.object(preparation, "producer_file", side_effect=read), redirect_stdout(output):
+            resolved = preparation.resolve_flash_variants(
+                Mock(), self.config, {"sha": "f" * 40} if build is None else build, target)
+        return resolved, output.getvalue()
+
+    def apply(self, job, group="pre-merge-camera", variant=None):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            applied = preparation.apply_flash_variant(job, "rb3gen2-core-kit", group,
+                                                      variant or {"name": "vision-kit", "programmer": ""})
+        return applied, output.getvalue()
+
+    def test_camera_on_rb3gen2_flashes_the_listed_vision_kit_variant(self):
+        resolved, _ = self.resolve()
+        self.assertEqual(resolved, {"pre-merge-camera": {"name": "vision-kit", "programmer": ""}})
+        job = qdl_job(self.ROOT)
+        applied, output = self.apply(job, variant=resolved["pre-merge-camera"])
+        self.assertTrue(applied)
+        self.assertIn("Flash variant: rb3gen2-core-kit pre-merge-camera uses variants/vision-kit", output)
+        boot = job["actions"][1]["boot"]
+        self.assertEqual(boot["path"], f"{self.ROOT}/variants/vision-kit")
+        # Variant XMLs keep the root names and its programmer copy, and the
+        # rootfs, where media and the LAVA overlay are applied, stays shared.
+        expected = qdl_job(self.ROOT)
+        expected["actions"][1]["boot"]["path"] = boot["path"]
+        self.assertEqual(job, expected)
+
+    def test_fallback_images_are_checked_at_their_own_commit(self):
+        build = {"sha": "f" * 40, "fallbacks": {"rb3gen2-core-kit": {"sha": "9" * 40}}}
+        resolved, _ = self.resolve(build=build)
+        self.assertIn("pre-merge-camera", resolved)
+        self.assertEqual({revision for revision, _ in self.reads}, {"9" * 40})
+
+    def test_root_is_kept_when_the_image_commit_lacks_the_variant(self):
+        for case, machine, image_class in (
+                ("older machine", 'QCOM_CDT_FILE = "cdt_core_kit"\n', None),
+                ("other boards", 'QCOM_FLASH_VARIANTS ?= "core-kit industrial-kit"\n', None),
+                ("unresolved append", self.MACHINE + 'QCOM_FLASH_VARIANTS:remove = "vision-kit"\n', None),
+                ("older image class", None, "create_qcomflash_pkg() {\n}\n"),
+                ("missing machine", False, None),
+                ("missing image class", None, False)):
+            with self.subTest(case=case):
+                resolved, output = self.resolve(machine=machine, image_class=image_class)
+                self.assertEqual(resolved, {})
+                self.assertIn("Flash variant: rb3gen2-core-kit pre-merge-camera keeps the bundle root", output)
+        resolved, output = self.resolve(build={})
+        self.assertEqual((resolved, self.reads), ({}, []))
+        self.assertIn("image commit unknown", output)
+
+    def test_producer_service_errors_are_not_hidden(self):
+        with patch.object(preparation, "producer_file", side_effect=controller.APIError("Bad gateway", 502)), \
+                self.assertRaises(controller.APIError):
+            preparation.resolve_flash_variants(Mock(), self.config, {"sha": "f" * 40}, "rb3gen2-core-kit")
+
+    def test_other_targets_and_groups_are_unchanged(self):
+        with patch.object(preparation, "producer_file") as read:
+            self.assertEqual(preparation.resolve_flash_variants(Mock(), self.config, {"sha": "f" * 40},
+                                                                "iq-9075-evk"), {})
+        read.assert_not_called()
+        resolved, _ = self.resolve()
+        self.assertEqual(set(resolved), {"pre-merge-camera"})
+
+    def test_root_is_kept_for_variant_less_layouts(self):
+        for case, job, variant in (
+                ("fastboot", {"actions": [{"deploy": {"to": "fastboot", "images": {}}},
+                                          {"boot": {"method": "fastboot"}}]}, None),
+                ("several root stages", qdl_job(self.ROOT, stages=("", "")), None),
+                ("programmer differs", qdl_job(self.ROOT), {"name": "vision-kit", "programmer": "other.elf"})):
+            with self.subTest(case=case):
+                original = yaml.safe_dump(job)
+                applied, output = self.apply(job, variant=variant)
+                self.assertFalse(applied)
+                self.assertIn("keeps the bundle root", output)
+                self.assertEqual(yaml.safe_dump(job), original)
+        # A subdirectory stage such as spinor is flashed as before.
+        job = qdl_job(self.ROOT, stages=("sail_nor", ""))
+        self.assertTrue(self.apply(job)[0])
+        self.assertEqual([action["boot"]["path"] for action in job["actions"][1:3]],
+                         [f"{self.ROOT}/sail_nor", f"{self.ROOT}/variants/vision-kit"])
+
+    def test_invalid_configuration_is_rejected(self):
+        for group, name in (("pre-merge-unknown", "vision-kit"), ("pre-merge-camera", "../vision-kit")):
+            with self.subTest(group=group, name=name):
+                config = dict(self.config, flash_variants={group: {"rb3gen2-core-kit": name}})
+                with self.assertRaisesRegex(ValueError, "Invalid flash variant"):
+                    preparation.resolve_flash_variants(Mock(), config, {"sha": "f" * 40}, "rb3gen2-core-kit")
+
+
+AIML_CPU = "Runner/suites/AI_ML/TFLite_Benchmark_CPU/AI_ML_Tflite_Benchmark_CPU_3_thread_inception_v3_quant.tflite.yaml"
+AIML_HTP = "Runner/suites/AI_ML/TFLite_Benchmark_QNNHTP/AI_ML_Tflite_Benchmark_QNNHTP_1_thread_yolov8_det_quantized.tflite.yaml"
+AIML_GRAPH = "/home/testkit-media/aiml/classification/inception-v3-w8a8.tflite"
+
+
+def aiml_documents(steps=None, assets=("inception-v3-w8a8.tflite", "missing-graph.tflite")):
+    """Benchmark YAMLs as PR #769 shapes them, each naming its bundled graph."""
+    documents = {}
+    for path, asset in zip((AIML_CPU, AIML_HTP), assets):
+        documents[path] = {
+            "metadata": {"name": PurePosixPath(path).stem, "format": "Lava-Test Test Definition 1.0"},
+            "params": {"TFLITE_TIMEOUT": "120", "TFLITE_MODEL": None, "TFLITE_MODEL_ASSET": asset},
+            "run": {"steps": steps or [
+                f"cd {PurePosixPath(path).parent}",
+                './run.sh --timeout "${TFLITE_TIMEOUT:-120}" ${TFLITE_MODEL:+--model "$TFLITE_MODEL"} || true']}}
+    return documents | {DEFINITION: {"metadata": {"name": "Example"}, "run": {"steps": ["./run.sh"]}}}
+
+
+class ModelStagingTests(unittest.TestCase):
+    def stage(self, documents, params=None):
+        job = template_jobs()["pre-merge-basic"]
+        job["actions"][0]["deploy"]["rootfs_image"] = "image/rootfs.img"
+        definitions = job["actions"][-1]["test"]["definitions"]
+        for path in (AIML_CPU, AIML_HTP):
+            definitions.append({"name": PurePosixPath(path).stem, "path": path, "repository": SOURCE_URL,
+                                "from": "url", "params": dict(params or {})})
+        bundles = {"aiml": dict(url=QLI_MEDIA + "AI_ML/classification.tar.gz", sha256sum="3" * 64,
+                                models={"inception-v3-w8a8.tflite": AIML_GRAPH})}
+        resolve = Mock(side_effect=bundles.__getitem__)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            preparation.stage_media(job, documents, resolve, "fixture-token-name")
+        return job, {item["name"]: item.get("params", {}) for item in definitions}, resolve, output.getvalue()
+
+    def test_named_graph_is_staged_and_unknown_graph_is_left_unset(self):
+        job, params, resolve, output = self.stage(aiml_documents())
+        resolve.assert_called_once_with("aiml")
+        overlay = job["actions"][0]["deploy"]["qcomflash"]["overlays"]["testkit-aiml"]
+        self.assertEqual(overlay, dict(url=QLI_MEDIA + "AI_ML/classification.tar.gz", sha256sum="3" * 64,
+                                       headers={"QLIAuthorization": "fixture-token-name"},
+                                       format="tar", compression="gz", path="/home/testkit-media/aiml"))
+        self.assertEqual(params[PurePosixPath(AIML_CPU).stem], {"TFLITE_MODEL": AIML_GRAPH})
+        self.assertEqual(params[PurePosixPath(AIML_HTP).stem], {})
+        self.assertIn("names missing-graph.tflite, the AI/ML bundle has inception-v3-w8a8.tflite", output)
+
+    def test_explicit_model_or_no_asset_is_not_staged(self):
+        for documents, override in ((aiml_documents(), {"TFLITE_MODEL": "/opt/models/own.tflite"}),
+                                    (aiml_documents(assets=(None, "")), {})):
+            with self.subTest(override=override):
+                job, params, resolve, output = self.stage(documents, override)
+                resolve.assert_not_called()
+                self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+                self.assertEqual(params[PurePosixPath(AIML_CPU).stem], override)
+
+    def test_yaml_must_consume_the_model_parameter(self):
+        with self.assertRaisesRegex(ValueError, "does not consume TFLITE_MODEL"):
+            self.stage(aiml_documents(steps=['./run.sh --timeout "${TFLITE_TIMEOUT:-120}"']))
+
+
+class ModelBundleTests(unittest.TestCase):
+    def inspect(self, members, saved=None, urls=None):
+        def download(url, access, download_path=None):
+            with tarfile.open(download_path, "w:gz") as archive:
+                for member in members:
+                    info = tarfile.TarInfo(member)
+                    info.size = 4
+                    archive.addfile(info, io.BytesIO(b"TFL3"))
+            return dict(sha256sum="4" * 64, bytes=Path(download_path).stat().st_size)
+        cache = {}
+        access = {}
+        with patch.object(preparation, "check_download", side_effect=download), redirect_stdout(io.StringIO()):
+            return preparation.media_asset("aiml", urls if urls is not None else {"aiml": QLI_MEDIA + "AI_ML/classification.tar.gz"},
+                                           saved, cache, access, access)
+
+    def test_graph_names_map_to_staged_paths(self):
+        metadata = self.inspect(["classification/inception-v3-w8a8.tflite", "./googlenet-w8a8.tflite",
+                                 "classification/labels.txt"])
+        self.assertEqual(metadata["models"], {
+            "googlenet-w8a8.tflite": "/home/testkit-media/aiml/googlenet-w8a8.tflite",
+            "inception-v3-w8a8.tflite": AIML_GRAPH})
+
+    def test_rejects_bundles_without_unique_graphs(self):
+        for members, message in ((["classification/labels.txt"], "no .tflite graphs"),
+                                 (["a/model.tflite", "b/model.tflite"], "model.tflite is ambiguous"),
+                                 (["a b/model.tflite"], "not a portable shell path")):
+            with self.subTest(members=members), self.assertRaisesRegex(ValueError, message):
+                self.inspect(members)
+
+    def test_presigned_urls_are_refused(self):
+        for query in ("X-Amz-Signature=abc&X-Amz-Credential=x", "Expires=1&Signature=s&Key-Pair-Id=k"):
+            with self.subTest(query=query), self.assertRaisesRegex(ValueError, "not a pre-signed URL"):
+                preparation.check_download(QLI_MEDIA + "AI_ML/classification.tar.gz?" + query, {"qli_token": "t"})
+
+    def test_rerun_without_a_pinned_bundle_needs_a_new_run(self):
+        with self.assertRaisesRegex(ValueError, "No aiml media bundle is pinned"):
+            self.inspect(["model.tflite"], urls={})
 
 
 if __name__ == "__main__":

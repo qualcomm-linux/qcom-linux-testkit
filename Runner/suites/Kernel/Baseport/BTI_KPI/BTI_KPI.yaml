@@ -1,0 +1,21 @@
+metadata:
+  name: BTI_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Measure BTI cost per CPU cluster: indirect call into a guarded PROT_BTI page over the same call into an unguarded page (median, min, max ns after warm-up)"
+  os:
+    - linux
+  scope:
+    - performance
+
+params:
+  SAMPLES: "15"
+  WARMUP: "3"
+  KPI_ITERATIONS: "1000000"
+  MAX_GUARDED_CALL_NS: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/BTI_KPI
+    - ./run.sh --samples "${SAMPLES}" --warmup "${WARMUP}" --kpi-iterations "${KPI_ITERATIONS}" ${MAX_GUARDED_CALL_NS:+--max-guarded-call-ns "${MAX_GUARDED_CALL_NS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh BTI_KPI.res || true

@@ -167,23 +167,57 @@ automatically. Uncheck `include_meta_qcom` to omit baseline tests. Advanced
 `selections` JSON remains available for parameters, tags or fresh-boot tests,
 but a suite must not appear in both inputs.
 
-The `distro` selector also accepts performance, catchall, RT, next-kernel,
-7.3 ES and U-Boot/FIT Yocto profiles. These use the exact selected profile's
+A suite whose test resets, reboots or crashes the board declares it in its YAML
+with `testkit: {reboot: {mode: warm|power-cycle|crashdump, minutes: N}}` and
+the `PHASE` and `STATE_DIR` params. The controller always runs it in its own
+job. The arm phase (`PHASE=arm`) records its state in `STATE_DIR` and triggers
+the event, in a test action whose timeout is skipped if the reset interrupts it.
+For `warm`, LAVA then waits for the board to reboot itself and log in again;
+for `power-cycle`, LAVA resets the board power first. The verify phase
+(`PHASE=verify`, timeout `minutes`) then checks the evidence and gives the
+suite's result. For `crashdump`, the arm phase is the last action, LAVA's QDL
+boot captures the crash dump during teardown, and the suite PASSes only when the
+arm phase passed and LAVA recorded a successful `ramdump`. The report also
+lists the arm phase as `<test>_Arm`. `STATE_DIR` is a persistent directory
+beside the LAVA test workspace, and selections cannot override `PHASE`,
+`STATE_DIR` or the isolated job.
+
+The `distro` selector also accepts performance, debug, catchall, RT,
+next-kernel, 7.3 ES and U-Boot/FIT Yocto profiles. The debug profiles build
+the kernel with `debug.config` and `qcom_debug.config` (for example DCC). meta-qcom
+publishes them only from its Extended Build, so an empty `nightly_run` selects
+the newest completed Extended Build for them. These use the exact selected profile's
 multimedia image directory, with matching main, LTS 6.18 or 7.3 ES targets and
-plans from meta-qcom. Targets use `devices_premerge` when declared, otherwise
-the matching test profile's `devices`. New machines use their pinned device
-templates without requiring a local board mapping, and still undergo Foundries
-device and tag checks before submission. Missing or unpublished board/profile
-images are reported without substituting another profile or an older build. Leave
-`nightly_run` empty for the newest completed producer, or select an explicit
-run/attempt that published the requested profile. The default remains
+plans from meta-qcom. The `meta-qcom` target selection uses `devices_premerge`
+when declared, otherwise the matching test profile's `devices`. Boards that
+meta-qcom tests only in its nightly `devices` list, such as newly enabled
+machines, can be named explicitly in `targets`. New machines use their pinned
+device templates without requiring a local board mapping, and still undergo
+Foundries device and tag checks before submission. A board whose device
+template is missing from the pinned lava-test-plans, or whose device type has
+no usable board in the lab, is skipped with the reason in the PR comment, and
+the other boards still run. The validation fails only when no board can run. Leave `nightly_run` empty for the
+newest completed producer. When that run did not build or publish a board, for
+example because the producer failed before its board jobs or one board build
+failed, that board uses the newest earlier completed run from the last 14 days
+that published it (`artifact_fallback_days`), and the PR comment names that
+run. An explicit run/attempt is never substituted, and another profile's
+images are never used. The default remains
 `meta-qcom-main`, and Debian, Ubuntu and CentOS remain separate native images.
+
+The `image_type` selector picks the Yocto image: `base` (multimedia), `overlay`
+(proprietary multimedia), `both`, or `container-orchestration`, which deploys
+`qcom-container-orchestration-image` from the same producer run for suites that
+need its container stack.
 
 Approval by a repository writer or maintainer automatically requests one
 PR-only validation per new approval, using the latest `meta-qcom-main`
 base and overlay multimedia images and enabled targets. A second approval of
 the same commit requests another run, while rerunning an already dispatched
-approval notification does not. Stale approvals and changes with no suite or
+approval notification does not. An approval does not dispatch when the same
+commit already has a pending or passing LAVA PR validation, for example from a
+manual or review-agent run. A failed, cancelled or timed-out validation still
+re-runs on approval. Stale approvals and changes with no suite or
 configured association do not submit jobs. The repository Actions variable
 `LAVA_APPROVAL_IMAGE_TYPE` can select `base`, `overlay` or `both` (default).
 Shared-only changes and tests needing explicit parameters use the manual workflow.
@@ -194,8 +228,11 @@ idle. Runs for the same PR remain serialized. Short request, reporting and
 recovery jobs run separately, and LAVA schedules the selected board jobs.
 
 New current-head requests test the exact GitHub merge candidate, combining the
-PR's runners, YAML and shared libraries with its captured base branch. Conflicts
-must be resolved before submitting hardware jobs. The controller itself runs
+PR's runners, YAML and shared libraries with its captured base branch. GitHub
+rebuilds merge candidates lazily after `main` moves. When the candidate stays on
+an older `main` commit, that candidate is tested and the report shows its real
+base with a base-changed warning. Conflicts must be resolved before submitting
+hardware jobs. The controller itself runs
 from trusted `main`, PR controller changes are checked separately by the
 secret-free **LAVA controller checks** workflow without reserving hardware.
 This offline check does not replace device validation.

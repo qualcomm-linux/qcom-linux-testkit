@@ -1,0 +1,21 @@
+metadata:
+  name: ZRAM_Swap_Reclaim_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate zram swap under cgroup memory reclaim, swap-in data integrity and swap slot release"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  ALGORITHM: "default"
+  WORK_MB: "64"
+  LIMIT_MB: "16"
+  REQUIRED: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/ZRAM_Swap_Reclaim_Validation
+    - ./run.sh --algorithm "${ALGORITHM}" --work-mb "${WORK_MB}" --limit-mb "${LIMIT_MB}" --required "${REQUIRED}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ZRAM_Swap_Reclaim_Validation.res || true

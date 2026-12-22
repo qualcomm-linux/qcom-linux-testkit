@@ -241,6 +241,11 @@ for ct_media_sys in /sys/bus/media/devices/media* /sys/class/media/media*; do
             continue
             ;;
         *)
+            if camera_rdi_subdev_nodes_missing "$ct_run_dir/${ct_media##*/}-topology.log"; then
+                camera_rdi_log_async_state || true
+                test_result_record FAIL "CAMSS $ct_media registered no subdevice nodes, its async notifier is incomplete, see [ASYNC] for the devices it waits on"
+                continue
+            fi
             test_result_record FAIL "TPG exists on $ct_media but no restorable CSID/RDI capture route was discovered, inspect the topology artifact"
             continue
             ;;
