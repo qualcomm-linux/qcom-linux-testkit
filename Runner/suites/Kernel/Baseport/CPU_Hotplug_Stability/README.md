@@ -12,6 +12,14 @@ cd Runner/suites/Kernel/Baseport/CPU_Hotplug_Stability
 cat CPU_Hotplug_Stability.res
 ```
 
+With `--duration S` iterations repeat until S seconds have passed. `--timeout`
+bounds the whole run and must be larger than the duration plus one iteration.
+A duration that does not leave a margin of `--idle-wait` + 3 s per cycled CPU
+below the timeout is rejected. A new iteration starts only when the time left
+covers the longest iteration so far plus that margin; when that stops the run
+before the duration, the PASS line says so. When the timeout is reached after
+the duration has passed, the run ends there without a FAIL.
+
 Each cycle checks:
 
 - offline: `cpuN/online` reads 0, the CPU leaves the online mask, a task

@@ -10,9 +10,9 @@ metadata:
 
 params:
   ITERATIONS: "5"  # offline/online cycles per CPU
-  DURATION: null  # seconds to keep iterating instead of a fixed count
+  DURATION: null  # seconds to keep iterating instead of a fixed count, must be below HOTPLUG_TIMEOUT
   HOTPLUG_CPUS: null  # Linux CPU list to cycle, default every hot-pluggable CPU
-  HOTPLUG_TIMEOUT: "1200"  # bound for the whole run, in seconds
+  HOTPLUG_TIMEOUT: "1200"  # bound for the whole run, in seconds, raise it above DURATION plus one iteration
 
 run:
   steps:
