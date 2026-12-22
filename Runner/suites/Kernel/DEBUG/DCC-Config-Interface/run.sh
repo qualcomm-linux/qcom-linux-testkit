@@ -206,6 +206,8 @@ else
 fi
 
 SRAM_FULL=0
+# Set when the accepted-instruction or enable checks could not run.
+coverage_skip=""
 if [ "$REJECT_LEAK" -eq 1 ]; then
     test_result_record SKIP "Invalid instructions were accepted on list $LIST, accepted-instruction and enable checks were not run"
 elif [ -n "$ADDRESS" ]; then
@@ -235,7 +237,8 @@ elif [ -n "$ADDRESS" ]; then
         test_result_record FAIL "Configured DCC list $LIST could not be enabled"
     fi
 else
-    test_result_record SKIP "No enabled qcom GCC node in the device tree and no --address, accepted-instruction and enable checks were not run"
+    coverage_skip="No enabled qcom GCC node in the device tree and no --address, accepted-instruction and enable checks were not run, pass --address with a register that is safe to read"
+    test_result_record SKIP "$coverage_skip"
 fi
 
 # config_reset clears every list, so disable all lists first and verify the
@@ -264,7 +267,8 @@ if dcc_restore "$OUT_DIR/snapshot"; then
     DCC_TOUCHED=0
     test_result_record PASS "DCC link lists match the pre-test configuration"
     if [ "$SRAM_FULL" -eq 1 ]; then
-        test_result_record SKIP "DCC SRAM is full with the kernel default lists enabled, the enable checks for list $LIST could not run"
+        coverage_skip="DCC SRAM is full with the kernel default lists enabled, the enable checks for list $LIST could not run"
+        test_result_record SKIP "$coverage_skip"
     fi
 else
     test_result_record FAIL "DCC link lists could not be restored, compare $OUT_DIR/snapshot with the current debugfs state"
@@ -284,4 +288,6 @@ else
     log_warn "Kernel log is unavailable, DCC driver messages during the test were not checked"
 fi
 
+# The rejection and reset checks alone do not cover the interface.
+[ -z "$coverage_skip" ] || test_result_finish_skip_unless_failed "$coverage_skip"
 test_result_finish
