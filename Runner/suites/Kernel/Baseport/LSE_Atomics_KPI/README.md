@@ -7,6 +7,9 @@ one shared counter and times each worker. `ldadd-private` repeats `LDADDAL`
 with all CPUs, each worker on its own 128-byte line, to show the
 uncontended scaling. Without the `atomics` hwcap the test is skipped.
 
+A measurement fails when a worker is not ready to start within 60 s, so a
+sample is never recorded with fewer contending workers than requested.
+
 Every sample must reach its exact total. After `--warmup` unmeasured samples,
 `--samples` samples give per row:
 

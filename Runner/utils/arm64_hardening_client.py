@@ -48,6 +48,7 @@ import mmap
 import os
 import resource
 import select
+import signal
 import struct
 import sys
 import time
@@ -708,6 +709,9 @@ def cmd_atomic_verify(args):
     return status
 
 
+KPI_READY_SECONDS = 60
+
+
 def cmd_atomic_kpi(args):
     code = Code(args.workdir)
     cpus = cpu_list(args.cpus)
@@ -761,7 +765,7 @@ def cmd_atomic_kpi(args):
         os.close(go_r)
         os.close(res_w)
         got = b""
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + KPI_READY_SECONDS
         while len(got) < args.workers and time.monotonic() < deadline:
             readable, _, _ = select.select([ready_r], [], [], 1.0)
             if readable:
@@ -769,9 +773,20 @@ def cmd_atomic_kpi(args):
                 if not chunk:
                     break
                 got += chunk
-        os.close(go_w)
         if got != b"r" * args.workers:
-            print("FAIL: only %d of %d KPI workers became ready in sample %d" % (got.count(b"r"), args.workers, sample))
+            # Stop the workers before the release, so none of them runs a
+            # sample that is not contended as requested.
+            print("FAIL: only %d of %d KPI workers became ready within %ds in sample %d" % (
+                got.count(b"r"), args.workers, KPI_READY_SECONDS, sample), flush=True)
+            for pid in pids:
+                os.kill(pid, signal.SIGKILL)
+            for pid in pids:
+                os.waitpid(pid, 0)
+            for fd in (go_w, ready_r, res_r):
+                os.close(fd)
+            status = 1
+            break
+        os.close(go_w)
         elapsed = {}
         blob = b""
         while True:
