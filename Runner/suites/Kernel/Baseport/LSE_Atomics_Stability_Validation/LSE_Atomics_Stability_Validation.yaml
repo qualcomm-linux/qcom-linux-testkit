@@ -1,7 +1,7 @@
 metadata:
   name: LSE_Atomics_Stability_Validation
   format: "Lava-Test Test Definition 1.0"
-  description: "Validate atomics stability: repeat mixed LSE, LL/SC and kernel FUTEX_WAKE_OP rounds on one shared counter from every online CPU for a bounded duration, with periodic hotplug of a secondary CPU, checking every total, file handles, slab, tasks and the kernel log"
+  description: "Validate atomics stability: repeat mixed LSE, LL/SC and kernel FUTEX_WAKE_OP rounds on one shared counter from every online CPU for a bounded duration, with periodic hotplug of a secondary CPU, checking every total, file handles, slab, tasks and the kernel log; skips without the atomics hwcap"
   os:
     - linux
   scope:

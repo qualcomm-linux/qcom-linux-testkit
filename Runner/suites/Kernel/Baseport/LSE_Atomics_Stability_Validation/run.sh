@@ -145,14 +145,12 @@ TEST_RESULT_CLEANUP=cleanup
 trap cleanup 0
 trap 'test_result_finish FAIL "Atomics stability validation interrupted"' HUP INT TERM
 
-CPUS=$(hardening_online_cpus)
-if [ "$(hardening_kv "$HARDENING_PROBE" atomics)" = 1 ]; then
-    OPS="ldadd cas llsc futex"
-else
+if [ "$(hardening_kv "$HARDENING_PROBE" atomics)" != 1 ]; then
     hardening_feature_absence lse || true
-    test_result_record SKIP "No Armv8.1 LSE atomics for user space (no atomics hwcap): $HARDENING_REASON. The rounds mix LL/SC and kernel FUTEX_WAKE_OP increments only"
-    OPS="llsc futex"
+    test_result_finish SKIP "No Armv8.1 LSE atomics for user space (no atomics hwcap): $HARDENING_REASON. LSE atomics stability cannot be validated"
 fi
+CPUS=$(hardening_online_cpus)
+OPS="ldadd cas llsc futex"
 HOTPLUG_CPU=""
 if [ "$HOTPLUG_EVERY" -gt 0 ]; then
     if HOTPLUG_CPU=$(hardening_hotplug_candidate); then

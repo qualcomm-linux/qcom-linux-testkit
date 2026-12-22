@@ -1,7 +1,7 @@
 metadata:
   name: LSE_Atomics_Concurrency_Validation
   format: "Lava-Test Test Definition 1.0"
-  description: "Validate atomics under contention: workers pinned to every online CPU increment one shared counter with LSE LDADDAL, LSE CASAL, LL/SC and the kernel FUTEX_WAKE_OP add, then all mixed under an exec and context-switch load, each round ending with the exact total and distinct fetched values"
+  description: "Validate atomics under contention: workers pinned to every online CPU increment one shared counter with LSE LDADDAL, LSE CASAL, LL/SC and the kernel FUTEX_WAKE_OP add, then all mixed under an exec and context-switch load, each round ending with the exact total and distinct fetched values; skips without the atomics hwcap"
   os:
     - linux
   scope:

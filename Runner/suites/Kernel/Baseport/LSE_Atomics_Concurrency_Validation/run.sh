@@ -6,7 +6,7 @@
 # CASAL, LL/SC LDAXR/STLXR and the kernel's FUTEX_WAKE_OP add, then all of
 # them mixed under a background exec and context-switch load. Every round must
 # end with the exact total, and every read-returning increment must have read
-# a distinct previous value.
+# a distinct previous value. CPUs without LSE atomics (no atomics hwcap) SKIP.
 
 SCRIPT_DIR="$(
     cd "$(dirname "$0")" || exit 1
@@ -119,17 +119,14 @@ TEST_RESULT_CLEANUP=cleanup
 trap cleanup 0
 trap 'test_result_finish FAIL "Atomics concurrency validation interrupted"' HUP INT TERM
 
+if [ "$(hardening_kv "$HARDENING_PROBE" atomics)" != 1 ]; then
+    hardening_feature_absence lse || true
+    test_result_finish SKIP "No Armv8.1 LSE atomics for user space (no atomics hwcap): $HARDENING_REASON. LSE atomics concurrency cannot be validated"
+fi
 CPUS=$(hardening_online_cpus)
 NCPU=$(printf '%s\n' "$CPUS" | tr ',' '\n' | grep -c .)
-if [ "$(hardening_kv "$HARDENING_PROBE" atomics)" = 1 ]; then
-    ROUNDS="ldadd cas llsc futex mixed"
-    MIX_OPS="ldadd cas llsc futex"
-else
-    hardening_feature_absence lse || true
-    test_result_record SKIP "No Armv8.1 LSE atomics for user space (no atomics hwcap): $HARDENING_REASON. Only the LL/SC, kernel FUTEX_WAKE_OP and mixed rounds run"
-    ROUNDS="llsc futex mixed"
-    MIX_OPS="llsc futex"
-fi
+ROUNDS="ldadd cas llsc futex mixed"
+MIX_OPS="ldadd cas llsc futex"
 log_info "$((NCPU * WORKERS_PER_CPU)) workers on CPUs $CPUS, rounds: $ROUNDS"
 LOG_MARK=$(kernel_log_mark || printf '0\n')
 

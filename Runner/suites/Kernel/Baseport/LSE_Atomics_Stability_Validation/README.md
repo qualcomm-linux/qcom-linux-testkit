@@ -7,6 +7,7 @@ every iteration one worker pinned to each online CPU increments one shared
 counter with LSE `LDADDAL` and `CASAL`, LL/SC `LDAXR`/`STLXR` and the
 kernel's `FUTEX_WAKE_OP` add, and the counter must reach the exact total
 with overlapping workers, each repeating its batch until all have started.
+Without the `atomics` hwcap the test is skipped.
 
 Every `--hotplug-every` iterations the highest-numbered secondary CPU with a
 writable `online` control goes offline for one round on the remaining CPUs

@@ -108,13 +108,11 @@ OUT_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") ||
 log_info "Evidence: $OUT_DIR"
 hardening_native_ready "$OUT_DIR" || test_result_finish SKIP "$HARDENING_REASON"
 log_info "Client probe: $HARDENING_PROBE"
-if [ "$(hardening_kv "$HARDENING_PROBE" atomics)" = 1 ]; then
-    OPS="ldadd cas llsc"
-else
+if [ "$(hardening_kv "$HARDENING_PROBE" atomics)" != 1 ]; then
     hardening_feature_absence lse || true
-    test_result_record SKIP "No Armv8.1 LSE atomics for user space (no atomics hwcap): $HARDENING_REASON. Only the LL/SC cost is measured"
-    OPS="llsc"
+    test_result_finish SKIP "No Armv8.1 LSE atomics for user space (no atomics hwcap): $HARDENING_REASON. LSE atomics cost cannot be measured"
 fi
+OPS="ldadd cas llsc"
 
 CPUS=$(hardening_online_cpus)
 NCPU=$(printf '%s\n' "$CPUS" | tr ',' '\n' | grep -c .)
@@ -152,7 +150,7 @@ for op in $OPS; do
         RUNS="$RUNS $op:$n"
     done
 done
-[ "${OPS%% *}" = ldadd ] && RUNS="$RUNS ldadd-private:$NCPU"
+RUNS="$RUNS ldadd-private:$NCPU"
 for run in $RUNS; do
     op=${run%:*}
     n=${run#*:}
