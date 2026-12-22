@@ -16347,8 +16347,14 @@ memory_load_size_mib() {
 #              from /dev/zero to /dev/null.
 #   latency:   lmbench "lat_mem_rd -t <size>M 16", a dependent-load pointer
 #              chase, else the bandwidth tools.
+# Every lmbench start calibrates its timer with CPU-only loops (about half a
+# second, longer than the memory phase of one run) unless ENOUGH, TIMING_O
+# and LOOP_O are set, which leaves a gap in the traffic on every run that a
+# bandwidth monitor sees as idle. The workers export ENOUGH (default
+# MEMORY_LOAD_LMBENCH_ENOUGH, 100000 us per timed interval), TIMING_O=0 and
+# LOOP_O=0 when the caller did not set them, so the memory stays loaded.
 # Sets MEMORY_LOAD_PIDS, MEMORY_LOAD_DIR and MEMORY_LOAD_TOOL (the tool, with
-# "pinned" or "unpinned"). Worker i writes the tool output to
+# "pinned" or "unpinned", and the lmbench interval). Worker i writes the tool output to
 # <dir>/memory-load-<i>.log. Call it directly, not in a command substitution,
 # and reap with memory_load_workers_stop. Returns 0 when the workers started,
 # 1 when no tool is available, 3 for invalid input.
@@ -16386,6 +16392,13 @@ memory_load_workers_start() {
         mlws_pin=pinned
     fi
     MEMORY_LOAD_TOOL="$mlws_tool $mlws_pin"
+    mlws_enough=""
+    case "$mlws_tool" in
+        bw_mem|lat_mem_rd)
+            mlws_enough=${ENOUGH:-${MEMORY_LOAD_LMBENCH_ENOUGH:-100000}}
+            MEMORY_LOAD_TOOL="$MEMORY_LOAD_TOOL ENOUGH=${mlws_enough}us"
+            ;;
+    esac
 
     mlws_i=0
     while [ "$mlws_i" -lt "$3" ]; do
@@ -16396,6 +16409,12 @@ memory_load_workers_start() {
         fi
         (
             mlww_child=""
+            if [ -n "${mlws_enough:-}" ]; then
+                ENOUGH=$mlws_enough
+                TIMING_O=${TIMING_O:-0}
+                LOOP_O=${LOOP_O:-0}
+                export ENOUGH TIMING_O LOOP_O
+            fi
             trap 'if [ -n "$mlww_child" ]; then kill "$mlww_child" 2>/dev/null; fi; exit 0' TERM
             mlww_end=$(($(get_monotonic_seconds) + mlws_seconds))
             while [ "$(get_monotonic_seconds)" -lt "$mlww_end" ]; do
