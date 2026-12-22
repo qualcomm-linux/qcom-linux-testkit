@@ -38,7 +38,8 @@ expected trap leaves no core dump or unhandled-signal kernel report. Checks
 whose instructions must not trap run in such a child too, so a wrong trap is
 reported by name instead of killing the worker. Workers started with --go
 print "ready" and wait for that file before the measured work, so a caller
-can start them together. The atomic counters are 64-bit.
+can start them together, and --seconds keeps them repeating that work for at
+least that long. The atomic counters are 64-bit.
 
 Errors are printed to stderr with "arm64_hardening_client:" and exit 1. Check
 failures are printed as "FAIL: ..." lines and exit 1.
@@ -633,6 +634,7 @@ def cmd_atomic_worker(args):
     home = pin(args.cpu)
     go_barrier(args.go, args.go_timeout)
     start = time.monotonic_ns()
+    busy_until = time.monotonic() + args.seconds
     status = 0
     if args.workers:
         # Count this worker as started, then repeat the batch until every
@@ -646,11 +648,14 @@ def cmd_atomic_worker(args):
         if args.op != "futex":
             total = (total + out[0]) & mask
             squares = (squares + out[1]) & mask
-        if not args.workers:
-            break
-        started = struct.unpack_from("<Q", area, ARRIVE_SLOT * SLOT_BYTES)[0]
+        started = args.workers
+        if args.workers:
+            started = struct.unpack_from("<Q", area, ARRIVE_SLOT * SLOT_BYTES)[0]
         if started >= args.workers:
-            break
+            # --seconds keeps every worker incrementing for that long.
+            if errors or time.monotonic() >= busy_until:
+                break
+            continue
         if time.monotonic() > deadline:
             print("FAIL: only %d of %d workers started within %ss" % (started, args.workers, args.go_timeout))
             status = 1
@@ -889,6 +894,7 @@ def cmd_pac_worker(args):
     home = pin(args.cpu)
     go_barrier(args.go, args.go_timeout)
     start = time.monotonic_ns()
+    busy_until = time.monotonic() + args.seconds
     fails = Failures()
     signed, gen = pac_vectors(sign, generic)
 
@@ -913,8 +919,10 @@ def cmd_pac_worker(args):
     for s, p in zip(signed, PAC_PTRS):
         if strip(s) != p:
             fails.add("XPACI of 0x%x gave 0x%x, not 0x%x" % (s, strip(s), p))
-    visited = 0
-    for _ in range(args.passes):
+    visited = passes = 0
+    # --seconds keeps the migrations going for that long, until a failure.
+    while passes < args.passes or (not fails and time.monotonic() < busy_until):
+        passes += 1
         for cpu in cpus:
             now = pin(cpu)
             if now != cpu:
@@ -986,8 +994,8 @@ def cmd_pac_worker(args):
     if fails:
         fails.summary()
         return 1
-    print("result ok cpu=%d cpus=%d visits=%d forged_pointer=%s corrupted_return=%s" % (
-        home, len(cpus), visited, trap_name(forged), trap_name(ret)))
+    print("result ok cpu=%d cpus=%d passes=%d visits=%d forged_pointer=%s corrupted_return=%s" % (
+        home, len(cpus), passes, visited, trap_name(forged), trap_name(ret)))
     return 0
 
 
@@ -1050,6 +1058,7 @@ def cmd_bti_worker(args):
     home = pin(args.cpu)
     go_barrier(args.go, args.go_timeout)
     start = time.monotonic_ns()
+    busy_until = time.monotonic() + args.seconds
     fails = Failures()
     if "bt" not in smaps_flags(code.guarded):
         fails.add("the PROT_BTI mapping at 0x%x has no bt VmFlag" % code.guarded)
@@ -1063,8 +1072,10 @@ def cmd_bti_worker(args):
     landing = code.fn(FN_U64, "ret42", guarded=True)
     bad = code.fn(FN_U64, "nolanding42", guarded=True)
     traps = {}
-    visited = 0
-    for _ in range(args.passes):
+    visited = passes = 0
+    # --seconds keeps the migrations going for that long, until a failure.
+    while passes < args.passes or (not fails and time.monotonic() < busy_until):
+        passes += 1
         for cpu in cpus:
             now = pin(cpu)
             if now != cpu:
@@ -1083,8 +1094,8 @@ def cmd_bti_worker(args):
     if fails:
         fails.summary()
         return 1
-    print("result ok cpu=%d cpus=%d visits=%d traps=%s" % (
-        home, len(cpus), visited, ",".join("%s:%d" % item for item in sorted(traps.items()))))
+    print("result ok cpu=%d cpus=%d passes=%d visits=%d traps=%s" % (
+        home, len(cpus), passes, visited, ",".join("%s:%d" % item for item in sorted(traps.items()))))
     return 0
 
 
@@ -1133,6 +1144,8 @@ def main():
         cmd.add_argument("--cpu", type=int, help="CPU to run on")
         cmd.add_argument("--go", help="start file to wait for after printing ready")
         cmd.add_argument("--go-timeout", type=float, default=120.0)
+        cmd.add_argument("--seconds", type=float, default=0.0,
+                         help="keep repeating the measured work for at least this long after the start")
 
     add("probe", cmd_probe)
     cmd = add("elfnote", cmd_elfnote, workdir=False)
