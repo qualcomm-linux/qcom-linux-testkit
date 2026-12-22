@@ -16315,6 +16315,25 @@ kernel_log_probe_error() {
     printf '%s\n' "$klpe_msg"
 }
 
+# kernel_log_device_pattern <device-name> <message-ere>
+# Print an extended regex, for kernel_log_probe_error or grep -E, that
+# matches a kernel message of the device named <device-name> whose text
+# matches <message-ere>. dev_printk prefixes every message with
+# "<driver-or-bus> <device-name>: ", so the name is matched whole after that
+# word with its ERE metacharacters escaped: "2-0008" does not match
+# "12-0008" and "c440000.spmi" does not match "c440000xspmi". The older
+# driver core form "<driver>: probe of <device-name> failed" also matches.
+# Both are anchored at the start of the message, after the line prefix of
+# dmesg ("<6>", "[    1.234567]", "[    T1]") or of the journal ("Dec 23
+# 10:00:00 host kernel: "), so a message of another device that mentions
+# the name in its text does not match.
+kernel_log_device_pattern() {
+    kldp_name=$(printf '%s\n' "$1" | sed 's/[][\\.*^$+?(){}|]/\\&/g')
+    kldp_pre='^(<[0-9]+>)?(\[[^]]*\] *)*(([^ ]+ +){2,4}kernel: (\[[^]]*\] *)*)?'
+    printf '%s[^ ]* %s: .*(%s)|%s[^ ]+: probe of %s failed\n' \
+        "$kldp_pre" "$kldp_name" "$2" "$kldp_pre" "$kldp_name"
+}
+
 # kernel_log_has_pattern <extended-regex>
 # Return 0 on a match, 1 when the available log has no match, and 2 when
 # the kernel log was not captured.
