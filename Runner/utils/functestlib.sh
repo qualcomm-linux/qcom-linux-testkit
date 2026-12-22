@@ -16649,26 +16649,31 @@ clock_ns_resolution() {
     esac
 }
 
-# system_resource_growth <before> <after> <max-file-handles> <max-tasks> <max-slab-kB> <max-kernel-kB>
+# system_resource_growth <before> <after> <max-file-handles> <max-tasks> <max-slab-kB> <max-kernel-kB> [<max-sunreclaim-kB>]
 # Compare two system_resource_snapshot lines and print one line per counter
 # whose growth exceeds its limit, as "<counter> <before> -> <after> (limit +<n>)".
-# File handles, tasks, slab_kb and kernel_kb are judged. MemAvailable is not:
-# it also falls when page cache or unrelated processes grow. A judged counter
-# unreadable in either snapshot is reported as "<counter> unreadable".
+# File handles, tasks, slab_kb and kernel_kb are judged against their
+# limits. An empty or "-" limit leaves that counter unjudged, for a caller
+# that only reports it. sunreclaim_kb is judged only when the optional
+# seventh limit is given. MemAvailable is not judged: it also falls when
+# page cache or unrelated processes grow. A judged counter unreadable in
+# either snapshot is reported as "<counter> unreadable".
 # Returns 1 when anything was printed.
 # shellcheck disable=SC2317
 system_resource_growth() {
-    printf '%s\n%s\n' "$1" "$2" | awk -v lfh="$3" -v lth="$4" -v lsl="$5" -v lkm="$6" '
+    printf '%s\n%s\n' "$1" "$2" | awk -v lfh="$3" -v lth="$4" -v lsl="$5" -v lkm="$6" -v lsu="${7:-}" '
         {
             for (f = 1; f <= NF; f++) {
                 if (split($f, kv, "=") == 2) v[NR, kv[1]] = kv[2]
             }
         }
         END {
-            split("file_handles tasks slab_kb kernel_kb", name, " ")
-            lim[1] = lfh; lim[2] = lth; lim[3] = lsl; lim[4] = lkm
+            split("file_handles tasks slab_kb kernel_kb sunreclaim_kb", name, " ")
+            lim[1] = lfh; lim[2] = lth; lim[3] = lsl; lim[4] = lkm; lim[5] = lsu
             bad = 0
-            for (i = 1; i <= 4; i++) {
+            for (i = 1; i <= 5; i++) {
+                # An empty or "-" limit reports the counter without judging it.
+                if (lim[i] == "" || lim[i] == "-") continue
                 b = v[1, name[i]]; a = v[2, name[i]]
                 if (b !~ /^[0-9]+$/ || a !~ /^[0-9]+$/) {
                     printf "%s unreadable\n", name[i]
@@ -16696,6 +16701,48 @@ system_resource_summary() {
         srsu_out="$srsu_out${srsu_out:+, }$srsu_f $(system_resource_field "$1" "$srsu_f") -> $(system_resource_field "$2" "$srsu_f")"
     done
     printf '%s\n' "$srsu_out"
+}
+
+# system_resource_slope <counter> <series-file>
+# Fit a kB counter of system_resource_snapshot lines, such as sunreclaim_kb,
+# against a work count by least squares and print "<bytes per count>
+# <samples> <count span>". <series-file> holds one "<count> <snapshot>" line
+# per sample, for example the line cycles done when the snapshot was taken.
+# A slope judges steady growth over many samples, which a comparison of two
+# snapshots cannot separate from the noise of other kernel users. Samples
+# whose counter is unreadable are skipped. Returns 1 when fewer than 3
+# samples remain or their counts do not differ.
+# shellcheck disable=SC2317
+system_resource_slope() {
+    awk -v c="$1" '
+        $1 ~ /^[0-9]+$/ {
+            for (f = 2; f <= NF; f++) {
+                if (split($f, kv, "=") == 2 && kv[1] == c && kv[2] ~ /^[0-9]+$/) {
+                    n++
+                    x[n] = $1
+                    y[n] = kv[2] * 1024
+                    sx += x[n]
+                    sy += y[n]
+                    break
+                }
+            }
+        }
+        END {
+            if (n < 3) exit 1
+            mx = sx / n
+            my = sy / n
+            for (i = 1; i <= n; i++) {
+                sxx += (x[i] - mx) * (x[i] - mx)
+                sxy += (x[i] - mx) * (y[i] - my)
+            }
+            if (sxx <= 0) exit 1
+            lo = x[1]; hi = x[1]
+            for (i = 2; i <= n; i++) {
+                if (x[i] < lo) lo = x[i]
+                if (x[i] > hi) hi = x[i]
+            }
+            printf "%.1f %d %d\n", sxy / sxx, n, hi - lo
+        }' "$2"
 }
 
 # cpu_load_start <cpu>...
