@@ -186,7 +186,7 @@ fi
 if grep -q '^UNRESUMED ' "$OUT_DIR/calls.txt"; then
     test_result_record FAIL "SCM call(s) slept on the waitqueue and were never resumed: $(awk '/^UNRESUMED / && n < 3 { printf "%s%s", sep, $0; sep = "; "; n++ }' "$OUT_DIR/calls.txt")"
 fi
-waitq=$(awk '$1 == "WAITQ" { print $2 " sleep(s), " $3 " resume(s)" }' "$OUT_DIR/calls.txt")
+waitq=$(awk '$1 == "WAITQ" { print $2 " sleep(s), " $3 " resume(s), " $4 " resume request(s), " $5 " get-context request(s)" }' "$OUT_DIR/calls.txt")
 log_info "SCM waitqueue: $waitq"
 
 if [ -n "$mark" ] && kernel_log_since "$mark" "$OUT_DIR/kernel-during-test.log" 2>/dev/null; then
