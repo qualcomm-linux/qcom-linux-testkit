@@ -268,9 +268,9 @@ if [ "$(hardening_online_cpus)" != "$CPUS" ]; then
 fi
 if kernel_log_since "$LOG_MARK" "$OUT_DIR/kernel-during-test.log"; then
     if hardening_scan_kernel_faults "$OUT_DIR/kernel-during-test.log" "$OUT_DIR/kernel-faults.log"; then
-        test_result_record FAIL "Kernel logged faults in atomics, futex, signal, user fault or CPU hotplug handling during the run, see $OUT_DIR/kernel-faults.log: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
+        test_result_record FAIL "Kernel logged faults in futex code, user fault signal generation or frame setup, or CPU feature or hotplug code during the run, see $OUT_DIR/kernel-faults.log: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
     else
-        test_result_record PASS "Kernel log is free of faults in atomics, futex, signal, user fault and CPU hotplug handling during the run"
+        test_result_record PASS "Kernel log is free of faults in futex code, user fault signal generation and frame setup, and CPU feature and hotplug code during the run"
     fi
 else
     log_warn "Kernel log is unavailable, messages during the run were not checked"

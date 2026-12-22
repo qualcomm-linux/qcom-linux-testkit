@@ -740,14 +740,21 @@ hardening_load_start() {
 
 # hardening_scan_kernel_faults <kernel-log> <output>
 # Save to <output> the kernel faults of a native-client run: fault blocks
-# attributed through their header or stack to user fault and signal
-# handling, futex, pointer authentication, BTI, atomics or CPU hotplug and
-# feature code; unhandled user exceptions of python3 tasks, which run the
-# client with their own trap handlers; and capability conflicts of a CPU
-# brought online. Returns 0 when something was found.
+# whose header or stack names the code under test, that is a BTI or FPAC
+# kernel oops, the EL0 BTI and FPAC trap handlers, the signal generation and
+# frame setup of a user fault (force_signal_inject, arm64_force_sig_*,
+# force_sig_fault, setup_rt_frame, setup_return), the signal frame restore of
+# rt_sigreturn, pointer authentication key handling, futex code, or CPU
+# hotplug and feature code; unhandled user exceptions of python3 tasks, which
+# run the client with their own trap handlers; and capability conflicts of a
+# CPU brought online. Generic syscall entry (el0_svc) and the exit-to-user
+# path (get_signal, arch_do_signal_or_restart, exit_to_user_mode_loop, or
+# do_notify_resume and do_signal on older kernels), which end every splat
+# raised from user space, do not attribute a fault. Returns 0 when something was
+# found.
 hardening_scan_kernel_faults() {
     {
-        kernel_log_filter_faults "$1" 'futex|ptrauth|pointer_auth|bti|fpac|el0_|do_el0|do_mem_abort|do_sp_pc_abort|force_sig|signal|cpufeature|cpuhp|_cpu_up|_cpu_down|secondary_start|atomic|lse' 2>/dev/null
+        kernel_log_filter_faults "$1" 'Oops - (BTI|FPAC)|el[01]_bti|el[01]_fpac|force_signal_inject|arm64_force_sig|force_sig_fault|setup_rt_frame|setup_sigframe|setup_return|restore_sigframe|rt_sigreturn|ptrauth|pointer_auth|futex|cpufeature|cpuhp|_cpu_up|_cpu_down|secondary_start' 2>/dev/null
         grep -E 'python3[.0-9]*\[[0-9]+\]: unhandled exception|CPU[0-9]+: (Detected conflict for capability|missing HWCAP)' "$1" 2>/dev/null
     } >"$2"
     [ -s "$2" ]

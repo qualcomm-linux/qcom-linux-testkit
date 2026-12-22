@@ -22,8 +22,8 @@ then:
 Meanwhile a background load of exec loops and `stress-ng --switch` (when
 installed) runs on every CPU. The test passes when every worker passed, the
 workers overlapped, the background load ran without a failure and the kernel
-log has no fault attributed to BTI, signal or user fault handling. Without
-the `bti` hwcap the test is skipped.
+log has no fault attributed to BTI or the signal generation and frame setup
+of user faults. Without the `bti` hwcap the test is skipped.
 The skip reason names the cause: a kernel command line override (such as
 `arm64.nobti`), a disabled kernel option, which is a platform
 configuration gap, or no system-wide support, with the CPU MIDRs (a

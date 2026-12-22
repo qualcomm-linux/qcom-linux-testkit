@@ -28,8 +28,9 @@ installed) keeps new processes with their own keys switching on every CPU.
 The test passes when every worker passed, the workers overlapped, every
 worker's signature set differs from all others (exec gives each process its
 own keys), the background load ran without a failure and the kernel log has
-no fault attributed to pointer authentication, signal or user fault
-handling. Without the `paca` hwcap the test is skipped.
+no fault attributed to pointer authentication, the FPAC trap or the signal
+generation and frame setup of user faults. Without the `paca` hwcap the test
+is skipped.
 The skip reason names the cause: a kernel command line override (such as
 `arm64.nopauth`), a disabled kernel option, which is a platform
 configuration gap, or no system-wide support, with the CPU MIDRs (a

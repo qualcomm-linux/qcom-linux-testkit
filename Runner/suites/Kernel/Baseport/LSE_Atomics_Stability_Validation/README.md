@@ -16,9 +16,9 @@ brought back online on exit.
 
 Every `--health-every` iterations, allocated file handles
 (`/proc/sys/fs/file-nr`) must stay within `--max-file-growth` and the kernel
-log must have no fault attributed to atomics, futex, signal, user fault or
-CPU hotplug handling, including capability conflicts of a CPU brought
-online. At the end unreclaimable slab and the task count must stay within
+log must have no fault attributed to futex code, user fault signal
+generation or frame setup, or CPU feature or hotplug code, including
+capability conflicts of a CPU brought online. At the end unreclaimable slab and the task count must stay within
 their limits and the online CPUs must be unchanged. The first failing
 iteration is reported and its evidence kept. `iterations.tsv` holds one row
 per iteration.

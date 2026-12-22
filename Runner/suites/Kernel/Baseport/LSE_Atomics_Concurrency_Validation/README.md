@@ -24,12 +24,14 @@ Each round passes when:
   0 to total-1 each once (sum and sum of squares), so no two increments read
   the same value.
 
-The kernel log of the run must have no fault attributed to atomics, futex,
-signal or user fault handling. Without the `atomics` hwcap (Armv8.0 CPUs)
-the LSE rounds are skipped and the LL/SC, futex and mixed rounds still run.
-The skip reason names the cause, a disabled kernel option (a platform
-configuration gap) or no system-wide support, with the CPU MIDRs (a
-capability is system-wide only when every core type has it).
+The kernel log of the run must have no fault attributed to futex code, the
+signal generation and frame setup of user faults or CPU feature code; a
+warning of another driver that merely entered through a system call does not
+count. Without the `atomics` hwcap (Armv8.0 CPUs) the LSE rounds are skipped
+and the LL/SC, futex and mixed rounds still run. The skip reason names the
+cause, a disabled kernel option (a platform configuration gap) or no
+system-wide support, with the CPU MIDRs (a capability is system-wide only when
+every core type has it).
 
 The workers are the bundled `Runner/utils/arm64_hardening_client.py`, which
 runs small AArch64 routines through python3 ctypes, because the images ship
