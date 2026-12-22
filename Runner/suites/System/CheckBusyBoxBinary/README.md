@@ -3,23 +3,24 @@
 
 # check_busybox_binary
 
-Checks that the DUT exposes an executable BusyBox symlink named /bin/busybox or /usr/bin/busybox pointing to a file named busybox.nosuid.
+Checks that the DUT exposes an executable BusyBox binary. It accepts a standalone binary or a symlink, in standard locations or on `PATH`, and verifies the binary identifies itself as BusyBox.
 
 ## Requirements
 
-- The DUT must provide the BusyBox binary at one of the checked paths.
+- The DUT must provide an executable BusyBox binary in `/bin`, `/usr/bin`, or `PATH`.
+- Set `REQUIRE_BUSYBOX=true` when BusyBox is required by the selected target; otherwise a missing binary is reported as SKIP.
 - The testkit Runner directory, including init_env and shared utilities, must be available.
 - The suite directory must be writable for the result file and diagnostics.
 
 ## Test procedure
 
-The runner checks that the candidate is a symbolic link, that its target basename is busybox.nosuid, and that the resolved target is a regular executable file. A dangling symlink, a non-executable target, or a differently named target fails.
+The runner checks standard BusyBox paths and then `PATH`, requires an executable regular file, and checks its `--help` output for the BusyBox identity. Standalone binaries and symlinked installations are both supported. A missing, non-executable, or non-BusyBox command fails.
 
 The check runs locally on the DUT and does not use adb.
 
 ## Outcome
 
-PASS requires an executable BusyBox symlink to busybox.nosuid at /bin/busybox or /usr/bin/busybox. FAIL means no qualifying link exists or its target cannot be verified. This runner has no SKIP path.
+PASS requires an executable BusyBox binary. FAIL means an executable candidate is not BusyBox, or BusyBox was required but missing. SKIP means BusyBox is optional and absent.
 
 ## Results
 

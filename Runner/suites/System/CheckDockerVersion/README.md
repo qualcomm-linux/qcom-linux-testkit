@@ -3,11 +3,12 @@
 
 # CheckDockerVersion
 
-Checks that the Docker CLI is installed and reports a numeric version.
+Checks that the Docker CLI reports a numeric version when Docker is part of the target image.
 
 ## Requirements
 
-- The Docker CLI must be installed and runnable by the test user. The daemon is not required for docker --version.
+- When Docker is installed, its CLI must be executable by the test user. The daemon is not required for `docker --version`.
+- Set `REQUIRE_DOCKER=true` when the selected target is required to include Docker; otherwise a missing CLI is reported as SKIP.
 - The testkit Runner directory, including init_env and shared utilities, must be available.
 - The suite directory must be writable for the result file and diagnostics.
 
@@ -17,7 +18,7 @@ The runner executes docker --version with a ten-second deadline. It requires suc
 
 ## Outcome
 
-PASS requires docker --version to complete and report a numeric version. FAIL means the CLI is unavailable, times out, exits unsuccessfully, or returns an invalid version line. This runner has no SKIP path.
+PASS requires docker --version to complete and report a numeric version. FAIL means Docker was required but is missing, or an installed CLI times out, exits unsuccessfully, or returns an invalid version line. SKIP means Docker is optional and absent.
 
 ## Results
 

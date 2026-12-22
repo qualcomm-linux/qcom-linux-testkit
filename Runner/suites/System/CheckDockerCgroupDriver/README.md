@@ -3,11 +3,12 @@
 
 # CheckDockerCgroupDriver
 
-Checks the cgroup driver reported by the Docker daemon on the DUT.
+Checks the cgroup driver reported by the Docker daemon when Docker is part of the target image.
 
 ## Requirements
 
-- The Docker CLI must be installed.
+- When Docker is installed, its CLI must be available.
+- Set `REQUIRE_DOCKER=true` when the selected target is required to include Docker; otherwise a missing CLI is reported as SKIP.
 - The Docker daemon must be running and accessible to the test user.
 - Docker must be configured to use the systemd cgroup driver.
 - The testkit Runner directory, including init_env and shared utilities, must be available.
@@ -21,7 +22,7 @@ This test validates Docker configuration only. It does not inspect Kubernetes or
 
 ## Outcome
 
-PASS requires docker info to complete and report Cgroup Driver: systemd. FAIL means the Docker CLI or accessible daemon is unavailable, the command times out, or another cgroup driver is reported. This runner has no SKIP path.
+PASS requires docker info to complete and report Cgroup Driver: systemd. FAIL means Docker was required but is missing, or the installed CLI cannot reach the daemon, times out, or reports another cgroup driver. SKIP means Docker is optional and absent.
 
 ## Results
 

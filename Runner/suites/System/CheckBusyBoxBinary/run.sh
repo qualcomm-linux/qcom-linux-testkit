@@ -55,44 +55,68 @@ fail_test() {
     test_result_finish FAIL "$1"
 }
 
-if ! command -v readlink >/dev/null 2>&1; then
-    fail_test "readlink command not found on the DUT"
+log_info "Starting $TESTNAME"
+log_info "Checking for an executable BusyBox binary (symlink or standalone)"
+
+BUSYBOX_PATH=""
+BUSYBOX_HELP="$RUN_DIR/busybox-help.log"
+BUSYBOX_CANDIDATE_FOUND=0
+find_busybox_binary() {
+    for candidate in /bin/busybox /usr/bin/busybox /bin/busybox.nosuid /usr/bin/busybox.nosuid; do
+        [ -f "$candidate" ] && [ -x "$candidate" ] || continue
+        BUSYBOX_CANDIDATE_FOUND=1
+        candidate_help=$("$candidate" --help 2>&1) || :
+        case "$candidate_help" in
+            *BusyBox*)
+                BUSYBOX_PATH="$candidate"
+                printf '%s\n' "$candidate_help" > "$BUSYBOX_HELP"
+                return 0
+                ;;
+        esac
+    done
+
+    candidate=$(command -v busybox 2>/dev/null) || candidate=""
+    if [ -n "$candidate" ] && [ -f "$candidate" ] && [ -x "$candidate" ]; then
+        BUSYBOX_CANDIDATE_FOUND=1
+        candidate_help=$("$candidate" --help 2>&1) || :
+        case "$candidate_help" in
+            *BusyBox*)
+                BUSYBOX_PATH="$candidate"
+                printf '%s\n' "$candidate_help" > "$BUSYBOX_HELP"
+                return 0
+                ;;
+        esac
+    fi
+    return 1
+}
+
+find_busybox_binary
+BUSYBOX_SEARCH_STATUS=$?
+if [ "$BUSYBOX_SEARCH_STATUS" -ne 0 ]; then
+    if [ "$BUSYBOX_CANDIDATE_FOUND" -eq 1 ]; then
+        fail_test "An executable candidate was found but did not identify itself as BusyBox"
+    fi
+    case "${REQUIRE_BUSYBOX:-false}" in
+        1|true|TRUE|yes|YES)
+            fail_test "BusyBox is required by this plan but no executable binary was found"
+            ;;
+        *)
+            test_result_finish SKIP "BusyBox is not installed on this DUT; set REQUIRE_BUSYBOX=true when this plan requires BusyBox"
+            ;;
+    esac
 fi
 
-log_info "Starting $TESTNAME"
-log_info "Checking for an executable BusyBox symlink to busybox.nosuid"
+if [ -L "$BUSYBOX_PATH" ]; then
+    log_info "Found executable BusyBox symlink at $BUSYBOX_PATH"
+else
+    log_info "Found standalone BusyBox executable at $BUSYBOX_PATH"
+fi
+log_file_with_label_escaped BUSYBOX-HELP "$BUSYBOX_HELP"
 
-BUSYBOX_LINK=""
-for candidate in /bin/busybox /usr/bin/busybox; do
-    if [ ! -L "$candidate" ]; then
-        if [ -e "$candidate" ]; then
-            log_info "$candidate exists but is not a symbolic link"
-        fi
-        continue
-    fi
-
-    target=$(readlink "$candidate" 2>/dev/null) ||
-        fail_test "Could not read the symlink target for $candidate"
-    target_name=${target##*/}
-
-    if [ "$target_name" != "busybox.nosuid" ]; then
-        log_info "$candidate points to $target_name, not busybox.nosuid"
-        continue
-    fi
-    if [ ! -f "$candidate" ] || [ ! -x "$candidate" ]; then
-        log_info "$candidate does not resolve to an executable regular file"
-        continue
-    fi
-
-    BUSYBOX_LINK="$candidate"
-    log_info "Found executable BusyBox symlink at $candidate"
-    break
-done
-
-if [ -z "$BUSYBOX_LINK" ]; then
-    fail_test "No executable symlink to busybox.nosuid was found in /bin or /usr/bin"
+if [ ! -s "$BUSYBOX_HELP" ]; then
+    fail_test "BusyBox did not produce its help/version identification"
 fi
 
 capture_kernel_diagnostics
-test_result_record PASS "Executable BusyBox symlink to busybox.nosuid is present"
+test_result_record PASS "An executable BusyBox binary is available at $BUSYBOX_PATH"
 test_result_finish

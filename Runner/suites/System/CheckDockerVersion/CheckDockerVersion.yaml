@@ -4,11 +4,12 @@
 metadata:
   name: CheckDockerVersion
   format: "Lava-Test Test Definition 1.0"
-  description: "Verify the Docker CLI reports a numeric version"
+  description: "Verify the Docker CLI reports a numeric version when Docker is installed"
   maintainer:
     - "Qualcomm Linux Testkit"
 
-params: {}
+params:
+  REQUIRE_DOCKER: "false"
 
 run:
   steps:
@@ -16,7 +17,8 @@ run:
     - cd "$REPO_PATH/Runner/suites/System/CheckDockerVersion"
     - rm -f CheckDockerVersion.res
     - chmod +x ./run.sh
-    - ./run.sh || true
+    - REQUIRE_DOCKER="${REQUIRE_DOCKER:-false}" ./run.sh || true
     - grep -Eq '^CheckDockerVersion (PASS|FAIL|SKIP)$' CheckDockerVersion.res
     - cat CheckDockerVersion.res
     - '"$REPO_PATH/Runner/utils/send-to-lava.sh" CheckDockerVersion.res --strict --expected-testcase-id CheckDockerVersion'
+    - if grep -Eq '^CheckDockerVersion FAIL$' CheckDockerVersion.res; then lava-test-raise 'CheckDockerVersion failed'; fi

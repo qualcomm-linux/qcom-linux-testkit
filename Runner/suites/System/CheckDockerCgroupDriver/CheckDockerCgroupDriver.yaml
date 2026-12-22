@@ -4,11 +4,12 @@
 metadata:
   name: CheckDockerCgroupDriver
   format: "Lava-Test Test Definition 1.0"
-  description: "Verify Docker reports systemd as its cgroup driver"
+  description: "Verify Docker reports systemd as its cgroup driver when Docker is installed"
   maintainer:
     - "Qualcomm Linux Testkit"
 
-params: {}
+params:
+  REQUIRE_DOCKER: "false"
 
 run:
   steps:
@@ -16,7 +17,8 @@ run:
     - cd "$REPO_PATH/Runner/suites/System/CheckDockerCgroupDriver"
     - rm -f CheckDockerCgroupDriver.res
     - chmod +x ./run.sh
-    - ./run.sh || true
+    - REQUIRE_DOCKER="${REQUIRE_DOCKER:-false}" ./run.sh || true
     - grep -Eq '^CheckDockerCgroupDriver (PASS|FAIL|SKIP)$' CheckDockerCgroupDriver.res
     - cat CheckDockerCgroupDriver.res
     - '"$REPO_PATH/Runner/utils/send-to-lava.sh" CheckDockerCgroupDriver.res --strict --expected-testcase-id CheckDockerCgroupDriver'
+    - if grep -Eq '^CheckDockerCgroupDriver FAIL$' CheckDockerCgroupDriver.res; then lava-test-raise 'CheckDockerCgroupDriver failed'; fi

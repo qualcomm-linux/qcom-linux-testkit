@@ -54,8 +54,18 @@ TMP_FILE=""
 cleanup_temp_file() {
     if [ -n "${TMP_FILE:-}" ] &&
        { [ -e "$TMP_FILE" ] || [ -L "$TMP_FILE" ]; }; then
-        rm -f "$TMP_FILE" >/dev/null 2>&1 ||
-            log_warn "Could not remove test-owned temporary file: $TMP_FILE"
+        if [ -n "${BUSYBOX_PATH:-}" ]; then
+            if [ -n "${RM_PATH:-}" ]; then
+                "$RM_PATH" -f "$TMP_FILE" >/dev/null 2>&1 ||
+                    log_warn "Could not remove test-owned temporary file: $TMP_FILE"
+            else
+                "$BUSYBOX_PATH" rm -f "$TMP_FILE" >/dev/null 2>&1 ||
+                    log_warn "Could not remove test-owned temporary file: $TMP_FILE"
+            fi
+        else
+            rm -f "$TMP_FILE" >/dev/null 2>&1 ||
+                log_warn "Could not remove test-owned temporary file: $TMP_FILE"
+        fi
     fi
     TMP_FILE=""
 }
@@ -78,19 +88,11 @@ trap 'cleanup_temp_file; exit 129' HUP
 trap 'cleanup_temp_file; exit 130' INT
 trap 'cleanup_temp_file; exit 143' TERM
 
-if ! command -v readlink >/dev/null 2>&1; then
-    fail_test "readlink command not found on the DUT"
-fi
-if ! command -v grep >/dev/null 2>&1; then
-    fail_test "grep command not found on the DUT"
-fi
-if ! command -v mktemp >/dev/null 2>&1; then
-    fail_test "mktemp command not found on the DUT"
-fi
-
 find_busybox_applet() {
     applet_name="$1"
     APPLET_PATH=""
+
+    command -v readlink >/dev/null 2>&1 || return 1
 
     for candidate in "/bin/$applet_name" "/usr/bin/$applet_name"; do
         [ -L "$candidate" ] || continue
@@ -111,20 +113,31 @@ find_busybox_applet() {
 
 find_busybox_binary() {
     BUSYBOX_PATH=""
+    BUSYBOX_CANDIDATE_FOUND=0
 
-    for candidate in /bin/busybox /usr/bin/busybox; do
-        [ -L "$candidate" ] || continue
-        link_target=$(readlink "$candidate" 2>/dev/null) || continue
-        target_name=${link_target##*/}
-        case "$target_name" in
-            busybox.nosuid|busybox.*)
-                if [ -f "$candidate" ] && [ -x "$candidate" ]; then
-                    BUSYBOX_PATH="$candidate"
-                    return 0
-                fi
-                ;;
+    for candidate in /bin/busybox /usr/bin/busybox /bin/busybox.nosuid /usr/bin/busybox.nosuid; do
+        [ -f "$candidate" ] && [ -x "$candidate" ] || continue
+        BUSYBOX_CANDIDATE_FOUND=1
+        candidate_help=$("$candidate" --help 2>&1) || :
+        case "$candidate_help" in
+        *BusyBox*)
+            BUSYBOX_PATH="$candidate"
+            return 0
+            ;;
         esac
     done
+
+    candidate=$(command -v busybox 2>/dev/null) || candidate=""
+    if [ -n "$candidate" ] && [ -f "$candidate" ] && [ -x "$candidate" ]; then
+        BUSYBOX_CANDIDATE_FOUND=1
+        candidate_help=$("$candidate" --help 2>&1) || :
+        case "$candidate_help" in
+        *BusyBox*)
+            BUSYBOX_PATH="$candidate"
+            return 0
+            ;;
+        esac
+    fi
     return 1
 }
 
@@ -140,17 +153,42 @@ run_busybox_utility() {
     fi
 }
 
+run_grep() {
+    if [ -n "${GREP_PATH:-}" ]; then
+        "$GREP_PATH" "$@"
+    else
+        "$BUSYBOX_PATH" grep "$@"
+    fi
+}
+
 log_info "Starting $TESTNAME"
 log_info "Checking BusyBox applet behavior on the DUT"
 
-if ! find_busybox_binary; then
-    fail_test "No executable BusyBox binary link was found in /bin or /usr/bin"
+find_busybox_binary
+BUSYBOX_SEARCH_STATUS=$?
+if [ "$BUSYBOX_SEARCH_STATUS" -ne 0 ]; then
+    if [ "$BUSYBOX_CANDIDATE_FOUND" -eq 1 ]; then
+        fail_test "An executable candidate was found but did not identify itself as BusyBox"
+    fi
+    case "${REQUIRE_BUSYBOX:-false}" in
+        1|true|TRUE|yes|YES)
+            fail_test "BusyBox is required by this plan but no executable binary was found"
+            ;;
+        *)
+            test_result_finish SKIP "BusyBox is not installed on this DUT; set REQUIRE_BUSYBOX=true when this plan requires BusyBox"
+            ;;
+    esac
 fi
 log_info "Using BusyBox binary at $BUSYBOX_PATH"
 
+GREP_PATH=$(command -v grep 2>/dev/null) || GREP_PATH=""
+if [ -z "$GREP_PATH" ] && ! printf '%s\n' BusyBox | "$BUSYBOX_PATH" grep -Fq BusyBox; then
+    fail_test "Neither a grep command nor the BusyBox grep applet is available"
+fi
+
 for utility in rm date uname ping echo; do
     if ! find_busybox_applet "$utility"; then
-        if ! "$BUSYBOX_PATH" --list 2>/dev/null | grep -Fxq "$utility"; then
+        if ! "$BUSYBOX_PATH" --list 2>/dev/null | run_grep -Fxq "$utility"; then
             fail_test "BusyBox applet $utility is neither linked in /bin or /usr/bin nor available in the BusyBox binary"
         fi
         APPLET_PATH=""
@@ -182,7 +220,7 @@ if ! run_busybox_utility uname "$UNAME_PATH" -s > "$UNAME_LOG" 2>&1; then
     log_file_with_label_escaped BUSYBOX-UNAME "$UNAME_LOG"
     fail_test "BusyBox uname -s exited unsuccessfully"
 fi
-if ! grep -Eq '^Linux$' "$UNAME_LOG"; then
+if ! run_grep -Eq '^Linux$' "$UNAME_LOG"; then
     log_file_with_label_escaped BUSYBOX-UNAME "$UNAME_LOG"
     fail_test "BusyBox uname -s did not report Linux"
 fi
@@ -194,14 +232,16 @@ if ! run_busybox_utility echo "$ECHO_PATH" "$ECHO_VALUE" > "$ECHO_LOG" 2>&1; the
     log_file_with_label_escaped BUSYBOX-ECHO "$ECHO_LOG"
     fail_test "BusyBox echo exited unsuccessfully"
 fi
-if ! grep -Fqx "$ECHO_VALUE" "$ECHO_LOG"; then
+if ! run_grep -Fqx "$ECHO_VALUE" "$ECHO_LOG"; then
     log_file_with_label_escaped BUSYBOX-ECHO "$ECHO_LOG"
     fail_test "BusyBox echo returned unexpected output"
 fi
 log_file_with_label_escaped BUSYBOX-ECHO "$ECHO_LOG"
 
-TMP_FILE=$(mktemp "$RUN_DIR/rm-test.XXXXXX") ||
+TMP_FILE="$RUN_DIR/rm-test.temporary"
+if ! (set -C; : > "$TMP_FILE") 2>/dev/null; then
     fail_test "Could not create the temporary file for the BusyBox rm test"
+fi
 if ! printf '%s\n' "temporary file for BusyBox rm test" > "$TMP_FILE"; then
     fail_test "Could not write the temporary file for the BusyBox rm test"
 fi

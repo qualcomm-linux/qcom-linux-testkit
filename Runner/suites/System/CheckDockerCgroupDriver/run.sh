@@ -55,11 +55,23 @@ fail_test() {
     test_result_finish FAIL "$1"
 }
 
-if ! command -v docker >/dev/null 2>&1; then
-    fail_test "docker command not found on the DUT"
-fi
 if ! command -v grep >/dev/null 2>&1; then
     fail_test "grep command not found on the DUT"
+fi
+
+DOCKER_PATH=$(command -v docker 2>/dev/null) || DOCKER_PATH=""
+if [ -z "$DOCKER_PATH" ]; then
+    case "${REQUIRE_DOCKER:-false}" in
+        1|true|TRUE|yes|YES)
+            fail_test "Docker is required by this plan but is not installed on the DUT"
+            ;;
+        *)
+            test_result_finish SKIP "Docker is not installed on this DUT; set REQUIRE_DOCKER=true when this plan requires Docker"
+            ;;
+    esac
+fi
+if [ ! -x "$DOCKER_PATH" ]; then
+    fail_test "docker was found at $DOCKER_PATH but is not executable"
 fi
 
 log_info "Starting $TESTNAME"
@@ -71,7 +83,7 @@ if ! : > "$DOCKER_INFO_LOG"; then
 fi
 
 BOUNDED_TIMEOUT_EXPIRED=0
-run_with_bounded_timeout 30 docker info > "$DOCKER_INFO_LOG" 2>&1
+run_with_bounded_timeout 30 "$DOCKER_PATH" info > "$DOCKER_INFO_LOG" 2>&1
 DOCKER_STATUS=$?
 DOCKER_TIMED_OUT=${BOUNDED_TIMEOUT_EXPIRED:-0}
 log_file_with_label_escaped DOCKER-INFO "$DOCKER_INFO_LOG"
