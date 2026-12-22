@@ -114,6 +114,7 @@ the suite replays the round's PD locator and notifier QRTR events
 (`[PDR-SSR-QRTR-EVENTS]`), the kernel lines of the processor and PDR
 (`[PDR-SSR-KERNEL]`) and the kernel fault blocks (`[PDR-SSR-FAULT]`). It
 prints each line only once.
+The final result line repeats the first FAIL line.
 
 Cleanup logs what it does. `[PDR-SSR-CLEANUP]` reports a QRTR watch it
 stopped, for example after a signal, and each processor it had to start
@@ -231,6 +232,10 @@ suite returns SKIP in these cases:
 
 A processor named in `--processors` that cannot be restarted is a SKIP line
 when other processors can be.
+
+An unknown option or an option without its value is a FAIL written to the
+result file (with the `--res-suffix` name when it was parsed before the
+error), so a mistyped job parameter still shows up as a failed testcase.
 
 Evidence goes under
 `results/PDR_SSR_Notification_Validation[_<SUFFIX>]/run-*/`:

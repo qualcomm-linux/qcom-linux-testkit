@@ -1,7 +1,7 @@
 metadata:
   name: Remoteproc_SSR_Notification_Validation_GPDSP1
   format: "Lava-Test Test Definition 1.0"
-  description: "Stop and start the gpdsp1 remote processor and check its SSCTL shutdown acknowledgement, the SSR event notifications of every running peer and the SMP2P handshakes; SKIP when the target has no running gpdsp1"
+  description: "Stop and start the gpdsp1 remote processor and check its SSCTL shutdown acknowledgement and the SMP2P handshakes and, on kernels with dynamic debug, that every running SSCTL peer accepts the SSR events (otherwise a SKIP line records that peer acceptance was not verified); SKIP when the target has no running gpdsp1"
   os:
     - linux
   scope:
