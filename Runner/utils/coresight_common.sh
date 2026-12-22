@@ -816,3 +816,29 @@ coresight_etr_restore_buffers() {
     : >"$1"
     return "$cerb_rc"
 }
+
+# coresight_etr_allocated_mode <kernel-log> <etr-name>
+# Print the buffer mode name (flat, tmc-sg, catu or resrv) of the last ETR
+# buffer <etr-name> allocated in a kernel log window. buf_mode_preferred is
+# only tried first: tmc_alloc_etr_buf() (coresight-tmc-etr.c) falls back to
+# flat, tmc-sg or catu without an error, and names the mode it used only in
+# the dynamic debug message "allocated buffer of size <n>KB in mode <m>",
+# where <m> is enum etr_mode. Enable that message with
+# kernel_dynamic_debug_enable coresight-tmc-etr.c. Return 1 when the window
+# has no allocation message for <etr-name>.
+coresight_etr_allocated_mode() {
+    awk -v etr="$2" '
+        index($0, "coresight " etr ": allocated buffer of size ") {
+            m = $0
+            sub(/.* in mode /, "", m)
+            sub(/[^0-9].*$/, "", m)
+            if (m != "") last = m
+        }
+        END {
+            if (last == "") exit 1
+            split("flat tmc-sg catu resrv", names, " ")
+            name = names[last + 1]
+            print (name != "" ? name : "mode-" last)
+        }
+    ' "$1"
+}
