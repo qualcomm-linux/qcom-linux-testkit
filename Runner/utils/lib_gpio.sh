@@ -1452,3 +1452,52 @@ gpio_kpi_rows() {
             printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", chip, drv, line, $2, v["samples"], v["median_us"], v["min_us"], v["max_us"]
         }' "$1"
 }
+
+# gpio_kpi_check <kpi-tsv> <chip> <line> <operation>:<max-us>...
+# Judge the medians of one line in a gpio_kpi_rows table and print one line
+# per violation:
+# - a ceiling: the median of <operation> is above <max-us>. An empty
+#   <max-us> or an operation that was not measured is not judged;
+# - the floor: the median of request, reconfigure or output_request is
+#   below that line's ioctl_floor median. These ioctls allocate or
+#   reconfigure the request in the pin controller, well above the
+#   GPIO_GET_CHIPINFO_IOCTL round trip (at least 2 us on Qualcomm boards),
+#   so a lower value means the sample did not time the operation. Value get
+#   and set stay within 1 us of the floor on fast TLMM controllers and are
+#   not judged against it.
+# Returns 1 when a violation was printed.
+gpio_kpi_check() {
+    gkc_tsv=$1
+    gkc_chip=$2
+    gkc_line=$3
+    shift 3
+    awk -F '\t' -v c="$gkc_chip" -v l="$gkc_line" -v specs="$*" '
+        $1 == c && $3 == l && $6 ~ /^[0-9.]+$/ {
+            med[$4] = $6
+        }
+        END {
+            bad = 0
+            n = split(specs, sp, " ")
+            for (i = 1; i <= n; i++) {
+                op = sp[i]
+                lim = op
+                sub(/:.*/, "", op)
+                sub(/^[^:]*:/, "", lim)
+                if (lim == "" || !(op in med)) continue
+                if (med[op] + 0 > lim + 0) {
+                    printf "%s median %s us exceeds the ceiling of %s us\n", op, med[op], lim
+                    bad = 1
+                }
+            }
+            if ("ioctl_floor" in med) {
+                split("request reconfigure output_request", fl, " ")
+                for (i = 1; i <= 3; i++) {
+                    if ((fl[i] in med) && med[fl[i]] + 0 < med["ioctl_floor"] + 0) {
+                        printf "%s median %s us is below the ioctl floor of %s us, the sample did not time the operation\n", fl[i], med[fl[i]], med["ioctl_floor"]
+                        bad = 1
+                    }
+                }
+            }
+            exit bad
+        }' "$gkc_tsv"
+}
