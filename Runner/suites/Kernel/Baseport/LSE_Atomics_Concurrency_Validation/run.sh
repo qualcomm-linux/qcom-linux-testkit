@@ -4,9 +4,10 @@
 # Validate atomics under contention on every CPU: workers pinned one per
 # online CPU increment one shared counter together with LSE LDADDAL, LSE
 # CASAL, LL/SC LDAXR/STLXR and the kernel's FUTEX_WAKE_OP add, then all of
-# them mixed under a background exec and context-switch load. Every round must
-# end with the exact total, and every read-returning increment must have read
-# a distinct previous value. CPUs without LSE atomics (no atomics hwcap) SKIP.
+# them mixed under a background exec and context-switch load, which the mixed
+# workers keep incrementing through. Every round must end with the exact
+# total, and every read-returning increment must have read a distinct previous
+# value. CPUs without LSE atomics (no atomics hwcap) SKIP.
 
 SCRIPT_DIR="$(
     cd "$(dirname "$0")" || exit 1
@@ -56,8 +57,10 @@ Usage: $0 [options]
                         rounds (default $ITERATIONS)
   --futex-iterations N  FUTEX_WAKE_OP increments per worker batch (default $FUTEX_ITERATIONS)
   --load-seconds S      Background exec and context-switch load during the
-                        mixed round, 0 runs it without load (default $LOAD_SECONDS)
-  --timeout S           Limit for each round (default $TIMEOUT)
+                        mixed round, whose workers keep incrementing for as
+                        long, 0 runs it without load (default $LOAD_SECONDS)
+  --timeout S           Limit for each round, at least --load-seconds + 10
+                        (default $TIMEOUT)
 EOF
 }
 
@@ -98,6 +101,8 @@ for spec in "workers-per-cpu:$WORKERS_PER_CPU:1" "iterations:$ITERATIONS:1" "fut
     esac
     [ "$val" -ge "$min" ] || test_result_finish FAIL "--$name must be at least $min, got $val"
 done
+[ "$TIMEOUT" -ge $((LOAD_SECONDS + 10)) ] ||
+    test_result_finish FAIL "--timeout $TIMEOUT must be at least --load-seconds + 10 ($((LOAD_SECONDS + 10))), the mixed round runs for --load-seconds"
 
 if ! CHECK_DEPS_NO_EXIT=1 check_dependencies awk grep sed sort uniq tr cat uname wc; then
     test_result_finish SKIP "Image-provided utilities for atomics concurrency validation are unavailable (awk grep sed sort uniq tr cat uname wc)"
@@ -133,14 +138,16 @@ LOG_MARK=$(kernel_log_mark || printf '0\n')
 for round in $ROUNDS; do
     rdir="$OUT_DIR/$round"
     ops=$round
+    busy=0
     [ "$round" = mixed ] && ops=$MIX_OPS
     if [ "$round" = mixed ] && [ "$LOAD_SECONDS" -gt 0 ]; then
         mkdir -p "$rdir" || test_result_finish FAIL "Cannot create $rdir"
         hardening_load_start "$LOAD_SECONDS" "$NCPU" "$rdir/load.log"
-        log_info "Round mixed ($ops) runs under $NCPU exec loops and, when installed, stress-ng --switch $NCPU for ${LOAD_SECONDS}s"
+        busy=$LOAD_SECONDS
+        log_info "Round mixed ($ops) runs under $NCPU exec loops and, when installed, stress-ng --switch $NCPU for ${LOAD_SECONDS}s, its workers increment for ${busy}s"
     fi
     round_ok=0
-    hardening_atomic_round "$rdir" "$CPUS" "$WORKERS_PER_CPU" "$ops" "$ITERATIONS" "$FUTEX_ITERATIONS" "$TIMEOUT" && round_ok=1
+    hardening_atomic_round "$rdir" "$CPUS" "$WORKERS_PER_CPU" "$ops" "$ITERATIONS" "$FUTEX_ITERATIONS" "$TIMEOUT" "$busy" && round_ok=1
     reason=$HARDENING_REASON
     if [ "$round" = mixed ] && [ "$LOAD_SECONDS" -gt 0 ]; then
         wait_pids_bounded $((LOAD_SECONDS + 60)) "$rdir/load-status.txt" "$HARDENING_LOAD_PID"

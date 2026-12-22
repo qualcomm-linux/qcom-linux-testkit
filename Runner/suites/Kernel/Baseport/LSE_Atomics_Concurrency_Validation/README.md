@@ -13,12 +13,14 @@ rounds are:
 | `cas` | Armv8.1 LSE `CASAL` loop |
 | `llsc` | LL/SC `LDAXR`/`STLXR` loop, the fallback without LSE |
 | `futex` | `FUTEX_WAKE_OP` with `FUTEX_OP_ADD`, so the kernel increments the user word (`arch/arm64/include/asm/futex.h`, a privileged user access) |
-| `mixed` | All of the above on the same counter from neighbouring CPUs, under a background load of exec loops and `stress-ng --switch` (when installed) |
+| `mixed` | All of the above on the same counter from neighbouring CPUs, under a background load of exec loops and `stress-ng --switch` (when installed); the workers keep incrementing for `--load-seconds` |
 
 Each round passes when:
 
 - every worker exits successfully and ran on its CPU;
-- the workers ran at the same time (their measured windows overlap);
+- the workers ran at the same time (their measured windows overlap, in the
+  mixed round for at least 80 % of `--load-seconds`, most of it under the
+  background load, which starts before them and lasts `--load-seconds`);
 - the counter holds exactly the sum of the increments the workers report
   (with futex workers modulo 2^32, because `FUTEX_WAKE_OP` adds to the low
   32-bit word);
@@ -57,7 +59,7 @@ no compiler. It maps them from a fresh file in the evidence directory.
 | `--iterations` | 1000000 | Increments per worker batch in the LDADDAL, CASAL and LL/SC rounds |
 | `--futex-iterations` | 50000 | FUTEX_WAKE_OP increments per worker batch |
 | `--load-seconds` | 20 | Background load during the mixed round, 0 disables it |
-| `--timeout` | 300 | Limit per round in seconds |
+| `--timeout` | 300 | Limit per round in seconds, at least `--load-seconds` + 10 |
 
 Evidence, with one directory per round, is under
 `./results/LSE_Atomics_Concurrency_Validation/run-*`, and the result in
