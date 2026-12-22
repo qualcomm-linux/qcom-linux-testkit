@@ -1,7 +1,7 @@
 metadata:
   name: Shadow_Call_Stack_Validation
   format: "Lava-Test Test Definition 1.0"
-  description: "Validate that the kernel is built with and uses shadow call stacks, with an opt-in LKDTM CFI_BACKWARD exercise"
+  description: "Validate that the kernel is built with and uses shadow call stacks, or with dynamic SCS leaves them to pointer authentication or BTI (boot capability or paca/bti hwcap), with an opt-in LKDTM CFI_BACKWARD exercise"
   os:
     - linux
   scope:
