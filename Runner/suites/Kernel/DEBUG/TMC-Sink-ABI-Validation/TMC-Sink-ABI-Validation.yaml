@@ -1,0 +1,18 @@
+metadata:
+  name: TMC-Sink-ABI-Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of the CoreSight TMC (ETF, ETR) sysfs ABI: mgmt registers, DEVID type against device name, RAM size against buffer_size, trigger_cntr, stop_on_flush, ETR buffer_size and buf_mode_preferred value and error paths, enable_sink cycling and a clean kernel log"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  CYCLES: 5  # enable_sink 1/0 cycles per TMC
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TMC-Sink-ABI-Validation
+    - ./run.sh --cycles "${CYCLES}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TMC-Sink-ABI-Validation.res || true
