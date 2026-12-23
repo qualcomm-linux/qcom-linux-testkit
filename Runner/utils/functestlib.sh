@@ -363,6 +363,21 @@ get_kernel_log() {
     fi
 }
 
+# kernel_module_tree_dir <release>
+# Prints the rootfs module directory installed for kernel <release>, checking
+# /lib/modules then /usr/lib/modules. Returns 0 when found, 1 when neither
+# exists and 3 when the release is omitted.
+kernel_module_tree_dir() {
+    [ -n "${1:-}" ] || return 3
+    for kmtd_base in /lib/modules /usr/lib/modules; do
+        if [ -d "$kmtd_base/$1" ]; then
+            printf '%s\n' "$kmtd_base/$1"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # Locate a kernel module file by name.
 # Supports uncompressed and commonly compressed module formats.
 # Optional second argument running forbids fallback to another kernel tree.
