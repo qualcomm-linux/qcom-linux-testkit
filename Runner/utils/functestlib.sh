@@ -20115,3 +20115,67 @@ kernel_dynamic_debug_restore() {
     done <"$2"
     return "$kddr_rc"
 }
+
+# cpu_stat_snapshot <out-file>
+# Save the per-CPU time counters of /proc/stat (cpuN user nice system idle
+# iowait irq softirq steal ...) for a later cpu_busy_percent comparison.
+# Returns 1 when /proc/stat has no per-CPU line or the file cannot be written.
+# shellcheck disable=SC2317
+cpu_stat_snapshot() {
+    grep '^cpu[0-9]' /proc/stat >"$1" 2>/dev/null && [ -s "$1" ]
+}
+
+# cpu_busy_percent <before-snapshot> <after-snapshot>
+# Print "cpuN busy-percent" for every CPU present in both snapshots: the share
+# of the interval not spent in idle or iowait. A CPU without elapsed ticks
+# (offline in between) prints -1. Returns 1 when no CPU matched.
+# shellcheck disable=SC2317
+cpu_busy_percent() {
+    awk '
+        NR == FNR {
+            t = 0
+            for (i = 2; i <= NF; i++) t += $i
+            total[$1] = t
+            idle[$1] = $5 + $6
+            next
+        }
+        ($1 in total) {
+            t = 0
+            for (i = 2; i <= NF; i++) t += $i
+            dt = t - total[$1]
+            di = ($5 + $6) - idle[$1]
+            if (dt <= 0) {
+                printf "%s -1\n", $1
+            } else {
+                printf "%s %.1f\n", $1, 100 * (dt - di) / dt
+            }
+            found = 1
+        }
+        END { exit !found }
+    ' "$1" "$2"
+}
+
+# thread_count_outside_sessions [session-id...]
+# Print the number of threads whose process does not belong to one of the
+# given sessions, so a leak check can ignore a workload that keeps spawning
+# and reaping workers. Processes that exit during the scan are skipped.
+# Returns 1 when /proc could not be read.
+# shellcheck disable=SC2317
+thread_count_outside_sessions() {
+    tcos_sids=" $* "
+    cat /proc/[0-9]*/stat 2>/dev/null | awk -v sids="$tcos_sids" '
+        {
+            line = $0
+            sub(/^.*\) /, "", line)
+            n = split(line, f, " ")
+            if (n < 18) next
+            seen = 1
+            if (index(sids, " " f[4] " ")) next
+            total += f[18]
+        }
+        END {
+            if (!seen) exit 1
+            print total + 0
+        }
+    '
+}

@@ -1,0 +1,52 @@
+# PREEMPT_RT scheduling under concurrent load
+
+Concurrency level of PR81103 (support for the RT kernel). Several SCHED_FIFO
+threads per CPU wake up every 1000 us while a realistic SCHED_OTHER load
+runs on all CPUs at the same time. The suite runs only on a PREEMPT_RT
+kernel and SKIPs elsewhere; dispatch it on an RT build.
+
+## Usage
+
+```sh
+cd Runner/suites/Kernel/RT-tests/RT_Latency_Load_Concurrency
+./run.sh [--duration 60] [--threads-per-cpu 2] [--cpus 0-7] \
+         [--max-latency-goal-us 200] [--engine auto|cyclictest|python]
+cat RT_Latency_Load_Concurrency.res
+```
+
+`./run.sh --help` lists every option; the YAML exposes the same ones.
+
+## Scenario
+
+The load starts first, in owned sessions that are stopped on exit:
+
+- a busy loop pinned to every online CPU, isolated CPUs included;
+- DRAM traffic: `stress-ng --vm` when installed, else dd passes over a
+  `--mem-mb` buffer;
+- storage: a `--io-mb` file written with fsync, read back and removed, in
+  the evidence directory;
+- a TCP stream over 127.0.0.1 with iperf3, when installed;
+- hackbench scheduler messaging, when rt-tests provides it.
+
+Then `--threads-per-cpu` SCHED_FIFO threads per CPU run for `--duration`
+seconds with cyclictest (`-a -t --priospread`), or the bundled
+`rt_timer_latency.py` without rt-tests. Threads on one CPU have different
+priorities, so higher ones preempt lower ones while the load competes.
+
+## Checks
+
+- The engine completed and reported every thread.
+- Every measurement task ran SCHED_FIFO (sampled from `/proc` during the run).
+- No starvation: every thread completed at least 90% of its wakeups, on the
+  CPU it was pinned to.
+- The load kept running and its counted components (dd, storage, iperf3,
+  hackbench) progressed during the measurement, and every online CPU was at
+  least 80% busy (`/proc/stat`), so latency was measured under real load.
+- The kernel log of the run has no RT throttling, atomic-context bug, RCU
+  stall, soft or hard lockup, hung task, workqueue lockup, hrtimer
+  interrupt overrun or OOM kill. "RT throttling activated" exists only with
+  `CONFIG_RT_GROUP_SCHED`, the PASS message says when it is not set.
+- With `--max-latency-goal-us`, the worst latency must not exceed it.
+
+Per-CPU min/avg/max/p50/p99/p999 and a histogram summary are logged.
+Evidence is under `results/RT_Latency_Load_Concurrency/run-*/`.

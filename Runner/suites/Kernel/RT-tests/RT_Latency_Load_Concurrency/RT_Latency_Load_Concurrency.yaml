@@ -1,0 +1,30 @@
+metadata:
+  name: RT_Latency_Load_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "PREEMPT_RT kernel only (meta-qcom linux-qcom-rt or linux-qcom-next-rt build), SKIPs on other kernels: run several SCHED_FIFO latency threads per CPU together with CPU hogs on every online CPU, memory, storage, TCP loopback and hackbench load, and require every RT thread to keep its periods on its CPU, the load to keep running and no RT throttling or scheduler fault in the kernel log"
+  os:
+    - linux
+  scope:
+    - functional
+    - preempt-rt
+
+params:
+  DURATION: null  # seconds under load, runner default 60
+  THREADS_PER_CPU: null  # SCHED_FIFO threads per CPU, runner default 2
+  INTERVAL_US: null  # wakeup period per thread, runner default 1000
+  PRIORITY: null  # priority of the first thread, runner default 95
+  HISTOGRAM_US: null  # histogram range, runner default 1000
+  LATENCY_CPUS: null  # CPU list to measure, default all online CPUs
+  MEM_MB: null  # memory load buffer in MiB, runner default 64
+  IO_MB: null  # storage load file in MiB, runner default 64
+  MAX_LATENCY_GOAL_US: null  # FAIL when the worst latency exceeds this many us
+  ENGINE: null  # auto, cyclictest or python, runner default auto
+  CYCLICTEST: null  # path of the cyclictest binary
+  REQUIRED: "0"  # 1 reports FAIL instead of SKIP when the kernel is not PREEMPT_RT
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/RT-tests/RT_Latency_Load_Concurrency
+    - ./run.sh ${DURATION:+--duration "${DURATION}"} ${THREADS_PER_CPU:+--threads-per-cpu "${THREADS_PER_CPU}"} ${INTERVAL_US:+--interval "${INTERVAL_US}"} ${PRIORITY:+--priority "${PRIORITY}"} ${HISTOGRAM_US:+--histogram "${HISTOGRAM_US}"} ${LATENCY_CPUS:+--cpus "${LATENCY_CPUS}"} ${MEM_MB:+--mem-mb "${MEM_MB}"} ${IO_MB:+--io-mb "${IO_MB}"} ${MAX_LATENCY_GOAL_US:+--max-latency-goal-us "${MAX_LATENCY_GOAL_US}"} ${ENGINE:+--engine "${ENGINE}"} ${CYCLICTEST:+--cyclictest "${CYCLICTEST}"} ${REQUIRED:+--required "${REQUIRED}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh RT_Latency_Load_Concurrency.res || true
