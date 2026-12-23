@@ -157,36 +157,14 @@ diag_is_boolean() {
     esac
 }
 
+# diag_shell_quote_arg and diag_log_command keep their names for the DIAG and
+# FastRPC suites; the quoting is functestlib's shell_quote_arg and log_command.
 diag_shell_quote_arg() {
-    diag_sqa_arg="${1:-}"
-
-    case "$diag_sqa_arg" in
-        "")
-            printf "''"
-            ;;
-        *[!A-Za-z0-9_./:=,+%@#-]*)
-            printf "'%s'" "$(printf '%s' "$diag_sqa_arg" | sed "s/'/'\\\\''/g")"
-            ;;
-        *)
-            printf '%s' "$diag_sqa_arg"
-            ;;
-    esac
+    shell_quote_arg "${1:-}"
 }
 
 diag_log_command() {
-    diag_lc_message=""
-
-    for diag_lc_arg in "$@"; do
-        diag_lc_quoted="$(diag_shell_quote_arg "$diag_lc_arg")"
-
-        if [ -n "$diag_lc_message" ]; then
-            diag_lc_message="$diag_lc_message $diag_lc_quoted"
-        else
-            diag_lc_message="$diag_lc_quoted"
-        fi
-    done
-
-    log_info "RUN: $diag_lc_message"
+    log_command "$@"
 }
 
 # Execute a command with a portable watchdog. Returns 124 on timeout.
