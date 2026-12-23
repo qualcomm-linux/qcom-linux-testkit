@@ -5487,6 +5487,396 @@ iommu_device_group() {
     printf '%s %s\n' "${idg_group##*/}" "${idg_type:-unknown}"
 }
 
+# iommu_dt_provider_nodes
+# Print the enabled runtime DT nodes that declare #iommu-cells, which every
+# IOMMU provider binding (arm,smmu-v2/v3, qcom,*-smmu-500, qcom,msm-iommu and
+# others) requires. Disabled nodes and nodes below disabled parents are left
+# out. Returns 0 when a node is printed, 1 when none is declared or the target
+# has no device tree, and 2 for a discovery error.
+iommu_dt_provider_nodes() {
+    idpn_root=$(dt_runtime_root) || return 1
+    DT_PROPERTY_INDEX="" dt_list_enabled_property_nodes "$idpn_root" '#iommu-cells'
+    idpn_rc=$?
+    [ "$idpn_rc" -eq 3 ] && return 2
+    return "$idpn_rc"
+}
+
+# iommu_class_units
+# Print "<unit>|<driver>|<device>" for every IOMMU unit registered under
+# /sys/class/iommu: the unit name (arm-smmu registers smmu.<address>), the
+# driver bound to the IOMMU device that registered it, or "unbound", and that
+# device's resolved sysfs path. iommu_device_sysfs_add() makes the IOMMU
+# device the parent of the unit. Returns 0 when a unit is printed, 1 when none
+# is registered.
+iommu_class_units() {
+    icu_found=1
+    for icu_unit in /sys/class/iommu/*; do
+        [ -e "$icu_unit" ] || continue
+        icu_device=""
+        [ -L "$icu_unit/device" ] && icu_device=$(readlink -f "$icu_unit/device" 2>/dev/null)
+        icu_driver="unbound"
+        if [ -n "$icu_device" ]; then
+            icu_driver=$(platform_device_driver_name "$icu_device") || icu_driver="unbound"
+        fi
+        printf '%s|%s|%s\n' "${icu_unit##*/}" "$icu_driver" "${icu_device:-missing}"
+        icu_found=0
+    done
+    return "$icu_found"
+}
+
+# iommu_device_unit <device-dir>
+# Check the link pair iommu_device_link() creates for a device that an IOMMU
+# driver manages: <device>/iommu points at its unit under /sys/class/iommu,
+# and the unit's devices/<device name> points back at the device. Print the
+# unit name when the iommu link resolves. Returns 0 for a complete pair, 1
+# when the device has no iommu link, 2 when the link does not resolve to a
+# registered unit or the unit does not link back, and 3 for bad input.
+iommu_device_unit() {
+    [ -d "${1:-}" ] || return 3
+    [ -L "$1/iommu" ] || return 1
+    idu_device=$(readlink -f "$1" 2>/dev/null) || return 3
+    idu_unit_dir=$(readlink -f "$1/iommu" 2>/dev/null) || return 2
+    [ -d "$idu_unit_dir" ] || return 2
+    idu_unit=${idu_unit_dir##*/}
+    printf '%s\n' "$idu_unit"
+    [ -e "/sys/class/iommu/$idu_unit" ] || return 2
+    [ "$(readlink -f "/sys/class/iommu/$idu_unit" 2>/dev/null)" = "$idu_unit_dir" ] || return 2
+    [ -L "$idu_unit_dir/devices/${idu_device##*/}" ] || return 2
+    [ "$(readlink -f "$idu_unit_dir/devices/${idu_device##*/}" 2>/dev/null)" = "$idu_device" ] || return 2
+    return 0
+}
+
+# iommu_group_lists_device <group-dir> <device-dir>
+# Returns 0 when a member link under <group-dir>/devices resolves to the
+# device, 1 when none does, and 3 for bad input.
+iommu_group_lists_device() {
+    [ -d "${1:-}" ] && [ -d "${2:-}" ] || return 3
+    igld_device=$(readlink -f "$2" 2>/dev/null) || return 3
+    for igld_member in "$1"/devices/*; do
+        [ -e "$igld_member" ] || continue
+        [ "$(readlink -f "$igld_member" 2>/dev/null)" = "$igld_device" ] && return 0
+    done
+    return 1
+}
+
+# iommu_group_resv_regions_check <group-dir> [msi-required 0|1]
+# Validate <group-dir>/reserved_regions against the kernel format
+# "0x%016llx 0x%016llx <type>\n" (iommu_group_show_resv_regions): two
+# 18-character lower-case hex fields with an inclusive end not below the
+# start, a type of direct, direct-relaxable, reserved or msi, entries in
+# ascending start order and no overlap between entries of the same type,
+# which iommu_insert_resv_region() merges. With msi-required 1 an msi entry
+# must cover the software MSI window 0x8000000-0x80fffff that arm-smmu and
+# arm-smmu-v3 reserve for every master. Prints one line per problem.
+# Returns 0 when valid, 1 when a problem is printed, 3 for bad input.
+iommu_group_resv_regions_check() {
+    [ -d "${1:-}" ] || return 3
+    case "${2:-0}" in
+        0|1) ;;
+        *) return 3 ;;
+    esac
+    if [ ! -r "$1/reserved_regions" ]; then
+        printf 'reserved_regions is missing or unreadable\n'
+        return 1
+    fi
+    awk -v msi="${2:-0}" '
+        {
+            n++
+            if ($0 !~ /^0x[0-9a-f]+ 0x[0-9a-f]+ [a-z-]+$/ || length($1) != 18 || length($2) != 18) {
+                printf "line %d malformed: \047%s\047\n", NR, $0
+                bad = 1
+                next
+            }
+            s = "x" substr($1, 3)
+            e = "x" substr($2, 3)
+            t = $3
+            if (t != "direct" && t != "direct-relaxable" && t != "reserved" && t != "msi") {
+                printf "line %d has unknown type \047%s\047\n", NR, t
+                bad = 1
+            }
+            if (s > e) {
+                printf "line %d start %s is above end %s\n", NR, $1, $2
+                bad = 1
+            }
+            if (prev != "" && s < prev) {
+                printf "line %d start %s is below the previous start, entries are not sorted\n", NR, $1
+                bad = 1
+            }
+            prev = s
+            if ((t in last_end) && s <= last_end[t]) {
+                printf "line %d overlaps the previous %s entry ending at 0x%s\n", NR, t, substr(last_end[t], 2)
+                bad = 1
+            }
+            if (!(t in last_end) || e > last_end[t]) last_end[t] = e
+            if (t == "msi" && s <= "x0000000008000000" && e >= "x00000000080fffff") msi_ok = 1
+        }
+        END {
+            if (msi == 1 && n == 0) {
+                print "no entries, the IOMMU driver software MSI window is missing"
+                bad = 1
+            } else if (msi == 1 && !msi_ok) {
+                print "no msi entry covers the software MSI window 0x0000000008000000-0x00000000080fffff"
+                bad = 1
+            }
+            exit bad
+        }
+    ' "$1/reserved_regions"
+}
+
+# iommu_group_state_snapshot
+# Print one tab-separated line per IOMMU group member with the state that the
+# /sys/kernel/iommu_groups ABI exposes: group id, member name, group type,
+# the member's iommu_group backlink, its iommu unit and the group's
+# reserved_regions joined with ";". Unreadable values print as <unreadable>
+# and missing links as <none>. Read-only, and the output is stable while the
+# IOMMU configuration does not change, so two snapshots can be compared
+# directly.
+iommu_group_state_snapshot() {
+    for igss_group in /sys/kernel/iommu_groups/*; do
+        [ -d "$igss_group" ] || continue
+        igss_type=""
+        IFS= read -r igss_type 2>/dev/null <"$igss_group/type" || igss_type="<unreadable>"
+        igss_resv="<unreadable>"
+        if [ -r "$igss_group/reserved_regions" ]; then
+            igss_resv=""
+            while IFS= read -r igss_line; do
+                igss_resv="$igss_resv${igss_resv:+;}$igss_line"
+            done <"$igss_group/reserved_regions"
+        fi
+        for igss_member in "$igss_group"/devices/*; do
+            [ -e "$igss_member" ] || continue
+            igss_back="<none>"
+            [ -L "$igss_member/iommu_group" ] && igss_back=$(readlink -f "$igss_member/iommu_group" 2>/dev/null)
+            igss_unit="<none>"
+            if [ -L "$igss_member/iommu" ]; then
+                igss_unit=$(readlink -f "$igss_member/iommu" 2>/dev/null)
+                igss_unit=${igss_unit##*/}
+            fi
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${igss_group##*/}" "${igss_member##*/}" \
+                "${igss_type:-<empty>}" "${igss_back:-<unresolved>}" "${igss_unit:-<unresolved>}" "$igss_resv"
+        done
+    done
+}
+
+# iommu_group_member_devices
+# Print "<group-id>\t<member>\t<device-path>" for every IOMMU group member,
+# with the member link resolved to its sysfs device path, or <unresolved>.
+# A caller keeps it next to an iommu_group_state_snapshot reference to name
+# the device and its owner, for example with device_remoteproc_owner, after
+# the member has gone. Read-only.
+iommu_group_member_devices() {
+    for igmd_member in /sys/kernel/iommu_groups/*/devices/*; do
+        [ -e "$igmd_member" ] || continue
+        igmd_group=${igmd_member%/devices/*}
+        igmd_path=$(readlink -f "$igmd_member" 2>/dev/null)
+        printf '%s\t%s\t%s\n' "${igmd_group##*/}" "${igmd_member##*/}" "${igmd_path:-<unresolved>}"
+    done
+}
+
+# iommu_group_state_compare <reference-snapshot> <current-snapshot>
+# Classify the differences between two iommu_group_state_snapshot files,
+# keyed by group id and member, one tab-separated line each:
+#   added    <group> <member> new-group|reference-group
+#   removed  <group> <member>
+#   changed  <group> <member> <attribute> <reference value> <current value>
+# where <attribute> is type, iommu_group, iommu or reserved_regions, and an
+# empty value prints as <empty> so that every field stays non-empty. A
+# member of a group id absent from the reference is in a new group, one of a
+# group id already present joined that group. removed and changed lines
+# follow the reference order, added lines the current order.
+# Returns 0 for identical state, 1 when members were only added, 2 when a
+# reference member was removed or changed, and 3 for an unreadable file.
+iommu_group_state_compare() {
+    [ -r "${1:-}" ] && [ -r "${2:-}" ] || return 3
+    awk -F '\t' '
+        BEGIN { name[3] = "type"; name[4] = "iommu_group"; name[5] = "iommu"; name[6] = "reserved_regions" }
+        NR == FNR && FILENAME == ARGV[1] {
+            if ($0 == "") next
+            k = $1 "\t" $2
+            ref[k] = $0
+            order[++nref] = k
+            rgroup[$1] = 1
+            next
+        }
+        $0 != "" {
+            k = $1 "\t" $2
+            cur[k] = $0
+            if (!(k in ref)) {
+                added[++nadd] = $1 "\t" $2 "\t" (($1 in rgroup) ? "reference-group" : "new-group")
+            }
+        }
+        END {
+            bad = 0
+            for (i = 1; i <= nref; i++) {
+                k = order[i]
+                if (!(k in cur)) {
+                    printf "removed\t%s\n", k
+                    bad = 1
+                } else if (cur[k] != ref[k]) {
+                    split(ref[k], o, "\t")
+                    split(cur[k], c, "\t")
+                    for (f = 3; f <= 6; f++) {
+                        # An empty value prints as <empty>: adjacent tabs
+                        # would merge when a caller reads the line with IFS.
+                        if (o[f] != c[f]) printf "changed\t%s\t%s\t%s\t%s\n", k, name[f], (o[f] == "" ? "<empty>" : o[f]), (c[f] == "" ? "<empty>" : c[f])
+                    }
+                    bad = 1
+                }
+            }
+            for (i = 1; i <= nadd; i++) printf "added\t%s\n", added[i]
+            if (bad) exit 2
+            exit (nadd > 0)
+        }
+    ' "$1" "$2"
+}
+
+# iommu_group_change_describe <member-devices-file>
+# Read iommu_group_state_compare lines on stdin and print one sentence per
+# line that names the member, its group and the change. The device path
+# comes from <member-devices-file>, iommu_group_member_devices output that
+# covers the reference and any added members, and a device below a remote
+# processor also names that processor and its current state through
+# device_remoteproc_owner, so a member removed by a crash or restart shows
+# the processor state. Read-only.
+iommu_group_change_describe() {
+    igcd_tab=$(printf '\t')
+    while IFS="$igcd_tab" read -r igcd_kind igcd_group igcd_member igcd_a igcd_b igcd_c; do
+        [ -n "$igcd_kind" ] || continue
+        igcd_dev=""
+        [ -r "${1:-}" ] && igcd_dev=$(awk -F '\t' -v g="$igcd_group" -v m="$igcd_member" \
+            '$1 == g && $2 == m { print $3; exit }' "$1")
+        igcd_where="device ${igcd_dev:-<unknown>}"
+        if igcd_owner=$(device_remoteproc_owner "$igcd_dev"); then
+            # "<remoteprocN> <name> <state>"
+            igcd_rest=${igcd_owner#* }
+            igcd_where="$igcd_where, below ${igcd_owner%% *} ${igcd_rest% *} in state ${igcd_rest##* }"
+        fi
+        case "$igcd_kind" in
+            added)
+                if [ "$igcd_a" = new-group ]; then
+                    printf '%s appeared in new IOMMU group %s (%s)\n' "$igcd_member" "$igcd_group" "$igcd_where"
+                else
+                    printf '%s joined IOMMU group %s (%s)\n' "$igcd_member" "$igcd_group" "$igcd_where"
+                fi
+                ;;
+            removed)
+                printf '%s left IOMMU group %s (%s)\n' "$igcd_member" "$igcd_group" "$igcd_where"
+                ;;
+            changed)
+                printf 'IOMMU group %s member %s: %s changed from %s to %s\n' "$igcd_group" "$igcd_member" "$igcd_a" "'$igcd_b'" "'$igcd_c'"
+                ;;
+            *)
+                printf '%s\n' "$igcd_kind $igcd_group $igcd_member"
+                ;;
+        esac
+    done
+}
+
+# iommu_group_state_settle <output-file> <timeout-s> <window-s>
+# Wait until the IOMMU group state has settled before a caller takes it as
+# a reference: two iommu_group_state_snapshot results <window-s> apart are
+# identical and remoteproc_transitional_instances prints nothing, so no
+# remote processor is crashed (or deleted, on kernels that report it). This
+# avoids taking a reference while groups are still being created or
+# removed. It cannot wait for devices that a remote processor creates
+# later, such as FastRPC context banks probed when the DSP opens its
+# channel, so a caller comparing snapshots over time must still handle
+# members added after the reference. Polls every <window-s>
+# for at most <timeout-s>, 1 to 3600 and 1 to 60. Writes the last snapshot to
+# <output-file>, the one before it to <output-file>.prev, every member seen
+# during the wait as iommu_group_member_devices lines to
+# <output-file>.devices, so a member removed during the wait can still be
+# named, and one line per poll that was not settled to <output-file>.log,
+# with the elapsed seconds and the iommu_group_state_compare lines or the
+# transitional instances.
+# Sets IOMMU_SETTLE_WAITED_S, IOMMU_SETTLE_CHANGES (polls in which the state
+# changed) and IOMMU_SETTLE_RPROC (the last transitional instances, empty
+# when none). Read-only. Returns 0 when settled, 1 when <timeout-s> passed
+# first, and 3 for bad input or an unwritable output file.
+# shellcheck disable=SC2034
+iommu_group_state_settle() {
+    igst_out=${1:-}
+    igst_timeout=${2:-}
+    igst_window=${3:-}
+    [ -n "$igst_out" ] || return 3
+    is_unsigned_number "$igst_timeout" && [ "$igst_timeout" -ge 1 ] && [ "$igst_timeout" -le 3600 ] || return 3
+    is_unsigned_number "$igst_window" && [ "$igst_window" -ge 1 ] && [ "$igst_window" -le 60 ] || return 3
+    : >"$igst_out.log" 2>/dev/null || return 3
+    : >"$igst_out.devices" 2>/dev/null || return 3
+    IOMMU_SETTLE_WAITED_S=0
+    IOMMU_SETTLE_CHANGES=0
+    IOMMU_SETTLE_RPROC=""
+    igst_t0=$(get_monotonic_seconds)
+    iommu_group_state_snapshot >"$igst_out" 2>/dev/null || return 3
+    iommu_group_member_devices >>"$igst_out.devices"
+    igst_rc=1
+    while :; do
+        sleep "$igst_window"
+        mv -f "$igst_out" "$igst_out.prev" 2>/dev/null || return 3
+        iommu_group_state_snapshot >"$igst_out" 2>/dev/null || return 3
+        iommu_group_member_devices >>"$igst_out.devices"
+        IOMMU_SETTLE_WAITED_S=$(($(get_monotonic_seconds) - igst_t0))
+        igst_settled=1
+        if ! iommu_group_state_compare "$igst_out.prev" "$igst_out" >"$igst_out.cmp"; then
+            igst_settled=0
+            IOMMU_SETTLE_CHANGES=$((IOMMU_SETTLE_CHANGES + 1))
+            sed "s/^/${IOMMU_SETTLE_WAITED_S}s: /" "$igst_out.cmp" >>"$igst_out.log"
+        fi
+        rm -f "$igst_out.cmp"
+        IOMMU_SETTLE_RPROC=$(remoteproc_transitional_instances | tr '\n' ' ')
+        IOMMU_SETTLE_RPROC=${IOMMU_SETTLE_RPROC% }
+        if [ -n "$IOMMU_SETTLE_RPROC" ]; then
+            igst_settled=0
+            printf '%ss: remoteproc transitional: %s\n' "$IOMMU_SETTLE_WAITED_S" "$IOMMU_SETTLE_RPROC" >>"$igst_out.log"
+        fi
+        if [ "$igst_settled" -eq 1 ]; then
+            igst_rc=0
+            break
+        fi
+        [ "$IOMMU_SETTLE_WAITED_S" -ge "$igst_timeout" ] && break
+    done
+    sort -u "$igst_out.devices" >"$igst_out.devices.tmp" 2>/dev/null &&
+        mv -f "$igst_out.devices.tmp" "$igst_out.devices"
+    return "$igst_rc"
+}
+
+# iommu_block_device_candidates
+# Print "<device-node>|<sysfs-block-dir>|<dma-device-dir>|<group-id>|<driver>"
+# for every whole, non-virtual block device of at least 64 MiB whose DMA
+# controller (the nearest sysfs ancestor with an iommu_group link, such as a
+# UFS, SDHCI or NVMe controller) is in an IOMMU group, so reads from it are
+# device DMA through that group. <driver> is the controller's bound driver
+# or "unbound". Readability is left to the caller's probe read, for example
+# block_read_load_start, so a caller can fall back to the next candidate.
+# Read-only. Returns 0 when a candidate is printed, 1 when none is.
+iommu_block_device_candidates() {
+    ibdc_found=1
+    for ibdc_block in /sys/class/block/*; do
+        [ -e "$ibdc_block/partition" ] && continue
+        ibdc_sys=$(readlink -f "$ibdc_block" 2>/dev/null) || continue
+        case "$ibdc_sys" in
+            */virtual/*) continue ;;
+        esac
+        ibdc_node="/dev/${ibdc_block##*/}"
+        [ -b "$ibdc_node" ] || continue
+        ibdc_size=$(cat "$ibdc_sys/size" 2>/dev/null)
+        is_unsigned_number "$ibdc_size" || continue
+        [ "$ibdc_size" -ge 131072 ] || continue
+        ibdc_dir=${ibdc_sys%/*}
+        while [ -n "$ibdc_dir" ] && [ "$ibdc_dir" != /sys ]; do
+            if [ -L "$ibdc_dir/iommu_group" ]; then
+                ibdc_group=$(readlink -f "$ibdc_dir/iommu_group" 2>/dev/null) || break
+                ibdc_driver=$(platform_device_driver_name "$ibdc_dir") || ibdc_driver="unbound"
+                printf '%s|%s|%s|%s|%s\n' "$ibdc_node" "$ibdc_sys" "$ibdc_dir" "${ibdc_group##*/}" "$ibdc_driver"
+                ibdc_found=0
+                break
+            fi
+            ibdc_dir=${ibdc_dir%/*}
+        done
+    done
+    return "$ibdc_found"
+}
+
 # iommu_dt_stream_ids <dt-node>
 # Print "<stream-id> <mask>" as 0x-prefixed 32-bit hex for each iommus entry
 # of a runtime DT node. Each entry's length comes from the provider's
@@ -5568,6 +5958,40 @@ smmu_context_fault_lines() {
 $scfl_tmp
 EOF
     return "$scfl_found"
+}
+
+# smmu_kernel_fault_lines <kernel-log-file> [<exclude-file>...]
+# Print the IOMMU fault and hang reports in a saved kernel log that the
+# generic scan_dmesg_errors wording misses, from lines logged by an smmu or
+# iommu device: arm-smmu context faults ("Unhandled context fault", the
+# "FSR = ..., SID=" line), global faults ("Blocked unknown Stream ID",
+# "Unexpected global fault" and the "GFSR" line), TLB sync and ATOS
+# timeouts, arm-smmu-v3 events, global errors, Service Failure Mode and
+# queue overflows, and qcom_iommu TLB sync timeouts. Lines present verbatim
+# in an exclude file, such as a baseline capture taken before the operation
+# or errors already reported, are left out, and each line prints once.
+# Returns 0 when a line is printed, 1 when none is, and 3 for an unreadable
+# log or exclude file.
+smmu_kernel_fault_lines() {
+    [ -r "${1:-}" ] || return 3
+    skfl_log=$1
+    shift
+    for skfl_file in "$@"; do
+        [ -r "$skfl_file" ] || return 3
+    done
+    grep -E -- '(smmu|iommu)[^:]*:.*(Unhandled context fault|FSR *= .*SID=0x|Blocked unknown Stream ID|Unexpected global fault|GFSR 0x|TLB sync timed out|timeout waiting for TLB SYNC|iova to phys timed out|translation fault!|event 0x[0-9a-f]+ received|unexpected global error reported|Service Failure Mode|CMDQ timeout|EVTQ overflow|(EVTQ|PRIQ) write aborted)' "$skfl_log" |
+        SKFL_EXCLUDE_FILES=$(printf '%s\n' "$@") awk '
+            BEGIN {
+                n = split(ENVIRON["SKFL_EXCLUDE_FILES"], file, "\n")
+                for (i = 1; i <= n; i++) {
+                    if (file[i] == "") continue
+                    while ((getline line < file[i]) > 0) skip[line] = 1
+                    close(file[i])
+                }
+            }
+            !($0 in skip) && !seen[$0]++ { print; found = 1 }
+            END { exit !found }
+        '
 }
 
 # kernel_modules_for_modalias <modalias>
@@ -9795,6 +10219,63 @@ remoteproc_state_summary() {
     done
     rss_line=${rss_line# }
     printf '%s\n' "${rss_line:-none}"
+}
+
+# remoteproc_transitional_instances
+# Print "<name>=<state>" for every remoteproc instance whose state is
+# transitional: crashed (recovery is pending or running), deleted (the
+# instance is being unregistered, on kernels that report it), or an empty,
+# unreadable or unknown state. offline, running, suspended, attached and
+# detached are settled. The kernel also reports offline while the firmware
+# of an auto-booted processor loads, which sysfs cannot tell apart from a
+# stopped processor, and creates some devices only after running, so a
+# caller that needs the devices a processor creates must handle them
+# appearing later. Built on list_remoteproc_instances, run in a pipeline so
+# its globals stay in a subshell. Read-only. Returns 0 when an instance is
+# printed, 1 when none is.
+remoteproc_transitional_instances() {
+    list_remoteproc_instances "" | awk -F '|' '
+        $4 !~ /^(offline|running|suspended|attached|detached)$/ {
+            n = $2
+            if (n == "") { n = $1; sub(".*/", "", n) }
+            print n "=" ($4 == "" ? "<unreadable>" : $4)
+            found = 1
+        }
+        END { exit !found }
+    '
+}
+
+# device_remoteproc_owner <device-sysfs-path>
+# For a device created below a remote processor, such as a glink edge,
+# FastRPC context bank or GPR service, print "<remoteprocN> <name> <state>"
+# of the nearest remoteproc instance in the path. The path is only parsed,
+# so it may belong to a device that no longer exists. <name> and <state>
+# print as <gone> when the instance is no longer registered. Read-only.
+# Returns 0 when printed, 1 when the path is not below a remoteproc instance.
+device_remoteproc_owner() {
+    dro_rest=${1:-}
+    dro_id=""
+    while :; do
+        case "$dro_rest" in
+            */remoteproc/remoteproc[0-9]*) ;;
+            *) break ;;
+        esac
+        dro_rest=${dro_rest#*/remoteproc/}
+        dro_id=${dro_rest%%/*}
+    done
+    case "$dro_id" in
+        remoteproc[0-9]*) ;;
+        *) return 1 ;;
+    esac
+    dro_name="<gone>"
+    dro_state="<gone>"
+    if [ -d "/sys/class/remoteproc/$dro_id" ]; then
+        dro_name=""
+        dro_state=""
+        [ -r "/sys/class/remoteproc/$dro_id/name" ] && IFS= read -r dro_name <"/sys/class/remoteproc/$dro_id/name"
+        [ -r "/sys/class/remoteproc/$dro_id/state" ] && IFS= read -r dro_state <"/sys/class/remoteproc/$dro_id/state"
+    fi
+    printf '%s %s %s\n' "$dro_id" "${dro_name:-<unreadable>}" "${dro_state:-<unreadable>}"
 }
 
 # stop_remoteproc PATH [TIMEOUT] [POLL]
@@ -17375,6 +17856,105 @@ cpu_load_stop() {
         wait "$cls_pid" 2>/dev/null || true
     done
     CPU_LOAD_PIDS=""
+}
+
+# block_read_load_start <device-node> <sysfs-block-dir>
+# Start one background reader that keeps the device's DMA path busy until
+# block_read_load_stop: after a 1 MiB probe read, dd reads 4 MiB at offsets
+# stepping through the whole device, with iflag=direct when dd supports it so
+# that every read is a device transfer rather than a page cache hit. The
+# reader exits when a read fails, so block_read_load_verify sees it stopped.
+# Read-only. Sets
+# BLOCK_READ_LOAD_MODE to direct or buffered and appends the PID to
+# BLOCK_READ_LOAD_PIDS. Returns 1 when the device cannot be read or is
+# smaller than 64 MiB, and 3 for bad input.
+# shellcheck disable=SC2317,SC2034
+block_read_load_start() {
+    [ -b "${1:-}" ] && [ -d "${2:-}" ] || return 3
+    brls_sectors=$(cat "$2/size" 2>/dev/null)
+    is_unsigned_number "$brls_sectors" || return 1
+    brls_span=$((brls_sectors / 2048 - 4))
+    [ "$brls_span" -ge 60 ] || return 1
+    if dd if="$1" of=/dev/null bs=1M count=1 iflag=direct >/dev/null 2>&1; then
+        BLOCK_READ_LOAD_MODE=direct
+        brls_flag=iflag=direct
+    elif dd if="$1" of=/dev/null bs=1M count=1 >/dev/null 2>&1; then
+        BLOCK_READ_LOAD_MODE=buffered
+        brls_flag=""
+    else
+        return 1
+    fi
+    (
+        brls_offset=0
+        while :; do
+            # shellcheck disable=SC2086 # Empty or one dd operand.
+            dd if="$1" of=/dev/null bs=1M count=4 skip="$brls_offset" $brls_flag >/dev/null 2>&1 || exit 1
+            brls_offset=$(( (brls_offset + 4) % brls_span ))
+        done
+    ) &
+    BLOCK_READ_LOAD_PIDS="${BLOCK_READ_LOAD_PIDS:-} $!"
+    return 0
+}
+
+# block_read_load_stop
+# Stop and reap every reader started by block_read_load_start. Safe to call
+# twice.
+# shellcheck disable=SC2317
+block_read_load_stop() {
+    for brlp_pid in ${BLOCK_READ_LOAD_PIDS:-}; do
+        kill "$brlp_pid" 2>/dev/null || true
+        wait "$brlp_pid" 2>/dev/null || true
+    done
+    BLOCK_READ_LOAD_PIDS=""
+}
+
+# block_device_read_sectors <sysfs-block-dir>
+# Print the sectors read counter (third field of <sysfs-block-dir>/stat).
+# Returns 1 when it is unreadable.
+# shellcheck disable=SC2317
+block_device_read_sectors() {
+    bdrs_value=$(awk '{ print $3; exit }' "${1:-}/stat" 2>/dev/null)
+    is_unsigned_number "$bdrs_value" || return 1
+    printf '%s\n' "$bdrs_value"
+}
+
+# block_read_load_verify <sysfs-block-dir> <sectors-before> [min-MiB]
+# Check, while the load still runs, that the readers started by
+# block_read_load_start are alive and that the device read counter grew by
+# at least <min-MiB> (default 8, two loop reads) since <sectors-before>, a
+# block_device_read_sectors value taken after block_read_load_start
+# returned, so the probe read is not counted. Sets BLOCK_READ_LOAD_READ_MIB.
+# Returns 0 when both hold, 1 when no reader is running, 2 when the counter
+# grew less, and 3 when the counter is unreadable or the input is invalid.
+# shellcheck disable=SC2317,SC2034
+block_read_load_verify() {
+    BLOCK_READ_LOAD_READ_MIB=""
+    is_unsigned_number "${2:-}" || return 3
+    brlv_min=${3:-8}
+    is_unsigned_number "$brlv_min" || return 3
+    brlv_after=$(block_device_read_sectors "${1:-}") || return 3
+    BLOCK_READ_LOAD_READ_MIB=$(( (brlv_after - $2) / 2048 ))
+    [ -n "${BLOCK_READ_LOAD_PIDS:-}" ] || return 1
+    for brlv_pid in $BLOCK_READ_LOAD_PIDS; do
+        kill -0 "$brlv_pid" 2>/dev/null || return 1
+    done
+    [ $((brlv_after - $2)) -ge $((brlv_min * 2048)) ] || return 2
+    return 0
+}
+
+# text_file_diff <old-file> <new-file>
+# Print the differences between two text files with diff when the image has
+# it, otherwise the lines only in <old-file> prefixed "< " and the lines only
+# in <new-file> prefixed "> ", so a caller always has evidence to log.
+# shellcheck disable=SC2317
+text_file_diff() {
+    if command -v diff >/dev/null 2>&1; then
+        diff "$1" "$2"
+        return 0
+    fi
+    awk 'FNR == NR { old[$0]++; next } { new[$0]++; if (!(($0) in old)) print "> " $0 }
+        END { for (l in old) if (!(l in new)) print "< " l }' "$1" "$2"
+    return 0
 }
 
 # worker_barrier_create <fifo-path>
