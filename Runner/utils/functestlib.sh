@@ -17584,6 +17584,32 @@ system_resource_step_rate() {
         }' "$2"
 }
 
+# system_resource_trend_growth <counter> <series-file> <limit-kB> [unit]
+# Judge the trend of a kB counter of a "<count> <system_resource_snapshot>"
+# series, such as kernel_kb or sunreclaim_kb sampled after every cycle of a
+# stability test. The median and the trimmed mean of its increments per
+# count (system_resource_step_rate) are scaled over the count span of the
+# series, and the growth is steady when both exceed <limit-kB>. A single
+# low or high sample changes at most two increments, one up and one down,
+# and raises neither statistic, while a leak in every count raises both.
+# Prints "median <m> and trimmed mean <t> kB per <unit>, <M> and <T> kB over
+# <span> <unit>s (<n> increments)", [unit] defaulting to "count", such as
+# "cycle" or "iteration". Returns 0 within the limit, 1 for steady
+# growth, 2 when fewer than 2 increments are readable and 3 for an invalid
+# limit.
+# shellcheck disable=SC2317
+system_resource_trend_growth() {
+    is_unsigned_number "${3:-}" || return 3
+    srtg_rate=$(system_resource_step_rate "$1" "$2") || return 2
+    printf '%s\n' "$srtg_rate" | awk -v l="$3" -v u="${4:-count}" '
+        {
+            m = $1 * $4 / 1024
+            t = $2 * $4 / 1024
+            printf "median %.0f and trimmed mean %.0f kB per %s, %.0f and %.0f kB over %d %ss (%d increments)\n", $1 / 1024, $2 / 1024, u, m, t, $4, u, $3
+            exit (m > l + 0 && t > l + 0) ? 1 : 0
+        }'
+}
+
 # system_resource_series_field <series-file> <counter>
 # Print one counter of a "<count> <system_resource_snapshot>" series on one
 # line, as "<count>:<value>" pairs, for the console log of a stability run.
