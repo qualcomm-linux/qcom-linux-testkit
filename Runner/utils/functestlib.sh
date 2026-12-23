@@ -4231,7 +4231,12 @@ bounded_timeout_cancel() {
 # Callers must invoke bounded_timeout_cancel from their exit/signal cleanup
 # before restoring resources. Existing managed-timeout consumers are unchanged.
 # Return command status, 124 on expiry, or 125 on invalid input/cleanup failure.
-# BOUNDED_TIMEOUT_PID remains set when cleanup fails. Poll at one-second intervals.
+# BOUNDED_TIMEOUT_PID remains set when cleanup fails. Poll at one-second intervals,
+# or every BOUNDED_TIMEOUT_POLL_INTERVAL seconds when it is set to a fraction
+# from 0.001 to 0.999 (for example 0.02), so that a short command in a loop
+# is not held for a whole second. Any other value, a sleep without fractional
+# support or a deadline over 999999 s keeps one-second polls. The deadline
+# counts polls, so time spent between them only extends it.
 # BOUNDED_TIMEOUT_EXPIRED distinguishes our deadline from a command exiting 124.
 run_with_bounded_timeout() {
     BOUNDED_TIMEOUT_EXPIRED=0
@@ -4246,6 +4251,28 @@ run_with_bounded_timeout() {
     [ "$#" -gt 0 ] || return 125
     # Do not lose ownership of a previous child that could not be stopped.
     [ -z "${BOUNDED_TIMEOUT_PID:-}" ] || return 125
+    rbt_sleep=1
+    rbt_polls=$rbt_seconds
+    case "${BOUNDED_TIMEOUT_POLL_INTERVAL:-}" in
+        0.[0-9]|0.[0-9][0-9]|0.[0-9][0-9][0-9])
+            rbt_ms=${BOUNDED_TIMEOUT_POLL_INTERVAL#0.}
+            while [ "${#rbt_ms}" -lt 3 ]; do
+                rbt_ms="${rbt_ms}0"
+            done
+            # The leading 1 keeps "020" from being read as octal.
+            rbt_ms=$((1$rbt_ms - 1000))
+            if [ -z "${rbt_fraction_ok:-}" ]; then
+                # BusyBox without FEATURE_FLOAT_SLEEP rejects a fraction.
+                rbt_fraction_ok=0
+                sleep 0.001 2>/dev/null && rbt_fraction_ok=1
+            fi
+            if [ "$rbt_ms" -gt 0 ] && [ "$rbt_fraction_ok" = 1 ] &&
+               [ "${#rbt_seconds}" -le 6 ]; then
+                rbt_sleep=$BOUNDED_TIMEOUT_POLL_INTERVAL
+                rbt_polls=$(((rbt_seconds * 1000 + rbt_ms - 1) / rbt_ms))
+            fi
+            ;;
+    esac
     # POSIX asynchronous lists may replace stdin with /dev/null before applying
     # child redirections. Save it in the parent, then restore the caller's fd 3.
     {
@@ -4254,7 +4281,7 @@ run_with_bounded_timeout() {
     } 3<&0
     rbt_elapsed=0
     while bounded_timeout_pid_running "$BOUNDED_TIMEOUT_PID"; do
-        if [ "$rbt_elapsed" -ge "$rbt_seconds" ]; then
+        if [ "$rbt_elapsed" -ge "$rbt_polls" ]; then
             # shellcheck disable=SC2034  # Public result consumed by the caller.
             BOUNDED_TIMEOUT_EXPIRED=1
             printf '[TIMEOUT] command exceeded %ss, pid=%s: %s\n' \
@@ -4270,7 +4297,7 @@ run_with_bounded_timeout() {
             bounded_timeout_cancel || return 125
             return 124
         fi
-        sleep 1
+        sleep "$rbt_sleep"
         rbt_elapsed=$((rbt_elapsed + 1))
     done
     wait "$BOUNDED_TIMEOUT_PID"
@@ -17696,6 +17723,25 @@ kernel_log_probe_error() {
     fi
     [ -n "$klpe_msg" ] || return 1
     printf '%s\n' "$klpe_msg"
+}
+
+# kernel_log_device_pattern <device-name> <message-ere>
+# Print an extended regex, for kernel_log_probe_error or grep -E, that
+# matches a kernel message of the device named <device-name> whose text
+# matches <message-ere>. dev_printk prefixes every message with
+# "<driver-or-bus> <device-name>: ", so the name is matched whole after that
+# word with its ERE metacharacters escaped: "2-0008" does not match
+# "12-0008" and "c440000.spmi" does not match "c440000xspmi". The older
+# driver core form "<driver>: probe of <device-name> failed" also matches.
+# Both are anchored at the start of the message, after the line prefix of
+# dmesg ("<6>", "[    1.234567]", "[    T1]") or of the journal ("Dec 23
+# 10:00:00 host kernel: "), so a message of another device that mentions
+# the name in its text does not match.
+kernel_log_device_pattern() {
+    kldp_name=$(printf '%s\n' "$1" | sed 's/[][\\.*^$+?(){}|]/\\&/g')
+    kldp_pre='^(<[0-9]+>)?(\[[^]]*\] *)*(([^ ]+ +){2,4}kernel: (\[[^]]*\] *)*)?'
+    printf '%s[^ ]* %s: .*(%s)|%s[^ ]+: probe of %s failed\n' \
+        "$kldp_pre" "$kldp_name" "$2" "$kldp_pre" "$kldp_name"
 }
 
 # kernel_log_has_pattern <extended-regex>

@@ -130,18 +130,26 @@ while IFS= read -r node; do
         defer=""
         for droot in /sys/kernel/debug /debug; do
             if [ -r "$droot/devices_deferred" ]; then
-                defer=$(grep -F "${dev##*/}" "$droot/devices_deferred" 2>/dev/null | head -n 1)
+                # deferred_devs_show lists "<device>\t<reason>", match the
+                # name whole so that 12-0008 is not taken for 2-0008.
+                defer=$(awk -F '\t' -v d="${dev##*/}" '$1 == d { print; exit }' "$droot/devices_deferred" 2>/dev/null)
                 break
             fi
         done
-        if [ "$mods_rc" -eq 1 ] && [ -z "$defer" ]; then
-            log_warn "[GPIO-DT] $rel compatible=$compat device ${dev##*/} is unbound and no driver matches modalias $modalias"
-            test_result_record SKIP "DT GPIO controller $rel (compatible $compat) is not supported by this kernel: no driver matches ${dev##*/} (modalias $modalias)"
+        # An empty alias lookup also comes from BusyBox modprobe without -R,
+        # CONFIG_MODULES=n or a missing modules.builtin.alias, so it is not
+        # proof that no driver exists. A built-in driver whose probe failed
+        # logs "probe with driver X failed with error -N" or its own error.
+        probe_msg=$(kernel_log_probe_error 0 "$(kernel_log_device_pattern "${dev##*/}" 'probe|fail|error')" "$OUT_DIR" || true)
+        if [ "$mods_rc" -eq 1 ] && [ -z "$defer" ] && [ -z "$probe_msg" ]; then
+            log_warn "[GPIO-DT] $rel compatible=$compat device ${dev##*/} is unbound, no driver matches modalias $modalias and the kernel log has no probe error for it"
+            test_result_record SKIP "DT GPIO controller $rel (compatible $compat) is not supported by this kernel: no driver matches ${dev##*/} (modalias $modalias) and the kernel log has no probe error for it"
             continue
         fi
         detail="device ${dev##*/} is unbound"
         [ "$mods_rc" -eq 0 ] && detail="$detail although $(printf '%s' "$mods" | tr '\n' ' ')matches modalias $modalias"
         [ -n "$defer" ] && detail="$detail, probe deferred: $defer"
+        [ -n "$probe_msg" ] && detail="$detail, its probe failed: $probe_msg"
         test_result_record FAIL "DT GPIO controller $rel (compatible $compat) registered no gpiochip: $detail"
         continue
     fi

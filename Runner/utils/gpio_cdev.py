@@ -13,7 +13,8 @@ Uses the GPIO v2 uAPI of include/uapi/linux/gpio.h directly:
   mon CHIP OFFSET -n EVENTS       request both edges, print each event
   edgeprobe CHIP OFFSET...        request and release edge detection per line
   dtrefs NODE [--first N]         print the lines of a DT GPIO controller that
-                                  the board DT configures or connects
+                                  the board DT configures, connects, hogs or
+                                  names
   cycle LINE...                   request, reconfigure and release lines
   race CHIP OFFSET                contend for a line with other processes
   watch CHIP OFFSET               hold edge detection and count events
@@ -393,14 +394,28 @@ def _dt_enabled(path):
     return status is None or status.rstrip(b"\0") in (b"okay", b"ok")
 
 
+def _gpio_ref_prop(prop):
+    """Return True for a GPIO consumer property. gpiolib looks a consumer
+    function up as <function>-gpios or <function>-gpio, and the unnamed
+    function as gpios or gpio (gpio_suffixes in drivers/gpio/gpiolib.c), so
+    regulator-fixed "gpio" and legacy "*-gpio" properties connect a line as
+    much as "*-gpios" does."""
+    return prop in ("gpios", "gpio") or prop.endswith(("-gpios", "-gpio"))
+
+
 def cmd_dtrefs(args):
     """Print, one per line, "<offset> <reason>" for the lines of the GPIO
-    controller at DT node NODE that the board DT configures or connects:
-    pins named in pin configuration states below NODE, and lines referenced
-    by *-gpios, gpios, interrupts-extended or interrupts of enabled nodes.
+    controller at DT node NODE that the board DT configures, connects, hogs
+    or names:
+    - pins named in pin configuration states below NODE;
+    - gpio-hog child nodes of NODE;
+    - non-empty gpio-line-names entries of NODE;
+    - lines referenced by gpio, gpios, *-gpio, *-gpios, interrupts-extended
+      or interrupts of enabled nodes.
     --first is the number of the first line in DT, 1 for PMIC GPIO blocks
-    (pinctrl-spmi-gpio), 0 otherwise. Such a line is connected to something
-    on the board even when no driver currently requests it."""
+    (pinctrl-spmi-gpio), 0 otherwise. Line names are indexed by offset. Such
+    a line is connected to something on the board even when no driver
+    currently requests it."""
     node = os.path.realpath(args.node)
     found = {}
 
@@ -408,13 +423,25 @@ def cmd_dtrefs(args):
         if offset >= 0 and offset not in found:
             found[offset] = why
 
+    own_cells = _dt_cells(_dt_read(os.path.join(node, "#gpio-cells")))
+    own_ncells = own_cells[0] if own_cells else 2
     for dirpath, _dirs, files in os.walk(node):
+        rel_state = os.path.relpath(dirpath, node)
         for prop in ("pins", "groups"):
             if prop in files:
                 for name in (_dt_read(os.path.join(dirpath, prop)) or b"").split(b"\0"):
                     name = name.decode("ascii", "replace")
                     if name.startswith("gpio") and name[4:].isdigit():
-                        add(int(name[4:]) - args.first, "pin state %s" % os.path.relpath(dirpath, node))
+                        add(int(name[4:]) - args.first, "pin state %s" % rel_state)
+        if dirpath != node and "gpio-hog" in files and "gpios" in files:
+            cells = _dt_cells(_dt_read(os.path.join(dirpath, "gpios")))
+            for i in range(0, len(cells), max(own_ncells, 1)):
+                add(cells[i] - args.first, "gpio-hog %s" % rel_state)
+    names = (_dt_read(os.path.join(node, "gpio-line-names")) or b"").split(b"\0")
+    for offset, name in enumerate(names):
+        name = name.decode("utf-8", "replace").strip()
+        if name:
+            add(offset, "line name %s" % name)
     phandles = {}
     nodes = []
     for dirpath, _dirs, files in os.walk(DT_ROOT):
@@ -450,7 +477,7 @@ def cmd_dtrefs(args):
             continue
         rel = os.path.relpath(dirpath, DT_ROOT)
         for prop in files:
-            if prop == "gpios" or prop.endswith("-gpios") or prop == "interrupts-extended":
+            if _gpio_ref_prop(prop) or prop == "interrupts-extended":
                 cells_prop = "#interrupt-cells" if prop == "interrupts-extended" else "#gpio-cells"
                 cells = _dt_cells(_dt_read(os.path.join(dirpath, prop)))
                 i = 0

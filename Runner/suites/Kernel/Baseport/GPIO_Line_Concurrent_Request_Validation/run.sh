@@ -47,8 +47,9 @@ CYCLES=100
 RACERS=4
 RACE_ROUNDS=3
 WATCH_SECONDS=3
-DRIVE_OUTPUT=1
+DRIVE_OUTPUT=0
 LINE_LIST=""
+ALLOW_BOARD_LINES=0
 BIAS_STIMULUS=0
 TIMEOUT=300
 HOLD_MS=1500
@@ -64,9 +65,15 @@ Usage: $0 [options]
   --race-rounds N    Contention rounds (default $RACE_ROUNDS)
   --watch-seconds N  Duration of the concurrent edge watch (default $WATCH_SECONDS)
   --drive-output 0|1 1 also requests the lines as outputs driving their
-                     resting level (default $DRIVE_OUTPUT)
+                     resting level (default $DRIVE_OUTPUT). Output drive is
+                     opt-in, only use it on lines verified safe to drive
   --lines LIST       Use these lines, chip:offset[,chip:offset...], instead
                      of the automatic selection
+  --allow-board-lines 0|1
+                     1 uses --lines entries that the board DT or a device
+                     uses (default 0: such a selection is refused with a
+                     SKIP). Unsafe: only use it when the connected device
+                     tolerates the requests
   --bias-stimulus 0|1
                      1 makes the edge watchers flip the pull of their own
                      line and expect each edge event. This changes the pin
@@ -78,7 +85,7 @@ EOF
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --workers|--cycles|--racers|--race-rounds|--watch-seconds|--drive-output|--lines|--bias-stimulus|--timeout)
+        --workers|--cycles|--racers|--race-rounds|--watch-seconds|--drive-output|--lines|--allow-board-lines|--bias-stimulus|--timeout)
             [ "$#" -ge 2 ] || test_result_finish FAIL "$1 needs a value"
             case "$1" in
                 --workers) WORKERS=$2 ;;
@@ -88,6 +95,7 @@ while [ "$#" -gt 0 ]; do
                 --watch-seconds) WATCH_SECONDS=$2 ;;
                 --drive-output) DRIVE_OUTPUT=$2 ;;
                 --lines) LINE_LIST=$2 ;;
+                --allow-board-lines) ALLOW_BOARD_LINES=$2 ;;
                 --bias-stimulus) BIAS_STIMULUS=$2 ;;
                 --timeout) TIMEOUT=$2 ;;
             esac
@@ -116,6 +124,10 @@ done
 case "$DRIVE_OUTPUT:$BIAS_STIMULUS" in
     [01]:[01]) ;;
     *) test_result_finish FAIL "--drive-output and --bias-stimulus must be 0 or 1, got $DRIVE_OUTPUT and $BIAS_STIMULUS" ;;
+esac
+case "$ALLOW_BOARD_LINES" in
+    0|1) ;;
+    *) test_result_finish FAIL "--allow-board-lines must be 0 or 1, got '$ALLOW_BOARD_LINES'" ;;
 esac
 if [ "$BIAS_STIMULUS" -eq 1 ] && [ -z "$LINE_LIST" ]; then
     test_result_finish FAIL "--bias-stimulus 1 changes pin levels and needs --lines naming unconnected lines"
@@ -171,8 +183,12 @@ trap 'test_result_finish FAIL "GPIO concurrency validation interrupted"' HUP INT
 gpio_chip_list >"$OUT_DIR/gpiochips.txt" || : >"$OUT_DIR/gpiochips.txt"
 : >"$OUT_DIR/selection.log"
 if [ -n "$LINE_LIST" ]; then
-    gpio_safe_lines_from_list "$LINE_LIST" "$OUT_DIR/selection.log" >"$OUT_DIR/lines.raw" ||
-        test_result_finish FAIL "$GPIO_REASON"
+    gpio_safe_lines_from_list "$LINE_LIST" "$OUT_DIR/selection.log" "$ALLOW_BOARD_LINES" >"$OUT_DIR/lines.raw"
+    case $? in
+        0) ;;
+        2) test_result_finish SKIP "$GPIO_REASON; pass --allow-board-lines 1 to use it anyway, only when the connected device tolerates the requests" ;;
+        *) test_result_finish FAIL "$GPIO_REASON" ;;
+    esac
 elif ! gpio_find_safe_lines $((WORKERS * 2 + 1)) "$OUT_DIR/gpiochips.txt" "$OUT_DIR/selection.log" >"$OUT_DIR/lines.raw"; then
     while IFS= read -r l; do log_info "$l"; done <"$OUT_DIR/selection.log"
     test_result_finish SKIP "No gpiochip has an unused GPIO-function input resting at its pull level with a free interrupt, see $OUT_DIR/selection.log"
@@ -180,6 +196,13 @@ fi
 while IFS= read -r l; do log_info "[selection] $l"; done <"$OUT_DIR/selection.log"
 gpio_lines_interleave "$OUT_DIR/lines.raw" >"$LINES_FILE"
 NLINES=$(wc -l <"$LINES_FILE" | tr -d ' ')
+# Lines of one pin controller share its gpio_device and register path, so
+# workers on them contend in the same driver. The interleaved list spans as
+# many controllers as possible.
+SAME_FILE="$OUT_DIR/lines-same-chip.txt"
+gpio_lines_same_chip "$LINES_FILE" >"$SAME_FILE" || : >"$SAME_FILE"
+NSAME=$(wc -l <"$SAME_FILE" | tr -d ' ')
+SAME_CHIP=$(awk 'NR == 1 { print $1 }' "$SAME_FILE")
 gpio_debugfs_snapshot "$OUT_DIR/debugfs-before.txt" ||
     test_result_finish SKIP "gpiolib debugfs became unreadable after line selection"
 gpio_lines_pin_states "$LINES_FILE" "$OUT_DIR/debugfs-before.txt" >"$OUT_DIR/pins-before.txt"
@@ -188,24 +211,31 @@ CHIPS=${CHIPS% }
 for chip in $CHIPS; do
     printf '%s %s\n' "$chip" "$(gpio_chip_driver "$chip" || printf 'unbound\n')"
 done >"$OUT_DIR/drivers-before.txt"
-log_info "$NLINES safe lines on $CHIPS (${LINE_LIST:+user selection, }drive-output=$DRIVE_OUTPUT)"
+log_info "$NLINES safe lines on $CHIPS (${LINE_LIST:+user selection, }drive-output=$DRIVE_OUTPUT), $NSAME of them on ${SAME_CHIP:-none}"
 [ "$NLINES" -ge 2 ] || log_info "Only one safe line was found, scenarios that need distinct lines are skipped"
+if [ "$DRIVE_OUTPUT" -eq 0 ]; then
+    test_result_record SKIP "Output requests at the resting level are not part of the reconfiguration cycles: output drive is opt-in, pass --drive-output 1 for lines verified safe to drive"
+fi
 
 DRIVE_FLAG=""
 [ "$DRIVE_OUTPUT" -eq 1 ] && DRIVE_FLAG="--drive-output"
 LOG_MARK=$(kernel_log_mark || printf '0\n')
 TOUCHED=1
 
+# Line numbers of the helpers below refer to SEL_FILE, the interleaved
+# selection or the same-controller lines.
+SEL_FILE=$LINES_FILE
+
 # line_spec <n>
-# Print line <n> of the selection as gpio_cdev cycle CHIP:OFFSET:LEVEL:BIAS.
+# Print line <n> of SEL_FILE as gpio_cdev cycle CHIP:OFFSET:LEVEL:BIAS.
 line_spec() {
-    awk -v n="$1" 'NR == n { printf "%s:%s:%s:%s\n", $1, $2, $3, $4 }' "$LINES_FILE"
+    awk -v n="$1" 'NR == n { printf "%s:%s:%s:%s\n", $1, $2, $3, $4 }' "$SEL_FILE"
 }
 
 # line_field <n> <field>
-# Print one field of line <n> of the selection.
+# Print one field of line <n> of SEL_FILE.
 line_field() {
-    awk -v n="$1" -v f="$2" 'NR == n { print $f }' "$LINES_FILE"
+    awk -v n="$1" -v f="$2" 'NR == n { print $f }' "$SEL_FILE"
 }
 
 # line_names <n>...
@@ -374,33 +404,63 @@ check_watchers() {
 W=$WORKERS
 [ "$W" -gt "$NLINES" ] && W=$NLINES
 
-# 1. Distinct lines reconfigured by concurrent processes.
-if [ "$W" -ge 2 ]; then
+# 1. Distinct lines reconfigured by concurrent processes, first all on the
+# pin controller with the most safe lines, then spread over controllers. All
+# workers must run at once for at least half of the quickest one's run.
+CHIP_COUNT=$(printf '%s\n' "$CHIPS" | wc -w | tr -d ' ')
+for scen in same cross; do
+    if [ "$scen" = same ]; then
+        SEL_FILE=$SAME_FILE
+        n_avail=$NSAME
+        label="Same-controller reconfiguration"
+        where="distinct lines of $SAME_CHIP ($(gpio_chip_driver "$SAME_CHIP" 2>/dev/null | awk '{ print $2 }'))"
+        need="two safe lines on one gpiochip"
+    else
+        SEL_FILE=$LINES_FILE
+        n_avail=$NLINES
+        [ "$CHIP_COUNT" -ge 2 ] || n_avail=0
+        label="Cross-controller reconfiguration"
+        where="distinct lines of different gpiochips"
+        need="safe lines on two gpiochips, only ${CHIPS:-none} has them"
+    fi
+    w=$WORKERS
+    [ "$w" -gt "$n_avail" ] && w=$n_avail
+    if [ "$w" -lt 2 ]; then
+        test_result_record SKIP "$label needs $need"
+        continue
+    fi
     rm -f "$GO"
     SCEN_PIDS=""
     logs=""
+    names=""
     n=1
-    while [ "$n" -le "$W" ]; do
-        start_cycle_worker "$OUT_DIR/distinct-w$n.log" "$n"
-        logs="$logs $OUT_DIR/distinct-w$n.log"
+    while [ "$n" -le "$w" ]; do
+        start_cycle_worker "$OUT_DIR/$scen-w$n.log" "$n"
+        logs="$logs $OUT_DIR/$scen-w$n.log"
+        names="$names$(line_names "$n")"
         n=$((n + 1))
     done
-    if workers_ready "Distinct-line reconfiguration" $logs; then
+    log_info "$label: $w workers on$names"
+    if workers_ready "$label" $logs; then
         : >"$GO"
-        wait_pids_bounded "$TIMEOUT" "$OUT_DIR/distinct.status" $SCEN_PIDS ||
-            test_result_record FAIL "Distinct-line reconfiguration: a worker did not finish within $TIMEOUT s"
-        if check_cycle_workers "Distinct-line reconfiguration" "$OUT_DIR/distinct.status" $logs; then
-            if ov=$(gpio_workers_overlap $logs); then
-                test_result_record PASS "$W processes reconfigured distinct lines concurrently, $CYCLES cycles each (input, bias, active-low, edge detection${DRIVE_FLAG:+, output}), all overlapping for ${ov##* } us"
-            else
-                test_result_record FAIL "Distinct-line reconfiguration workers did not run at the same time (latest start, earliest end, overlap us: ${ov:-unavailable})"
-            fi
+        wait_pids_bounded "$TIMEOUT" "$OUT_DIR/$scen.status" $SCEN_PIDS ||
+            test_result_record FAIL "$label: a worker did not finish within $TIMEOUT s"
+        if check_cycle_workers "$label" "$OUT_DIR/$scen.status" $logs; then
+            ov=$(gpio_workers_overlap --min-percent 50 $logs)
+            ov_rc=$?
+            ov_us=$(printf '%s\n' "$ov" | awk '{ print $4 }')
+            ov_short=$(printf '%s\n' "$ov" | awk '{ print $3 }')
+            log_info "$label: latest start, earliest end (ns), shortest run, overlap (us): ${ov:-unavailable}"
+            case "$ov_rc" in
+                0) test_result_record PASS "$w processes reconfigured $where concurrently, $CYCLES cycles each (input, bias, active-low, edge detection${DRIVE_FLAG:+, output}), all overlapping for $ov_us us of the quickest worker's $ov_short us" ;;
+                2) test_result_record FAIL "$label workers overlapped for only $ov_us us, less than half of the quickest worker's $ov_short us run, so they did not contend" ;;
+                *) test_result_record FAIL "$label workers did not run at the same time (latest start, earliest end, shortest run, overlap: ${ov:-unavailable})" ;;
+            esac
         fi
     fi
     for pid in $SCEN_PIDS; do gpio_stop_pid "$pid"; done
-else
-    test_result_record SKIP "Distinct-line reconfiguration needs two safe lines, $NLINES found"
-fi
+done
+SEL_FILE=$LINES_FILE
 
 # 2. Contention for one line.
 round=1
@@ -452,11 +512,11 @@ if [ "$W" -ge 2 ]; then
         elif [ "$irq_after" -ne "$irq_base" ]; then
             test_result_record FAIL "$((irq_after - irq_base)) interrupts labelled $GPIO_TOOL_CONSUMER remain in /proc/interrupts after the edge watchers released their lines"
         elif check_watchers "Concurrent edge watchers" "$OUT_DIR/watch.status" $WATCH_LOGS; then
-            ov=$(gpio_workers_overlap $WATCH_LOGS) || ov="unavailable"
+            ov_us=$(gpio_workers_overlap $WATCH_LOGS | awk '{ print $4 }')
             if [ "$BIAS_STIMULUS" -eq 1 ]; then
-                test_result_record PASS "$W concurrent edge watchers received every edge of their own pull changes in order (overlap ${ov##* } us)"
+                test_result_record PASS "$W concurrent edge watchers received every edge of their own pull changes in order (overlap ${ov_us:-unavailable} us)"
             else
-                test_result_record PASS "$W concurrent edge watchers held $W interrupts, saw no spurious event on their resting lines for $WATCH_SECONDS s and freed the interrupts on release (overlap ${ov##* } us)"
+                test_result_record PASS "$W concurrent edge watchers held $W interrupts, saw no spurious event on their resting lines for $WATCH_SECONDS s and freed the interrupts on release (overlap ${ov_us:-unavailable} us)"
             fi
         fi
     fi
@@ -466,14 +526,22 @@ else
 fi
 
 # 4. Mixed: watchers on idle lines while other lines are reconfigured and a
-# further line is contended, all on the same pin controllers.
-if [ "$NLINES" -ge 3 ]; then
+# further line is contended, all on the pin controller with the most safe
+# lines when it has three, otherwise spread over the controllers.
+SEL_FILE=$LINES_FILE
+mixed_n=$NLINES
+if [ "$NSAME" -ge 3 ]; then
+    SEL_FILE=$SAME_FILE
+    mixed_n=$NSAME
+fi
+if [ "$mixed_n" -ge 3 ]; then
     rm -f "$GO" "$STOP"
     SCEN_PIDS=""
     watch_lines=""
     work_lines=""
+    mixed_race_line="$(line_field 1 1):$(line_field 1 2)"
     n=2
-    while [ "$n" -le "$NLINES" ]; do
+    while [ "$n" -le "$mixed_n" ]; do
         if [ $((n % 2)) -eq 0 ]; then
             [ "$(printf '%s\n' "$watch_lines" | wc -w)" -lt "$WORKERS" ] && watch_lines="$watch_lines $n"
         else
@@ -506,9 +574,15 @@ if [ "$NLINES" -ge 3 ]; then
         check_cycle_workers "Mixed load" "$OUT_DIR/mixed-work.status" $work_logs || mixed_ok=0
         check_racers "Mixed load contention" "$OUT_DIR/mixed-work.status" $RACER_LOGS || mixed_ok=0
         check_watchers "Mixed load" "$OUT_DIR/mixed-work.status" $WATCH_LOGS || mixed_ok=0
-        ov=$(gpio_workers_overlap $WATCH_LOGS $work_logs) || ov="unavailable"
-        if [ "$mixed_ok" -eq 1 ] && [ "$ov" != unavailable ]; then
-            test_result_record PASS "Mixed load: edge watchers on$(line_names $watch_lines) saw no event while$(line_names $work_lines) were reconfigured and $race_line was contended (overlap ${ov##* } us)"
+        ov=$(gpio_workers_overlap --min-percent 50 $WATCH_LOGS $work_logs)
+        ov_rc=$?
+        ov_us=$(printf '%s\n' "$ov" | awk '{ print $4 }')
+        ov_short=$(printf '%s\n' "$ov" | awk '{ print $3 }')
+        log_info "Mixed load: latest start, earliest end (ns), shortest run, overlap (us): ${ov:-unavailable}"
+        if [ "$mixed_ok" -eq 1 ] && [ "$ov_rc" -eq 0 ]; then
+            test_result_record PASS "Mixed load: edge watchers on$(line_names $watch_lines) saw no event while$(line_names $work_lines) were reconfigured and $mixed_race_line was contended (overlap $ov_us us of the quickest worker's $ov_short us)"
+        elif [ "$mixed_ok" -eq 1 ] && [ "$ov_rc" -eq 2 ]; then
+            test_result_record FAIL "Mixed load: the watchers and reconfiguration workers overlapped for only $ov_us us, less than half of the quickest worker's $ov_short us run"
         elif [ "$mixed_ok" -eq 1 ]; then
             test_result_record FAIL "Mixed load: the watchers and reconfiguration workers did not run at the same time"
         fi
@@ -517,6 +591,7 @@ if [ "$NLINES" -ge 3 ]; then
 else
     test_result_record SKIP "The mixed load scenario needs three safe lines, $NLINES found"
 fi
+SEL_FILE=$LINES_FILE
 
 # Every line is free again and kept its direction, function and pull.
 while read -r chip off _lvl _bias; do
