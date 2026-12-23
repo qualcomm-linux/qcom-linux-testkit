@@ -3240,6 +3240,46 @@ audio_discovery_finish() {
   test_result_finish
 }
 
+# audio_alsa_route_absent_finish <playback|capture> <route>
+# Finish with SKIP when the ALSA probe of an explicitly requested route found
+# no candidate and audio_alsa_route_absent shows that the board has no such
+# route. The UCM device names reach the console through audio_console_escape.
+# Return 1 without a result when a candidate failed, the overlay is active or
+# requested, or the route may exist, so that the caller keeps its FAIL.
+# This is terminal orchestration on SKIP, test_result_finish exits the runner.
+audio_alsa_route_absent_finish() {
+  aarf_direction="$1"
+  aarf_route="$2"
+  case "$aarf_direction" in
+    playback)
+      aarf_failed="${AUDIO_PLAYBACK_PROBE_FAILED:-0}"
+      ;;
+    capture)
+      aarf_failed="${AUDIO_CAPTURE_PROBE_FAILED:-0}"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  [ "$aarf_failed" -eq 0 ] 2>/dev/null || return 1
+  [ "${AUDIO_OVERLAY_ACTIVE:-${AUDIO_OVERLAY_REQUESTED:-0}}" -eq 0 ] \
+    2>/dev/null || return 1
+  aarf_evidence="$(
+    audio_run_helper_as_test_user audio_alsa_route_absent \
+      "$aarf_direction" "$aarf_route" 2>/dev/null
+  )" || return 1
+  [ -n "$aarf_evidence" ] || return 1
+  aarf_found="no UCM HiFi device matches it ($(audio_console_escape "$aarf_evidence"))"
+  case "$aarf_route" in
+    speakers|mic)
+      aarf_found="$aarf_found and the ALSA inventory has no $aarf_direction device"
+      ;;
+  esac
+  test_result_init "$RESULT_TESTNAME" "$RES_FILE" || exit 1
+  test_result_record SKIP "$TESTNAME SKIP - requested ALSA $aarf_direction route '$aarf_route' is not present on this board: $aarf_found, the test applies to boards that have this route"
+  test_result_finish
+}
+
 # audio_backend_for_mode <requested-backend> <effective-overlay-mode>
 # Print the effective request. Detected or explicit overlay requires PipeWire,
 # never a successful base ALSA fallback. Base-mode selection is unchanged.
@@ -6666,6 +6706,78 @@ audio_alsa_find_ucm_capture_route() {
 
   IFS=$aafuc_old_ifs
   return 1
+}
+
+# audio_alsa_route_absent <playback|capture> <route>
+# Succeed only when the board has no ALSA route of that kind: alsaucm lists at
+# least one card, every card lists its HiFi devices, and no device is one that
+# audio_alsa_find_ucm_playback_route or audio_alsa_find_ucm_capture_route
+# would consider for <route>; for speakers or mic the ALSA inventory also has
+# no playback or capture device. Print the UCM devices per card on stdout
+# ("<card>: <device> ...", cards separated by "; "). Return 1 when a device of
+# <route> may exist or the UCM data cannot be read.
+audio_alsa_route_absent() {
+  aara_direction="$1"
+  aara_route="$2"
+  case "$aara_direction:$aara_route" in
+    playback:speakers|playback:headphones)
+      aara_pattern="$(audio_alsa_ucm_route_pattern "$aara_route")" || return 1
+      ;;
+    capture:mic|capture:headset-mic)
+      aara_pattern="$(
+        audio_alsa_ucm_capture_route_pattern "$aara_route"
+      )" || return 1
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  aara_cards="$(audio_alsa_ucm_cards)" || return 1
+  [ -n "$aara_cards" ] || return 1
+  aara_evidence=""
+
+  while IFS= read -r aara_card; do
+    [ -n "$aara_card" ] || continue
+    aara_devices="$(audio_alsa_ucm_hifi_devices "$aara_card" </dev/null)"
+    [ -n "$aara_devices" ] || return 1
+    while IFS= read -r aara_device; do
+      [ -n "$aara_device" ] || continue
+      if ! printf '%s\n' "$aara_device" |
+          grep -Eiq "$aara_pattern"; then
+        continue
+      fi
+
+      if [ "$aara_route" = "mic" ] &&
+         printf '%s\n' "$aara_device" |
+           grep -Eiq 'headphone|headset|3[.]5|hsj|hsmic'; then
+        continue
+      fi
+
+      return 1
+    done <<EOF
+$aara_devices
+EOF
+    aara_list="$(
+      printf '%s\n' "$aara_devices" | tr '\n' ' ' | sed 's/ $//'
+    )"
+    aara_evidence="${aara_evidence:+$aara_evidence; }$aara_card: $aara_list"
+  done <<EOF
+$aara_cards
+EOF
+
+  case "$aara_route" in
+    speakers)
+      if [ -n "$(audio_playback_pick_legacy_alsa_sink 2>/dev/null)" ]; then
+        return 1
+      fi
+      ;;
+    mic)
+      if [ -n "$(audio_record_pick_legacy_alsa_capture 2>/dev/null)" ]; then
+        return 1
+      fi
+      ;;
+  esac
+  printf '%s\n' "$aara_evidence"
 }
 
 # audio_log_size <file>

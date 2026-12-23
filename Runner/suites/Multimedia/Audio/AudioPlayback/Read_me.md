@@ -443,8 +443,8 @@ the result.
 | Dependency | Result when it is missing |
 |------------|---------------------------|
 | Base image (no `audioreach` kernel module loaded) | SKIP: the ALSA backend applies to base images |
-| Headphones: a UCM HiFi playback device for the headphones route | FAIL: the explicit sink cannot be discovered |
-| Speaker: a UCM HiFi playback device, else a playback device in the ALSA inventory | FAIL when neither is found |
+| Headphones: a UCM HiFi playback device for the headphones route | SKIP when `alsaucm` lists the HiFi devices of every card and none is a headphones device; FAIL when the UCM data cannot be read or a headphones device is listed but cannot be used |
+| Speaker: a UCM HiFi playback device, else a playback device in the ALSA inventory | SKIP when `alsaucm` lists the HiFi devices of every card, none is a speaker device and the ALSA inventory has no playback device; FAIL when the UCM data cannot be read or a device is found but cannot be used |
 | `alsaucm` | Headphones definitions FAIL (no UCM route); speaker definitions use the ALSA inventory |
 | `aplay` | SKIP on Yocto images (the image-provided client is absent); on Debian, Ubuntu and CentOS the runner installs it and reports FAIL when that fails |
 | The definition's clip (the table clip of its `CLIP_NAMES`) in `/home/AudioClips`; the definitions download nothing, and the clips of playback_config11-30 are not in the AudioClips v1.1 release | SKIP: the requested clip assets are unavailable |
@@ -567,6 +567,8 @@ AUDIO_PACKAGE_PROFILE=desktop AUDIO_PACKAGE_UPDATE=1 \
 When no route is requested, `auto` discovers speakers first and then headphones on the running target. A physical PipeWire audio sink uses `pw-play` or `pw-cat --playback`, and a physical PulseAudio sink uses `paplay`. `speaker` and `speakers` explicitly select the speaker route. `headphone`, `headphones`, and `headset` explicitly select the headphones route. A generic physical output remains a compatibility fallback for automatic or explicit speaker selection, but an explicitly named headphones endpoint is never used as speakers. Dummy, null, monitor, and loopback PipeWire sinks are not accepted as physical routes. `--sink auto` also restores automatic route selection. The selected backend, request source, explicitness, requested alias, canonical route, runtime target, and UCM device are emitted to standard output in an `AUDIO_ROUTE` record.
 
 If automatic selection finds no matching managed sink, the suite probes direct ALSA speakers and then headphones. UCM discovery enumerates every card and HiFi device, retrieves `PlaybackPCM`, enables the exact device, verifies `_enadevs`, and functionally opens the resulting PCM. An explicit semantic route is never replaced by another route. An explicit route that cannot be discovered and opened reports FAIL, while automatic discovery with no applicable physical output reports SKIP. The remaining UCM namespace, `plughw:` conversion, legacy speaker fallback, and audio-remoteproc applicability rules remain unchanged.
+
+With the ALSA backend on a base image, an explicit route that the board does not have reports SKIP: `alsaucm` lists the HiFi devices of every card, none of them is a device of the route and, for speakers, the ALSA inventory has no playback device. The SKIP reason names the UCM devices of each card. An explicit route whose UCM data cannot be read, or whose device is found but cannot be used, reports FAIL.
 
 An explicit backend request is never replaced:
 

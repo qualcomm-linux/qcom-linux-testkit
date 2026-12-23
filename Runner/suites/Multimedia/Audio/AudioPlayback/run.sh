@@ -1073,6 +1073,11 @@ if [ "$backend_ok" -ne 1 ]; then
   if [ "$AUDIO_PLAYBACK_ROUTE_EXPLICIT" -eq 1 ] ||
      [ -n "$AUDIO_BACKEND_REQUESTED" ] ||
      [ "$audio_remoteproc_rc" -eq 0 ] 2>/dev/null; then
+    # A requested ALSA route that the board does not have reports SKIP.
+    if [ "$AUDIO_BACKEND" = "alsa" ] &&
+       [ "$AUDIO_PLAYBACK_ROUTE_EXPLICIT" -eq 1 ]; then
+      audio_alsa_route_absent_finish playback "$SINK_CHOICE" || true
+    fi
     log_fail "$TESTNAME FAIL - requested or applicable playback route '$SINK_REQUESTED' could not be validated on backend '$AUDIO_BACKEND' or direct ALSA, reason=${AUDIO_ALSA_PLAYBACK_REASON:-backend unavailable}"
     echo "$RESULT_TESTNAME FAIL" >"$RES_FILE"
     exit 1

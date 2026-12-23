@@ -473,8 +473,8 @@ state never changes the result.
 | Dependency | Result when it is missing |
 |------------|---------------------------|
 | Base image (no `audioreach` kernel module loaded) | SKIP: the ALSA backend applies to base images |
-| Headset microphone: a UCM HiFi capture device for the headset-mic route | FAIL: the explicit source cannot be discovered and opened |
-| Microphone: a UCM HiFi capture device, else a capture device in the ALSA inventory | FAIL when neither is found |
+| Headset microphone: a UCM HiFi capture device for the headset-mic route | SKIP when `alsaucm` lists the HiFi devices of every card and none is a headset microphone device; FAIL when the UCM data cannot be read or a headset microphone device is listed but cannot be used |
+| Microphone: a UCM HiFi capture device, else a capture device in the ALSA inventory | SKIP when `alsaucm` lists the HiFi devices of every card, none is a microphone device other than a headset microphone and the ALSA inventory has no capture device; FAIL when the UCM data cannot be read or a device is found but cannot be used |
 | `alsaucm` | Headset-mic definitions FAIL (no UCM route); mic definitions use the ALSA inventory |
 | `arecord` | FAIL |
 | Capture in the config format (S16_LE or S32_LE) at the requested rate and channel count, directly or through the `plughw:` retry | FAIL (capture format check or WAV validation) |
@@ -507,6 +507,8 @@ operations in that user's context. Yocto retains its native execution model.
 When no route is requested, `auto` discovers a built-in microphone first and then a headset microphone on the running target. A real PipeWire audio source uses `pw-record`, and a real PulseAudio source uses `parecord`. `mic` and `microphone` explicitly select the built-in microphone route. `headset-mic`, `headset_mic`, and quoted `headset mic` explicitly select the headset microphone route. `--source auto` restores automatic selection. Camera, dummy, null, monitor, and loopback PipeWire nodes are not accepted as physical microphone sources. The selected backend, request source, explicitness, requested alias, canonical route, runtime target, and UCM device are emitted to standard output in an `AUDIO_ROUTE` record.
 
 If automatic selection finds no matching managed source, the suite probes direct ALSA mic and then headset-mic routes. UCM discovery retrieves `CapturePCM`, enables and verifies the exact HiFi device, and the suite functionally probes supported capture formats. An explicit semantic source is never replaced by another source. An explicit source that cannot be discovered and opened reports FAIL, while automatic discovery with no applicable physical input reports SKIP. The remaining UCM namespace, legacy microphone fallback, and audio-remoteproc applicability rules remain unchanged.
+
+With the ALSA backend on a base image, an explicit source that the board does not have reports SKIP: `alsaucm` lists the HiFi devices of every card, none of them is a device of the route (a headset microphone does not count as `mic`) and, for `mic`, the ALSA inventory has no capture device. The SKIP reason names the UCM devices of each card. An explicit source whose UCM data cannot be read, or whose device is found but cannot be used, reports FAIL.
 
 An explicit backend request is never replaced:
 

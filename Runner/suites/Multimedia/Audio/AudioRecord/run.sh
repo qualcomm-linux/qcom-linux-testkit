@@ -799,6 +799,11 @@ if [ "$backend_ok" -ne 1 ]; then
      [ -n "$AUDIO_BACKEND_REQUESTED" ] ||
      [ "$audio_remoteproc_rc" -eq 0 ] 2>/dev/null; then
     if [ "$AUDIO_BACKEND" = "alsa" ] || [ "$ALSA_CAPTURE_PROBED" -eq 1 ]; then
+      # A requested ALSA route that the board does not have reports SKIP.
+      if [ "$AUDIO_BACKEND" = "alsa" ] &&
+         [ "$AUDIO_CAPTURE_ROUTE_EXPLICIT" -eq 1 ]; then
+        audio_alsa_route_absent_finish capture "$SRC_CHOICE" || true
+      fi
       log_fail "$TESTNAME FAIL - audio runtime is applicable but the ALSA capture path is unusable, reason=${AUDIO_ALSA_CAPTURE_REASON:-capture device could not be opened}"
     else
       log_fail "$TESTNAME FAIL - requested or applicable recording backend is unavailable: $AUDIO_BACKEND"
