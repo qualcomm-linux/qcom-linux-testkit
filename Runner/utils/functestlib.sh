@@ -19462,6 +19462,96 @@ decimal_greater_than() {
     }'
 }
 
+# is_unsigned_decimal <value>
+# Return 0 for a non-negative decimal number such as 0.6, 1 or 12.50, 1 for
+# anything else (sign, exponent, empty, lone dot).
+# shellcheck disable=SC2317
+is_unsigned_decimal() {
+    case "$1" in
+        ''|.|*[!0-9.]*|*.*.*|.*|*.) return 1 ;;
+    esac
+    return 0
+}
+
+# decimal_at_least <a> <b>
+# Return 0 when the decimal number a is greater than or equal to b, 1
+# otherwise or when either value is not a non-negative decimal number.
+# shellcheck disable=SC2317
+decimal_at_least() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        if (a !~ /^[0-9]+(\.[0-9]+)?$/ || b !~ /^[0-9]+(\.[0-9]+)?$/) {
+            exit 1
+        }
+        exit !(a + 0 >= b + 0)
+    }'
+}
+
+# kv_file_value <file> <key> [default]
+# Print the value of the first "key=value" line of <file>, or <default>
+# (empty when not given) when the key or the file is missing.
+# shellcheck disable=SC2317
+kv_file_value() {
+    kfv_value=$(awk -F= -v k="$2" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$1" 2>/dev/null)
+    printf '%s\n' "${kfv_value:-${3:-}}"
+}
+
+# shell_fd_count [variable]
+# Count the open file descriptors of this shell (/proc/$$/fd). With a
+# variable name the count is stored in it without a subshell: a
+# $(shell_fd_count) child lists the parent's descriptors while the parent
+# may still hold the write end of the substitution pipe, so the printed
+# count can be one too high.
+# shellcheck disable=SC2317
+shell_fd_count() {
+    sfc_var=${1:-}
+    set -- "/proc/$$/fd"/*
+    [ -e "$1" ] || set --
+    if [ -n "$sfc_var" ]; then
+        eval "$sfc_var=\$#"
+    else
+        echo "$#"
+    fi
+}
+
+# sched_debug_root_cfs_rq <sched-debug-file>
+# Print one line per CPU for the root CFS runqueue in the scheduler debug
+# file (debugfs sched/debug, print_cfs_rq() in kernel/sched/debug.c):
+# "cpu=<n> util_avg=<v> runnable_avg=<v> util_est=<v> h_nr_runnable=<v>
+# h_nr_queued=<v>". A field the kernel does not print is left empty.
+# Returns 1 when the file is unreadable or has no root cfs_rq section.
+# shellcheck disable=SC2317
+sched_debug_root_cfs_rq() {
+    [ -r "$1" ] || return 1
+    awk '
+        function flush() {
+            if (cur != "") {
+                printf "cpu=%s util_avg=%s runnable_avg=%s util_est=%s h_nr_runnable=%s h_nr_queued=%s\n", \
+                    cur, f["util_avg"], f["runnable_avg"], f["util_est"], f["h_nr_runnable"], f["h_nr_queued"]
+                n++
+            }
+            cur = ""
+            split("", f)
+        }
+        /^cfs_rq\[[0-9]+\]:\/?[[:space:]]*$/ {
+            flush()
+            cur = $0
+            sub(/^cfs_rq\[/, "", cur)
+            sub(/\].*/, "", cur)
+            next
+        }
+        /^(cfs_rq|rt_rq|dl_rq)\[|^cpu#|^runnable tasks:/ { flush(); next }
+        cur != "" && /^[[:space:]]*\.[a-z_.]+[[:space:]]*:/ {
+            key = $0
+            sub(/^[[:space:]]*\./, "", key)
+            sub(/[[:space:]]*:.*/, "", key)
+            val = $0
+            sub(/^[^:]*:[[:space:]]*/, "", val)
+            sub(/[[:space:]].*/, "", val)
+            f[key] = val
+        }
+        END { flush(); exit (n ? 0 : 1) }' "$1"
+}
+
 # arm64_boot_log_cpus <boot-log>
 # Print "<cpu> <mpidr> <midr> <seconds>" for the boot CPU ("Booting Linux on
 # physical CPU", logical CPU 0) and every "CPU<n>: Booted secondary processor"
@@ -19760,16 +19850,17 @@ kernel_blocked_tasks() {
     return "$kbt_found"
 }
 
-# kernel_log_window_faults <mark> <output-file> <fault-module-regex> [error-regex]
+# kernel_log_window_faults <mark> <output-file> <fault-module-regex> [error-regex] [exclude-regex]
 # Save the kernel log logged since kernel_log_mark printed <mark> to
 # <output-file>, then write to <output-file>.faults the fault blocks
-# attributed to <fault-module-regex> through kernel_log_filter_faults and the
-# lines matching the optional extended <error-regex>.
+# attributed to <fault-module-regex> through kernel_log_filter_faults, without
+# the blocks whose header matches the optional <exclude-regex>, and the lines
+# matching the optional extended <error-regex>.
 # Returns 0 when anything was found, 1 for a clean window and 2 when the
 # kernel log cannot be read, so a clean window cannot be claimed.
 kernel_log_window_faults() {
     kernel_log_since "$1" "$2" 2>/dev/null || return 2
-    kernel_log_filter_faults "$2" "$3" >"$2.faults" 2>/dev/null || return 2
+    kernel_log_filter_faults "$2" "$3" "${5:-}" >"$2.faults" 2>/dev/null || return 2
     if [ -n "${4:-}" ]; then
         grep -E -- "$4" "$2" >>"$2.faults" 2>/dev/null || true
     fi

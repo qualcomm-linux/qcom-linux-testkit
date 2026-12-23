@@ -14,7 +14,7 @@ PELT_LOG_MARK=""
 # pelt_kv <file> <key>
 # Print the value of the first "key=value" line, empty when absent.
 pelt_kv() {
-    awk -F= -v k="$2" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$1" 2>/dev/null
+    kv_file_value "$1" "$2"
 }
 
 # pelt_is_number <value>

@@ -6090,14 +6090,10 @@ cpufreq_abi_check_policy() (
 )
 
 # cpufreq_fd_count
-# Print the number of open file descriptors of the current shell.
+# Print the number of open file descriptors of the current shell
+# (shell_fd_count in functestlib.sh).
 cpufreq_fd_count() {
-    set -- "/proc/$$/fd"/*
-    if [ -e "$1" ]; then
-        echo "$#"
-    else
-        echo 0
-    fi
+    shell_fd_count
 }
 
 # cpufreq_stress_policy <policy-path> <evidence-directory> <iterations>
