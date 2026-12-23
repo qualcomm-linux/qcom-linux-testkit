@@ -1538,6 +1538,24 @@ kernel_config_value() {
     return 1
 }
 
+# kernel_config_state_text <CONFIG_NAME>
+# Print y, m, n or another configured value; "absent" when the readable
+# configuration does not mention the symbol (it does not exist in this kernel
+# or its dependencies are not met); "unavailable" when no kernel configuration
+# can be read. For log and result messages and for callers that must tell the
+# three cases apart.
+kernel_config_state_text() {
+    if ! kernel_config_source >/dev/null 2>&1; then
+        printf '%s\n' unavailable
+        return 0
+    fi
+    if kcst_line=$(kernel_config_value "$1" 2>/dev/null); then
+        printf '%s\n' "${kcst_line#*=}"
+    else
+        printf '%s\n' absent
+    fi
+}
+
 # kaslr_check_runtime <evidence-directory>
 # Check current-boot KASLR activation using shared config and kernel-log capture.
 # Emits diagnostic logs and sets KASLR_REASON for the caller. Do not use command

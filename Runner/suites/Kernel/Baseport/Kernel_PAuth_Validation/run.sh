@@ -106,7 +106,7 @@ if [ "$boot_ok" -eq 1 ] && hardening_cpu_feature_detected "$BOOT_LOG" 'Address a
     hw=yes
 elif [ "$paca_cpus" -gt 0 ]; then
     hw=yes
-elif [ "$boot_ok" -eq 1 ] && [ "$(hardening_config_state CONFIG_ARM64_PTR_AUTH)" = "y" ]; then
+elif [ "$boot_ok" -eq 1 ] && [ "$(kernel_config_state_text CONFIG_ARM64_PTR_AUTH)" = "y" ]; then
     hw=no
 fi
 case "$hw" in
