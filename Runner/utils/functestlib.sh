@@ -16455,30 +16455,99 @@ values_summary_stats() {
     '
 }
 
-# keyed_samples_range <file> <phase>
-# Read "<phase> <key> <value>" sample lines and print "<key> <min> <max>
-# <count>" for every key sampled in <phase>, in first-seen order, so a test
-# can compare the range of one signal between phases. Non-numeric values are
-# ignored. Returns 1 when <phase> has no sample, 3 for an unreadable file.
-keyed_samples_range() {
-    [ -r "${1:-}" ] && [ -n "${2:-}" ] || return 3
-    awk -v phase="$2" '
-        $1 == phase && NF >= 3 && $3 ~ /^[0-9]+$/ {
-            if (!($2 in cnt)) {
-                order[++n] = $2
-                min[$2] = $3
-                max[$2] = $3
+# keyed_samples_rise <file> <idle-phase> <load-phase> <key> [top]
+# Decide whether the value of <key> rose from <idle-phase> to <load-phase>,
+# reading "<phase> <key> <value> [...]" sample lines (fields after the value,
+# such as a timestamp, are ignored). Prints
+#   "<verdict> <idle-count> <idle-median> <idle-p90> <idle-max>
+#    <load-count> <load-median> <load-max>"
+# where the medians are the lower middle sample, so always a sampled level, and
+# idle-p90 is the nearest-rank 90th percentile (sample ceil(0.9 * n) of n):
+# the maximum for fewer than ten idle samples, the second highest for 10 to 19,
+# so callers should take at least 10 idle samples. The verdict is:
+#   at-top  [top] is given and the idle median is at or above it: the signal
+#           already sat at its ceiling while idle, so it could not rise.
+#   raised  the load median is above the idle p90, or [top] is given and the
+#           load median is at or above it while the idle median is below it.
+#   flat    otherwise.
+# Rule, for votes and frequencies that follow a measured load:
+# - A load statistic (median) is compared with an idle upper percentile
+#   (p90), never with the idle minimum: half the load samples must sit above
+#   almost every idle sample. From 10 idle samples p90 ignores the single
+#   highest one, so one idle transient does not hide a real rise below [top].
+# - A signal that ignores the load and repeats its idle noise rarely passes.
+#   For 9 load samples drawn from the idle distribution, simulated: 1.5% for
+#   15 idle samples (p90 is the 14th), 1.6% for 20 (the 18th), 1.5% for 9
+#   (the maximum) and 16% for 3. 15 idle samples keep the 9-sample noise rate
+#   and ignore one transient.
+# - Dense idle sampling catches transient peaks at the top level, which a
+#   saturated load cannot exceed. A load median at [top] with an idle median
+#   below it is therefore a rise, and only an idle median at [top] is at-top.
+# Without [top] (empty or "-") only the strict comparison applies. Returns 1
+# when either phase has no numeric sample for <key>, 3 for invalid input.
+keyed_samples_rise() {
+    [ -r "${1:-}" ] && [ -n "${2:-}" ] && [ -n "${3:-}" ] && [ -n "${4:-}" ] || return 3
+    ksr_top=${5:-}
+    [ "$ksr_top" != "-" ] || ksr_top=""
+    [ -z "$ksr_top" ] || is_unsigned_number "$ksr_top" || return 3
+    awk -v iph="$2" -v lph="$3" -v key="$4" -v top="$ksr_top" '
+        # sorted_at(a, c, r): sort a[1..c] in place, return the r-th smallest.
+        function sorted_at(a, c, r,    i, j, x) {
+            for (i = 2; i <= c; i++) {
+                x = a[i]
+                for (j = i - 1; j >= 1 && a[j] > x; j--) a[j + 1] = a[j]
+                a[j + 1] = x
             }
-            if ($3 + 0 < min[$2] + 0) min[$2] = $3
-            if ($3 + 0 > max[$2] + 0) max[$2] = $3
-            cnt[$2]++
+            return a[r]
+        }
+        $2 == key && NF >= 3 && $3 ~ /^[0-9]+$/ {
+            if ($1 == iph) iv[++ic] = $3 + 0
+            else if ($1 == lph) lv[++lc] = $3 + 0
         }
         END {
-            for (i = 1; i <= n; i++) {
-                k = order[i]
-                print k, min[k], max[k], cnt[k]
-            }
-            exit !n
+            if (!ic || !lc) exit 1
+            imed = sorted_at(iv, ic, int((ic + 1) / 2))
+            imax = iv[ic]
+            ip90 = iv[int((ic * 9 + 9) / 10)]
+            lmed = sorted_at(lv, lc, int((lc + 1) / 2))
+            lmax = lv[lc]
+            if (top != "" && imed >= top + 0) verdict = "at-top"
+            else if (lmed > ip90) verdict = "raised"
+            else if (top != "" && lmed >= top + 0) verdict = "raised"
+            else verdict = "flat"
+            printf "%s %d %.0f %.0f %.0f %d %.0f %.0f\n", verdict, ic, imed, ip90, imax, lc, lmed, lmax
+        }
+    ' "$1"
+}
+
+# keyed_samples_series <file> <phase> <key>
+# Print the numeric values of <key> in <phase> from "<phase> <key> <value>
+# [...]" sample lines on one line, in sampling order, with a run of N equal
+# consecutive values written as "<value>xN", so a log shows how a vote moved
+# over the window (a load that comes and goes shows as alternating runs).
+# Returns 1 when <phase> has no numeric sample for <key>, 3 for invalid input.
+keyed_samples_series() {
+    [ -r "${1:-}" ] && [ -n "${2:-}" ] && [ -n "${3:-}" ] || return 3
+    awk -v ph="$2" -v key="$3" '
+        function put_run() {
+            if (!n) return
+            # busybox awk reads "name (" as a call, so no ( ) concatenation.
+            out = out sep prev
+            if (n > 1) out = out "x" n
+            sep = " "
+        }
+        $1 == ph && $2 == key && NF >= 3 && $3 ~ /^[0-9]+$/ {
+            v = $3 + 0
+            if (n && v == prev) { n++; next }
+            put_run()
+            prev = v
+            n = 1
+            c++
+        }
+        END {
+            if (!c) exit 1
+            put_run()
+            print out
         }
     ' "$1"
 }
@@ -16533,8 +16602,14 @@ memory_load_size_mib() {
 #              from /dev/zero to /dev/null.
 #   latency:   lmbench "lat_mem_rd -t <size>M 16", a dependent-load pointer
 #              chase, else the bandwidth tools.
+# Every lmbench start calibrates its timer with CPU-only loops (about half a
+# second, longer than the memory phase of one run) unless ENOUGH, TIMING_O
+# and LOOP_O are set, which leaves a gap in the traffic on every run that a
+# bandwidth monitor sees as idle. The workers export ENOUGH (default
+# MEMORY_LOAD_LMBENCH_ENOUGH, 100000 us per timed interval), TIMING_O=0 and
+# LOOP_O=0 when the caller did not set them, so the memory stays loaded.
 # Sets MEMORY_LOAD_PIDS, MEMORY_LOAD_DIR and MEMORY_LOAD_TOOL (the tool, with
-# "pinned" or "unpinned"). Worker i writes the tool output to
+# "pinned" or "unpinned", and the lmbench interval). Worker i writes the tool output to
 # <dir>/memory-load-<i>.log. Call it directly, not in a command substitution,
 # and reap with memory_load_workers_stop. Returns 0 when the workers started,
 # 1 when no tool is available, 3 for invalid input.
@@ -16572,6 +16647,13 @@ memory_load_workers_start() {
         mlws_pin=pinned
     fi
     MEMORY_LOAD_TOOL="$mlws_tool $mlws_pin"
+    mlws_enough=""
+    case "$mlws_tool" in
+        bw_mem|lat_mem_rd)
+            mlws_enough=${ENOUGH:-${MEMORY_LOAD_LMBENCH_ENOUGH:-100000}}
+            MEMORY_LOAD_TOOL="$MEMORY_LOAD_TOOL ENOUGH=${mlws_enough}us"
+            ;;
+    esac
 
     mlws_i=0
     while [ "$mlws_i" -lt "$3" ]; do
@@ -16582,6 +16664,12 @@ memory_load_workers_start() {
         fi
         (
             mlww_child=""
+            if [ -n "${mlws_enough:-}" ]; then
+                ENOUGH=$mlws_enough
+                TIMING_O=${TIMING_O:-0}
+                LOOP_O=${LOOP_O:-0}
+                export ENOUGH TIMING_O LOOP_O
+            fi
             trap 'if [ -n "$mlww_child" ]; then kill "$mlww_child" 2>/dev/null; fi; exit 0' TERM
             mlww_end=$(($(get_monotonic_seconds) + mlws_seconds))
             while [ "$(get_monotonic_seconds)" -lt "$mlww_end" ]; do
