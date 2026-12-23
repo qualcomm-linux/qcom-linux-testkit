@@ -10,7 +10,7 @@ metadata:
 params:
     SLEEP_SECONDS: "1"
     SLEEP_TOLERANCE_CS: "50"
-    EXPECTED_MHZ: ""
+    EXPECTED_MHZ: null  # optional expected counter rate in MHz
 
 run:
     steps:

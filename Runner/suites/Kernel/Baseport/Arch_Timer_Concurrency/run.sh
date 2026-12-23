@@ -27,17 +27,13 @@ if [ -z "${__INIT_ENV_LOADED:-}" ]; then
 fi
 # shellcheck disable=SC1091
 . "$TOOLS/functestlib.sh"
-# shellcheck disable=SC1091
-. "$TOOLS/lib_arch_timer.sh"
 
 TESTNAME="Arch_Timer_Concurrency"
 RES_FILE="$SCRIPT_DIR/$TESTNAME.res"
-OUT_DIR="$SCRIPT_DIR/results"
-SLEEP_SECONDS="${SLEEP_SECONDS:-1}"
-SLEEP_TOLERANCE_CS="${SLEEP_TOLERANCE_CS:-50}"
-MAX_WORKERS="${MAX_WORKERS:-8}"
-BG_LOAD="${BG_LOAD:-1}"
-PROC_INTR="${ARCH_TIMER_PROC_INTR:-/proc/interrupts}"
+SLEEP_SECONDS=1
+SLEEP_TOLERANCE_CS=50
+MAX_WORKERS=8
+BG_LOAD=1
 BG_PIDS=""
 
 usage() {
@@ -83,48 +79,49 @@ on_signal() {
 }
 
 # run_round <label> <cpus...>: start one pinned sleeper per CPU together,
-# wait for each PID and judge per-worker elapsed time and irq advance.
+# wait for each PID and judge per-worker elapsed time, irq advance and that
+# all sleepers were asleep at the same time.
 run_round() {
     rr_label="$1"
     shift
     rr_pids=""
     rr_n=0
-    rm -f "$OUT_DIR"/w_*.txt
-    timer_counts >"$OUT_DIR/${rr_label}_before.txt"
-    rr_t0="$(uptime_cs)"
+    rr_files=""
+    rm -f "$OUT_DIR/${rr_label}"_w_*.txt
+    for c in "$@"; do
+        printf '%s\n' "$(get_interrupt_cpu_count arch_timer "$c" || true)" >"$OUT_DIR/${rr_label}_irq_before_$c.txt"
+    done
     for c in "$@"; do
         (
-            s="$(uptime_cs)"
+            read -r s _ </proc/uptime
             taskset -c "$c" sleep "$SLEEP_SECONDS"
             rc=$?
-            e="$(uptime_cs)"
-            echo "$c $s $e $rc" >"$OUT_DIR/w_$c.txt"
+            read -r e _ </proc/uptime
+            echo "$s $e $rc" >"$OUT_DIR/${rr_label}_w_$c.txt"
         ) &
         rr_pids="$rr_pids $!"
+        rr_files="$rr_files $OUT_DIR/${rr_label}_w_$c.txt"
         rr_n=$((rr_n + 1))
     done
-    rr_bad=0
-    for p in $rr_pids; do
-        wait "$p" || rr_bad=$((rr_bad + 1))
-    done
-    rr_t1="$(uptime_cs)"
-    timer_counts >"$OUT_DIR/${rr_label}_after.txt"
+    # shellcheck disable=SC2086 # pid list
+    wait_pids_bounded $((SLEEP_SECONDS + SLEEP_TOLERANCE_CS / 100 + 30)) "$OUT_DIR/${rr_label}_waits.txt" $rr_pids ||
+        test_result_record FAIL "[$rr_label] pinned sleepers still running after $((SLEEP_SECONDS + SLEEP_TOLERANCE_CS / 100 + 30))s, stopped"
     rr_want=$((SLEEP_SECONDS * 100))
-    log_info "[$rr_label] workers=$rr_n failed_waits=$rr_bad wall=$((rr_t1 - rr_t0))cs"
+    log_info "[$rr_label] workers=$rr_n"
     log_info "[$rr_label] cpu start end rc elapsed_cs irq_before irq_after"
     for c in "$@"; do
-        if [ ! -s "$OUT_DIR/w_$c.txt" ]; then
+        if [ ! -s "$OUT_DIR/${rr_label}_w_$c.txt" ]; then
             test_result_record FAIL "[$rr_label] cpu$c worker produced no result"
             continue
         fi
-        read -r _c s e rc <"$OUT_DIR/w_$c.txt"
-        el=$((e - s))
-        b="$(count_for "$OUT_DIR/${rr_label}_before.txt" "cpu$c")"
-        a="$(count_for "$OUT_DIR/${rr_label}_after.txt" "cpu$c")"
+        read -r s e rc <"$OUT_DIR/${rr_label}_w_$c.txt"
+        el=$(awk -v s="$s" -v e="$e" 'BEGIN { printf "%.0f", (e - s) * 100 }')
+        b="$(cat "$OUT_DIR/${rr_label}_irq_before_$c.txt")"
+        a="$(get_interrupt_cpu_count arch_timer "$c" || true)"
         log_info "[$rr_label] cpu$c $s $e rc=$rc ${el}cs ${b:-?} ${a:-?}"
         if [ "$rc" -ne 0 ]; then
             test_result_record FAIL "[$rr_label] cpu$c pinned sleep exited rc=$rc"
-        elif [ -z "$b" ] || [ -z "$a" ] || [ "$a" -le "$b" ]; then
+        elif ! is_unsigned_number "$b" || ! is_unsigned_number "$a" || [ "$a" -le "$b" ]; then
             test_result_record FAIL "[$rr_label] cpu$c arch timer irq count did not advance (${b:-?} -> ${a:-?})"
         elif [ "$el" -lt $((rr_want - 2)) ] || [ "$el" -gt $((rr_want + SLEEP_TOLERANCE_CS)) ]; then
             test_result_record FAIL "[$rr_label] cpu$c elapsed ${el}cs outside $((rr_want - 2))..$((rr_want + SLEEP_TOLERANCE_CS))cs"
@@ -132,14 +129,19 @@ run_round() {
             test_result_record PASS "[$rr_label] cpu$c elapsed ${el}cs, irq $b -> $a"
         fi
     done
-    # Overlap proof: serial execution would take n*sleep.
-    if [ "$rr_n" -gt 1 ]; then
-        rr_wall=$((rr_t1 - rr_t0))
-        if [ "$rr_wall" -lt $((rr_want * rr_n)) ]; then
-            test_result_record PASS "[$rr_label] workers overlapped: wall ${rr_wall}cs < serial $((rr_want * rr_n))cs"
+    # Overlap proof: the latest start must come before the earliest end, so
+    # every sleeper had its timer armed on its own CPU at the same time.
+    # shellcheck disable=SC2086 # file list
+    if rr_win=$(worker_time_window $rr_files); then
+        set -- $rr_win
+        log_info "[$rr_label] workers=$1 last_start=$2 first_end=$3 common_window=${4}s min=${5}s max=${6}s start_spread=${7}s"
+        if awk -v w="$4" 'BEGIN { exit !(w > 0) }'; then
+            test_result_record PASS "[$rr_label] all $1 pinned sleepers overlapped for ${4}s (start spread ${7}s)"
         else
-            test_result_record FAIL "[$rr_label] workers did not overlap: wall ${rr_wall}cs >= serial $((rr_want * rr_n))cs"
+            test_result_record FAIL "[$rr_label] pinned sleepers did not run together: last start $2 s is after first end $3 s (start spread ${7}s)"
         fi
+    else
+        test_result_record FAIL "[$rr_label] worker start/end times are missing or malformed"
     fi
 }
 
@@ -152,13 +154,15 @@ if ! parse_args "$@"; then
     usage
     test_result_finish FAIL "invalid command line option: $*"
 fi
-mkdir -p "$OUT_DIR" || test_result_finish FAIL "cannot create $OUT_DIR"
+OUT_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") ||
+    test_result_finish FAIL "cannot create the evidence directory under $PWD/results/$TESTNAME"
+log_info "Evidence: $OUT_DIR"
 
 if ! command -v taskset >/dev/null 2>&1; then
     test_result_finish SKIP "taskset not available; cannot pin concurrent timer clients"
 fi
-online="$(cat /sys/devices/system/cpu/online 2>/dev/null)"
-cpus_all="$(at_online_cpus "${online:-0}")"
+online="$(read_first_line /sys/devices/system/cpu/online)"
+cpus_all="$(get_online_cpus | tr '\n' ' ')"
 cpus=""
 n=0
 for c in $cpus_all; do
@@ -167,8 +171,8 @@ for c in $cpus_all; do
     n=$((n + 1))
 done
 log_info "Selection: online=$online workers=$n cpus=$cpus sleep=${SLEEP_SECONDS}s tol=${SLEEP_TOLERANCE_CS}cs bg_load=$BG_LOAD"
-if [ -z "$(timer_counts)" ]; then
-    test_result_finish FAIL "no arch timer line in $PROC_INTR; PPI not registered"
+if [ -z "$(get_interrupt_line_by_name arch_timer)" ]; then
+    test_result_finish FAIL "no arch_timer line in /proc/interrupts; PPI not registered"
 fi
 if [ "$n" -lt 2 ]; then
     test_result_finish SKIP "only $n online CPU; concurrency across CPUs not possible"
@@ -178,9 +182,11 @@ fi
 run_round idle $cpus
 
 if [ "$BG_LOAD" = 1 ]; then
+    # Each loop ends by itself after the round, even if this shell is killed.
     for c in $cpus; do
-        taskset -c "$c" sh -c 'while :; do :; done' &
-        BG_PIDS="$BG_PIDS $!"
+        pinned_busy_loop_start "$c" $((SLEEP_SECONDS + SLEEP_TOLERANCE_CS / 100 + 40)) ||
+            test_result_finish FAIL "cannot start the pinned busy loop on cpu$c"
+        BG_PIDS="$BG_PIDS $PINNED_BUSY_LOOP_PID"
     done
     log_info "background busy loops started: $BG_PIDS"
     # shellcheck disable=SC2086
