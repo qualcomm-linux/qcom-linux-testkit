@@ -1,0 +1,25 @@
+metadata:
+  name: PCIe_Endpoint_Rebind_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate PCIe endpoint rebind stability: ITERATIONS or DURATION of driver unbind/bind and remove + rescan cycles per safe endpoint, asserting identity, driver and link on every iteration, driver still bound, file descriptor, process and SUnreclaim health and no AER, SMMU fault or oops. Reports the first failing iteration. Base build"
+  os:
+    - linux
+  scope:
+    - functional
+    - stress
+
+params:
+  ITERATIONS: "10"
+  DURATION: "120"
+  TIMEOUT: "20"
+  MAX_SLAB_GROWTH_KB: null
+  BDFS: null
+  EXCLUDE: null
+  ALLOW_STORAGE: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/PCIe_Endpoint_Rebind_Stability
+    - ./run.sh --iterations "${ITERATIONS}" --duration "${DURATION}" --timeout "${TIMEOUT}" ${MAX_SLAB_GROWTH_KB:+--max-slab-growth-kb "${MAX_SLAB_GROWTH_KB}"} ${BDFS:+--bdfs "${BDFS}"} ${EXCLUDE:+--exclude "${EXCLUDE}"} --allow-storage "${ALLOW_STORAGE}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh PCIe_Endpoint_Rebind_Stability.res || true
