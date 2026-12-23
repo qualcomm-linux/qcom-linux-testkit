@@ -990,8 +990,10 @@ run_pinned_cpu_workload() (
         done
         exit "$rpcw_status"' 0
     trap 'exit 1' HUP INT TERM
-    taskset -c "$rpcw_cpu" sh -c 'while :; do :; done' >/dev/null 2>&1 &
-    rpcw_busy=$!
+    # The loop ends by itself shortly after the timer, even if this shell is
+    # killed before its trap can stop it.
+    pinned_busy_loop_start "$rpcw_cpu" "$((rpcw_seconds + 5))" || exit 1
+    rpcw_busy=$PINNED_BUSY_LOOP_PID
     # A pinned timer wakeup exercises tickless CPUs too, without relying on idle ticks.
     taskset -c "$rpcw_cpu" sleep "$rpcw_seconds" >/dev/null 2>&1 &
     rpcw_timer=$!
@@ -999,6 +1001,51 @@ run_pinned_cpu_workload() (
     rpcw_timer=""
     kill -0 "$rpcw_busy" 2>/dev/null || exit 1
 )
+
+# pinned_busy_loop_start <cpu> <seconds>
+# Start a background shell loop pinned to <cpu> that keeps it busy for at most
+# <seconds> of /proc/uptime time and set PINNED_BUSY_LOOP_PID to its pid, for
+# the caller to kill and wait for. The loop checks its own deadline with the
+# read builtin, so it ends even when the caller is killed before its cleanup
+# can stop it. Returns 2 when taskset is missing, 1 for bad arguments.
+# shellcheck disable=SC2317
+pinned_busy_loop_start() {
+    PINNED_BUSY_LOOP_PID=""
+    command -v taskset >/dev/null 2>&1 || return 2
+    is_unsigned_number "$1" && is_unsigned_number "$2" || return 1
+    read -r pbls_up _ </proc/uptime || return 1
+    # shellcheck disable=SC2016 # The loop variables belong to the child shell.
+    taskset -c "$1" sh -c '
+        while read -r up _ </proc/uptime && [ "${up%.*}" -lt "$1" ]; do
+            i=0
+            while [ "$i" -lt 2000 ]; do i=$((i + 1)); done
+        done' sh "$((${pbls_up%.*} + $2))" >/dev/null 2>&1 &
+    PINNED_BUSY_LOOP_PID=$!
+}
+
+# interrupt_cpu_count_advance <irq-name> <cpu> <baseline> <timeout-seconds>
+# Wait until the <irq-name> count of <cpu> in /proc/interrupts is above
+# <baseline>, running 100 ms sleeps pinned to <cpu> so that its local timer
+# has to fire, at most <timeout-seconds> of monotonic time. Prints the last
+# count read (empty when the CPU has no column). Returns 0 once the count
+# advanced, 1 when it did not, 2 when taskset is missing.
+# shellcheck disable=SC2317
+interrupt_cpu_count_advance() {
+    command -v taskset >/dev/null 2>&1 || return 2
+    icca_end=$(($(get_monotonic_seconds) + $4))
+    icca_now=""
+    while :; do
+        icca_now=$(get_interrupt_cpu_count "$1" "$2" 2>/dev/null || true)
+        if is_unsigned_number "$icca_now" && is_unsigned_number "$3" && [ "$icca_now" -gt "$3" ]; then
+            printf '%s\n' "$icca_now"
+            return 0
+        fi
+        [ "$(get_monotonic_seconds)" -lt "$icca_end" ] || break
+        taskset -c "$2" sleep 0.1 >/dev/null 2>&1 || sleep 1
+    done
+    printf '%s\n' "$icca_now"
+    return 1
+}
 
 # Log CPU topology and timer/tick diagnostics.
 #
@@ -1897,6 +1944,135 @@ ensure_reasonable_clock() {
  
     log_warn "Clock still invalid; continuing (timestamps may be epoch)."
     return 1
+}
+
+###############################################################################
+# RTC class device inventory and selection
+###############################################################################
+
+# rtc_read_value <path> [fallback]
+# Prints one whitespace-trimmed sysfs value. Diagnostics are intentionally not
+# written to stdout because callers use command substitution.
+rtc_read_value() {
+    rtc_value_path="$1"
+    rtc_value_fallback="${2:-unavailable}"
+
+    if [ -r "$rtc_value_path" ]; then
+        tr -d '\r\n' <"$rtc_value_path" 2>/dev/null || \
+            printf '%s\n' "$rtc_value_fallback"
+    else
+        printf '%s\n' "$rtc_value_fallback"
+    fi
+}
+
+# rtc_capture_inventory <artifact>
+# Records every Linux RTC class device and its runtime relationships. Sets
+# selection counters used by rtc_select_device (RTC_USABLE_COUNT,
+# RTC_HCTOSYS_COUNT, RTC_ONLY_USABLE, RTC_ONLY_HCTOSYS) and RTC_FIRST_USABLE,
+# the first readable RTC character device, and returns success.
+rtc_capture_inventory() {
+    rtc_inventory_file="$1"
+    RTC_USABLE_COUNT=0
+    RTC_HCTOSYS_COUNT=0
+    RTC_ONLY_USABLE=""
+    RTC_ONLY_HCTOSYS=""
+    RTC_FIRST_USABLE=""
+
+    printf 'rtc\tdevnode\tcharacter\treadable\thctosys\tname\tdriver\twakeup\tirq\tsince_epoch\n' \
+        >"$rtc_inventory_file"
+
+    for rtc_class_dir in /sys/class/rtc/rtc*; do
+        [ -d "$rtc_class_dir" ] || continue
+        rtc_class_name=$(basename "$rtc_class_dir")
+        rtc_devnode="/dev/$rtc_class_name"
+        rtc_character=0
+        rtc_readable=0
+        rtc_hctosys=$(rtc_read_value "$rtc_class_dir/hctosys" 0)
+        rtc_name=$(rtc_read_value "$rtc_class_dir/name")
+        rtc_since_epoch=$(rtc_read_value "$rtc_class_dir/since_epoch")
+        rtc_device_dir=$(readlink -f "$rtc_class_dir/device" 2>/dev/null || true)
+        rtc_driver="unbound"
+        rtc_wakeup="unavailable"
+        rtc_irq="unavailable"
+
+        [ -c "$rtc_devnode" ] && rtc_character=1
+        [ -r "$rtc_devnode" ] && rtc_readable=1
+
+        if [ -n "$rtc_device_dir" ]; then
+            rtc_driver_path=$(readlink -f "$rtc_device_dir/driver" 2>/dev/null || true)
+            if [ -n "$rtc_driver_path" ]; then
+                rtc_driver=$(basename "$rtc_driver_path")
+            fi
+            rtc_wakeup=$(rtc_read_value "$rtc_device_dir/power/wakeup")
+            rtc_irq=$(rtc_read_value "$rtc_device_dir/irq")
+        fi
+
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$rtc_class_name" \
+            "$rtc_devnode" \
+            "$rtc_character" \
+            "$rtc_readable" \
+            "$rtc_hctosys" \
+            "$rtc_name" \
+            "$rtc_driver" \
+            "$rtc_wakeup" \
+            "$rtc_irq" \
+            "$rtc_since_epoch" \
+            >>"$rtc_inventory_file"
+
+        log_info "[RTC-DEVICE] rtc=$rtc_class_name devnode=$rtc_devnode character=$rtc_character readable=$rtc_readable hctosys=$rtc_hctosys name=$rtc_name driver=$rtc_driver wakeup=$rtc_wakeup irq=$rtc_irq since_epoch=$rtc_since_epoch"
+
+        if [ "$rtc_character" -eq 1 ] && [ "$rtc_readable" -eq 1 ]; then
+            RTC_USABLE_COUNT=$((RTC_USABLE_COUNT + 1))
+            RTC_ONLY_USABLE="$rtc_devnode"
+            [ -n "$RTC_FIRST_USABLE" ] || RTC_FIRST_USABLE="$rtc_devnode"
+            if [ "$rtc_hctosys" = "1" ]; then
+                RTC_HCTOSYS_COUNT=$((RTC_HCTOSYS_COUNT + 1))
+                RTC_ONLY_HCTOSYS="$rtc_devnode"
+            fi
+        fi
+    done
+}
+
+# rtc_select_device <device|auto>
+# Selects an explicit RTC, the unique hctosys RTC, or the sole usable RTC from
+# the counters rtc_capture_inventory set, and sets SELECTED_RTC and
+# SELECTED_RTC_SOURCE. Returns 0 on selection, 1 for an invalid explicit path
+# (an empty argument is one), and 2 when automatic selection is not
+# applicable or is ambiguous.
+# shellcheck disable=SC2034 # SELECTED_RTC* are this helper's output.
+rtc_select_device() {
+    rtc_requested="${1-}"
+    if [ "$rtc_requested" != "auto" ]; then
+        rtc_explicit_real=$(readlink -f "$rtc_requested" 2>/dev/null || true)
+        case "$rtc_explicit_real" in
+            /dev/rtc*)
+                ;;
+            *)
+                return 1
+                ;;
+        esac
+        if [ ! -c "$rtc_explicit_real" ] || [ ! -r "$rtc_explicit_real" ]; then
+            return 2
+        fi
+        SELECTED_RTC="$rtc_explicit_real"
+        SELECTED_RTC_SOURCE="explicit"
+        return 0
+    fi
+
+    if [ "$RTC_HCTOSYS_COUNT" -eq 1 ]; then
+        SELECTED_RTC="$RTC_ONLY_HCTOSYS"
+        SELECTED_RTC_SOURCE="unique-hctosys"
+        return 0
+    fi
+
+    if [ "$RTC_USABLE_COUNT" -eq 1 ]; then
+        SELECTED_RTC="$RTC_ONLY_USABLE"
+        SELECTED_RTC_SOURCE="sole-usable-device"
+        return 0
+    fi
+
+    return 2
 }
 
 ###############################################################################
@@ -4304,6 +4480,29 @@ log_file_with_label() {
     return 0
 }
 
+# log_file_tail_with_label <label> <file> <max-lines>
+# Replay the last <max-lines> lines of <file> through log_info() like
+# log_file_with_label(), for captured stderr whose final lines name the
+# error. A note with the omitted count comes first when lines are left out.
+# Returns 0; an unreadable file is treated as empty.
+# shellcheck disable=SC2317
+log_file_tail_with_label() {
+    [ -r "$2" ] || return 0
+    lftwl_max="$3"
+    case "$lftwl_max" in
+        ''|*[!0-9]*|0) log_file_with_label "$1" "$2"; return 0 ;;
+    esac
+    lftwl_total=$(awk 'END { print NR }' "$2" 2>/dev/null)
+    case "$lftwl_total" in ''|*[!0-9]*) lftwl_total=0 ;; esac
+    if [ "$lftwl_total" -gt "$lftwl_max" ]; then
+        log_info "[$1] omitted=$((lftwl_total - lftwl_max)) first lines of total=$lftwl_total artifact=$2"
+    fi
+    tail -n "$lftwl_max" "$2" 2>/dev/null | while IFS= read -r lftwl_line || [ -n "$lftwl_line" ]; do
+        log_info "[$1] $lftwl_line"
+    done
+    return 0
+}
+
 # log_file_with_label_escaped LABEL FILE [MAX_LINES]
 # Replay a file like log_file_with_label(), for captured output such as kernel
 # logs or test tool output. LAVA acts on its protocol records, e.g.
@@ -6588,22 +6787,127 @@ debugfs_release_owned_mount() {
 
 # arch_timer_rate_hz
 # Print the Arm generic timer frequency in Hz. Uses the clock-frequency of the
-# arm,armv8-timer DT node when firmware sets one, else the kernel boot log line
-# "arch_timer: cp15 timer(s) running at 19.20MHz". Returns 1 when neither is
-# available.
+# arm,armv8-timer (or arm,armv7-timer) DT node when firmware sets one, else the
+# rate of the kernel boot line in any form arch_timer_banner parses. Returns 1
+# when neither is available.
 # shellcheck disable=SC2317
 arch_timer_rate_hz() {
-    atr_node=$(dt_list_compatible_nodes arm,armv8-timer 2>/dev/null | head -n 1)
-    if [ -n "$atr_node" ] &&
-       atr_hex=$(dt_property_hex "$atr_node" clock-frequency 2>/dev/null) &&
-       [ "${#atr_hex}" -eq 8 ] && [ "$((0x$atr_hex))" -gt 0 ]; then
-        printf '%s\n' "$((0x$atr_hex))"
+    arch_timer_dt_rate_hz || arch_timer_banner_rate_hz ""
+}
+
+# arch_timer_dt_rate_hz
+# Print the clock-frequency property of the enabled arm,armv8-timer (or
+# arm,armv7-timer) DT node in Hz. drivers/clocksource/arm_arch_timer.c uses it
+# instead of CNTFRQ_EL0 when it is present. Returns 1 when no timer node has a
+# nonzero 32-bit clock-frequency.
+# shellcheck disable=SC2317
+arch_timer_dt_rate_hz() {
+    for atdr_compat in arm,armv8-timer arm,armv7-timer; do
+        atdr_node=$(dt_list_compatible_nodes "$atdr_compat" 2>/dev/null | head -n 1)
+        [ -n "$atdr_node" ] || continue
+        atdr_hex=$(dt_property_hex "$atdr_node" clock-frequency 2>/dev/null) || return 1
+        [ "${#atdr_hex}" -eq 8 ] && [ "$((0x$atdr_hex))" -gt 0 ] || return 1
+        printf '%s\n' "$((0x$atdr_hex))"
         return 0
-    fi
-    command -v dmesg >/dev/null 2>&1 || return 1
-    dmesg 2>/dev/null |
-        sed -n 's/.*arch_timer: .*running at \([0-9][0-9]*\.[0-9]*\)MHz.*/\1/p' |
-        awk 'NR == 1 { printf "%.0f\n", $1 * 1000000; found = 1 } END { exit !found }'
+    done
+    return 1
+}
+
+# arch_timer_banner [kernel-log]
+# Print "<rate-Hz> <interrupt>" from the boot line arch_timer_banner() logs.
+# Kernels print one of these forms:
+#   arch_timer: cp15 timer running at 19.20MHz (virt).
+#   arch_timer: cp15 timer(s) running at 19.20MHz (virt).
+#   arch_timer: cp15 and mmio timer(s) running at 19.20MHz (virt/virt).
+# The rate is the arch_timer_rate the kernel registered for the clocksource
+# and clockevents, with the 10 kHz resolution of the line; the interrupt is
+# the cp15 timer PPI it chose (virt, phys, hyp-phys, hyp-virt or sec-phys,
+# the part before "/" in the combined form). Reads [kernel-log]; without it,
+# the boot's kernel log from get_kernel_log (journalctl -k -b first, which
+# keeps the boot line after it has rotated out of the dmesg ring buffer),
+# then dmesg, and the first match wins. Returns 1 when the line is not in
+# the log.
+# shellcheck disable=SC2317
+arch_timer_banner() {
+    if [ -n "${1:-}" ]; then
+        cat "$1" 2>/dev/null
+    else
+        get_kernel_log 2>/dev/null
+        if command -v dmesg >/dev/null 2>&1; then
+            dmesg 2>/dev/null
+        fi
+    fi | sed -n 's/.*arch_timer: cp15\( and mmio\)\{0,1\} timer\((s)\)\{0,1\} running at \([0-9][0-9]*\.[0-9]*\)MHz *(\([a-z-]*\)[a-z/-]*).*/\3 \4/p' |
+        awk 'NR == 1 { printf "%.0f %s\n", $1 * 1000000, $2; found = 1 } END { exit !found }'
+}
+
+# arch_timer_banner_rate_hz [kernel-log]
+# Print only the rate of arch_timer_banner, in Hz. Returns 1 without the line.
+# shellcheck disable=SC2317
+arch_timer_banner_rate_hz() {
+    atbr_line=$(arch_timer_banner "${1:-}") || return 1
+    printf '%s\n' "${atbr_line%% *}"
+}
+
+# timer_list_tick_device <cpu> [timer-list-file]
+# Print "device=<name> set_next_event=<fn> event_handler=<fn> tick_mode=<n>"
+# for the per-CPU tick device of <cpu> in /proc/timer_list (or the given
+# file), as kernel/time/timer_list.c print_tickdevice() writes it. A CPU
+# without a device prints device=<NULL>. Returns 1 when the file is
+# unreadable or lists no tick device for <cpu>, for example an offline CPU.
+# shellcheck disable=SC2317
+timer_list_tick_device() {
+    awk -v cpu="$1" '
+        /^Tick Device: mode:/ { mode = $NF; next }
+        /^Per CPU device: / { inside = ($NF == cpu); if (inside) { found = 1; tmode = mode }; next }
+        /^Broadcast device/ { inside = 0; next }
+        !inside { next }
+        /^Clock Event Device: / { dev = $0; sub(/^Clock Event Device: /, "", dev); next }
+        $1 == "set_next_event:" { sne = $2; next }
+        $1 == "event_handler:" { eh = $2; next }
+        END {
+            if (!found) exit 1
+            printf "device=%s set_next_event=%s event_handler=%s tick_mode=%s\n",
+                (dev == "" ? "<NULL>" : dev), (sne == "" ? "-" : sne), (eh == "" ? "-" : eh), tmode
+        }' "${2:-/proc/timer_list}" 2>/dev/null
+}
+
+# cyclictest_histogram_summary <cyclictest-output>
+# Summarize the single-thread histogram cyclictest -h <max-us> prints and
+# print "samples=N min_us=N avg_us=N p50_us=N p90_us=N p99_us=N p999_us=N
+# max_us=N overflows=N early=0|1 p99_over=0|1 p999_over=0|1". "# Total:"
+# counts only the in-range buckets, so the samples and the percentile ranks
+# include the overflows. A percentile that falls among them reads as the
+# histogram size (the first bucket past the last one) and sets its _over
+# flag, since its real value is only known to be at least that. cyclictest
+# prints the latencies
+# unsigned, so a minimum above 2^62 is a wakeup before the expiry (early=1).
+# Returns 1 when the output has no histogram total.
+# shellcheck disable=SC2317
+cyclictest_histogram_summary() {
+    awk '
+        /^[0-9]+[ \t]+[0-9]+[ \t]*$/ { b[$1 + 0] = $2 + 0; if ($1 + 0 > top) top = $1 + 0; next }
+        /^# Total:/ { total = $3 + 0; seen = 1 }
+        /^# Min Latencies:/ { min = $4 }
+        /^# Avg Latencies:/ { avg = $4 + 0 }
+        /^# Max Latencies:/ { max = $4 + 0 }
+        /^# Histogram Overflows:/ { over = $4 + 0 }
+        function pct(f,   need, acc, i) {
+            need = f * (total + over)
+            acc = 0
+            for (i = 0; i <= top; i++) {
+                acc += b[i]
+                if (acc >= need) return i
+            }
+            return -1
+        }
+        function show(v) { return v < 0 ? top + 1 : v }
+        END {
+            if (!seen || total <= 0) exit 1
+            early = (length(min) > 18 || min + 0 > 4611686018427387904) ? 1 : 0
+            p50 = pct(0.5); p90 = pct(0.9); p99 = pct(0.99); p999 = pct(0.999)
+            printf "samples=%d min_us=%s avg_us=%d p50_us=%d p90_us=%d p99_us=%d p999_us=%d max_us=%d overflows=%d early=%d p99_over=%d p999_over=%d\n",
+                total + over, (early ? "-1" : min + 0), avg, show(p50), show(p90), show(p99), show(p999), max, over, early, (p99 < 0), (p999 < 0)
+        }' "$1"
 }
 
 # socinfra_check_clk_rates <debugfs_root> <clock_name_prefix> <report_file>
@@ -14895,6 +15199,16 @@ read_first_line() {
     if [ -r "$file" ]; then
         sed -n '1p' "$file" 2>/dev/null
     fi
+}
+
+# read_last_line <file>
+# Print the last non-blank line of <file>, for example the final error a
+# tool wrote to its captured stderr. Prints nothing for an unreadable or
+# blank file.
+# shellcheck disable=SC2317
+read_last_line() {
+    [ -r "$1" ] || return 0
+    awk 'NF { last = $0 } END { if (last != "") print last }' "$1" 2>/dev/null
 }
 
 # online_cpu_count
