@@ -1,0 +1,18 @@
+metadata:
+  name: cpufreq-governor-stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Stability of the cpufreq subsystem: every policy repeatedly cycles through all non-userspace governors and pins to each table frequency, checking readback and cur_freq on every iteration, file descriptor and MemAvailable growth, policy membership and new cpufreq kernel errors. Base build."
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  ITERATIONS: "20"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Stress/CPUFreq_Governor_Stability
+    - ./run.sh --iterations "${ITERATIONS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CPUFreq_Governor_Stability.res
