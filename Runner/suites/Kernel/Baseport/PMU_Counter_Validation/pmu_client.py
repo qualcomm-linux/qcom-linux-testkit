@@ -90,9 +90,22 @@ def stability(ptype, iters):
     bad = []
     completed = 0
     slab_series = []
+    # TIME_BUDGET (seconds, 0 = none): do not start an iteration that could
+    # end past the budget, so the verdict is published before the caller's
+    # timeout with the count that ran (same rule as time_budget_fits).
+    budget = int(os.environ.get("TIME_BUDGET", "0"))
+    t_start = time.monotonic()
+    longest = 0.0
+    print("BUDGET time_budget_s=%d iterations=%d loops=%d" % (budget, iters, LOOPS))
     if iters < 1:
         bad.append("ITERATIONS must be >= 1")
     for i in range(iters):
+        used = time.monotonic() - t_start
+        if budget > 0 and used + longest >= budget:
+            bad.append("time budget: stopped before iteration %d of %d, %.0f s of TIME_BUDGET=%d s used and the longest iteration took %.1f s; raise --time-budget or lower --iterations or --loops"
+                       % (i, iters, used, budget, longest))
+            break
+        t_iter = time.monotonic()
         fd, e = openev(ptype, CYCLES)
         if fd < 0:
             bad.append("iter%d open errno=%d" % (i, e))
@@ -108,7 +121,9 @@ def stability(ptype, iters):
             break
         completed += 1
         slab_series.append(sunreclaim())
-        print("ITER %d count=%d fds=%d SUnreclaim_kB=%d" % (i, c, nfds(), slab_series[-1]))
+        iter_s = time.monotonic() - t_iter
+        longest = max(longest, iter_s)
+        print("ITER %d count=%d fds=%d SUnreclaim_kB=%d iter_s=%.2f" % (i, c, nfds(), slab_series[-1], iter_s))
     fd_delta = nfds() - base_fd
     after = []
     for _ in range(3):
@@ -133,7 +148,8 @@ def stability(ptype, iters):
           (base_slab, head, tail, slab_delta, total_growth, trend_growth, SLAB_LIMIT_KB, len(slab_series)))
     print("FDS base=%d delta=%d MemAvailable_drop_kB=%d (informational)" % (base_fd, fd_delta, mem_delta))
     case("open_count_close_cycles", not bad and completed == iters,
-         "iterations=%d completed=%d first_failure=%s" % (iters, completed, bad or "none"))
+         "iterations=%d completed=%d elapsed_s=%.0f longest_iter_s=%.1f first_failure=%s"
+         % (iters, completed, time.monotonic() - t_start, longest, bad or "none"))
     case("no_fd_leak", fd_delta == 0, "fd delta=%d" % fd_delta)
     case("slab_stable", slab_delta < SLAB_LIMIT_KB,
          "SUnreclaim growth=%d kB (max of last-third median vs baseline and, with >=6 samples, vs first-third median; limit %d, %d iterations)" %
