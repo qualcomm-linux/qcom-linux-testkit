@@ -1,0 +1,18 @@
+metadata:
+  name: Watchdog_Userspace_Keepalive
+  format: "Lava-Test Test Definition 1.0"
+  description: "A watchdog that userspace holds open (state active, for example systemd RuntimeWatchdogSec) is kept fed: timeleft, sampled once per second over timeout + 2 s, never reaches 0 and rises after a ping. Read-only, the device is never opened; watchdogs nobody holds record SKIP."
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  TIMELEFT_MAX_SECONDS: "70"  # Longest timeleft sampling window
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Watchdog_Userspace_Keepalive
+    - ./run.sh --timeleft-max-seconds "${TIMELEFT_MAX_SECONDS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Watchdog_Userspace_Keepalive.res || true
