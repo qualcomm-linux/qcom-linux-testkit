@@ -1,0 +1,24 @@
+metadata:
+  name: Memory_Dump_CPUSS_Stability_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of Memory Dump V2 CPUSS dump table stability: repeated SPR and CPUSS register configure, verify and reset cycles for ITERATIONS or DURATION with per-iteration checks, driver binding, file descriptor, kernel memory and kmemleak health"
+  os:
+    - linux
+  scope:
+    - functional
+    - stress
+
+params:
+  REQUIRED: "0"
+  ITERATIONS: "100"
+  DURATION: "0"
+  HEALTH_EVERY: "10"
+  MAX_KERNEL_GROWTH_KB: "4096"
+  MAX_FD_GROWTH: "8"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/Memory_Dump_CPUSS_Stability_Validation
+    - ./run.sh --required "${REQUIRED}" --iterations "${ITERATIONS}" --duration "${DURATION}" --health-every "${HEALTH_EVERY}" --max-kernel-growth-kb "${MAX_KERNEL_GROWTH_KB}" --max-fd-growth "${MAX_FD_GROWTH}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Memory_Dump_CPUSS_Stability_Validation.res || true
