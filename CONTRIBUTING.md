@@ -14,7 +14,17 @@ Tests live under [Runner/suites](Runner/suites), grouped by area:
 and `Virtualization`. Use the relevant existing subdirectory and preserve
 case-sensitive suite names.
 
-A new kernel baseport suite would have this structure:
+Place a new kernel suite by the level of its objective, as described in
+[Runner/suites/Kernel](Runner/suites/Kernel/README.md): `Kernel/Baseport` for
+functional, ABI and negative tests, `Kernel/Concurrency` for concurrent clients
+and overlapping operations, `Kernel/Stress` for stability, endurance and stress
+loops, and `Kernel/KPI` for latency, throughput and timing measurements. The
+domain folders `Kernel/DEBUG`, `Kernel/DCVS`, `Kernel/Scheduler` and
+`Kernel/RT-tests` keep every level, but only for the topic described in that
+README. Keep new suites at `Runner/suites/<Area>/<Folder>/<Suite>`, the depth
+`run-test.sh all` discovers.
+
+A new functional kernel suite would have this structure:
 
 ```text
 Runner/

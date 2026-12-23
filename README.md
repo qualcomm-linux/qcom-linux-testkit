@@ -24,7 +24,7 @@ Runner/
   suites/
     AI_ML/
     Connectivity/
-    Kernel/
+    Kernel/         Grouped by test level, see suites/Kernel/README.md
     Multimedia/
     Performance/
     System/
