@@ -5,7 +5,8 @@ remoteproc subsystem restart (SSR) framework sends around a restart. It stops
 and starts each selected remote processor and checks three things:
 
 - the processor acknowledges the graceful shutdown request;
-- every other running processor accepts the SSR events;
+- every other running processor accepts the SSR events (verified only on
+  kernels with dynamic debug, see below);
 - the SMP2P handshakes between Linux and the processor are as expected.
 
 Generic crash recovery and repeated crash rounds are covered by
@@ -37,8 +38,14 @@ the sites that were not printing before.
 Kernels built without `CONFIG_DYNAMIC_DEBUG`, such as the stock QLI images,
 cannot print those messages. Every failed request or event is still logged
 with `dev_err()`, and an acknowledged shutdown still skips the SMP2P stop
-request. The suite then checks those two instead, and logs that the per-peer
-acceptance count is not available.
+request. The suite then checks those two instead and records one SKIP line,
+`Peer event acceptance not verified`, with the detected reason (no dynamic
+debug control file, or no `qcom_sysmon.c` site in it, and the
+`CONFIG_DYNAMIC_DEBUG` state). The cycle lines and the final PASS line say
+that peer acceptance was not verified. A peer whose sysmon has neither an
+SSCTL v2 connection nor an rpmsg endpoint drops the events without any log
+(`qcom_sysmon.c`), so on such kernels that fault is not detected. Use a
+kernel with `CONFIG_DYNAMIC_DEBUG` for full peer coverage.
 
 ## Checks
 
@@ -97,15 +104,15 @@ processor=adsp round=1: shutdown_acked=1, 3/3 SSCTL peers accepted 4 events, dev
 
 - `device=` and `qrtr_node=` identify the target; `target_ssctl_v2=1` means
   it registers an SSCTL v2 server, so its shutdown must be acknowledged.
-- `ssctl_peer_nodes=` lists the QRTR nodes of the SSCTL v2 peers that were
-  notified.
+- `ssctl_peer_nodes=` lists the QRTR nodes of the running peers that
+  register an SSCTL v2 server.
 - `stop_ms` is the time from the stop request to `offline`, and `total_ms`
   the time until the target is `running` and its QRTR servers are back.
   Both are measured with one-second polling.
 - `smp2p=` names the SMP2P device whose interrupts are counted, followed by
   the interrupt changes.
-- Without dynamic debug the line says `(SMP2P stop interrupt)` and that the
-  acceptance was not counted.
+- Without dynamic debug the line says `(SMP2P stop interrupt)` and
+  `N SSCTL peers registered, peer event acceptance not verified`.
 
 A FAIL line names the failed checks and adds the same fields. Before it, the
 suite replays the accepted-event counts per peer (`[SSR-NOTIFY-PEERS]`), the
@@ -113,6 +120,7 @@ QRTR servers that peers lost (`[SSR-NOTIFY-QRTR-MISSING]`) or that the target
 did not register again (`[SSR-NOTIFY-QRTR-NOT-RESTORED]`), the kernel lines
 of the target, its device and sysmon (`[SSR-NOTIFY-KERNEL]`) and the kernel
 fault blocks (`[SSR-NOTIFY-FAULT]`). It prints each line only once.
+The final result line repeats the first FAIL line.
 
 Cleanup logs what it does. `[SSR-NOTIFY-CLEANUP]` reports a processor it had
 to start again and the restored dynamic debug flags, with the number of
@@ -199,6 +207,10 @@ The suite returns SKIP in these cases:
 
 A processor named in `--processors` that cannot be stopped is a SKIP line
 when other processors can be.
+
+An unknown option or an option without its value is a FAIL written to the
+result file (with the `--res-suffix` name when it was parsed before the
+error), so a mistyped job parameter still shows up as a failed testcase.
 
 Evidence goes under
 `results/Remoteproc_SSR_Notification_Validation[_<SUFFIX>]/run-*/<processor>/round-N/`:

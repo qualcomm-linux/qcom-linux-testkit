@@ -102,7 +102,10 @@ if [ "$TEST_RESULT_FAIL_COUNT" -eq 0 ]; then
 fi
 
 # Forced interrupt threading: PREEMPT_RT forces it, so the timer softirq runs
-# in a ktimers/<cpu> thread on every CPU and device handlers run in irq/ threads.
+# in a ktimers/<cpu> thread on every CPU (kernel/softirq.c registers them
+# only with force_irqthreads()). irq/<n>-<name> threads also exist without
+# forced threading, for handlers requested as threaded, so they are an
+# inventory, and only a kernel with none fails.
 cat /proc/[0-9]*/comm >"$OUT_DIR/task-comm.txt" 2>/dev/null
 online=$(tr -d '[:space:]' </sys/devices/system/cpu/online 2>/dev/null || true)
 if [ -z "$online" ]; then
@@ -113,10 +116,14 @@ else
     test_result_record FAIL "Forced interrupt threading is not in effect: no ktimers/<cpu> thread for CPU $(printf '%s\n' "$missing" | tr '\n' ' ')on a PREEMPT_RT kernel, see task-comm.txt"
 fi
 irq_threads=$(grep -c '^irq/' "$OUT_DIR/task-comm.txt" || true)
-if [ "${irq_threads:-0}" -gt 0 ]; then
-    test_result_record PASS "Interrupt handlers run in $irq_threads irq/<n>-<name> threads"
-else
+cat /proc/interrupts >"$OUT_DIR/interrupts.txt" 2>/dev/null || : >"$OUT_DIR/interrupts.txt"
+if [ "${irq_threads:-0}" -eq 0 ]; then
     test_result_record FAIL "No irq/<n>-<name> handler thread exists, device interrupts are not threaded"
+elif irq_thread_inventory "$OUT_DIR/task-comm.txt" "$OUT_DIR/interrupts.txt" >"$OUT_DIR/irq-threads.txt"; then
+    log_info "Interrupt handler threads ($irq_threads irq/ threads): $(irq_thread_inventory_summary "$OUT_DIR/irq-threads.txt" 20), see irq-threads.txt." \
+        "An interrupt has no thread when its handler is IRQF_NO_THREAD, IRQF_PERCPU or IRQF_ONESHOT, runs nested in its parent interrupt's thread (SMP2P, PMIC or GPIO expander children) or is absent"
+else
+    log_info "$irq_threads irq/<n>-<name> handler threads; /proc/interrupts is unreadable, so they were not mapped to interrupts"
 fi
 
 # Scheduler and debug settings that affect RT behaviour, reported only.
@@ -133,34 +140,46 @@ cp /proc/cmdline "$OUT_DIR/cmdline.txt" 2>/dev/null || true
 # and related variables). Each one present must have taken effect.
 tuned=0
 possible=$(tr -d '[:space:]' </sys/devices/system/cpu/possible 2>/dev/null || true)
-if iso=$(kernel_cmdline_param isolcpus); then
+# isolcpus (domain isolation) and nohz_full: the listed CPUs appear in the
+# matching sysfs list. The kernel keeps boot CPU 0 for housekeeping, so it is
+# not expected there (kernel_isolation_expected_cpus).
+for iso_param in isolcpus nohz_full; do
+    iso_value=$(kernel_cmdline_param "$iso_param") || continue
     tuned=1
-    iso_split=$(kernel_isolcpus_split "$iso")
-    iso_flags=${iso_split%%|*}
-    iso_cpus=${iso_split#*|}
-    isolated=$(tr -d '[:space:]' </sys/devices/system/cpu/isolated 2>/dev/null || true)
-    case ",$iso_flags," in
-        ,,|*,domain,*)
-            if missing=$(cpu_list_missing "$iso_cpus" "$isolated"); then
-                test_result_record PASS "isolcpus=$iso took effect: /sys/devices/system/cpu/isolated=$isolated"
-            else
-                test_result_record FAIL "isolcpus=$iso did not isolate CPU $(printf '%s\n' "$missing" | tr '\n' ' ')from the scheduler domains (/sys/devices/system/cpu/isolated='$isolated')"
-            fi
-            ;;
-        *)
-            log_info "isolcpus=$iso has no domain flag, scheduler-domain isolation is not expected"
-            ;;
-    esac
-fi
-if nohz=$(kernel_cmdline_param nohz_full); then
-    tuned=1
-    nohz_now=$(tr -d '[:space:]' </sys/devices/system/cpu/nohz_full 2>/dev/null || true)
-    if missing=$(cpu_list_missing "$nohz" "$nohz_now"); then
-        test_result_record PASS "nohz_full=$nohz took effect: /sys/devices/system/cpu/nohz_full=$nohz_now"
+    iso_cpus=$iso_value
+    if [ "$iso_param" = isolcpus ]; then
+        iso_split=$(kernel_isolcpus_split "$iso_value")
+        iso_flags=${iso_split%%|*}
+        iso_cpus=${iso_split#*|}
+        case ",$iso_flags," in
+            ,,|*,domain,*) ;;
+            *)
+                log_info "isolcpus=$iso_value has no domain flag, scheduler-domain isolation is not expected"
+                continue
+                ;;
+        esac
+        iso_sysfs=/sys/devices/system/cpu/isolated
+        iso_not_done="did not isolate CPU"
+        iso_scope="from the scheduler domains "
     else
-        test_result_record FAIL "nohz_full=$nohz is not in effect for CPU $(printf '%s\n' "$missing" | tr '\n' ' ')(/sys/devices/system/cpu/nohz_full='$nohz_now')"
+        iso_sysfs=/sys/devices/system/cpu/nohz_full
+        iso_not_done="is not in effect for CPU"
+        iso_scope=""
     fi
-fi
+    iso_now=$(tr -d '[:space:]' <"$iso_sysfs" 2>/dev/null || true)
+    want=$(kernel_isolation_expected_cpus "$iso_cpus")
+    kept=""
+    if cpu_in_list 0 "$iso_cpus"; then
+        kept=" (the kernel keeps boot CPU 0 for housekeeping)"
+    fi
+    if [ -z "$want" ]; then
+        test_result_record SKIP "$iso_param=$iso_value lists no CPU other than boot CPU 0, which the kernel keeps for housekeeping; nothing to verify ($iso_sysfs='$iso_now')"
+    elif missing=$(cpu_list_missing "$want" "$iso_now"); then
+        test_result_record PASS "$iso_param=$iso_value took effect: $iso_sysfs=$iso_now$kept"
+    else
+        test_result_record FAIL "$iso_param=$iso_value $iso_not_done $(printf '%s\n' "$missing" | tr '\n' ' ')$iso_scope($iso_sysfs='$iso_now')"
+    fi
+done
 if nocbs=$(kernel_cmdline_param rcu_nocbs); then
     tuned=1
     if [ -z "$nocbs" ] || [ "$nocbs" = "all" ]; then

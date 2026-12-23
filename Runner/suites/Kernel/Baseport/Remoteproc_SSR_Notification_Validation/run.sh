@@ -62,12 +62,17 @@ usage() {
 }
 
 # parse_args <arguments...>
-# Applies CLI values to suite globals. Returns 2 for a missing or unknown argument.
+# Applies CLI values to suite globals. Returns 2 for a missing or unknown
+# argument, with the reason in PARSE_ERROR.
 parse_args() {
+    PARSE_ERROR=""
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --exercise|--processors|--rounds|--timeout|--res-suffix)
-                [ "$#" -ge 2 ] || return 2
+                [ "$#" -ge 2 ] || {
+                    PARSE_ERROR="$1 needs a value"
+                    return 2
+                }
                 case "$1" in
                     --exercise) SSR_NOTIFY_EXERCISE="$2" ;;
                     --processors) SSR_NOTIFY_PROCESSORS="$2" ;;
@@ -82,17 +87,17 @@ parse_args() {
                 exit 0
                 ;;
             *)
-                log_error "Unknown argument: $1"
+                PARSE_ERROR="Unknown argument: $1"
                 return 2
                 ;;
         esac
     done
 }
 
-parse_args "$@" || {
-    usage >&2
-    exit 2
-}
+# A bad argument is reported through the result file, so LAVA records the
+# testcase. The result name keeps a --res-suffix parsed before the error.
+parse_rc=0
+parse_args "$@" || parse_rc=$?
 
 # A per-processor YAML names its own result, so several variants can run in
 # one LAVA job without overwriting each other's .res file or evidence.
@@ -104,6 +109,10 @@ esac
 RES_FILE="$SCRIPT_DIR/$TESTNAME.res"
 
 test_result_init "$TESTNAME" "$RES_FILE" || exit 1
+if [ "$parse_rc" -ne 0 ]; then
+    usage >&2
+    test_result_finish FAIL "$TESTNAME FAIL: $PARSE_ERROR, see --help"
+fi
 [ "$res_suffix_valid" -eq 1 ] ||
     test_result_finish FAIL "--res-suffix accepts letters, digits, _ and - only"
 RESULT_DIR=$(test_create_run_directory "$SCRIPT_DIR/results/$TESTNAME") ||
@@ -265,8 +274,17 @@ case "$dyndbg_rc" in
         # shutdown acknowledged through SSCTL skips the SMP2P stop request,
         # so both remain checkable. Only the per-peer acceptance count needs
         # the debug messages.
+        # A peer whose sysmon has no SSCTL v2 server and no rpmsg endpoint
+        # skips the event silently, so acceptance stays unverified.
         SYSMON_DEBUG=0
-        log_warn "Dynamic debug or its $SYSMON_SOURCE sites are unavailable: peer event acceptance is not counted, the shutdown acknowledgement is checked through the SMP2P stop interrupt and every sysmon error still fails"
+        dyndbg_config=$(kernel_config_state CONFIG_DYNAMIC_DEBUG 2>/dev/null || printf 'unknown')
+        if dyndbg_control=$(kernel_dynamic_debug_control); then
+            DYNDBG_MISSING="$dyndbg_control lists no $SYSMON_SOURCE site (CONFIG_DYNAMIC_DEBUG=$dyndbg_config; qcom_sysmon is not loaded or was built without dynamic debug)"
+        else
+            DYNDBG_MISSING="no writable dynamic debug control file (/proc/dynamic_debug/control or <debugfs>/dynamic_debug/control), CONFIG_DYNAMIC_DEBUG=$dyndbg_config"
+        fi
+        log_warn "Dynamic debug for $SYSMON_SOURCE is unavailable: $DYNDBG_MISSING. Peer event acceptance is not verified, the shutdown acknowledgement is checked through the SMP2P stop interrupt and every sysmon error still fails"
+        test_result_record SKIP "Peer event acceptance not verified: $DYNDBG_MISSING, so a peer that silently drops the SSR events is not detected; use a kernel with CONFIG_DYNAMIC_DEBUG for full peer coverage"
         ;;
     *)
         test_result_finish FAIL "$TESTNAME FAIL: could not enable dynamic debug for $SYSMON_SOURCE"
@@ -321,7 +339,10 @@ check_round() {
     cr_device="$3"
     cr_dir="$5"
     cr_label="processor=$cr_name round=$4"
-    mkdir -p "$cr_dir" || return 1
+    mkdir -p "$cr_dir" || {
+        test_result_record FAIL "$cr_label: cannot create the round evidence directory $cr_dir"
+        return 1
+    }
 
     if ! qrtr_capture_topology "$cr_dir/qrtr_topology_before.log" "$SSR_NOTIFY_LOOKUP_TIMEOUT"; then
         test_result_record FAIL "$cr_label: the QRTR name service could not be listed"
@@ -480,7 +501,7 @@ check_round() {
     elif [ "$SYSMON_DEBUG" -eq 1 ]; then
         test_result_record PASS "$cr_label: shutdown_acked=$cr_acked, $cr_accepting/$cr_peers SSCTL peers accepted 4 events, $cr_detail"
     else
-        test_result_record PASS "$cr_label: shutdown_acked=$cr_acked (SMP2P stop interrupt), $cr_peers SSCTL peers notified with no sysmon error (acceptance not counted without dynamic debug), $cr_detail"
+        test_result_record PASS "$cr_label: shutdown_acked=$cr_acked (SMP2P stop interrupt), $cr_peers SSCTL peers registered, peer event acceptance not verified (no dynamic debug), no sysmon error, $cr_detail"
     fi
     return 0
 }
@@ -501,6 +522,13 @@ done
 exec 3<&-
 
 if [ "$aborted" -eq 1 ]; then
-    test_result_finish FAIL "$TESTNAME FAIL: stopped at the first failed stop/start, evidence=$RESULT_DIR"
+    # The final line repeats the first FAIL reason recorded by the round.
+    log_info "Stopped at the first failed stop/start, evidence=$RESULT_DIR"
+    test_result_finish FAIL
+fi
+if [ "$SYSMON_DEBUG" -eq 0 ] && [ "$TEST_RESULT_FAIL_COUNT" -eq 0 ]; then
+    # The PASS covers the shutdown acknowledgement, the SMP2P handshakes and
+    # the absence of sysmon errors, not the peers' event acceptance.
+    test_result_finish PASS "$(test_result_default_message PASS), peer event acceptance not verified: $DYNDBG_MISSING"
 fi
 test_result_finish

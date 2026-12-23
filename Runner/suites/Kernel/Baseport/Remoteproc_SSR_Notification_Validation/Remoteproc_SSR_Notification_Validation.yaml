@@ -1,7 +1,7 @@
 metadata:
   name: Remoteproc_SSR_Notification_Validation
   format: "Lava-Test Test Definition 1.0"
-  description: "Stop and start remote processors and check the sysmon SSCTL shutdown acknowledgement, the peer SSR event notifications and the SMP2P handshakes"
+  description: "Stop and start remote processors and check the sysmon SSCTL shutdown acknowledgement and the SMP2P handshakes and, on kernels with dynamic debug, that every running SSCTL peer accepts the SSR events (otherwise a SKIP line records that peer acceptance was not verified)"
   os:
     - linux
   scope:
