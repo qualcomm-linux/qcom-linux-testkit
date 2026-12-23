@@ -12309,20 +12309,87 @@ rng_cleanup() {
     fi
 }
 
-# kernel_log_filter_faults SNAPSHOT MODULE_REGEX [EXCLUDE_REGEX]
+# Extended regex for the first line of a kernel fault block, as
+# kernel_log_filter_faults starts one, for counting and quoting blocks.
+KERNEL_FAULT_HEADER_ERE='(BUG:|WARNING:|Oops[: -]|Internal error:|Kernel panic|kernel BUG at|Unable to handle|Unhandled fault|invalid opcode:|watchdog: BUG:|.*detected hard LOCKUP|rcu: INFO:|rcu:.*detected stall|INFO: rcu_.*detected stall|INFO: task .* blocked for more than|SError Interrupt|UBSAN:|refcount_t:|.*: Unhandled context fault:)'
+
+# kernel_log_is_module_list <text>
+# Return 0 when <text> holds only what print_modules() prints after
+# "Modules linked in:": module names with optional taint or state flags in
+# parentheses, "Unloaded tainted modules:" entries "name(flags):count" and
+# one final "[last unloaded: name(flags)]". Module names use underscores, so
+# most other messages ("usb 1-1: ...", "qcom-pcie ...: ...") and stack frames
+# ("func+0x10/0x20") are rejected. A line of plain words can still pass, which
+# is harmless: an accepted line never attributes a block.
+kernel_log_is_module_list() (
+    set -f
+    klml_state=module
+    klml_seen=0
+    for klml_tok in $1; do
+        case "$klml_state:$klml_tok" in
+            module:\[last) klml_state=last; continue ;;
+            last:unloaded:) klml_state=lastname; continue ;;
+            lastname:*\]) klml_tok=${klml_tok%]}; klml_state=last_done ;;
+            module:modules:) klml_seen=1; continue ;;
+            module:*) ;;
+            *) exit 1 ;;
+        esac
+        klml_name=${klml_tok%%[(]*}
+        klml_rest=${klml_tok#"$klml_name"}
+        case "$klml_name" in
+            ''|*[!A-Za-z0-9_]*) exit 1 ;;
+        esac
+        case "$klml_rest" in
+            '') ;;
+            \(*\)|\(*\):*)
+                klml_flags=${klml_rest#\(}
+                klml_flags=${klml_flags%%\)*}
+                klml_count=${klml_rest#*\)}
+                case "$klml_flags" in
+                    *[!A-Z+-]*) exit 1 ;;
+                esac
+                case "$klml_count" in
+                    '') ;;
+                    :*[!0-9]*|:) exit 1 ;;
+                    :*) ;;
+                    *) exit 1 ;;
+                esac
+                ;;
+            *) exit 1 ;;
+        esac
+        klml_seen=1
+    done
+    [ "$klml_seen" -eq 1 ] && { [ "$klml_state" = module ] || [ "$klml_state" = last_done ]; }
+)
+
+# kernel_log_filter_faults SNAPSHOT MODULE_REGEX [EXCLUDE_REGEX] [OTHER_OUT]
 # Print retained kernel fault blocks attributed to the selected module through
-# their header or stack symbols. Ignore unrelated module lists and later logs.
+# their header, stack symbols or Workqueue work function. Ignore unrelated
+# module lists and later logs. A block starts at an oops, BUG, WARNING, panic,
+# kernel abort or SError, soft or hard lockup, RCU stall, hung task, UBSAN or
+# refcount report, or SMMU context fault. The outcome of an open fault on the
+# same thread joins its block: a panic, the Oops after an abort or BUG line, the
+# WARNING after a refcount_t report. Wrapped module lists, a UBSAN description
+# and the stalled CPU's NMI backtrace of an RCU stall or hard lockup stay in the
+# block; lockdep lock lists and other CPUs' backtraces are kept as evidence but
+# never attribute it. When OTHER_OUT is given, every other fault block that
+# EXCLUDE_REGEX does not drop is appended to it, block by block, so callers can
+# report unrelated faults without counting them.
 # Accept optional timestamp/thread prefixes, preserving the original evidence.
 # Use image-provided shell and grep, without reading the kernel or changing state.
 kernel_log_filter_faults() (
     kff_snapshot="$1"
     kff_module="$2"
     kff_exclude="${3:-}"
+    kff_other="${4:-}"
     [ -r "$kff_snapshot" ] || exit 1
     kff_block=""
     kff_matched=0
     kff_thread=""
     kff_count=0
+    kff_kind=""
+    kff_modwrap=0
+    kff_noattr=0
 
     while IFS= read -r kff_raw || [ -n "$kff_raw" ]; do
         kff_text="$kff_raw"
@@ -12349,10 +12416,35 @@ kernel_log_filter_faults() (
         kff_header=0
         kff_frame=0
         kff_context=0
+        kff_join=0
         case "$kff_text" in
-            BUG:*|WARNING:*|Oops:*|Oops\ -*|Internal\ error:*Oops*|Kernel\ panic*|kernel\ BUG\ at*|\
-            Unable\ to\ handle*|Unhandled\ fault*|invalid\ opcode:*)
+            BUG:*|WARNING:*|Oops:*|Oops\ -*|Internal\ error:*|Kernel\ panic*|kernel\ BUG\ at*|\
+            Unable\ to\ handle*|Unhandled\ fault*|invalid\ opcode:*|\
+            watchdog:\ BUG:*|*detected\ hard\ LOCKUP*|\
+            rcu:\ INFO:*|rcu:*detected\ stall*|INFO:\ rcu_*detected\ stall*|\
+            INFO:\ task\ *blocked\ for\ more\ than*|\
+            SError\ Interrupt*|UBSAN:*|refcount_t:*|*:\ Unhandled\ context\ fault:*)
                 kff_header=1
+                # The outcome of an open fault on the same thread belongs to it:
+                # the panic after any fault, the Oops after its abort or BUG
+                # line, the WARNING after a refcount_t report. The joined line
+                # can attribute the block like a stack frame.
+                case "$kff_kind:$kff_text" in
+                    ?*:Kernel\ panic*|Unable\ to\ handle*:Internal\ error:*|\
+                    kernel\ BUG\ at*:Internal\ error:*|refcount_t:*:WARNING:*)
+                        kff_join=1
+                        ;;
+                esac
+                if [ "$kff_join" -eq 1 ] && [ -n "$kff_block" ] &&
+                   { [ -z "$kff_thread" ] || [ -z "$kff_line_thread" ] ||
+                     [ "$kff_thread" = "$kff_line_thread" ]; }; then
+                    kff_header=0
+                    kff_frame=1
+                fi
+                ;;
+            Workqueue:*)
+                # Names the work function: attribution like a stack frame.
+                kff_frame=1
                 ;;
             *+0x*|*+0X*|pc\ :*|lr\ :*|PC\ is\ at*|LR\ is\ at*)
                 kff_frame=1
@@ -12362,29 +12454,106 @@ kernel_log_filter_faults() (
                 ;;
             in_atomic\(\):*|preempt_count:*|RCU\ nest\ depth:*|\
             Preemption\ disabled\ at:*|CPU:*|Hardware\ name:*|\
-            Tainted:*|Workqueue:*|Stopper:*|Read\ of\ size*|Write\ of\ size*|\
+            Tainted:*|Not\ tainted*|Stopper:*|Read\ of\ size*|Write\ of\ size*|\
             Modules\ linked\ in:*|pstate:*|sp\ :*|x[0-9]*|r[0-9]*|\
-            Mem\ abort\ info:*|ESR\ =*|EC\ =*|SET\ =*|FSC\ =*|\
-            ISV\ =*|ISS\ =*|CM\ =*|user\ pgtable:*|'<TASK>'|'</TASK>')
+            Mem\ abort\ info:*|Data\ abort\ info:*|ESR\ =*|EC\ =*|SET\ =*|FSC\ =*|\
+            EA\ =*|ISV\ =*|ISS\ =*|CM\ =*|GCS\ =*|user\ pgtable:*|swapper\ pgtable:*|\
+            user\ address*|pgd=*|\
+            Code:*|---\[\ end\ trace*|---\[\ end\ Kernel\ panic*|note:*|\
+            Kernel\ Offset:*|PHYS_OFFSET:*|CPU\ features:*|Memory\ Limit:*|\
+            SMP:\ stopping*|irq\ event\ stamp:*|hardirqs\ last*|softirqs\ last*|\
+            task:*|\"echo\ 0*|INFO:\ task\ *is\ blocked\ on*|\
+            INFO:\ lockdep*|Showing\ all\ locks*|*lock*held\ by*|\
+            rcu:*|\(detected\ by*|Task\ dump\ for*|Sending\ NMI*|NMI\ backtrace*|\
+            Exception\ stack*|'<TASK>'|'</TASK>')
                 kff_context=1
                 ;;
         esac
+        # The stalled CPU of an RCU stall or hard lockup prints its own
+        # backtrace under its own caller prefix: follow that CPU.
+        if [ -n "$kff_block" ] && [ "$kff_header" -eq 0 ]; then
+            case "$kff_kind:$kff_text" in
+                rcu:*:NMI\ backtrace\ for\ cpu*|INFO:\ rcu_*:NMI\ backtrace\ for\ cpu*|\
+                *LOCKUP*:NMI\ backtrace\ for\ cpu*)
+                    kff_thread="$kff_line_thread"
+                    ;;
+            esac
+        fi
         # A new fault closes the current block. Other interleaved task output
         # cannot attribute its module or stack to the current fault.
         if [ "$kff_header" -eq 0 ] && [ -n "$kff_block" ] && [ -n "$kff_thread" ] &&
            [ -n "$kff_line_thread" ] && [ "$kff_thread" != "$kff_line_thread" ]; then
             continue
         fi
+        if [ -n "$kff_block" ] && [ "$kff_header" -eq 0 ]; then
+            # A wrapped module list continues on lines of module names until
+            # the next part of the report: the CPU line, the register or stack
+            # dump, "Preemption disabled at:" or the irq event stamp lines.
+            # Any other line printed inside the list, such as another task's
+            # message without a caller prefix, is neither evidence nor the end
+            # of the block, and its symbols cannot attribute the block.
+            if [ "$kff_modwrap" -eq 1 ]; then
+                case "$kff_text" in
+                    CPU:*|Hardware\ name:*|pc\ :*|PC\ is\ at*|Call\ trace:*|\
+                    Call\ Trace:*|CR2:*|---\[\ end\ trace*|\
+                    Preemption\ disabled\ at:*|irq\ event\ stamp:*|\
+                    hardirqs\ last*|softirqs\ last*|Sending\ NMI*)
+                        kff_modwrap=0
+                        ;;
+                    *)
+                        if [ "$kff_join" -eq 1 ]; then
+                            kff_modwrap=0
+                        elif kernel_log_is_module_list "$kff_text"; then
+                            kff_frame=0
+                            kff_context=1
+                        else
+                            continue
+                        fi
+                        ;;
+                esac
+            fi
+            # A UBSAN or refcount_t report describes the error on the line
+            # after its header.
+            if [ "$kff_frame" -eq 0 ] && [ "$kff_context" -eq 0 ] &&
+               [ "$kff_count" -eq 1 ]; then
+                case "$kff_kind" in
+                    UBSAN:*|refcount_t:*) kff_context=1 ;;
+                esac
+            fi
+            case "$kff_text" in
+                Modules\ linked\ in:*) kff_modwrap=1 ;;
+            esac
+            # Lock lists and other CPUs' backtraces name the code that other
+            # tasks run: keep them as evidence, never attribute.
+            case "$kff_kind:$kff_text" in
+                rcu:*:Sending\ NMI*|INFO:\ rcu_*:Sending\ NMI*|*LOCKUP*:Sending\ NMI*|\
+                rcu:*:NMI\ backtrace\ for\ cpu*|INFO:\ rcu_*:NMI\ backtrace\ for\ cpu*|\
+                *LOCKUP*:NMI\ backtrace\ for\ cpu*)
+                    ;;
+                *:Showing\ all\ locks*|*:Sending\ NMI*|*:NMI\ backtrace*)
+                    kff_noattr=1
+                    ;;
+            esac
+            if [ "$kff_noattr" -eq 1 ] && [ "$kff_frame" -eq 1 ]; then
+                kff_frame=0
+                kff_context=1
+            fi
+        fi
         if [ -n "$kff_block" ] &&
            { [ "$kff_header" -eq 1 ] ||
              { [ "$kff_frame" -eq 0 ] && [ "$kff_context" -eq 0 ]; }; }; then
             if [ "$kff_matched" -eq 1 ]; then
                 printf '%s\n' "$kff_block"
+            elif [ -n "$kff_other" ]; then
+                printf '%s\n' "$kff_block" >>"$kff_other"
             fi
             kff_block=""
             kff_matched=0
             kff_thread=""
             kff_count=0
+            kff_kind=""
+            kff_modwrap=0
+            kff_noattr=0
         fi
         if [ "$kff_header" -eq 1 ]; then
             if [ -n "$kff_exclude" ] &&
@@ -12397,6 +12566,7 @@ kernel_log_filter_faults() (
             fi
             kff_thread="$kff_line_thread"
             kff_count=1
+            kff_kind="$kff_text"
         elif [ -n "$kff_block" ]; then
             kff_keep=0
             if [ "$kff_count" -lt 128 ]; then
@@ -12418,16 +12588,68 @@ $kff_raw"
     done <"$kff_snapshot"
     if [ -n "$kff_block" ] && [ "$kff_matched" -eq 1 ]; then
         printf '%s\n' "$kff_block"
+    elif [ -n "$kff_block" ] && [ -n "$kff_other" ]; then
+        printf '%s\n' "$kff_block" >>"$kff_other"
     fi
     exit 0
 )
+
+# kernel_log_split_faults <kernel-log> <module-regex> <attributed-out> <other-out> [exclude-regex]
+# Split the fault blocks of <kernel-log> (kernel_log_filter_faults) block by
+# block: those attributed to <module-regex> through their header, stack symbols
+# or work function go to <attributed-out>, every other fault block to
+# <other-out>. A suite fails on faults in the paths it exercises and reports the
+# rest without counting them. Both outputs are truncated first. Returns 0 when
+# an attributed fault was found, 1 when none was, 2 when the log is unreadable
+# or an output cannot be written.
+# shellcheck disable=SC2317
+kernel_log_split_faults() {
+    # A redirection error on ":" would exit a POSIX shell, printf only fails.
+    printf '' 2>/dev/null >"$3" || return 2
+    printf '' 2>/dev/null >"$4" || return 2
+    [ -r "$1" ] || return 2
+    kernel_log_filter_faults "$1" "$2" "${5:-}" "$4" >"$3" 2>/dev/null || return 2
+    [ -s "$3" ] && return 0
+    return 1
+}
+
+# kernel_fault_report <kernel-log> <module-regex> <out-dir> [what] [exclude-regex]
+# Split the fault blocks of <kernel-log> into <out-dir>/kernel-faults.log
+# (attributed to <module-regex>) and <out-dir>/kernel-other-faults.log with
+# kernel_log_split_faults, and log both: attributed blocks as KERNEL-FAULT lines
+# for the caller's FAIL, other blocks as a warning with their fault-line count
+# and first header, never counted. [what] names the exercised path in the messages.
+# Returns 0 when an attributed fault was found, 1 when none was, 2 when the log
+# is unreadable, so a clean result cannot be claimed.
+# shellcheck disable=SC2317
+kernel_fault_report() {
+    kfr_what=${4:-the test}
+    kernel_log_split_faults "$1" "$2" "$3/kernel-faults.log" "$3/kernel-other-faults.log" "${5:-}"
+    kfr_rc=$?
+    if [ "$kfr_rc" -eq 2 ]; then
+        log_warn "Kernel fault blocks during $kfr_what could not be checked: $1 is unreadable"
+        return 2
+    fi
+    if [ -s "$3/kernel-other-faults.log" ]; then
+        kfr_n=$(grep -c -E "$KERNEL_FAULT_HEADER_ERE" "$3/kernel-other-faults.log" 2>/dev/null) || kfr_n=0
+        kfr_first=$(grep -m 1 -E "$KERNEL_FAULT_HEADER_ERE" "$3/kernel-other-faults.log" 2>/dev/null | cut -c1-200)
+        log_warn "Kernel faults outside the paths of $kfr_what were logged and are not counted ($kfr_n fault header line(s)), first: $kfr_first, see $3/kernel-other-faults.log"
+        log_file_with_label_escaped KERNEL-OTHER-FAULT "$3/kernel-other-faults.log" 20
+    fi
+    if [ "$kfr_rc" -eq 0 ]; then
+        log_file_with_label_escaped KERNEL-FAULT "$3/kernel-faults.log" 60
+        return 0
+    fi
+    log_info "No kernel fault was attributed to $kfr_what"
+    return 1
+}
 
 # kernel_log_filter_instance_faults <snapshot> <module-regex> <identity-regex> <selected-id>
 # Reuse captured fault blocks, excluding only blocks explicitly owned by siblings.
 # Unassigned driver faults remain visible. No new kernel read occurs.
 kernel_log_filter_instance_faults() (
     klif_blocks=$(kernel_log_filter_faults "$1" "$2") || return 1
-    printf '%s\n' "$klif_blocks" | awk -v identity="$3" -v selected="$4" '
+    printf '%s\n' "$klif_blocks" | awk -v identity="$3" -v selected="$4" -v headers="^$KERNEL_FAULT_HEADER_ERE" '
         function emit() {
             if (block != "" && (!named || matched)) print block
             block=""; named=0; matched=0
@@ -12438,9 +12660,10 @@ kernel_log_filter_instance_faults() (
             while (text ~ /^\[[^]]*\]/) {
                 sub(/^\[[^]]*\][[:space:]]*/, "", text)
             }
-            if (text ~ /^(BUG:|WARNING:|Oops[: -]|Internal error:|Kernel panic|kernel BUG at|Unable to handle|Unhandled fault|invalid opcode:)/) emit()
+            if (text ~ headers) emit()
             if ($0 == "" && block == "") next
-            block=block (block == "" ? "" : "\n") $0
+            # BusyBox awk parses "block (" as a function call.
+            if (block == "") block = $0; else block = block "\n" $0
             rest=$0
             while (match(rest, identity)) {
                 id=substr(rest, RSTART, RLENGTH)
