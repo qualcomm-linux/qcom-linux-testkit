@@ -75,14 +75,39 @@ _runner_stdout_cleanup() {
         # Closing our pipe writers lets tee drain and exit on EOF. Descendants
         # may retain writers, so never wait indefinitely for the capture child.
         runner_stdout_waited=0
+        runner_stdout_stalled=0
+        runner_stdout_progress=""
+        # A slow serial console can still be draining after five seconds.
+        # Track completed tee writes without depending on stat/GNU utilities.
+        # Bound both an inherited idle writer and a continuously writing child.
         while bounded_timeout_pid_running "$__TEE_PID" &&
-              [ "$runner_stdout_waited" -lt 5 ]; do
+              [ "$runner_stdout_waited" -lt 60 ] &&
+              [ "$runner_stdout_stalled" -lt 15 ]; do
             sleep 1
             runner_stdout_waited=$((runner_stdout_waited + 1))
+            runner_stdout_current=""
+            if [ -r "/proc/$__TEE_PID/io" ]; then
+                # The child may exit between the readability check and open.
+                {
+                    while read -r runner_stdout_key runner_stdout_value; do
+                        if [ "$runner_stdout_key" = wchar: ]; then
+                            runner_stdout_current="$runner_stdout_value"
+                            break
+                        fi
+                    done <"/proc/$__TEE_PID/io"
+                } 2>/dev/null
+            fi
+            if [ -n "$runner_stdout_current" ] &&
+               [ "$runner_stdout_current" != "$runner_stdout_progress" ]; then
+                runner_stdout_stalled=0
+            else
+                runner_stdout_stalled=$((runner_stdout_stalled + 1))
+            fi
+            runner_stdout_progress="$runner_stdout_current"
         done
         if bounded_timeout_pid_running "$__TEE_PID"; then
-            printf '[WARN] stdout drain exceeded 5s, capture may be incomplete: %s\n' \
-                "$RUN_STDOUT_FILE" >&2
+            printf '[WARN] stdout drain stopped after %ss (%ss without observed progress), capture may be incomplete: %s\n' \
+                "$runner_stdout_waited" "$runner_stdout_stalled" "$RUN_STDOUT_FILE" >&2
             # Reuse bounded TERM/KILL cleanup without overwriting caller state.
             (
                 BOUNDED_TIMEOUT_PID="$__TEE_PID" bounded_timeout_cancel
