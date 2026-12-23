@@ -1,0 +1,22 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: Arch_Timer_Rate_Accuracy
+    description: "Measure the real ARM architected counter rate through CLOCK_MONOTONIC_RAW against RTC second edges (else the NTP frequency correction) over a bounded window, and fail when it differs from the registered CNTFRQ/DT rate by more than the ppm limit or changes within the window. Default build."
+    os:
+        - linux
+    scope:
+        - functional
+        - performance
+
+params:
+    RATE_WINDOW: "30"  # measurement window in seconds, 10 to 600
+    RATE_MAX_PPM: "500"  # largest allowed counter rate error in ppm
+    RATE_MAX_HALF_DIFF_PPM: null  # largest rate difference between the window halves in ppm, default 50
+    RATE_RTC: null  # RTC character device, default automatic selection
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Baseport/Arch_Timer_Rate_Accuracy
+        - ./run.sh ${RATE_WINDOW:+--window "${RATE_WINDOW}"} ${RATE_MAX_PPM:+--max-ppm "${RATE_MAX_PPM}"} ${RATE_MAX_HALF_DIFF_PPM:+--max-half-diff-ppm "${RATE_MAX_HALF_DIFF_PPM}"} ${RATE_RTC:+--rtc "${RATE_RTC}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Arch_Timer_Rate_Accuracy.res || true
