@@ -10,7 +10,7 @@ bring-up from the kernel printk timestamps of the current boot:
   one at a time, so this is the time each CPU took.
 
 ```sh
-cd Runner/suites/Kernel/Baseport/Multi_Core_Boot_KPI
+cd Runner/suites/Kernel/KPI/Multi_Core_Boot_KPI
 ./run.sh [--max-total-ms N] [--max-cpu-ms N]
 cat Multi_Core_Boot_KPI.res
 ```

@@ -17,6 +17,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/PAuth_KPI
+    - cd Runner/suites/Kernel/KPI/PAuth_KPI
     - ./run.sh --samples "${SAMPLES}" --warmup "${WARMUP}" --kpi-iterations "${KPI_ITERATIONS}" ${MAX_SIGN_AUTH_NS:+--max-sign-auth-ns "${MAX_SIGN_AUTH_NS}"} ${MAX_PACRET_CALL_NS:+--max-pacret-call-ns "${MAX_PACRET_CALL_NS}"} || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh PAuth_KPI.res || true

@@ -19,6 +19,6 @@ params:
 run:
     steps:
         - REPO_PATH=$PWD
-        - cd Runner/suites/Kernel/Baseport/Arch_Timer_Hrtimer_Latency_KPI
+        - cd Runner/suites/Kernel/KPI/Arch_Timer_Hrtimer_Latency_KPI
         - ./run.sh ${HRT_INTERVAL_US:+--interval-us "${HRT_INTERVAL_US}"} ${HRT_LOOPS:+--loops "${HRT_LOOPS}"} ${HRT_PRIORITY:+--priority "${HRT_PRIORITY}"} ${HRT_MAX_P99_US:+--max-p99-us "${HRT_MAX_P99_US}"} ${HRT_MAX_US:+--max-us "${HRT_MAX_US}"} ${HRT_TOOL:+--tool "${HRT_TOOL}"} ${HRT_CPUS:+--cpus "${HRT_CPUS}"} || true
         - $REPO_PATH/Runner/utils/send-to-lava.sh Arch_Timer_Hrtimer_Latency_KPI.res || true

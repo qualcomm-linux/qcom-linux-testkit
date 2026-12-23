@@ -16,6 +16,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/BTI_KPI
+    - cd Runner/suites/Kernel/KPI/BTI_KPI
     - ./run.sh --samples "${SAMPLES}" --warmup "${WARMUP}" --kpi-iterations "${KPI_ITERATIONS}" ${MAX_GUARDED_CALL_NS:+--max-guarded-call-ns "${MAX_GUARDED_CALL_NS}"} || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh BTI_KPI.res || true

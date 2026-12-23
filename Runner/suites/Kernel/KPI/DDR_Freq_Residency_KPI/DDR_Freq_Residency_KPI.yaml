@@ -19,6 +19,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/DDR_Freq_Residency_KPI
+    - cd Runner/suites/Kernel/KPI/DDR_Freq_Residency_KPI
     - ./run.sh --idle-seconds "${IDLE_SECONDS}" --load-seconds "${LOAD_SECONDS}" --workers "${WORKERS}" ${MIN_LOAD_AVG_MHZ:+--min-load-avg-mhz "${MIN_LOAD_AVG_MHZ}"} ${MIN_AVG_MHZ_RISE:+--min-avg-mhz-rise "${MIN_AVG_MHZ_RISE}"} --min-load-rise-any "${MIN_LOAD_RISE_ANY}" --required "${REQUIRED}" || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh DDR_Freq_Residency_KPI.res

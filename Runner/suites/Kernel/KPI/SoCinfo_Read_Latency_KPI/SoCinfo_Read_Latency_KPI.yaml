@@ -15,6 +15,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/SoCinfo_Read_Latency_KPI
+    - cd Runner/suites/Kernel/KPI/SoCinfo_Read_Latency_KPI
     - ./run.sh --samples "${SAMPLES}" --batch "${BATCH}" ${MAX_MEDIAN_US:+--max-median-us "${MAX_MEDIAN_US}"} || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh SoCinfo_Read_Latency_KPI.res || true

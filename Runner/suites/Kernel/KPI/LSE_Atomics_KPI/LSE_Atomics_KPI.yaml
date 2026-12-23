@@ -17,6 +17,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/LSE_Atomics_KPI
+    - cd Runner/suites/Kernel/KPI/LSE_Atomics_KPI
     - ./run.sh --samples "${SAMPLES}" --warmup "${WARMUP}" --kpi-iterations "${KPI_ITERATIONS}" ${MAX_UNCONTENDED_NS:+--max-uncontended-ns "${MAX_UNCONTENDED_NS}"} ${MAX_CONTENDED_NS:+--max-contended-ns "${MAX_CONTENDED_NS}"} || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh LSE_Atomics_KPI.res || true

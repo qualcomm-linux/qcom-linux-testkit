@@ -29,7 +29,7 @@ opens the load window, and the publication after the load stops (up to 10 s)
 closes the load window. The `boundaries` column of `kpi.tsv` records
 `freqsync`, `sample` or `publication` for each window.
 
-Interface discovery is shared with [DDR_Stats_Validation](../DDR_Stats_Validation/README.md).
+Interface discovery is shared with [DDR_Stats_Validation](../../Baseport/DDR_Stats_Validation/README.md).
 That suite validates the interface itself; this suite only measures.
 
 ## Results

@@ -10,7 +10,7 @@ CPU left through PSCI `CPU_OFF` and `cpu_kill` saw it dead (offline), or the
 CPU booted through PSCI `CPU_ON` and reached `CPUHP_ONLINE` (online).
 
 ```sh
-cd Runner/suites/Kernel/Baseport/CPU_Hotplug_Latency_KPI
+cd Runner/suites/Kernel/KPI/CPU_Hotplug_Latency_KPI
 ./run.sh [--samples N] [--warmup N] [--cpus LIST] [--include-boot-cpu 0|1] [--max-offline-ms X] [--max-online-ms X]
 cat CPU_Hotplug_Latency_KPI.res
 ```

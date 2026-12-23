@@ -16,7 +16,7 @@ Concurrency test for userspace address space layout randomization.
   `/proc/uptime`) is that long. A window of a few milliseconds between
   otherwise sequential workers fails. Samples ran on every online CPU.
 - Across all samples, every region keeps the kernel randomization width (see
-  [ASLR_Entropy_KPI](../../Baseport/ASLR_Entropy_KPI)) and repeats no more often than a
+  [ASLR_Entropy_KPI](../../KPI/ASLR_Entropy_KPI)) and repeats no more often than a
   uniform source of that width allows. Full layouts (stack, PIE, mmap and brk
   together) must not repeat beyond that expectation either.
 - No new kernel fault whose header or stack names the ELF loader or the

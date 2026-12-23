@@ -14,6 +14,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/Multi_Core_Boot_KPI
+    - cd Runner/suites/Kernel/KPI/Multi_Core_Boot_KPI
     - ./run.sh ${MAX_TOTAL_MS:+--max-total-ms "${MAX_TOTAL_MS}"} ${MAX_CPU_MS:+--max-cpu-ms "${MAX_CPU_MS}"} || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh Multi_Core_Boot_KPI.res || true

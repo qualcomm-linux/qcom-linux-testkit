@@ -18,6 +18,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/CPU_Hotplug_Latency_KPI
+    - cd Runner/suites/Kernel/KPI/CPU_Hotplug_Latency_KPI
     - ./run.sh ${KPI_SAMPLES:+--samples "${KPI_SAMPLES}"} ${KPI_WARMUP:+--warmup "${KPI_WARMUP}"} ${HOTPLUG_CPUS:+--cpus "${HOTPLUG_CPUS}"} ${INCLUDE_BOOT_CPU:+--include-boot-cpu "${INCLUDE_BOOT_CPU}"} ${MAX_OFFLINE_MS:+--max-offline-ms "${MAX_OFFLINE_MS}"} ${MAX_ONLINE_MS:+--max-online-ms "${MAX_ONLINE_MS}"} || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh CPU_Hotplug_Latency_KPI.res || true

@@ -18,6 +18,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/ASLR_Entropy_KPI
+    - cd Runner/suites/Kernel/KPI/ASLR_Entropy_KPI
     - ./run.sh --launches "${LAUNCHES}" ${GOAL_STACK_BITS:+--goal-stack-bits "${GOAL_STACK_BITS}"} ${GOAL_MMAP_BITS:+--goal-mmap-bits "${GOAL_MMAP_BITS}"} ${GOAL_VDSO_BITS:+--goal-vdso-bits "${GOAL_VDSO_BITS}"} ${GOAL_PIE_BITS:+--goal-pie-bits "${GOAL_PIE_BITS}"} ${GOAL_BRK_BITS:+--goal-brk-bits "${GOAL_BRK_BITS}"} || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh ASLR_Entropy_KPI.res || true

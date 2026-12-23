@@ -25,6 +25,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/GPIO_Line_Operation_KPI
+    - cd Runner/suites/Kernel/KPI/GPIO_Line_Operation_KPI
     - ./run.sh --samples "${SAMPLES}" --warmup "${WARMUP}" --drive-output "${DRIVE_OUTPUT}" ${GPIO_LINE_LIST:+--lines "${GPIO_LINE_LIST}"} --allow-board-lines "${ALLOW_BOARD_LINES}" --bias-stimulus "${BIAS_STIMULUS}" ${MAX_REQUEST_US:+--max-request-us "${MAX_REQUEST_US}"} ${MAX_GET_US:+--max-get-us "${MAX_GET_US}"} ${MAX_SET_US:+--max-set-us "${MAX_SET_US}"} ${MAX_RECONFIGURE_US:+--max-reconfigure-us "${MAX_RECONFIGURE_US}"} ${MAX_RELEASE_US:+--max-release-us "${MAX_RELEASE_US}"} ${MAX_EDGE_US:+--max-edge-us "${MAX_EDGE_US}"} ${CLIENT_TIMEOUT:+--client-timeout "${CLIENT_TIMEOUT}"} || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh GPIO_Line_Operation_KPI.res || true

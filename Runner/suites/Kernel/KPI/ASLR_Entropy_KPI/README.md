@@ -1,7 +1,7 @@
 # ASLR_Entropy_KPI
 
 KPI for userspace address space layout randomization. The policy and basic
-randomization checks are in [ASLR_Userspace_Validation](../ASLR_Userspace_Validation).
+randomization checks are in [ASLR_Userspace_Validation](../../Baseport/ASLR_Userspace_Validation).
 
 ## What is measured
 
