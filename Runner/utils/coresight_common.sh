@@ -1756,3 +1756,25 @@ coresight_restore_attrs() {
     : >"$1"
     return "$cra_rc"
 }
+
+# coresight_stm_wrap_check <trace-file> <buffer-bytes> <stm-trace-id>
+# Check an ETR read taken after far more STM data than the buffer holds: the
+# buffer must have wrapped, so the read is exactly <buffer-bytes> long
+# (coresight-tmc-etr.c reports the whole ring once it is full), and the
+# decoded formatter frames must carry data for the STM trace ID. Prints one
+# line with the sizes and the trace IDs seen. Return 0 when both hold, 1 on a
+# size mismatch, 2 when the STM trace ID is missing from the frames.
+coresight_stm_wrap_check() {
+    csw_got=$(wc -c <"$1" | tr -d '[:space:]')
+    csw_ids=$(coresight_frame_id_bytes "$1" | tr '\n' ';')
+    csw_bytes=$(printf '%s\n' "$csw_ids" | tr ';' '\n' | awk -v id="$3" '$1 == id { print $2 + 0 }')
+    if [ "$csw_got" -ne "$2" ]; then
+        printf 'read %s bytes, expected exactly the %s byte buffer once wrapped (trace IDs and bytes: %s)\n' "$csw_got" "$2" "${csw_ids:-none}"
+        return 1
+    fi
+    if [ -z "$csw_bytes" ] || [ "$csw_bytes" -le 0 ]; then
+        printf 'read %s bytes but no data for the STM trace ID %s (trace IDs and bytes: %s)\n' "$csw_got" "$3" "${csw_ids:-none}"
+        return 2
+    fi
+    printf 'read %s bytes (wrapped), %s bytes for the STM trace ID %s (trace IDs and bytes: %s)\n' "$csw_got" "$csw_bytes" "$3" "$csw_ids"
+}
