@@ -27,20 +27,42 @@ esc() {
     printf '%s' "$1" | sed 's/\\/\\\\/g;s/"/\\"/g'
 }
 
-# perf_resolve_binary COMMAND [PATH] [RECOVER=1]
+# perf_resolve_binary COMMAND [PATH] [RECOVER=1] [FALLBACK_DIR]
 # Print one absolute invocation path, with diagnostics on stderr. Return 0 when
 # ready, 1 for an invalid selection or failed recovery, 2 when unavailable.
-# Explicit files may gain owner execute permission. Without an override, reuse
-# PATH or recover mapped packages on supported distros when policy permits.
+# Lookup order: explicit PATH, then the installed command, then
+# FALLBACK_DIR/COMMAND. Without FALLBACK_DIR, mapped packages are recovered on
+# supported distros when policy permits. A given FALLBACK_DIR without the
+# command returns 1, so a failed staging is not reported as unavailable.
+# A fallback file must be ELF for the running architecture. An explicit file
+# that is an ELF for another architecture is rejected, one that is not an ELF,
+# such as a wrapper script, is left to the caller's native probe. Execute
+# permission is added after that check, to a fallback file only when the
+# caller owns it or runs as root.
 # Requires lib_pkg_provider.sh. Callers must probe native tool capabilities.
 perf_resolve_binary() (
     command_name=$1
     requested_path=${2:-}
     recover=${3:-1}
+    fallback_dir=${4:-}
+    selected_by=explicit
     if [ -n "$requested_path" ]; then
         candidate=$requested_path
     else
+        selected_by=installed
         candidate=$(command -v "$command_name" 2>/dev/null || true)
+        if [ -z "$candidate" ] && [ -n "$fallback_dir" ]; then
+            if [ -e "$fallback_dir/$command_name" ] || [ -L "$fallback_dir/$command_name" ]; then
+                selected_by=fallback
+                candidate=$fallback_dir/$command_name
+            elif [ -d "$fallback_dir" ]; then
+                log_error "$command_name is not installed and staged directory $fallback_dir has no $command_name, check the job's tool staging" >&2
+                return 1
+            else
+                log_error "$command_name is not installed and staged directory $fallback_dir does not exist, check the job's tool staging" >&2
+                return 1
+            fi
+        fi
         if [ -z "$candidate" ]; then
             if [ "${TESTKIT_IMAGE_ONLY:-0}" = 1 ]; then
                 log_warn "$command_name is absent from PATH and image-only mode disables installation, provide --binary PATH or include it in the image" >&2
@@ -60,6 +82,7 @@ perf_resolve_binary() (
                 log_error "Cannot prepare $command_name on os=$os_id, check package-provider output and configured repositories" >&2
                 return 1
             fi
+            selected_by=package
             candidate=$(command -v "$command_name" 2>/dev/null || true)
         fi
     fi
@@ -75,17 +98,49 @@ perf_resolve_binary() (
             candidate="$PWD/$candidate"
             ;;
     esac
-    if [ -n "$requested_path" ] && [ ! -x "$candidate" ]; then
-        log_info "Adding owner execute permission to $candidate" >&2
-        if ! chmod u+x "$candidate"; then
-            log_error "Cannot make $candidate executable, check ownership and mount permissions" >&2
-            return 1
-        fi
-    fi
+    case $selected_by in
+        explicit|fallback)
+            evidence=$(test_elf_matches_host "$candidate")
+            case $? in
+                0)
+                    log_info "$command_name architecture check: $evidence" >&2
+                    ;;
+                1)
+                    log_error "$candidate is an ELF for another architecture than $(uname -m), $evidence, supply a $command_name built for this target" >&2
+                    return 1
+                    ;;
+                3)
+                    if [ "$selected_by" = fallback ]; then
+                        log_error "Staged $candidate is not an ELF, $evidence, stage a $command_name built for this target" >&2
+                        return 1
+                    fi
+                    log_warn "$candidate is not an ELF, $evidence, its native probe decides whether it is usable" >&2
+                    ;;
+                *)
+                    log_warn "$command_name architecture check skipped: $evidence" >&2
+                    ;;
+            esac
+            if [ ! -x "$candidate" ]; then
+                if [ "$selected_by" = fallback ]; then
+                    user=$(id -u 2>/dev/null || true)
+                    if [ ! -O "$candidate" ] && [ "$user" != 0 ]; then
+                        log_error "$candidate is not executable and not owned by uid ${user:-unknown}, fix its mode or use --binary PATH" >&2
+                        return 1
+                    fi
+                fi
+                log_info "Adding owner execute permission to $candidate" >&2
+                if ! chmod u+x "$candidate"; then
+                    log_error "Cannot make $candidate executable, check ownership and mount permissions" >&2
+                    return 1
+                fi
+            fi
+            ;;
+    esac
     if [ ! -x "$candidate" ]; then
         log_error "$candidate is not executable, check file and mount permissions" >&2
         return 1
     fi
+    log_info "Selected $command_name=$candidate, source $selected_by" >&2
     printf '%s\n' "$candidate"
 )
 
