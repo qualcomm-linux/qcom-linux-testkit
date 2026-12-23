@@ -43,6 +43,7 @@ TESTNAME="Cache_Coherency_Stress"
 RES_FILE="$SCRIPT_DIR/${TESTNAME}.res"
 test_result_init "$TESTNAME" "$RES_FILE"
 BINARY_PATH=""
+BINARY_DIR=""
 DURATION=300
 CPU_LIST=""
 MEM_PERCENT=15
@@ -55,6 +56,7 @@ usage() {
     cat <<EOF
 Usage: $0 [--duration SECONDS] [--repeat COUNT] [--cpu-list LIST]
   --binary PATH, explicit stressapptest file, also in image-only mode
+  --binary-dir DIR, staged stressapptest directory, used when none is installed
   --mem-frac PERCENT --mem-cap-mb MIB --mem-headroom-mb MIB
   --timeout-margin SECONDS, default 120
 EOF
@@ -73,6 +75,10 @@ parse_args() {
             --binary)
                 [ -n "$2" ] || return 1
                 BINARY_PATH=$2
+                ;;
+            --binary-dir)
+                [ -n "$2" ] || return 1
+                BINARY_DIR=$2
                 ;;
             --duration)
                 DURATION=$2
@@ -119,16 +125,16 @@ done
 for tool in awk grep sort taskset setsid; do
     command -v "$tool" >/dev/null 2>&1 || test_result_finish SKIP "Image-provided $tool is required"
 done
-STRESS_BIN=$(perf_resolve_binary stressapptest "$BINARY_PATH")
+STRESS_BIN=$(perf_resolve_binary stressapptest "$BINARY_PATH" 1 "$BINARY_DIR")
 case $? in
     0)
         log_info "Using stressapptest: $STRESS_BIN"
         ;;
     2)
-        test_result_finish SKIP "stressapptest is unavailable, see dependency diagnostics or provide --binary PATH"
+        test_result_finish SKIP "stressapptest is unavailable, see dependency diagnostics or provide --binary PATH or --binary-dir DIR"
         ;;
     *)
-        test_result_finish FAIL "Cannot prepare stressapptest, see binary or package diagnostics"
+        test_result_finish FAIL "Cannot prepare stressapptest${BINARY_DIR:+ from the image or staged directory $BINARY_DIR}, see binary or package diagnostics"
         ;;
 esac
 CPUS=$(perf_allowed_cpus "$CPU_LIST") || test_result_finish FAIL "Cannot select allowed online CPUs"

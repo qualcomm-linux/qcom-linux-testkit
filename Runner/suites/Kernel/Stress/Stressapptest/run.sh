@@ -43,6 +43,7 @@ TESTNAME="Stressapptest"
 RES_FILE="$SCRIPT_DIR/${TESTNAME}.res"
 test_result_init "$TESTNAME" "$RES_FILE"
 BINARY_PATH=""
+BINARY_DIR=""
 RUN_DIR=$(test_create_run_directory "$SCRIPT_DIR/logs") || test_result_finish FAIL "Cannot create evidence directory"
 SAFE=${SAFE:-0}
 DRYRUN=${DRYRUN:-0}
@@ -87,6 +88,7 @@ usage() {
     cat <<EOF
 Usage: $0 [options]
   --binary PATH                Explicit stressapptest file, also in image-only mode
+  --binary-dir DIR             Staged stressapptest directory, used when none is installed
   -s SECONDS                   Load duration, default 300 or safe 120
   -M MIB -m THREADS             Optional memory and copy-worker overrides
   -W                           Checked warm copying
@@ -171,6 +173,10 @@ parse_args() {
                     --binary)
                         [ -n "$2" ] || return 1
                         BINARY_PATH=$2
+                        ;;
+                    --binary-dir)
+                        [ -n "$2" ] || return 1
+                        BINARY_DIR=$2
                         ;;
                     -s)
                         DURATION=$2
@@ -309,16 +315,16 @@ for tool in awk grep sed sort tr taskset setsid; do
     command -v "$tool" >/dev/null 2>&1 ||
         test_result_finish SKIP "Image-provided $tool is required for bounded memory stress"
 done
-STRESS_BIN=$(perf_resolve_binary stressapptest "$BINARY_PATH" "$((1 - DRYRUN))")
+STRESS_BIN=$(perf_resolve_binary stressapptest "$BINARY_PATH" "$((1 - DRYRUN))" "$BINARY_DIR")
 case $? in
     0)
         log_info "Using stressapptest: $STRESS_BIN"
         ;;
     2)
-        test_result_finish SKIP "stressapptest is unavailable, see dependency diagnostics or provide --binary PATH"
+        test_result_finish SKIP "stressapptest is unavailable, see dependency diagnostics or provide --binary PATH or --binary-dir DIR"
         ;;
     *)
-        test_result_finish FAIL "Cannot prepare stressapptest, see binary or package diagnostics"
+        test_result_finish FAIL "Cannot prepare stressapptest${BINARY_DIR:+ from the image or staged directory $BINARY_DIR}, see binary or package diagnostics"
         ;;
 esac
 CPUS=$(perf_allowed_cpus "$CPU_LIST") || test_result_finish FAIL "Cannot select allowed online CPUs"

@@ -8,7 +8,13 @@ through configured packages on Debian, Ubuntu and CentOS/RHEL as root when
 recovery is enabled. Yocto and `TESTKIT_IMAGE_ONLY=1` remain image-managed,
 using PATH and skipping if stressapptest is absent.
 Use `--binary /path/to/stressapptest` to select a supplied file, including in
-image-only mode. Missing owner execute permission is added when permitted.
+image-only mode. `--binary-dir DIR` (YAML `APP_FALLBACK_DIR`) names a staged copy,
+used only when no stressapptest is installed, in place of package recovery. A
+missing `DIR` or a `DIR` without stressapptest fails. A staged file must be ELF
+for the running architecture, a `--binary` ELF for another architecture fails.
+Missing owner execute permission is added to a `--binary` file when permitted,
+and to a staged file only when it is owned by the test user or the test runs as
+root. The selected path and its source are logged.
 Other missing tools and unsupported capabilities skip before execution.
 
 ```sh
