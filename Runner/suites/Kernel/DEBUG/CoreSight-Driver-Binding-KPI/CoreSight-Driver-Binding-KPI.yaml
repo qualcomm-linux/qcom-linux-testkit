@@ -1,0 +1,22 @@
+metadata:
+  name: CoreSight-Driver-Binding-KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of CoreSight binding inventory time: median, min and max milliseconds of the devicetree walk, device index, coresight-bus index and full snapshot over several samples after warm-up. Debug build (distro=debug) required."
+  os:
+    - linux
+  scope:
+    - kpi
+    - coresight
+
+params:
+  SAMPLES: "15"
+  WARMUP: "2"
+  MAX_SNAPSHOT_MS: ""
+  EXCLUDE_CSDEV: "^arm,coresight-cpu-debug$"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/CoreSight-Driver-Binding-KPI
+    - ./run.sh ${SAMPLES:+--samples "${SAMPLES}"} ${WARMUP:+--warmup "${WARMUP}"} ${MAX_SNAPSHOT_MS:+--max-snapshot-ms "${MAX_SNAPSHOT_MS}"} ${EXCLUDE_CSDEV:+--exclude-csdev "${EXCLUDE_CSDEV}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CoreSight-Driver-Binding-KPI.res || true
