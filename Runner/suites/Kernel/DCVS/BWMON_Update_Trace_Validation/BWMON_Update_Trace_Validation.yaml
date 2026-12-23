@@ -1,0 +1,19 @@
+metadata:
+  name: BWMON_Update_Trace_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate the qcom-bwmon voting decisions from icc_bwmon:qcom_bwmon_update trace events against the device-tree OPP table over idle, memory load and recovery windows"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  IDLE_SECONDS: "2"
+  LOAD_SECONDS: "5"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/BWMON_Update_Trace_Validation
+    - ./run.sh --idle-seconds "${IDLE_SECONDS}" --load-seconds "${LOAD_SECONDS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh BWMON_Update_Trace_Validation.res || true

@@ -5555,6 +5555,128 @@ platform_device_driver_name() {
     basename "$pddn_driver_path"
 }
 
+# device_sync_state_blockers <device-dir>
+# Print one "<consumer> link=<status> driver=<driver|none>[ sync_state_only]
+# dev=<consumer-dir>" line for every device link of the supplier
+# <device-dir> (its consumer:* entries) that is not active. The driver core
+# calls a supplier's sync_state() only when all its managed consumer links
+# are active, that is when every consumer has bound
+# (fw_devlink_dev_sync_state), so these consumers keep state_synced at 0. A
+# sync_state_only link is marked "sync_state_only"; <consumer-dir> is the
+# consumer's sysfs device directory, "-" when unresolved. Returns 1 when
+# every consumer link is active or the device has none.
+device_sync_state_blockers() {
+    dssb_found=1
+    for dssb_link in "$1"/consumer:*; do
+        [ -e "$dssb_link" ] || continue
+        dssb_status=$(cat "$dssb_link/status" 2>/dev/null || printf 'unknown')
+        [ "$dssb_status" != active ] || continue
+        dssb_cons=$(readlink -f "$dssb_link/consumer" 2>/dev/null || true)
+        dssb_name=${dssb_link##*/consumer:}
+        dssb_name=${dssb_name#*:}
+        dssb_drv=none
+        if [ -n "$dssb_cons" ] && [ -L "$dssb_cons/driver" ]; then
+            dssb_drv=$(readlink -f "$dssb_cons/driver" 2>/dev/null)
+            dssb_drv=${dssb_drv##*/}
+        fi
+        dssb_only=""
+        [ "$(cat "$dssb_link/sync_state_only" 2>/dev/null)" != 1 ] || dssb_only=" sync_state_only"
+        printf '%s link=%s driver=%s%s dev=%s\n' "$dssb_name" "$dssb_status" "$dssb_drv" "$dssb_only" "${dssb_cons:--}"
+        dssb_found=0
+    done
+    return "$dssb_found"
+}
+
+# device_driver_availability <device-dir> <control-device-dir> [modules-dir]
+# Tell whether the running image has a driver for the device <device-dir>,
+# from its modalias resolved through the image's module alias database with
+# kernel_modules_for_modalias (modprobe -R). That also resolves built-in
+# drivers only when the kernel lists their aliases in modules.builtin.modinfo
+# and depmod has indexed it (modules.builtin.alias.bin), so a missing match
+# counts only when both hold: the bound device <control-device-dir> must
+# resolve, and either its own driver is built-in (no loadable module behind
+# it) or [modules-dir] (default /lib/modules/<uname -r>) holds alias entries
+# in modules.builtin.modinfo and the depmod index of them. Prints the module
+# candidates for 0 and the device's modalias for 1. Returns 0 when a driver
+# matches, 1 when none matches although built-in and module aliases are
+# proven to resolve, 2 when it cannot be told (no modalias, no modprobe -R,
+# the control did not resolve or the built-in aliases are not proven), 3 for
+# invalid input.
+device_driver_availability() {
+    [ -d "${1:-}" ] && [ -d "${2:-}" ] || return 3
+    dda_moddir=${3:-/lib/modules/$(uname -r 2>/dev/null)}
+    dda_alias=$(cat "$1/modalias" 2>/dev/null) || return 2
+    [ -n "$dda_alias" ] || return 2
+    dda_mods=$(kernel_modules_for_modalias "$dda_alias")
+    case $? in
+        0)
+            printf '%s\n' "$dda_mods"
+            return 0
+            ;;
+        1) ;;
+        *) return 2 ;;
+    esac
+    dda_ctl=$(cat "$2/modalias" 2>/dev/null) || return 2
+    kernel_modules_for_modalias "$dda_ctl" >/dev/null || return 2
+    # A loadable module has an initstate; a built-in driver has none, or no
+    # module link at all.
+    if [ -L "$2/driver" ] && [ ! -e "$2/driver/module/initstate" ]; then
+        :
+    elif [ -r "$dda_moddir/modules.builtin.modinfo" ] &&
+         [ -e "$dda_moddir/modules.builtin.alias.bin" ] &&
+         tr '\0' '\n' <"$dda_moddir/modules.builtin.modinfo" | grep -q '^[^=]*\.alias='; then
+        :
+    else
+        return 2
+    fi
+    printf '%s\n' "$dda_alias"
+    return 1
+}
+
+# device_unbound_reason <device-dir> <kernel-log> <control-device-dir> [devices-deferred-file] [modules-dir]
+# Tell why the device <device-dir> has no driver bound. Prints one
+# "<class> <detail>" line:
+#   bound <driver>            it is bound after all;
+#   deferred <entry>          its devices_deferred entry ([devices-deferred-file],
+#                             default /sys/kernel/debug/devices_deferred);
+#   probe-failed <lines>      the last two probe failure lines of <kernel-log>
+#                             that name it, ";"-joined;
+#   driver-not-bound <mods>   no probe failure was logged although the image
+#                             has a driver for it (device_driver_availability);
+#   no-driver <modalias>      the image has no built-in or module driver for it;
+#   unknown <why>             the image's driver for it cannot be resolved.
+# <control-device-dir> is a bound device whose modalias resolves, see
+# device_driver_availability. Returns 0, or 3 for invalid input.
+device_unbound_reason() {
+    [ -d "${1:-}" ] || return 3
+    dur_name=${1%/}
+    dur_name=${dur_name##*/}
+    if [ -L "$1/driver" ]; then
+        dur_drv=$(readlink -f "$1/driver" 2>/dev/null)
+        printf 'bound %s\n' "${dur_drv##*/}"
+        return 0
+    fi
+    dur_def=$(grep -F "$dur_name" "${4:-/sys/kernel/debug/devices_deferred}" 2>/dev/null | head -n 1 | tr '\t' ' ')
+    if [ -n "$dur_def" ]; then
+        printf 'deferred %s\n' "$dur_def"
+        return 0
+    fi
+    dur_why=$(grep -F "$dur_name" "${2:-/dev/null}" 2>/dev/null |
+        grep -E 'probe.*fail|failed with error|error -[A-Z0-9]+|deferred|timed.out' |
+        tail -n 2 | sed 's/^\[[^]]*\] *//' | tr '\n' ';')
+    if [ -n "$dur_why" ]; then
+        printf 'probe-failed %s\n' "$dur_why"
+        return 0
+    fi
+    dur_found=$(device_driver_availability "$1" "${3:-}" ${5:+"$5"})
+    case $? in
+        0) printf 'driver-not-bound %s\n' "$(printf '%s\n' "$dur_found" | tr '\n' ' ' | sed 's/ $//')" ;;
+        1) printf 'no-driver %s\n' "$dur_found" ;;
+        *) printf 'unknown %s\n' "no modalias, no modprobe -R alias database, or built-in driver aliases not proven to resolve" ;;
+    esac
+    return 0
+}
+
 # iommu_validate_runtime_devices <result-directory> [all|registered]
 # Validate enabled DT DMA contexts against their exact runtime bus devices.
 # Container parents need no group when the DT assigns DMA to child contexts.
@@ -16170,6 +16292,102 @@ cpufreq_policies_restore_max() {
     return "$cprm_rc"
 }
 
+# cpufreq_policy_set_range <policy-dir> <min-kHz> <max-kHz>
+# Set scaling_min_freq and scaling_max_freq of one CPUFreq policy in an order
+# the kernel accepts from any current range: the minimum first drops to
+# cpuinfo_min_freq, then the maximum and the minimum are written. Equal
+# values pin the policy at one frequency. Returns 1 when a write fails.
+cpufreq_policy_set_range() {
+    [ -w "${1:-}/scaling_min_freq" ] && [ -w "$1/scaling_max_freq" ] || return 1
+    cpsr_floor=$(read_first_line "$1/cpuinfo_min_freq")
+    if [ -n "$cpsr_floor" ]; then
+        printf '%s\n' "$cpsr_floor" >"$1/scaling_min_freq" 2>/dev/null || return 1
+    fi
+    printf '%s\n' "$3" >"$1/scaling_max_freq" 2>/dev/null || return 1
+    printf '%s\n' "$2" >"$1/scaling_min_freq" 2>/dev/null || return 1
+}
+
+# cpufreq_policy_spread_freqs <policy-dir> <count>
+# Print up to <count> frequencies (kHz) of the policy's
+# scaling_available_frequencies, ascending, spread evenly and always including
+# the lowest and the highest. scaling_boost_frequencies count only while boost
+# is enabled (the policy's or the global cpufreq boost file reads 1): with
+# boost off the kernel leaves them out of cpuinfo_max_freq and clamps a
+# scaling_max_freq write to the highest non-boost frequency. Returns 1 when
+# the policy lists no frequency.
+cpufreq_policy_spread_freqs() {
+    cpsf_boost=""
+    if [ "$(read_first_line "${1:-}/boost" 2>/dev/null)" = 1 ] ||
+       [ "$(read_first_line /sys/devices/system/cpu/cpufreq/boost 2>/dev/null)" = 1 ]; then
+        cpsf_boost="$1/scaling_boost_frequencies"
+    fi
+    cat "${1:-}/scaling_available_frequencies" ${cpsf_boost:+"$cpsf_boost"} 2>/dev/null |
+        tr ' ' '\n' | awk '$1 ~ /^[0-9]+$/' | sort -n -u | awk -v want="${2:-8}" '
+            {
+                f[++n] = $1
+            }
+            END {
+                if (n == 0) {
+                    exit 1
+                }
+                if (want < 2 || n <= want) {
+                    for (i = 1; i <= n; i++) {
+                        print f[i]
+                    }
+                    exit 0
+                }
+                last = 0
+                for (k = 0; k < want; k++) {
+                    i = 1 + int(k * (n - 1) / (want - 1) + 0.5)
+                    if (i != last) {
+                        print f[i]
+                    }
+                    last = i
+                }
+            }
+        '
+}
+
+# cpufreq_limit_churn_start <state-file> <period-ms> <seconds> <log-file>
+# Start one background process that alternates cpufreq_policies_cap_min and
+# cpufreq_policies_restore_max on every CPUFreq policy each <period-ms> until a
+# monotonic deadline <seconds> away, so CPU DVFS, and the interconnect votes
+# that qcom-cpufreq-hw ties to the CPU OPPs, keep changing while a test runs.
+# The limits end restored, also when the process is stopped with TERM. Writes
+# "toggles=<n> failures=<n>" to <log-file> when it exits, and exits 1 when a
+# limit could not be written. Sets CPUFREQ_CHURN_PID. Call it directly, not in
+# a command substitution. Returns 2 when there is no CPUFreq policy, 3 for
+# invalid input.
+# shellcheck disable=SC2034 # CPUFREQ_CHURN_PID is read by the calling suite.
+cpufreq_limit_churn_start() {
+    CPUFREQ_CHURN_PID=""
+    is_unsigned_number "${2:-}" && is_unsigned_number "${3:-}" && [ -n "${4:-}" ] || return 3
+    [ "$2" -gt 0 ] || return 3
+    set -- "$1" "$(awk -v ms="$2" 'BEGIN { printf "%.3f", ms / 1000 }')" "$3" "$4"
+    for clcs_p in "${CPUFREQ_SYS_CPU_ROOT:-/sys/devices/system/cpu}"/cpufreq/policy[0-9]*; do
+        [ -w "$clcs_p/scaling_max_freq" ] && break
+        clcs_p=""
+    done
+    [ -n "$clcs_p" ] || return 2
+    (
+        clcc_toggles=0
+        clcc_fail=0
+        trap 'cpufreq_policies_restore_max "$1" || clcc_fail=$((clcc_fail + 1)); printf "toggles=%s failures=%s\n" "$clcc_toggles" "$clcc_fail" >"$4"; exit $((clcc_fail > 0))' TERM
+        clcc_end=$(($(get_monotonic_seconds) + $3))
+        while [ "$(get_monotonic_seconds)" -lt "$clcc_end" ]; do
+            cpufreq_policies_cap_min "$1" >/dev/null 2>&1 || clcc_fail=$((clcc_fail + 1))
+            sleep "$2" 2>/dev/null || sleep 1
+            cpufreq_policies_restore_max "$1" >/dev/null 2>&1 || clcc_fail=$((clcc_fail + 1))
+            sleep "$2" 2>/dev/null || sleep 1
+            clcc_toggles=$((clcc_toggles + 1))
+        done
+        printf 'toggles=%s failures=%s\n' "$clcc_toggles" "$clcc_fail" >"$4"
+        [ "$clcc_fail" -eq 0 ]
+    ) >/dev/null 2>&1 &
+    CPUFREQ_CHURN_PID=$!
+    return 0
+}
+
 # cpuidle_cpu_state_signature <cpu>
 # Print the cpuidle states of <cpu> as "<name>:<disable>" words in state order
 # on one line. Returns 2 when the CPU has no cpuidle states.
@@ -16255,6 +16473,32 @@ numeric_min_median_max() {
             if (NR % 2) med = v[(NR + 1) / 2]
             else med = (v[NR / 2] + v[NR / 2 + 1]) / 2
             printf "%d %.3f %.3f %.3f\n", NR, v[1], med, v[NR]
+        }'
+}
+
+# numeric_min_median_max_censored <file>
+# Like numeric_min_median_max for lines that are a number or a right-censored
+# ">number" (the true value is above it, e.g. an event that did not happen
+# within a window). Censored values rank above every plain value, ordered by
+# their bound. Prints "<count> <min> <median> <max>"; a value that is, or
+# that averages, a censored one is printed with a ">" prefix and is a lower
+# bound. Returns 1 when the file holds no value.
+numeric_min_median_max_censored() {
+    grep -E '^>?[0-9]+(\.[0-9]+)?$' "$1" 2>/dev/null | awk '
+        { c = (substr($1, 1, 1) == ">"); v = c ? substr($1, 2) + 0 : $1 + 0; printf "%d %s\n", c, v }
+    ' | sort -k1,1n -k2,2n | awk '
+        { c[NR] = $1; v[NR] = $2 }
+        function show(x, cen) { return sprintf("%s%.3f", cen ? ">" : "", x) }
+        END {
+            if (NR == 0) exit 1
+            if (NR % 2) {
+                m = (NR + 1) / 2
+                med = show(v[m], c[m])
+            } else {
+                m = NR / 2
+                med = show((v[m] + v[m + 1]) / 2, c[m] || c[m + 1])
+            }
+            printf "%d %s %s %s\n", NR, show(v[1], c[1]), med, show(v[NR], c[NR])
         }'
 }
 
@@ -17739,11 +17983,166 @@ dir_free_kb() {
     printf '%s\n' "$dfk_v"
 }
 
+# keyed_samples_stats <file> <phase> [from-ms] [to-ms]
+# Read "<phase> <key> <value> <ms>" sample lines and print
+# "<key> <count> <min> <median> <max>" for every key sampled in <phase>, in
+# first-seen order, using only samples whose timestamp lies in
+# [from-ms, to-ms] when those bounds are given. The median of an even count is
+# the lower middle value, so it is always a sampled level. Returns 1 when no
+# sample matches, 3 for an unreadable file.
+keyed_samples_stats() {
+    [ -r "${1:-}" ] && [ -n "${2:-}" ] || return 3
+    awk -v phase="$2" -v from="${3:-}" -v to="${4:-}" '
+        $1 == phase && NF >= 4 && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ {
+            if (from != "" && $4 + 0 < from + 0) next
+            if (to != "" && $4 + 0 > to + 0) next
+            if (!($2 in cnt)) order[++n] = $2
+            cnt[$2]++
+            val[$2, cnt[$2]] = $3
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                k = order[i]
+                c = cnt[k]
+                for (a = 1; a <= c; a++) v[a] = val[k, a] + 0
+                for (a = 2; a <= c; a++) {
+                    x = v[a]
+                    for (b = a - 1; b >= 1 && v[b] > x; b--) v[b + 1] = v[b]
+                    v[b + 1] = x
+                }
+                printf "%s %d %.0f %.0f %.0f\n", k, c, v[1], v[int((c + 1) / 2)], v[c]
+            }
+            exit !n
+        }
+    ' "$1"
+}
+
+# keyed_samples_first_crossing <file> <phase> <key> <ge|le> <threshold> [from-ms]
+# Print the timestamp of the first "<phase> <key> <value> <ms>" sample, at or
+# after [from-ms], whose value is greater than or equal to (ge) or less than or
+# equal to (le) <threshold>. Returns 1 when no sample crosses, 3 for invalid
+# input.
+keyed_samples_first_crossing() {
+    [ -r "${1:-}" ] && [ -n "${2:-}" ] && [ -n "${3:-}" ] || return 3
+    case "${4:-}" in
+        ge|le) ;;
+        *) return 3 ;;
+    esac
+    is_unsigned_number "${5:-}" || return 3
+    awk -v phase="$2" -v key="$3" -v op="$4" -v thr="$5" -v from="${6:-}" '
+        $1 == phase && $2 == key && NF >= 4 && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ {
+            if (from != "" && $4 + 0 < from + 0) next
+            if ((op == "ge" && $3 + 0 >= thr + 0) || (op == "le" && $3 + 0 <= thr + 0)) {
+                print $4
+                found = 1
+                exit
+            }
+        }
+        END {
+            exit !found
+        }
+    ' "$1"
+}
+
+# keyed_samples_changes <file> <phase> <key> [max]
+# Print the value changes of <key> in <phase> of a "<phase> <key> <value> <ms>"
+# sample file as one line of "<ms>:<old>-><new>" words, the first value as
+# "<ms>:<value>", so a log shows when a signal rose and fell. At most [max]
+# changes (default 12) are listed, then "+<n> more". Returns 1 when the key has
+# no sample in <phase>, 3 for an unreadable file.
+keyed_samples_changes() {
+    [ -r "${1:-}" ] && [ -n "${2:-}" ] && [ -n "${3:-}" ] || return 3
+    awk -v phase="$2" -v key="$3" -v max="${4:-12}" '
+        $1 == phase && $2 == key && NF >= 4 && $3 ~ /^[0-9]+$/ {
+            if (!n++) {
+                out = $4 ":" $3
+            } else if ($3 != last) {
+                if (++c <= max) out = out " " $4 ":" last "->" $3
+            }
+            last = $3
+        }
+        END {
+            if (!n) exit 1
+            if (c > max) out = out " +" (c - max) " more"
+            print out
+        }
+    ' "$1"
+}
+
+# keyed_samples_longest_run <file> <phase> <key>
+# Print "<samples> <span-ms> <value> <start-ms>" for the longest run of
+# unchanged values of <key> in <phase> of a "<phase> <key> <value> <ms>"
+# sample file, by span and then by sample count, so a caller can tell a
+# value that was held for a while from one that kept changing. Returns 1
+# when the key has no sample in <phase>, 3 for an unreadable file.
+keyed_samples_longest_run() {
+    [ -r "${1:-}" ] && [ -n "${2:-}" ] && [ -n "${3:-}" ] || return 3
+    awk -v phase="$2" -v key="$3" '
+        function close_run() {
+            if (rn && (t1 - t0 > bs || (t1 - t0 == bs && rn > bn))) {
+                bn = rn
+                bs = t1 - t0
+                bv = rv
+                bt = t0
+            }
+        }
+        $1 == phase && $2 == key && NF >= 4 && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ {
+            if (!rn || $3 != rv) {
+                close_run()
+                rn = 0
+                rv = $3
+                t0 = $4 + 0
+            }
+            rn++
+            t1 = $4 + 0
+            n++
+        }
+        END {
+            if (!n) exit 1
+            close_run()
+            printf "%d %.0f %s %.0f\n", bn, bs, bv, bt
+        }
+    ' "$1"
+}
+
+# cpu_cache_largest_kib
+# Print "<KiB> L<level>" for the largest cache any CPU lists in
+# /sys/devices/system/cpu/cpu*/cache/index*, normally the last-level CPU cache
+# (shared L2 or L3). A memory-side system cache (Qualcomm LLCC) is not listed
+# there. Returns 1 when no cache size is readable.
+cpu_cache_largest_kib() {
+    for cclk_dir in /sys/devices/system/cpu/cpu[0-9]*/cache/index[0-9]*; do
+        [ -r "$cclk_dir/size" ] || continue
+        printf '%s %s\n' "$(cat "$cclk_dir/size" 2>/dev/null)" "$(cat "$cclk_dir/level" 2>/dev/null)"
+    done | awk '
+        {
+            v = $1
+            mult = 1
+            if (v ~ /[Mm]$/) mult = 1024
+            else if (v ~ /[Gg]$/) mult = 1048576
+            sub(/[KkMmGg]$/, "", v)
+            if (v !~ /^[0-9]+$/) next
+            kib = v * mult
+            if (kib > best) {
+                best = kib
+                lvl = $2
+            }
+        }
+        END {
+            if (!best) exit 1
+            printf "%d L%s\n", best, lvl
+        }
+    '
+}
+
 # memory_load_size_mib <workers> <max-MiB>
 # Print a per-worker buffer size in MiB for <workers> memory load workers: at
 # most <max-MiB>, so that all buffers together stay within a quarter of
-# MemAvailable, and at least 4. Prints <max-MiB> when MemAvailable is not
-# readable. Returns 3 for non-numeric input.
+# MemAvailable, and at least 4. A size below twice the largest CPU cache
+# (cpu_cache_largest_kib) would let the loop run from the cache instead of
+# memory, so it is raised to that floor, also above <max-MiB>, while all
+# buffers still fit in half of MemAvailable. Prints <max-MiB> when MemAvailable is not readable. Returns 3
+# for non-numeric input.
 memory_load_size_mib() {
     is_unsigned_number "${1:-}" && is_unsigned_number "${2:-}" || return 3
     [ "$1" -gt 0 ] || return 3
@@ -17755,15 +18154,103 @@ memory_load_size_mib() {
     mlsm_size=$((mlsm_kb / 1024 / 4 / $1))
     [ "$mlsm_size" -le "$2" ] || mlsm_size=$2
     [ "$mlsm_size" -ge 4 ] || mlsm_size=4
+    mlsm_cache=$(cpu_cache_largest_kib 2>/dev/null | awk '{ print $1 }')
+    if is_unsigned_number "$mlsm_cache"; then
+        mlsm_floor=$(((mlsm_cache * 2 + 1023) / 1024))
+        if [ "$mlsm_size" -lt "$mlsm_floor" ] && [ $((mlsm_floor * $1 * 1024)) -le $((mlsm_kb / 2)) ]; then
+            mlsm_size=$mlsm_floor
+        fi
+    fi
     printf '%s\n' "$mlsm_size"
 }
 
-# memory_load_workers_start <bandwidth|latency> <seconds> <workers> <size-MiB> <dir>
+# process_descendants <pid> [pid...]
+# Print "<pid> <starttime>" for every descendant of the given PIDs (children,
+# grandchildren and so on) from one /proc/<pid>/stat scan, the start time in
+# clock ticks since boot so a caller can tell a reused PID apart. The command
+# name may contain spaces, so the fields are read after its closing ")".
+# Returns 1 when no given PID has a descendant.
+process_descendants() {
+    [ "$#" -gt 0 ] || return 1
+    for pd_root in "$@"; do
+        is_unsigned_number "$pd_root" || return 1
+    done
+    for pd_stat in /proc/[0-9]*/stat; do
+        { read -r pd_line <"$pd_stat"; } 2>/dev/null || continue
+        pd_pid=${pd_line%% *}
+        pd_rest=${pd_line##*) }
+        printf '%s %s\n' "$pd_pid" "$pd_rest"
+    done | awk -v roots="$*" '
+        {
+            parent[$1] = $3
+            start[$1] = $21
+        }
+        END {
+            changed = 1
+            nr = split(roots, r, " ")
+            for (i = 1; i <= nr; i++) {
+                want[r[i]] = 1
+                root[r[i]] = 1
+            }
+            while (changed) {
+                changed = 0
+                for (p in parent) {
+                    if (!(p in want) && (parent[p] in want)) {
+                        want[p] = 1
+                        changed = 1
+                    }
+                }
+            }
+            for (p in want) {
+                if (!(p in root)) {
+                    print p, start[p]
+                    found = 1
+                }
+            }
+            exit !found
+        }
+    '
+}
+
+# process_kill_saved <signal> <saved-list>
+# Send <signal> to every "<pid> <starttime>" line of <saved-list> (from
+# process_descendants) whose process still has that start time, so processes
+# that outlived their parent are stopped without hitting a reused PID.
+process_kill_saved() {
+    pks_signal=$1
+    printf '%s\n' "$2" | while read -r pks_pid pks_start; do
+        [ -n "$pks_pid" ] || continue
+        { read -r pks_line <"/proc/$pks_pid/stat"; } 2>/dev/null || continue
+        # shellcheck disable=SC2086 # The stat fields after the command name.
+        set -- ${pks_line##*) }
+        [ "${20:-}" = "$pks_start" ] || continue
+        kill "-$pks_signal" "$pks_pid" 2>/dev/null || true
+    done
+}
+
+# process_saved_alive <saved-list>
+# Print the number of "<pid> <starttime>" lines of <saved-list> (from
+# process_descendants) whose process still runs with that start time.
+process_saved_alive() {
+    psa_n=0
+    psa_list=$(printf '%s\n' "$1" | while read -r psa_pid psa_start; do
+        [ -n "$psa_pid" ] || continue
+        { read -r psa_line <"/proc/$psa_pid/stat"; } 2>/dev/null || continue
+        # shellcheck disable=SC2086 # The stat fields after the command name.
+        set -- ${psa_line##*) }
+        [ "${20:-}" = "$psa_start" ] && printf '%s\n' "$psa_pid"
+    done)
+    [ -z "$psa_list" ] || psa_n=$(printf '%s\n' "$psa_list" | awk 'END { print NR }')
+    printf '%s\n' "$psa_n"
+}
+
+# memory_load_workers_start <bandwidth|latency> <seconds> <workers> <size-MiB> <dir> [cpu-list]
 # Start <workers> background memory load workers. Each repeats one run of an
 # image-provided tool on a <size-MiB> buffer until a monotonic deadline
 # <seconds> away, so the load lasts the whole window however fast one run is.
-# Worker i is pinned to the i-th online CPU (modulo their count) with taskset
-# when it is available, so every CPU cluster carries load.
+# Worker i is pinned with taskset, when it is available, to the i-th CPU of
+# [cpu-list] (CPU numbers separated by spaces or commas), or without a list
+# to the i-th online CPU, modulo the count, so every CPU cluster carries load.
 #   bandwidth: lmbench "bw_mem <size>m rd", else dd copying <size> MiB blocks
 #              from /dev/zero to /dev/null.
 #   latency:   lmbench "lat_mem_rd -t <size>M 16", a dependent-load pointer
@@ -17776,7 +18263,8 @@ memory_load_size_mib() {
 # LOOP_O=0 when the caller did not set them, so the memory stays loaded.
 # Sets MEMORY_LOAD_PIDS, MEMORY_LOAD_DIR and MEMORY_LOAD_TOOL (the tool, with
 # "pinned" or "unpinned", and the lmbench interval). Worker i writes the tool output to
-# <dir>/memory-load-<i>.log. Call it directly, not in a command substitution,
+# <dir>/memory-load-<i>.log and "<i> <cpu>" (the CPU "-" when unpinned) to
+# <dir>/memory-load-workers.txt. Call it directly, not in a command substitution,
 # and reap with memory_load_workers_stop. Returns 0 when the workers started,
 # 1 when no tool is available, 3 for invalid input.
 # shellcheck disable=SC2034 # MEMORY_LOAD_TOOL is read by the calling suite.
@@ -17807,7 +18295,11 @@ memory_load_workers_start() {
 
     mlws_seconds=$2
     mlws_size=$4
-    mlws_cpus=$(get_online_cpus 2>/dev/null | tr '\n' ' ')
+    if [ -n "${6:-}" ]; then
+        mlws_cpus=$(printf '%s\n' "$6" | tr ',' ' ')
+    else
+        mlws_cpus=$(get_online_cpus 2>/dev/null | tr '\n' ' ')
+    fi
     mlws_pin=unpinned
     if [ -n "$mlws_cpus" ] && command -v taskset >/dev/null 2>&1; then
         mlws_pin=pinned
@@ -17821,6 +18313,10 @@ memory_load_workers_start() {
             ;;
     esac
 
+    # memory_load_workers_stop creates the stop file before it signals.
+    mlws_stop="$MEMORY_LOAD_DIR/memory-load.stop"
+    rm -f "$mlws_stop"
+    : >"$MEMORY_LOAD_DIR/memory-load-workers.txt"
     mlws_i=0
     while [ "$mlws_i" -lt "$3" ]; do
         mlws_cpu=""
@@ -17828,17 +18324,22 @@ memory_load_workers_start() {
             # shellcheck disable=SC2086 # One word per online CPU.
             mlws_cpu=$(printf '%s\n' $mlws_cpus | awk -v i="$mlws_i" '{ c[NR - 1] = $1 } END { print c[i % NR] }')
         fi
+        printf '%s %s\n' "$mlws_i" "${mlws_cpu:--}" >>"$MEMORY_LOAD_DIR/memory-load-workers.txt"
         (
             mlww_child=""
+            mlww_tree=""
             if [ -n "${mlws_enough:-}" ]; then
                 ENOUGH=$mlws_enough
                 TIMING_O=${TIMING_O:-0}
                 LOOP_O=${LOOP_O:-0}
                 export ENOUGH TIMING_O LOOP_O
             fi
-            trap 'if [ -n "$mlww_child" ]; then kill "$mlww_child" 2>/dev/null; fi; exit 0' TERM
+            # lmbench forks its benchmark processes, so stop the whole tree;
+            # memory_load_workers_stop already signalled it when the stop
+            # file exists.
+            trap 'if [ -n "$mlww_child" ]; then [ -e "$mlws_stop" ] || mlww_tree=$(process_descendants "$mlww_child" || true); kill "$mlww_child" 2>/dev/null; process_kill_saved TERM "$mlww_tree"; fi; exit 0' TERM
             mlww_end=$(($(get_monotonic_seconds) + mlws_seconds))
-            while [ "$(get_monotonic_seconds)" -lt "$mlww_end" ]; do
+            while [ ! -e "$mlws_stop" ] && [ "$(get_monotonic_seconds)" -lt "$mlww_end" ]; do
                 case "$mlws_tool" in
                     lat_mem_rd)
                         set -- lat_mem_rd -t "${mlws_size}M" 16
@@ -17869,23 +18370,149 @@ memory_load_workers_start() {
 
 # memory_load_workers_stop [status-file]
 # Stop the workers memory_load_workers_start left running, with their current
-# tool run, and reap them through wait_pids_bounded. Writes "<pid> <status>"
-# lines to [status-file] (default <dir>/memory-load-status.txt): 0 for a
-# worker that reached its deadline or was stopped, 1 for one whose tool run
-# failed, 124 for one that had to be killed. Sets MEMORY_LOAD_FAILED to the
-# number of workers with status 1. Returns 1 when a tool run failed.
+# tool run and every process it forked (lmbench benchmp children that would
+# otherwise keep loading memory after their parent is gone), and reap them
+# through wait_pids_bounded. One /proc scan saves the whole tree after the
+# stop file tells the workers not to start another run, so the load ends
+# within one signal round trip. The forked processes get TERM, up to 2 s to exit
+# and then KILL; MEMORY_LOAD_LEFTOVER is set to the number still running after
+# the TERM wait. Writes "<pid> <status>" lines to [status-file] (default
+# <dir>/memory-load-status.txt): 0 for a worker that reached its deadline or
+# was stopped, 1 for one whose tool run failed, 124 for one that had to be
+# killed. Sets MEMORY_LOAD_FAILED to the number of workers with status 1.
+# Returns 1 when a tool run failed.
 memory_load_workers_stop() {
     MEMORY_LOAD_FAILED=0
+    MEMORY_LOAD_LEFTOVER=0
     [ -n "${MEMORY_LOAD_PIDS:-}" ] || return 0
     mlwt_status=${1:-$MEMORY_LOAD_DIR/memory-load-status.txt}
+    : >"$MEMORY_LOAD_DIR/memory-load.stop"
+    # shellcheck disable=SC2086 # One word per PID.
+    mlwt_tree=$(process_descendants $MEMORY_LOAD_PIDS || true)
+    process_kill_saved TERM "$mlwt_tree"
     for mlwt_pid in $MEMORY_LOAD_PIDS; do
         kill -TERM "$mlwt_pid" 2>/dev/null || true
     done
     # shellcheck disable=SC2086 # One word per PID.
     wait_pids_bounded 10 "$mlwt_status" $MEMORY_LOAD_PIDS || true
+    mlwt_i=0
+    while [ "$mlwt_i" -lt 40 ]; do
+        MEMORY_LOAD_LEFTOVER=$(process_saved_alive "$mlwt_tree")
+        [ "$MEMORY_LOAD_LEFTOVER" -gt 0 ] || break
+        sleep 0.05 2>/dev/null || sleep 1
+        mlwt_i=$((mlwt_i + 1))
+    done
+    [ "$MEMORY_LOAD_LEFTOVER" -eq 0 ] || process_kill_saved KILL "$mlwt_tree"
     MEMORY_LOAD_PIDS=""
     MEMORY_LOAD_FAILED=$(awk '$2 == 1 { n++ } END { print n + 0 }' "$mlwt_status" 2>/dev/null)
     [ "${MEMORY_LOAD_FAILED:-0}" -eq 0 ]
+}
+
+# memory_load_throughput [dir]
+# Print "runs=<n> MBps=<min>/<median>/<max> aggregate_MBps=<sum> idle=<n>"
+# for the lmbench bw_mem runs the last memory_load_workers_start workers
+# logged in [dir] (default MEMORY_LOAD_DIR), from the "<size-MB> <MB/s>" lines
+# bw_mem reports: the per-run rates, the sum of every worker's median rate
+# (the bandwidth the workers drew together) and the number of workers that
+# finished no run, so a suite can show the load was really applied when a
+# monitor did not react. Returns 1 when no run reported a rate (another tool,
+# or no run finished).
+memory_load_throughput() {
+    mlth_dir=${1:-${MEMORY_LOAD_DIR:-}}
+    [ -r "$mlth_dir/memory-load-workers.txt" ] || return 1
+    # Only the logs of the last start: a smaller run leaves older logs behind.
+    while read -r mlth_w _; do
+        mlth_log="$mlth_dir/memory-load-$mlth_w.log"
+        [ -r "$mlth_log" ] || continue
+        awk -v w="$mlth_w" '
+            NF == 2 && $1 ~ /^[0-9]+(\.[0-9]+)?$/ && $2 ~ /^[0-9]+(\.[0-9]+)?$/ { print w, $2; n++ }
+            END { if (!n) print w, "-" }
+        ' "$mlth_log"
+    done <"$mlth_dir/memory-load-workers.txt" | awk '
+        function med(arr, c,    a, b, x) {
+            for (a = 2; a <= c; a++) {
+                x = arr[a]
+                for (b = a - 1; b >= 1 && arr[b] > x; b--) arr[b + 1] = arr[b]
+                arr[b + 1] = x
+            }
+            return (c % 2) ? arr[(c + 1) / 2] : (arr[c / 2] + arr[c / 2 + 1]) / 2
+        }
+        $2 == "-" { idle++; next }
+        {
+            all[++n] = $2 + 0
+            if (!($1 in cnt)) wl[++nw] = $1
+            cnt[$1]++
+            v[$1, cnt[$1]] = $2 + 0
+        }
+        END {
+            if (!n) exit 1
+            for (i = 1; i <= nw; i++) {
+                k = wl[i]
+                split("", tmp)
+                for (j = 1; j <= cnt[k]; j++) tmp[j] = v[k, j]
+                sum += med(tmp, cnt[k])
+            }
+            m = med(all, n)
+            printf "runs=%d MBps=%.0f/%.0f/%.0f aggregate_MBps=%.0f idle=%d\n", n, all[1], m, all[n], sum, idle + 0
+        }'
+}
+
+# memory_load_worker_rates [dir]
+# Print one "<i>@cpu<cpu>:<runs>x<median-MBps>" word per worker of the last
+# memory_load_workers_start, from <dir>/memory-load-workers.txt and the bw_mem
+# rates in its logs, "<i>@cpu<cpu>:0" for a worker that finished no run, so a
+# log shows which CPU did not load memory. Returns 1 without a worker list.
+memory_load_worker_rates() {
+    mlwr_dir=${1:-${MEMORY_LOAD_DIR:-}}
+    [ -r "$mlwr_dir/memory-load-workers.txt" ] || return 1
+    while read -r mlwr_i mlwr_cpu; do
+        [ -n "$mlwr_i" ] || continue
+        awk -v w="$mlwr_i" -v c="$mlwr_cpu" '
+            NF == 2 && $1 ~ /^[0-9]+(\.[0-9]+)?$/ && $2 ~ /^[0-9]+(\.[0-9]+)?$/ { v[++n] = $2 + 0 }
+            END {
+                if (!n) {
+                    printf "%s@cpu%s:0\n", w, c
+                    exit
+                }
+                for (a = 2; a <= n; a++) {
+                    x = v[a]
+                    for (b = a - 1; b >= 1 && v[b] > x; b--) v[b + 1] = v[b]
+                    v[b + 1] = x
+                }
+                printf "%s@cpu%s:%dx%.0f\n", w, c, n, (n % 2) ? v[(n + 1) / 2] : (v[n / 2] + v[n / 2 + 1]) / 2
+            }
+        ' "$mlwr_dir/memory-load-$mlwr_i.log" 2>/dev/null || printf '%s@cpu%s:?\n' "$mlwr_i" "$mlwr_cpu"
+    done <"$mlwr_dir/memory-load-workers.txt" | tr '\n' ' ' | sed 's/ $//'
+    printf '\n'
+}
+
+# memory_load_plan <workers> <size-MiB> [cpu-list]
+# Print one line describing a memory load before it starts: the worker count,
+# the CPUs they are pinned to ([cpu-list] or all online CPUs), the buffer size
+# against the largest CPU cache, and MemAvailable, for the console log.
+memory_load_plan() {
+    mlp_cpus=${3:-$(get_online_cpus 2>/dev/null | tr '\n' ' ')}
+    mlp_cache=$(cpu_cache_largest_kib 2>/dev/null || printf 'unknown')
+    mlp_avail=$(awk '/^MemAvailable:/ { printf "%d", $2 / 1024; exit }' /proc/meminfo 2>/dev/null)
+    printf '%s worker(s) on CPUs %s, %s MiB buffer each (largest CPU cache %s KiB), MemAvailable %s MiB\n' \
+        "$1" "$(printf '%s\n' "$mlp_cpus" | tr ',' ' ' | awk '{ $1 = $1; print }')" "$2" "$mlp_cache" "${mlp_avail:-?}"
+}
+
+# memory_pressure_stall_us
+# Print the cumulative "some" and "full" memory stall times in microseconds
+# from /proc/pressure/memory (PSI) as "<some> <full>", so a suite can show how
+# long tasks waited on memory reclaim during a window. Returns 1 when PSI is
+# unavailable (CONFIG_PSI, psi=0).
+memory_pressure_stall_us() {
+    awk '
+        $1 == "some" || $1 == "full" {
+            for (i = 2; i <= NF; i++) if ($i ~ /^total=/) t[$1] = substr($i, 7)
+        }
+        END {
+            if (t["some"] == "") exit 1
+            printf "%s %s\n", t["some"], (t["full"] == "" ? 0 : t["full"])
+        }
+    ' /proc/pressure/memory 2>/dev/null
 }
 
 # file_read_batch_ns <file> <count> [<expected-first-line>]
@@ -18121,6 +18748,32 @@ system_resource_step_rate() {
             m = (n % 2) ? s[(n + 1) / 2] : (s[n / 2] + s[n / 2 + 1]) / 2
             printf "%.1f %.1f %d %d\n", m, trim, n, span
         }' "$2"
+}
+
+# system_resource_trend_growth <counter> <series-file> <limit-kB> [unit]
+# Judge the trend of a kB counter of a "<count> <system_resource_snapshot>"
+# series, such as kernel_kb or sunreclaim_kb sampled after every cycle of a
+# stability test. The median and the trimmed mean of its increments per
+# count (system_resource_step_rate) are scaled over the count span of the
+# series, and the growth is steady when both exceed <limit-kB>. A single
+# low or high sample changes at most two increments, one up and one down,
+# and raises neither statistic, while a leak in every count raises both.
+# Prints "median <m> and trimmed mean <t> kB per <unit>, <M> and <T> kB over
+# <span> <unit>s (<n> increments)", [unit] defaulting to "count", such as
+# "cycle" or "iteration". Returns 0 within the limit, 1 for steady
+# growth, 2 when fewer than 2 increments are readable and 3 for an invalid
+# limit.
+# shellcheck disable=SC2317
+system_resource_trend_growth() {
+    is_unsigned_number "${3:-}" || return 3
+    srtg_rate=$(system_resource_step_rate "$1" "$2") || return 2
+    printf '%s\n' "$srtg_rate" | awk -v l="$3" -v u="${4:-count}" '
+        {
+            m = $1 * $4 / 1024
+            t = $2 * $4 / 1024
+            printf "median %.0f and trimmed mean %.0f kB per %s, %.0f and %.0f kB over %d %ss (%d increments)\n", $1 / 1024, $2 / 1024, u, m, t, $4, u, $3
+            exit (m > l + 0 && t > l + 0) ? 1 : 0
+        }'
 }
 
 # system_resource_series_field <series-file> <counter>
