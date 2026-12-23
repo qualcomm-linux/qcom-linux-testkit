@@ -1,0 +1,31 @@
+metadata:
+  name: CoreSight-Source-Sink-Matrix-Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of the CoreSight source x sink matrix under repetition: every CPU trace source (ETMv4 or ETE), the STM and, opt-in, TPDM against every reachable sink is enabled, driven, disabled and read ITERATIONS times (or for DURATION seconds); each iteration asserts that every pair still produces data with its trace ID, that the test shell holds no extra file descriptors, that the CoreSight devices stay registered and that no CoreSight kernel error is logged, and kernel memory and unreclaimable slab are judged by trend; a MAX_SECONDS guard starts no iteration that could end past the budget, so the verdict covers the iterations that ran (at least 2)"
+  os:
+    - linux
+  scope:
+    - coresight
+    - kernel
+    - stability
+  level: stability
+  area: Kernel/DEBUG
+
+params:
+  ITERATIONS: "20"  # matrix repetitions, ignored when DURATION is above 0
+  DURATION: "0"  # keep repeating until the iteration ending past this many seconds, 0 means run ITERATIONS
+  MAX_SECONDS: "900"  # start no iteration that could end past this run time, inside the 20 minute LAVA test timeout, 0 disables
+  INCLUDE_TPDM: "0"  # 1 also tests TPDM sources, off because TPDM route scans reset some SoCs
+  SOURCES: ""  # space or comma separated source names, default every source
+  SINKS: ""  # space or comma separated sink names, default every reachable sink
+  WORKLOAD: "10000"  # loop iterations of the pinned CPU workload
+  STM_MESSAGES: "64"  # 32-byte messages written to an STM
+  DECODE_BYTES: "262144"  # bytes decoded from the start of each capture, 0 decodes the whole capture
+  MAX_GROWTH_KB: "0"  # steady growth of kernel memory or unreclaimable slab in kB that fails the run, 0 reports the trend only
+
+run:
+  steps:
+    - REPO_PATH=$PWD || true
+    - cd Runner/suites/Kernel/DEBUG/CoreSight-Source-Sink-Matrix-Stability || true
+    - ./run.sh --iterations "${ITERATIONS}" --duration "${DURATION}" --max-seconds "${MAX_SECONDS}" --include-tpdm "${INCLUDE_TPDM}" ${SOURCES:+--sources "${SOURCES}"} ${SINKS:+--sinks "${SINKS}"} --workload "${WORKLOAD}" --stm-messages "${STM_MESSAGES}" --decode-bytes "${DECODE_BYTES}" --max-growth-kb "${MAX_GROWTH_KB}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CoreSight-Source-Sink-Matrix-Stability.res || true
