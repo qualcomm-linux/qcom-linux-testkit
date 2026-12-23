@@ -1,0 +1,20 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: arch-timer-validation
+    description: "Functional validation of the ARM architected timer: clocksource, per-CPU clockevent, DT node, counter rate, per-CPU PPI activity, sleep accuracy and kernel log. Default build."
+    os:
+        - linux
+    scope:
+        - functional
+
+params:
+    SLEEP_SECONDS: "1"
+    SLEEP_TOLERANCE_CS: "50"
+    EXPECTED_MHZ: ""
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Baseport/Arch_Timer_Validation
+        - ./run.sh --sleep-seconds "${SLEEP_SECONDS}" --tolerance-cs "${SLEEP_TOLERANCE_CS}" ${EXPECTED_MHZ:+--expected-mhz "${EXPECTED_MHZ}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Arch_Timer_Validation.res || true
