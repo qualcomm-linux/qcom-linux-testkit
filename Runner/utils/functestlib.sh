@@ -2121,6 +2121,36 @@ get_monotonic_ms() {
     printf '%s\n' "$gmm_value"
 }
 
+# monotonic_ms_now
+# Set MONOTONIC_MS to the milliseconds since boot from /proc/uptime (10 ms
+# resolution) with shell builtins only, so a sampling loop can timestamp each
+# sample without starting a process. Call it directly, not in a command
+# substitution. Falls back to get_monotonic_ms when /proc/uptime is unreadable.
+# shellcheck disable=SC2034 # MONOTONIC_MS is read by the caller.
+monotonic_ms_now() {
+    mmn_up=""
+    { read -r mmn_up _ </proc/uptime; } 2>/dev/null || mmn_up=""
+    case "$mmn_up" in
+        *.[0-9][0-9])
+            mmn_sec=${mmn_up%.*}
+            mmn_cs=${mmn_up#*.}
+            case "$mmn_sec" in
+                ''|*[!0-9]*)
+                    MONOTONIC_MS=$(get_monotonic_ms)
+                    return 0
+                    ;;
+            esac
+            # Strip a leading zero, 08 and 09 are not octal-safe.
+            mmn_cs=${mmn_cs#0}
+            MONOTONIC_MS=$((mmn_sec * 1000 + ${mmn_cs:-0} * 10))
+            ;;
+        *)
+            MONOTONIC_MS=$(get_monotonic_ms)
+            ;;
+    esac
+    return 0
+}
+
 # get_clock_ns
 # Print the current time in nanoseconds for short throughput measurements.
 # Uses date +%s%N when it gives nanoseconds, otherwise /proc/uptime with
@@ -6468,6 +6498,39 @@ interconnect_summary_consumer_peaks() {
     '
 }
 
+# interconnect_summary_node_peaks <summary-file> <consumer-ere>
+# Print "<node> <peak-kBps>" for every interconnect node that carries a request
+# from a consumer whose device name fully matches <consumer-ere>, with the
+# node's aggregated peak from its node line, in summary order. The aggregate
+# is what the provider programs, so comparing it with the consumer peaks of
+# interconnect_summary_consumer_rows shows whether a vote was dropped.
+# Returns 0 when a node is printed, 1 when none is, 3 for an unreadable
+# summary or an empty expression.
+interconnect_summary_node_peaks() {
+    [ -r "${1:-}" ] && [ -n "${2:-}" ] || return 3
+    ISNP_WANT="^(${2})\$" awk '
+        BEGIN {
+            want = ENVIRON["ISNP_WANT"]
+        }
+        /^[^[:space:]]/ {
+            node = ""
+            if (NF == 3 && $3 ~ /^[0-9]+$/) {
+                node = $1
+                node_peak = $3
+            }
+            next
+        }
+        node != "" && NF == 4 && $1 ~ want && !(node in seen) {
+            seen[node] = 1
+            print node, node_peak
+            found = 1
+        }
+        END {
+            exit !found
+        }
+    ' "$1"
+}
+
 # devfreq_devices_by_governor <governor>
 # Print each /sys/class/devfreq device directory whose governor reads
 # <governor>, one per line. The class root is DEVFREQ_CLASS_ROOT when set
@@ -6500,6 +6563,107 @@ devfreq_max_available_freq() {
                 exit 1
             }
             print max
+        }
+    '
+}
+
+# devfreq_trans_stat_parse <trans_stat-file>
+# Parse a devfreq trans_stat table and print "<field> <value>" lines:
+# "freqs <f1> ..." (the header frequencies), "rows <n>" (table rows),
+# "row_freqs <f1> ..." (row frequencies in order), "current <freq>" (the row
+# marked '*', the last frequency devfreq set, or "none"), "marked <n>" (rows
+# marked '*'), "total <n>" (the "Total transition" line, or "none"),
+# "trans_sum <n>" (the sum of the table counts), "diag_sum <n>" (counts from
+# a frequency to itself), "time_ms <n>" (the sum of the time(ms) column) and
+# "header_ok <0|1>", 1 when the header lists the row frequencies. The kernel
+# prints every header frequency as %10lu, so frequencies of 10 digits (1 GHz
+# and above in Hz) run together and header_ok reads 0; the rows, whose
+# frequency ends at ":", still parse. Returns 0 when parsed, 1 when the file
+# is unreadable or empty (trans_stat reads empty when devfreq cannot update
+# the statistics, e.g. when its last frequency is not in the table), 2 when
+# the table is malformed and 3 when it reads "Not Supported.".
+devfreq_trans_stat_parse() {
+    [ -r "${1:-}" ] || return 1
+    dtsp_text=$(cat "$1" 2>/dev/null) || return 1
+    [ -n "$dtsp_text" ] || return 1
+    case "$dtsp_text" in
+        "Not Supported."*) return 3 ;;
+    esac
+    printf '%s\n' "$dtsp_text" | awk '
+        NR == 1 {
+            if ($0 !~ /From[ ]*:[ ]*To/) {
+                bad = 1
+            }
+            next
+        }
+        NR == 2 {
+            if ($1 != ":" || $NF != "time(ms)") {
+                bad = 1
+            }
+            for (i = 2; i < NF; i++) {
+                freqs = freqs " " $i
+                nfreq++
+            }
+            next
+        }
+        /^Total transition : [0-9]+$/ {
+            total = $NF
+            next
+        }
+        /^[* ] *[0-9]+:/ {
+            mark = substr($0, 1, 1)
+            line = substr($0, 2)
+            freq = line
+            sub(/:.*/, "", freq)
+            gsub(/ /, "", freq)
+            sub(/^[^:]*:/, "", line)
+            n = split(line, f, " ")
+            if (rows > 0 && n != cols) {
+                bad = 1
+            }
+            cols = n
+            rows++
+            row_freqs = row_freqs " " freq
+            if (mark == "*") {
+                marked++
+                current = freq
+            }
+            for (i = 1; i < n; i++) {
+                trans_sum += f[i]
+                if (i == rows) {
+                    diag_sum += f[i]
+                }
+            }
+            time_ms += f[n]
+            next
+        }
+        NF > 0 {
+            bad = 1
+        }
+        END {
+            printf "freqs%s\nrows %d\nrow_freqs%s\ncurrent %s\nmarked %d\n", freqs, rows, row_freqs, (current == "" ? "none" : current), marked
+            printf "total %s\ntrans_sum %d\ndiag_sum %d\ntime_ms %d\n", (total == "" ? "none" : total), trans_sum, diag_sum, time_ms
+            printf "header_ok %d\n", (freqs == row_freqs)
+            if (bad || rows == 0 || cols != rows + 1) {
+                exit 2
+            }
+        }
+    '
+}
+
+# devfreq_trans_stat_field <parsed> <field>
+# Print the value of <field> from devfreq_trans_stat_parse output <parsed>.
+# Returns 1 when the field is absent.
+devfreq_trans_stat_field() {
+    printf '%s\n' "$1" | awk -v k="$2" '
+        $1 == k {
+            sub(/^[^ ]+ ?/, "")
+            print
+            found = 1
+            exit
+        }
+        END {
+            exit !found
         }
     '
 }
@@ -16419,6 +16583,230 @@ cpufreq_cpu_policy_state() {
         "$(read_first_line "$ccps_dir/affected_cpus" | tr ' ' ',')"
 }
 
+# task_is_kthread <pid>
+# Returns 0 when <pid> is a kernel thread (PF_KTHREAD in /proc/<pid>/stat), 1
+# when it is a userspace task and 2 when the pid no longer exists.
+task_is_kthread() {
+    [ -r "/proc/${1:-x}/stat" ] || return 2
+    tik_flags=$(awk '{ s = $0; sub(/.*\) /, "", s); n = split(s, a, " "); if (n >= 7) print a[7] }' "/proc/$1/stat" 2>/dev/null)
+    [ -n "$tik_flags" ] || return 2
+    [ $((tik_flags / 2097152 % 2)) -eq 1 ]
+}
+
+# tracefs_sched_cpu_summary <trace-file> <cpu-list> [<marker-prefix>]
+# Summarise the sched_switch, sched_wakeup and sched_wakeup_new events of the
+# CPUs in <cpu-list> (comma separated) and the power:cpu_frequency and
+# cpu_frequency_limits events with a cpu_id in it. A sched_switch counts for
+# the CPU it ran on, a wakeup for its target_cpu. "<marker-prefix> <phase>"
+# trace_marker lines split the trace into phases; events before the first
+# marker belong to phase "start" and a phase named "end" stops the summary.
+# Runtime is the time between a task's switch-in and the next switch on that
+# CPU; a task already running when a phase starts is counted from the phase
+# start. Prints tab separated records:
+#   P <phase> <duration-us>
+#   S <phase> <switch-ins> <wakeups> <runtime-us> <rt-runtime-us> <dl-runtime-us>
+#   R <phase> <pid> <runtime-us> <switch-ins> <prio> <comm>
+#   W <phase> <pid> <wakeups> <prio> <top-waker> <comm>
+#   L <phase> <us-before-phase-end> <pid> <prio> <comm>   (last task switched in)
+#   F <phase> <seconds> <event> <fields>
+# prio is the kernel priority: below 0 deadline, 0-99 RT, 100 and above CFS.
+tracefs_sched_cpu_summary() {
+    [ -r "${1:-}" ] || return 1
+    awk -v cpus=",$2," -v mark="${3:-memlat_mark}" '
+        function field(s, key,   i, r) {
+            i = index(s, key)
+            if (!i) return ""
+            r = substr(s, i + length(key))
+            sub(/ .*/, "", r)
+            return r
+        }
+        function between(s, a, b,   i, j, r) {
+            i = index(s, a)
+            if (!i) return ""
+            r = substr(s, i + length(a))
+            j = index(r, b)
+            return j ? substr(r, 1, j - 1) : r
+        }
+        function close_all(t,   c) {
+            for (c in cur) {
+                if (cur[c] != 0) {
+                    rt[ph SUBSEP cur[c]] += (t - st[c]) * 1000000
+                    seen[ph SUBSEP cur[c]] = 1
+                }
+                st[c] = t
+            }
+        }
+        BEGIN { ph = "start"; t0 = "" }
+        {
+            if (!match($0, / [0-9]+\.[0-9]+: /)) next
+            t = substr($0, RSTART + 1, RLENGTH - 3) + 0
+            rest = substr($0, RSTART + RLENGTH)
+            if (t0 == "") { t0 = t; pstart = t }
+            ev = rest
+            sub(/:.*/, "", ev)
+            pre = substr($0, 1, RSTART - 1)
+            cpu = ""
+            if (match(pre, /\[[0-9]+\]/)) {
+                cpu = substr(pre, RSTART + 1, RLENGTH - 2) + 0
+                pre = substr(pre, 1, RSTART - 1)
+            }
+            sub(/^ +/, "", pre)
+            sub(/ +$/, "", pre)
+            waker = pre
+            sub(/-[0-9]+$/, "", waker)
+            if (ev == "tracing_mark_write" || ev == "print") {
+                m = rest
+                sub(/^[^:]*: */, "", m)
+                if (index(m, mark " ") != 1) next
+                np = substr(m, length(mark) + 2)
+                sub(/[ \t].*/, "", np)
+                close_all(t)
+                dur[ph] += (t - pstart) * 1000000
+                lastgap[ph] = (lastt[ph] != "") ? (t - lastt[ph]) * 1000000 : -1
+                if (!(ph in order)) { order[ph] = ++nph; names[nph] = ph }
+                if (np == "end") { done = 1; exit }
+                ph = np
+                pstart = t
+                next
+            }
+            if (ev == "sched_switch") {
+                if (!index(cpus, "," cpu ",")) next
+                pp = field(rest, " prev_pid=") + 0
+                nc = between(rest, "next_comm=", " next_pid=")
+                npid = field(rest, " next_pid=") + 0
+                npr = field(rest, " next_prio=") + 0
+                if (!(cpu in cur)) {
+                    cur[cpu] = pp
+                    st[cpu] = pstart
+                    if (pp != 0) {
+                        comm[pp] = between(rest, "prev_comm=", " prev_pid=")
+                        prio[pp] = field(rest, " prev_prio=") + 0
+                    }
+                }
+                if (cur[cpu] != 0) {
+                    rt[ph SUBSEP cur[cpu]] += (t - st[cpu]) * 1000000
+                    seen[ph SUBSEP cur[cpu]] = 1
+                }
+                cur[cpu] = npid
+                st[cpu] = t
+                if (npid != 0) {
+                    sw[ph SUBSEP npid]++
+                    nsw[ph]++
+                    comm[npid] = nc
+                    prio[npid] = npr
+                    seen[ph SUBSEP npid] = 1
+                    lastt[ph] = t
+                    lastp[ph] = npid
+                }
+                next
+            }
+            if (ev == "sched_wakeup" || ev == "sched_wakeup_new") {
+                tc = field(rest, " target_cpu=") + 0
+                if (!index(cpus, "," tc ",")) next
+                wp = field(rest, " pid=") + 0
+                comm[wp] = between(rest, "comm=", " pid=")
+                prio[wp] = field(rest, " prio=") + 0
+                wk[ph SUBSEP wp]++
+                nwk[ph]++
+                seen[ph SUBSEP wp] = 1
+                wb[ph SUBSEP wp SUBSEP waker]++
+                next
+            }
+            if (ev == "cpu_frequency" || ev == "cpu_frequency_limits") {
+                c = field(rest, " cpu_id=")
+                if (!index(cpus, "," c ",")) next
+                f = rest
+                sub(/^[^:]*: */, "", f)
+                printf "F\t%s\t%.6f\t%s\t%s\n", ph, t, ev, f
+            }
+        }
+        END {
+            if (!done && t0 != "") {
+                close_all(t)
+                dur[ph] += (t - pstart) * 1000000
+                lastgap[ph] = (lastt[ph] != "") ? (t - lastt[ph]) * 1000000 : -1
+                if (!(ph in order)) { order[ph] = ++nph; names[nph] = ph }
+            }
+            for (k in wb) {
+                split(k, a, SUBSEP)
+                if (wb[k] > best[a[1] SUBSEP a[2]]) {
+                    best[a[1] SUBSEP a[2]] = wb[k]
+                    bestn[a[1] SUBSEP a[2]] = a[3]
+                }
+            }
+            for (k in seen) {
+                split(k, a, SUBSEP)
+                p = a[1]
+                id = a[2]
+                if (rt[k] > 0 || sw[k] > 0) {
+                    printf "R\t%s\t%s\t%d\t%d\t%d\t%s\n", p, id, rt[k] + 0.5, sw[k], prio[id], comm[id]
+                    tot[p] += rt[k]
+                    if (prio[id] < 0) dl[p] += rt[k]
+                    else if (prio[id] < 100) rtt[p] += rt[k]
+                }
+                if (wk[k] > 0)
+                    printf "W\t%s\t%s\t%d\t%d\t%s\t%s\n", p, id, wk[k], prio[id], bestn[k], comm[id]
+            }
+            for (i = 1; i <= nph; i++) {
+                p = names[i]
+                printf "P\t%s\t%d\n", p, dur[p] + 0.5
+                printf "S\t%s\t%d\t%d\t%d\t%d\t%d\n", p, nsw[p], nwk[p], tot[p] + 0.5, rtt[p] + 0.5, dl[p] + 0.5
+                if (lastgap[p] >= 0)
+                    printf "L\t%s\t%d\t%s\t%d\t%s\n", p, lastgap[p] + 0.5, lastp[p], prio[lastp[p]], comm[lastp[p]]
+            }
+        }
+    ' "$1"
+}
+
+# sched_debug_cpu_util <cpu-list>
+# Print one line per CPU of <cpu-list> (comma separated) from the scheduler's
+# debugfs dump: "cpuN nr_running R curr_pid P cfs_util_avg U cfs_util_est E
+# rt_nr_running T dl_nr_running D cfs_runnable_avg A cfs_h_nr_runnable H
+# cfs_h_nr_queued Q cfs_removed_runnable_avg X". The root cfs_rq is used;
+# schedutil reads max(util_avg, runnable_avg, util_est) of it. Returns 1 when
+# sched/debug is not readable (no debugfs or CONFIG_SCHED_DEBUG).
+sched_debug_cpu_util() {
+    sdcu_file=""
+    for sdcu_try in /sys/kernel/debug/sched/debug /proc/sched_debug; do
+        if [ -r "$sdcu_try" ]; then
+            sdcu_file=$sdcu_try
+            break
+        fi
+    done
+    [ -n "$sdcu_file" ] || return 1
+    awk -v cpus=",$1," '
+        function val(   v) { v = $0; sub(/^[^:]*: */, "", v); return v }
+        /^cpu#[0-9]+/ { c = $0; sub(/^cpu#/, "", c); sub(/[^0-9].*/, "", c); sec = "rq"; next }
+        /^cfs_rq\[[0-9]+\]:\/?$/ { sec = "cfs"; next }
+        /^cfs_rq\[/ { sec = "cfs-child"; next }
+        /^rt_rq\[[0-9]+\]:\/?$/ { sec = "rt"; next }
+        /^rt_rq\[/ { sec = "rt-child"; next }
+        /^dl_rq\[/ { sec = "dl"; next }
+        /^runnable tasks:/ { sec = "tasks"; next }
+        c == "" || !index(cpus, "," c ",") { next }
+        sec == "rq" && $1 == ".nr_running" { nr[c] = val() }
+        sec == "rq" && $1 == ".curr->pid" { cp[c] = val() }
+        sec == "cfs" && $1 == ".util_avg" { ua[c] = val() }
+        sec == "cfs" && $1 == ".util_est" { ue[c] = val() }
+        sec == "cfs" && $1 == ".runnable_avg" { ra[c] = val() }
+        sec == "cfs" && $1 == ".h_nr_runnable" { hr[c] = val() }
+        sec == "cfs" && $1 == ".h_nr_queued" { hq[c] = val() }
+        sec == "cfs" && $1 == ".removed.runnable_avg" { xr[c] = val() }
+        sec == "rt" && $1 == ".rt_nr_running" { rr[c] = val() }
+        sec == "dl" && $1 == ".dl_nr_running" { dr[c] = val() }
+        { seen[c] = 1 }
+        END {
+            n = split(substr(cpus, 2, length(cpus) - 2), l, ",")
+            for (i = 1; i <= n; i++) {
+                k = l[i]
+                if (!(k in seen)) continue
+                printf "cpu%s nr_running %s curr_pid %s cfs_util_avg %s cfs_util_est %s rt_nr_running %s dl_nr_running %s cfs_runnable_avg %s cfs_h_nr_runnable %s cfs_h_nr_queued %s cfs_removed_runnable_avg %s\n",
+                    k, nr[k] "", cp[k] "", ua[k] "", ue[k] "", rr[k] "", dr[k] "", ra[k] "", hr[k] "", hq[k] "", xr[k] ""
+            }
+        }
+    ' "$sdcu_file"
+}
+
 # cpufreq_policies_cap_min <state-file>
 # Cap scaling_max_freq of every CPUFreq policy at its cpuinfo_min_freq, so the
 # CPUs and any bandwidth vote tied to their OPPs drop to the lowest level. The
@@ -18490,7 +18878,7 @@ process_saved_alive() {
     printf '%s\n' "$psa_n"
 }
 
-# memory_load_workers_start <bandwidth|latency> <seconds> <workers> <size-MiB> <dir> [cpu-list]
+# memory_load_workers_start <bandwidth|latency|chase> <seconds> <workers> <size-MiB> <dir> [cpu-list]
 # Start <workers> background memory load workers. Each repeats one run of an
 # image-provided tool on a <size-MiB> buffer until a monotonic deadline
 # <seconds> away, so the load lasts the whole window however fast one run is.
@@ -18501,6 +18889,11 @@ process_saved_alive() {
 #              from /dev/zero to /dev/null.
 #   latency:   lmbench "lat_mem_rd -t <size>M 16", a dependent-load pointer
 #              chase, else the bandwidth tools.
+#   chase:     a pointer chase over the whole buffer from its first access:
+#              stress-ng randlist (a randomly ordered linked list walked and
+#              verified, --verify) when it is available, else lmbench
+#              lat_mem_rd. lat_mem_rd sweeps from small, cache-resident sizes
+#              up to <size>, so its load is not steady. No bandwidth fallback.
 # Every lmbench start calibrates its timer with CPU-only loops (about half a
 # second, longer than the memory phase of one run) unless ENOUGH, TIMING_O
 # and LOOP_O are set, which leaves a gap in the traffic on every run that a
@@ -18519,7 +18912,7 @@ memory_load_workers_start() {
     MEMORY_LOAD_TOOL=""
     MEMORY_LOAD_DIR=$5
     case "${1:-}" in
-        bandwidth|latency)
+        bandwidth|latency|chase)
             ;;
         *)
             return 3
@@ -18529,7 +18922,16 @@ memory_load_workers_start() {
     [ "$2" -gt 0 ] && [ "$3" -gt 0 ] && [ "$4" -gt 0 ] && [ -d "${5:-}" ] || return 3
 
     mlws_tool=""
-    if [ "$1" = latency ] && command -v lat_mem_rd >/dev/null 2>&1; then
+    if [ "$1" = chase ]; then
+        if command -v stress-ng >/dev/null 2>&1 &&
+           stress-ng --randlist 1 --randlist-items 64 --randlist-size 64 --timeout 1 >/dev/null 2>&1; then
+            mlws_tool=stress-ng-randlist
+        elif command -v lat_mem_rd >/dev/null 2>&1; then
+            mlws_tool=lat_mem_rd
+        else
+            return 1
+        fi
+    elif [ "$1" = latency ] && command -v lat_mem_rd >/dev/null 2>&1; then
         mlws_tool=lat_mem_rd
     elif command -v bw_mem >/dev/null 2>&1; then
         mlws_tool=bw_mem
@@ -18541,6 +18943,8 @@ memory_load_workers_start() {
 
     mlws_seconds=$2
     mlws_size=$4
+    # A randlist item is 64 data bytes plus its link and allocator overhead.
+    mlws_items=$((mlws_size * 1024 * 1024 / 128))
     if [ -n "${6:-}" ]; then
         mlws_cpus=$(printf '%s\n' "$6" | tr ',' ' ')
     else
@@ -18587,6 +18991,10 @@ memory_load_workers_start() {
             mlww_end=$(($(get_monotonic_seconds) + mlws_seconds))
             while [ ! -e "$mlws_stop" ] && [ "$(get_monotonic_seconds)" -lt "$mlww_end" ]; do
                 case "$mlws_tool" in
+                    stress-ng-randlist)
+                        set -- stress-ng --randlist 1 --randlist-items "$mlws_items" --randlist-size 64 \
+                            --verify --timeout "$mlws_seconds" --metrics-brief
+                        ;;
                     lat_mem_rd)
                         set -- lat_mem_rd -t "${mlws_size}M" 16
                         ;;
