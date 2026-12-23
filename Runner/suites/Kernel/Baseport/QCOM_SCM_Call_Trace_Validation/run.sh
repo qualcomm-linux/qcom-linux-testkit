@@ -50,17 +50,31 @@ The download mode is never changed.
 USAGE
 }
 
+# Returns 1 when the trace instance or download_mode could not be restored,
+# so the shared finalization records the FAIL. The state is cleared once
+# handled, so the EXIT trap run after test_result_finish repeats nothing.
 cleanup() {
+    cleanup_rc=0
     if [ -n "$TRACE_INSTANCE" ]; then
-        tracefs_instance_remove "$TRACE_INSTANCE" || log_warn "Could not remove trace instance $TRACE_INSTANCE"
+        if ! tracefs_instance_remove "$TRACE_INSTANCE"; then
+            log_warn "Could not remove trace instance $TRACE_INSTANCE"
+            cleanup_rc=1
+        fi
+        TRACE_INSTANCE=""
     fi
     if [ -n "$DLOAD_ORIG" ] && [ "$(cat "$QCOM_SCM_PARAM_DIR/download_mode" 2>/dev/null)" != "$DLOAD_ORIG" ]; then
-        printf '%s\n' "$DLOAD_ORIG" >"$QCOM_SCM_PARAM_DIR/download_mode" 2>/dev/null ||
+        if ! printf '%s\n' "$DLOAD_ORIG" >"$QCOM_SCM_PARAM_DIR/download_mode" 2>/dev/null; then
             log_warn "Could not restore download_mode $DLOAD_ORIG"
+            cleanup_rc=1
+        fi
     fi
+    DLOAD_ORIG=""
+    return "$cleanup_rc"
 }
+# shellcheck disable=SC2034 # Consumed by shared finalization.
+TEST_RESULT_CLEANUP=cleanup
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+trap 'test_result_finish FAIL "SCM call trace validation interrupted before the calls were checked"' HUP INT TERM
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -186,7 +200,7 @@ fi
 if grep -q '^UNRESUMED ' "$OUT_DIR/calls.txt"; then
     test_result_record FAIL "SCM call(s) slept on the waitqueue and were never resumed: $(awk '/^UNRESUMED / && n < 3 { printf "%s%s", sep, $0; sep = "; "; n++ }' "$OUT_DIR/calls.txt")"
 fi
-waitq=$(awk '$1 == "WAITQ" { print $2 " sleep(s), " $3 " resume(s)" }' "$OUT_DIR/calls.txt")
+waitq=$(awk '$1 == "WAITQ" { print $2 " sleep(s), " $3 " resume(s), " $4 " resume request(s), " $5 " get-context request(s)" }' "$OUT_DIR/calls.txt")
 log_info "SCM waitqueue: $waitq"
 
 if [ -n "$mark" ] && kernel_log_since "$mark" "$OUT_DIR/kernel-during-test.log" 2>/dev/null; then
