@@ -17733,6 +17733,13 @@ watchdog_provider_node() {
     return 1
 }
 
+# WATCHDOG_KERNEL_LOG_REGEX
+# Kernel log module and fault regex of the watchdog core and the Qualcomm
+# watchdog drivers (qcom-wdt, sbsa_gwdt, gunyah_wdt), for scan_dmesg_errors
+# and kernel_log_record_new_errors in the watchdog suites.
+# shellcheck disable=SC2034 # Read by the watchdog suites.
+WATCHDOG_KERNEL_LOG_REGEX='watchdog|wdt|qcom_wdt|apps_wdt|sbsa-gwdt|gunyah-wdt|gunyah_wdt'
+
 # watchdog_sysfs_dirs
 # Print registered /sys/class/watchdog/watchdogN directories.
 # shellcheck disable=SC2317
@@ -17742,6 +17749,308 @@ watchdog_sysfs_dirs() {
         [ -d "$wsd_dir" ] || continue
         printf '%s\n' "$wsd_dir"
     done
+}
+
+# watchdog_invariant_attrs <sysfs-dir>
+# Print on one line the watchdog class attributes that the watchdog core
+# never changes on its own: "id=<identity> nw=<nowayout> min=<min_timeout>
+# max=<max_timeout> bs=<bootstatus> opt=<options> fw=<fw_version>". The
+# driver sets all but nowayout at registration. nowayout changes only when
+# something writes 1 to it, and it can then not go back to 0. An attribute
+# that cannot be read prints an empty value. timeout, state, timeleft and
+# status are left out because they change with use: userspace owning the
+# device (systemd, a watchdog daemon) may start it or retune the timeout.
+# Check those with watchdog_mutable_attrs_valid instead of comparing them.
+# shellcheck disable=SC2317
+watchdog_invariant_attrs() {
+    wia_dir="$1"
+    wia_out=""
+    for wia_pair in id:identity nw:nowayout min:min_timeout max:max_timeout bs:bootstatus opt:options fw:fw_version; do
+        wia_value=$(kernel_attribute_value "$wia_dir/${wia_pair#*:}") || wia_value=""
+        wia_out="${wia_out:+$wia_out }${wia_pair%%:*}=$wia_value"
+    done
+    printf '%s\n' "$wia_out"
+}
+
+# watchdog_hex_value <value>
+# Return 0 when <value> is a "0x"-prefixed hexadecimal number of at most
+# eight digits, the format of the watchdog options and status attributes.
+# shellcheck disable=SC2317
+watchdog_hex_value() {
+    case "$1" in
+        0x*) whv_digits="${1#0x}" ;;
+        *) return 1 ;;
+    esac
+    case "$whv_digits" in
+        ''|*[!0-9a-fA-F]*) return 1 ;;
+    esac
+    [ "${#whv_digits}" -le 8 ]
+}
+
+# watchdog_mutable_attrs_valid <sysfs-dir>
+# Check the watchdog attributes that change with use, all of which the
+# watchdog core exposes with CONFIG_WATCHDOG_SYSFS: state is active or
+# inactive; timeout is a positive number within min_timeout and a non-zero
+# max_timeout (max_timeout is 0 for drivers that use max_hw_heartbeat_ms,
+# such as sbsa_gwdt), min_timeout and max_timeout are numbers and min_timeout
+# is not above a non-zero max_timeout; status is hexadecimal; and timeleft,
+# which kernels before the core computed it hid without a driver
+# get_timeleft, is a number not above timeout when present. Reading status
+# and timeleft takes the watchdog lock and calls into the driver.
+# Sets WATCHDOG_MUTABLE_VALUES to the values checked ("timeout=<n>
+# state=<s> timeleft=<n> status=<hex>") and WATCHDOG_ATTR_REASON to the
+# "; "-separated violations, empty when valid.
+# Returns 0 when every attribute is valid, otherwise 1.
+# shellcheck disable=SC2317,SC2034 # WATCHDOG_MUTABLE_VALUES is output for the caller.
+watchdog_mutable_attrs_valid() {
+    wmav_dir="$1"
+    wmav_reason=""
+    wmav_timeout=$(kernel_attribute_value "$wmav_dir/timeout") || wmav_timeout=""
+    wmav_state=$(kernel_attribute_value "$wmav_dir/state") || wmav_state=""
+    wmav_status=$(kernel_attribute_value "$wmav_dir/status") || wmav_status=""
+    wmav_timeleft=""
+    if [ -e "$wmav_dir/timeleft" ]; then
+        wmav_timeleft=$(kernel_attribute_value "$wmav_dir/timeleft") || wmav_timeleft=""
+    fi
+    WATCHDOG_MUTABLE_VALUES="timeout=$wmav_timeout state=$wmav_state timeleft=$wmav_timeleft status=$wmav_status"
+    case "$wmav_state" in
+        active|inactive) ;;
+        *) wmav_reason="state='$wmav_state' not active or inactive" ;;
+    esac
+    watchdog_hex_value "$wmav_status" ||
+        wmav_reason="${wmav_reason:+$wmav_reason; }status='$wmav_status' missing or not hexadecimal"
+    wmav_min=$(kernel_attribute_value "$wmav_dir/min_timeout") || wmav_min=""
+    wmav_max=$(kernel_attribute_value "$wmav_dir/max_timeout") || wmav_max=""
+    is_unsigned_number "$wmav_min" ||
+        wmav_reason="${wmav_reason:+$wmav_reason; }min_timeout='$wmav_min' missing or not a number"
+    is_unsigned_number "$wmav_max" ||
+        wmav_reason="${wmav_reason:+$wmav_reason; }max_timeout='$wmav_max' missing or not a number"
+    if is_unsigned_number "$wmav_min" && is_unsigned_number "$wmav_max" &&
+       [ "$wmav_max" -gt 0 ] && [ "$wmav_min" -gt "$wmav_max" ]; then
+        wmav_reason="${wmav_reason:+$wmav_reason; }min_timeout=$wmav_min above max_timeout=$wmav_max"
+    fi
+    if ! is_unsigned_number "$wmav_timeout" || [ "$wmav_timeout" -eq 0 ]; then
+        WATCHDOG_ATTR_REASON="${wmav_reason:+$wmav_reason; }timeout='$wmav_timeout' missing or not a positive number"
+        return 1
+    fi
+    if is_unsigned_number "$wmav_min" && [ "$wmav_timeout" -lt "$wmav_min" ]; then
+        wmav_reason="${wmav_reason:+$wmav_reason; }timeout=$wmav_timeout below min_timeout=$wmav_min"
+    fi
+    if is_unsigned_number "$wmav_max" && [ "$wmav_max" -gt 0 ] && [ "$wmav_timeout" -gt "$wmav_max" ]; then
+        wmav_reason="${wmav_reason:+$wmav_reason; }timeout=$wmav_timeout above max_timeout=$wmav_max"
+    fi
+    if [ -e "$wmav_dir/timeleft" ]; then
+        if ! is_unsigned_number "$wmav_timeleft"; then
+            wmav_reason="${wmav_reason:+$wmav_reason; }timeleft='$wmav_timeleft' not a number"
+        elif [ "$wmav_timeleft" -gt "$wmav_timeout" ]; then
+            wmav_reason="${wmav_reason:+$wmav_reason; }timeleft=$wmav_timeleft above timeout=$wmav_timeout"
+        fi
+    fi
+    WATCHDOG_ATTR_REASON="$wmav_reason"
+    [ -z "$WATCHDOG_ATTR_REASON" ]
+}
+
+# watchdog_sysfs_attrs_valid <sysfs-dir>
+# Check the watchdog class sysfs contract of one provider without opening the
+# device. A directory without identity, state and timeout means the kernel
+# lacks CONFIG_WATCHDOG_SYSFS, reported with its kernel_config_state value.
+# Otherwise: the watchdog_mutable_attrs_valid checks hold; identity is
+# non-empty; nowayout is 0 or 1; fw_version is a number; options is
+# hexadecimal and has WDIOF_KEEPALIVEPING (0x8000) and WDIOF_MAGICCLOSE
+# (0x0100); bootstatus is a number whose bits are all in options; and
+# pretimeout is present exactly when options has WDIOF_PRETIMEOUT (0x0200)
+# or the kernel has CONFIG_WATCHDOG_HRTIMER_PRETIMEOUT (watchdog_have_pretimeout),
+# with a value of 0 (disabled) or below timeout. Presence without the option
+# bit is not judged when the kernel config cannot be read.
+# Sets WATCHDOG_MUTABLE_VALUES and WATCHDOG_ATTR_REASON like that helper.
+# Returns 0 when every attribute is valid, otherwise 1.
+# shellcheck disable=SC2317,SC2034 # WATCHDOG_MUTABLE_VALUES is output for the caller.
+watchdog_sysfs_attrs_valid() {
+    wsav_dir="$1"
+    if [ ! -e "$wsav_dir/identity" ] && [ ! -e "$wsav_dir/state" ] && [ ! -e "$wsav_dir/timeout" ]; then
+        wsav_cfg=$(kernel_config_state CONFIG_WATCHDOG_SYSFS 2>/dev/null) || wsav_cfg="unset or kernel config unreadable"
+        WATCHDOG_MUTABLE_VALUES=""
+        if [ "$wsav_cfg" = y ]; then
+            WATCHDOG_ATTR_REASON="no watchdog class attributes in $wsav_dir although CONFIG_WATCHDOG_SYSFS=y"
+        else
+            WATCHDOG_ATTR_REASON="no watchdog class attributes in $wsav_dir: CONFIG_WATCHDOG_SYSFS not enabled (CONFIG_WATCHDOG_SYSFS=$wsav_cfg)"
+        fi
+        return 1
+    fi
+    watchdog_mutable_attrs_valid "$wsav_dir"
+    wsav_reason="$WATCHDOG_ATTR_REASON"
+    wsav_identity=$(kernel_attribute_value "$wsav_dir/identity") || wsav_identity=""
+    wsav_nowayout=$(kernel_attribute_value "$wsav_dir/nowayout") || wsav_nowayout=""
+    wsav_bootstatus=$(kernel_attribute_value "$wsav_dir/bootstatus") || wsav_bootstatus=""
+    wsav_options=$(kernel_attribute_value "$wsav_dir/options") || wsav_options=""
+    wsav_fw=$(kernel_attribute_value "$wsav_dir/fw_version") || wsav_fw=""
+    [ -n "$wsav_identity" ] || wsav_reason="${wsav_reason:+$wsav_reason; }identity empty or unreadable"
+    case "$wsav_nowayout" in
+        0|1) ;;
+        *) wsav_reason="${wsav_reason:+$wsav_reason; }nowayout='$wsav_nowayout' not 0 or 1" ;;
+    esac
+    is_signed_number "$wsav_fw" ||
+        wsav_reason="${wsav_reason:+$wsav_reason; }fw_version='$wsav_fw' missing or not a number"
+    is_unsigned_number "$wsav_bootstatus" ||
+        wsav_reason="${wsav_reason:+$wsav_reason; }bootstatus='$wsav_bootstatus' missing or not a non-negative number"
+    wsav_opt=""
+    if watchdog_hex_value "$wsav_options"; then
+        wsav_opt=$((wsav_options))
+        [ $((wsav_opt & 0x8000)) -ne 0 ] ||
+            wsav_reason="${wsav_reason:+$wsav_reason; }options=$wsav_options lacks WDIOF_KEEPALIVEPING (0x8000)"
+        [ $((wsav_opt & 0x0100)) -ne 0 ] ||
+            wsav_reason="${wsav_reason:+$wsav_reason; }options=$wsav_options lacks WDIOF_MAGICCLOSE (0x0100)"
+        if is_unsigned_number "$wsav_bootstatus" && [ "${#wsav_bootstatus}" -le 9 ] &&
+           [ $((wsav_bootstatus & ~wsav_opt)) -ne 0 ]; then
+            wsav_reason="${wsav_reason:+$wsav_reason; }bootstatus=$wsav_bootstatus has bits $(printf '0x%x' $((wsav_bootstatus & ~wsav_opt))) that options=$wsav_options does not declare"
+        fi
+    else
+        wsav_reason="${wsav_reason:+$wsav_reason; }options='$wsav_options' missing or not hexadecimal"
+    fi
+    wsav_pt_want=""
+    if [ -n "$wsav_opt" ] && [ $((wsav_opt & 0x0200)) -ne 0 ]; then
+        wsav_pt_want=present
+    elif wsav_hr=$(kernel_config_state CONFIG_WATCHDOG_HRTIMER_PRETIMEOUT 2>/dev/null); then
+        case "$wsav_hr" in
+            y) wsav_pt_want=present ;;
+            *) [ -n "$wsav_opt" ] && wsav_pt_want=absent ;;
+        esac
+    elif [ -n "$wsav_opt" ] && kernel_config_source >/dev/null 2>&1; then
+        # A readable config without the option means it is not set.
+        wsav_pt_want=absent
+    fi
+    if [ -e "$wsav_dir/pretimeout" ]; then
+        [ "$wsav_pt_want" = absent ] &&
+            wsav_reason="${wsav_reason:+$wsav_reason; }pretimeout present although options=$wsav_options lacks WDIOF_PRETIMEOUT and CONFIG_WATCHDOG_HRTIMER_PRETIMEOUT is not set"
+        wsav_pt=$(kernel_attribute_value "$wsav_dir/pretimeout") || wsav_pt=""
+        wsav_to=$(kernel_attribute_value "$wsav_dir/timeout") || wsav_to=""
+        if ! is_unsigned_number "$wsav_pt"; then
+            wsav_reason="${wsav_reason:+$wsav_reason; }pretimeout='$wsav_pt' not a number"
+        elif [ "$wsav_pt" -gt 0 ] && is_unsigned_number "$wsav_to" && [ "$wsav_pt" -ge "$wsav_to" ]; then
+            wsav_reason="${wsav_reason:+$wsav_reason; }pretimeout=$wsav_pt not below timeout=$wsav_to"
+        fi
+    elif [ "$wsav_pt_want" = present ]; then
+        wsav_reason="${wsav_reason:+$wsav_reason; }pretimeout missing although the watchdog supports a pretimeout (options=$wsav_options)"
+    fi
+    WATCHDOG_ATTR_REASON="$wsav_reason"
+    [ -z "$WATCHDOG_ATTR_REASON" ]
+}
+
+# watchdog_dt_provider_nodes
+# Print one line per enabled device-tree node that a watchdog driver binds:
+# "<node> compatible='<list>' device=<platform-device|none>
+# driver=<name|unbound>". The compatibles are those of qcom-wdt
+# (qcom,kpss-wdt, qcom,kpss-timer, qcom,scss-timer and
+# qcom,apss-wdt-ipq5332/ipq5424/ipq9574) and sbsa_gwdt (arm,sbsa-gwdt).
+# dt_node_enabled leaves out disabled nodes and those with status "reserved",
+# which the hypervisor owns. Gunyah then offers its watchdog through
+# qcom_scm as the gunyah-wdt platform device, without a DT node.
+# Returns 1 when no such node is enabled.
+# shellcheck disable=SC2317
+watchdog_dt_provider_nodes() {
+    wdpn_nodes=$(dt_list_compatible_nodes '(^| )(qcom,kpss-wdt|qcom,kpss-timer|qcom,scss-timer|qcom,apss-wdt-ipq(5332|5424|9574)|arm,sbsa-gwdt)( |$)' regex 2>/dev/null | sort -u)
+    [ -n "$wdpn_nodes" ] || return 1
+    for wdpn_node in $wdpn_nodes; do
+        wdpn_compat=$(dt_property_text "$wdpn_node" compatible 2>/dev/null || true)
+        wdpn_dev=$(find_platform_device_for_dt_node "$wdpn_node" 2>/dev/null) || wdpn_dev=""
+        wdpn_drv=unbound
+        if [ -n "$wdpn_dev" ]; then
+            wdpn_drv=$(platform_device_driver_name "$wdpn_dev" 2>/dev/null) || wdpn_drv=unbound
+        fi
+        printf "%s compatible='%s' device=%s driver=%s\n" "$wdpn_node" "$wdpn_compat" "${wdpn_dev:-none}" "$wdpn_drv"
+    done
+}
+
+# watchdog_dt_node_driver <provider-line>
+# Print "<module> <config-symbol>" of the driver that binds the node of a
+# watchdog_dt_provider_nodes line: sbsa_gwdt (CONFIG_ARM_SBSA_WATCHDOG) for
+# arm,sbsa-gwdt, otherwise qcom_wdt (CONFIG_QCOM_WDT).
+# shellcheck disable=SC2317
+watchdog_dt_node_driver() {
+    case "$1" in
+        *"compatible='"*"arm,sbsa-gwdt"*) printf '%s\n' "sbsa_gwdt CONFIG_ARM_SBSA_WATCHDOG" ;;
+        *) printf '%s\n' "qcom_wdt CONFIG_QCOM_WDT" ;;
+    esac
+}
+
+# watchdog_finish_unregistered <output-dir>
+# Finish a watchdog test that found no /sys/class/watchdog entry. SKIP when
+# there is no runtime device tree (dt_runtime_root), because watchdog
+# presence cannot be derived, and when the device tree enables no watchdog
+# node (watchdog_dt_provider_nodes): no watchdog is described and the
+# hypervisor offers none. Otherwise FAIL, naming each enabled node with its
+# compatibles and driver binding and, per driver, the reason it registered no
+# watchdog: from kernel_config_state and kernel_module_ensure_loaded the
+# configuration disables it, the image has no module for it or modprobe
+# failed; it was not autoloaded, when loading it now registers a watchdog
+# (watchdog_sysfs_dirs is checked again); or the driver is built in or
+# loaded and its probe failed, with the kernel_log_probe_error message. A
+# module loaded here stays loaded: qcom_wdt and sbsa_gwdt only keep a
+# watchdog running that firmware already started, they never start one.
+# The module origin (kernel_module_runtime_origin) is logged.
+# shellcheck disable=SC2317
+watchdog_finish_unregistered() {
+    wfu_out="$1"
+    if ! wfu_root=$(dt_runtime_root); then
+        test_result_finish SKIP "No watchdog registered under /sys/class/watchdog and no runtime device tree; watchdog presence cannot be derived"
+    fi
+    if ! wfu_nodes=$(watchdog_dt_provider_nodes); then
+        test_result_finish SKIP "No watchdog registered under /sys/class/watchdog, and the device tree at $wfu_root enables no qcom,kpss-wdt, qcom,kpss-timer, qcom,scss-timer, qcom,apss-wdt-ipq* or arm,sbsa-gwdt node (hypervisor-reserved nodes are excluded)"
+    fi
+    wfu_mark=$(kernel_log_mark 2>/dev/null || printf '0\n')
+    wfu_drivers=""
+    wfu_devices=""
+    # One "<module>:<config-symbol>" word per driver, from watchdog_dt_node_driver.
+    while IFS= read -r wfu_line; do
+        log_info "Enabled DT watchdog node: $wfu_line"
+        wfu_drv=$(watchdog_dt_node_driver "$wfu_line" | tr ' ' ':')
+        case " $wfu_drivers " in
+            *" $wfu_drv "*) ;;
+            *) wfu_drivers="${wfu_drivers:+$wfu_drivers }$wfu_drv" ;;
+        esac
+        wfu_dev=${wfu_line#* device=}
+        wfu_dev=${wfu_dev%% *}
+        [ "$wfu_dev" = none ] || wfu_devices="${wfu_devices:+$wfu_devices|}${wfu_dev##*/}"
+    done <<EOF
+$wfu_nodes
+EOF
+    wfu_reasons=""
+    for wfu_drv in $wfu_drivers; do
+        wfu_mod=${wfu_drv%%:*}
+        wfu_sym=${wfu_drv#*:}
+        # The driver logs as qcom_wdt or sbsa-gwdt: match - and _ alike.
+        wfu_re=$(printf '%s\n' "$wfu_mod" | sed 's/[-_]/[-_]/g')
+        wfu_cfg=$(kernel_config_state "$wfu_sym" 2>/dev/null) || wfu_cfg=unknown
+        if ! wfu_origin=$(kernel_module_runtime_origin "$wfu_mod" 2>/dev/null); then
+            wfu_origin=unknown
+            [ "$wfu_cfg" != y ] || wfu_origin=builtin
+        fi
+        log_info "Watchdog driver $wfu_mod: $wfu_sym=$wfu_cfg origin=$wfu_origin"
+        # Returns 2 for a disabled driver or a missing module, 1 for a
+        # modprobe failure, with the reason in KERNEL_MODULE_REASON.
+        if ! kernel_module_ensure_loaded "$wfu_mod" "$wfu_cfg" "$wfu_out/modprobe-$wfu_mod.log"; then
+            wfu_reasons="${wfu_reasons:+$wfu_reasons; }$wfu_mod: $KERNEL_MODULE_REASON ($wfu_sym=$wfu_cfg)"
+            continue
+        fi
+        if [ "$KERNEL_MODULE_LOADED" -eq 1 ]; then
+            sleep 1
+            wfu_now=$(watchdog_sysfs_dirs | tr '\n' ' ')
+            if [ -n "$wfu_now" ]; then
+                log_info "Loading $wfu_mod registered: $wfu_now"
+                wfu_reasons="${wfu_reasons:+$wfu_reasons; }$wfu_mod not autoloaded: it was not loaded at boot, loading it now registered ${wfu_now% } ($wfu_sym=$wfu_cfg)"
+                continue
+            fi
+            wfu_state="loaded now ($wfu_sym=$wfu_cfg)"
+        else
+            wfu_state="$wfu_origin ($wfu_sym=$wfu_cfg)"
+        fi
+        if wfu_msg=$(kernel_log_probe_error "$wfu_mark" "$wfu_re${wfu_devices:+|$wfu_devices}" "$wfu_out"); then
+            wfu_reasons="${wfu_reasons:+$wfu_reasons; }$wfu_mod $wfu_state did not register a watchdog, probe error: $wfu_msg"
+        else
+            wfu_reasons="${wfu_reasons:+$wfu_reasons; }$wfu_mod $wfu_state did not register a watchdog and logged no probe error"
+        fi
+    done
+    test_result_finish FAIL "No watchdog registered under /sys/class/watchdog although the device tree enables $(printf '%s\n' "$wfu_nodes" | tr '\n' ';' | sed 's/;$//'): $wfu_reasons"
 }
 
 # kernel_capture_evidence <output-root> [module-regex] [exclude-regex]
