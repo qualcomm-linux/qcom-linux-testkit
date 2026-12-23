@@ -1,0 +1,18 @@
+metadata:
+  name: DCC-Capture-Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of the Qualcomm DCC capture engine under repetition: cycle a free link list through config_reset, program, enable, software trigger and disable ITERATIONS times with a safe GCC register read, assert captured data on every cycle, then check descriptors, SUnreclaim growth, driver presence, default list restore and kernel log."
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  ITERATIONS: "20"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/DCC-Capture-Stability
+    - ./run.sh --iterations "${ITERATIONS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh DCC-Capture-Stability.res || true
