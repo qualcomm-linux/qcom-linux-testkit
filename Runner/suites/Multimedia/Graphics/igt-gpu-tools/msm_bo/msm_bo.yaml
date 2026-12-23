@@ -1,0 +1,23 @@
+metadata:
+  name: msm_bo
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validates msm GEM buffer object ioctls with the subtests provided by the installed IGT build: allocation and cache modes, offset/IOVA/flags queries, madvise, and free, including invalid arguments. Builds that provide bo-map-* subtests also cover mmap and CPU write/read consistency. Uses the IGT msm_bo test."
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  # Empty: msm_bo from PATH, then /usr/libexec/igt-gpu-tools/msm/msm_bo, then
+  # /usr/libexec/igt-gpu-tools/msm_bo.
+  IGT_BIN_PATH: ""
+  IGT_TIMEOUT: "300"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/igt-gpu-tools/msm_bo
+    - rm -f "msm_bo.res"
+    - export IGT_TIMEOUT="${IGT_TIMEOUT}"
+    - if [ -n "${IGT_BIN_PATH}" ]; then ./run.sh --bin-path "${IGT_BIN_PATH}"; else ./run.sh; fi || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh msm_bo.res --strict --expected-testcase-id msm_bo
