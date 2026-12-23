@@ -17,6 +17,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/LSE_Atomics_Concurrency_Validation
+    - cd Runner/suites/Kernel/Concurrency/LSE_Atomics_Concurrency_Validation
     - ./run.sh --workers-per-cpu "${WORKERS_PER_CPU}" --iterations "${ITERATIONS}" --futex-iterations "${FUTEX_ITERATIONS}" --load-seconds "${LOAD_SECONDS}" --timeout "${TIMEOUT}" || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh LSE_Atomics_Concurrency_Validation.res || true

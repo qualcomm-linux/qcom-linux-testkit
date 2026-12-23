@@ -1,8 +1,8 @@
 # SoCinfo_Concurrent_Read_Validation
 
 Concurrency test for the Qualcomm socinfo interface (`drivers/soc/qcom/socinfo.c`).
-The functional checks are in [SoCinfo_ABI_Validation](../SoCinfo_ABI_Validation)
-and [SoCinfo_Serial_ChipID_Validation](../SoCinfo_Serial_ChipID_Validation).
+The functional checks are in [SoCinfo_ABI_Validation](../../Baseport/SoCinfo_ABI_Validation)
+and [SoCinfo_Serial_ChipID_Validation](../../Baseport/SoCinfo_Serial_ChipID_Validation).
 
 ## What is checked
 

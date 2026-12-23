@@ -19,6 +19,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/MinkIPC_PKCS11_Multi_Client_Validation
+    - cd Runner/suites/Kernel/Concurrency/MinkIPC_PKCS11_Multi_Client_Validation
     - XTEST_QTEE="${CLIENT}" XTEST_TEE_ID="${TEE_ID}" XTEST_CLIENT_COUNT="${CLIENTS}" XTEST_TIMEOUT="${TIMEOUT}" XTEST_BUSY_RETRIES="${BUSY_RETRIES}" ./run.sh || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh MinkIPC_PKCS11_Multi_Client_Validation.res

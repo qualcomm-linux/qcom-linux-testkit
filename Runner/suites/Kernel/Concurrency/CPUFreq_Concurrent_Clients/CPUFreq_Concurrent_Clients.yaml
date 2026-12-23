@@ -14,6 +14,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/CPUFreq_Concurrent_Clients
+    - cd Runner/suites/Kernel/Concurrency/CPUFreq_Concurrent_Clients
     - ./run.sh --duration "${DURATION}" ${LOADERS:+--loaders "$LOADERS"} || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh CPUFreq_Concurrent_Clients.res

@@ -15,6 +15,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/ASLR_Concurrent_Exec_Validation
+    - cd Runner/suites/Kernel/Concurrency/ASLR_Concurrent_Exec_Validation
     - ./run.sh --workers-per-cpu "${WORKERS_PER_CPU}" --launches "${LAUNCHES}" --rng-load "${RNG_LOAD}" || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh ASLR_Concurrent_Exec_Validation.res || true

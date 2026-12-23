@@ -15,6 +15,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/QCOM_SCM_Concurrent_Call_Validation
+    - cd Runner/suites/Kernel/Concurrency/QCOM_SCM_Concurrent_Call_Validation
     - ./run.sh ${WORKERS:+--workers "$WORKERS"} --iterations "$ITERATIONS" || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh QCOM_SCM_Concurrent_Call_Validation.res || true

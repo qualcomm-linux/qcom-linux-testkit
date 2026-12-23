@@ -1,7 +1,7 @@
 # PAuth_Stability_Validation
 
 Repeats the worker round of
-[PAuth_Concurrency_Validation](../PAuth_Concurrency_Validation/README.md),
+[PAuth_Concurrency_Validation](../../Concurrency/PAuth_Concurrency_Validation/README.md),
 one executed worker per online CPU, until `--iterations` or `--duration` is
 reached, whichever comes first. Every iteration needs every worker to sign
 and authenticate identically on every CPU, keep its keys across fork, get
@@ -44,7 +44,7 @@ capability is system-wide only when every core type has it).
 | `--timeout` | 300 | Limit per round in seconds |
 
 Prerequisites are those of
-[PAuth_Concurrency_Validation](../PAuth_Concurrency_Validation/README.md#prerequisites),
+[PAuth_Concurrency_Validation](../../Concurrency/PAuth_Concurrency_Validation/README.md#prerequisites),
 plus root and a hotpluggable secondary CPU for the hotplug rounds. Evidence
 is under `./results/PAuth_Stability_Validation/run-*`, and the result in
 `PAuth_Stability_Validation.res`.

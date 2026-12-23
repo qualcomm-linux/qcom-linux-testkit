@@ -3,7 +3,7 @@
 Validates Armv8.3 pointer authentication for user space with many tasks at
 once, which exercises the kernel's per-task key setup on exec, key
 inheritance on fork, key switching on every context switch and the
-`PR_PAC_RESET_KEYS` interface. [Kernel_PAuth_Validation](../Kernel_PAuth_Validation/README.md)
+`PR_PAC_RESET_KEYS` interface. [Kernel_PAuth_Validation](../../Baseport/Kernel_PAuth_Validation/README.md)
 covers the kernel's own return address signing.
 
 One worker per online CPU (`--workers-per-cpu` for more), each a separately

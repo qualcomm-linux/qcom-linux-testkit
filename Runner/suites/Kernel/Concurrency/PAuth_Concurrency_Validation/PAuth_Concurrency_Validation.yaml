@@ -16,6 +16,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/PAuth_Concurrency_Validation
+    - cd Runner/suites/Kernel/Concurrency/PAuth_Concurrency_Validation
     - ./run.sh --workers-per-cpu "${WORKERS_PER_CPU}" --passes "${PASSES}" --load-seconds "${LOAD_SECONDS}" --timeout "${TIMEOUT}" || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh PAuth_Concurrency_Validation.res || true

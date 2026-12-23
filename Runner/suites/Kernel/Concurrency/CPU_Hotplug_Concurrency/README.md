@@ -9,7 +9,7 @@ both workers must complete every cycle; neither may fail with an error or
 hang.
 
 ```sh
-cd Runner/suites/Kernel/Baseport/CPU_Hotplug_Concurrency
+cd Runner/suites/Kernel/Concurrency/CPU_Hotplug_Concurrency
 ./run.sh [--iterations N] [--cpus A,B] [--load 0|1] [--timeout S]
 cat CPU_Hotplug_Concurrency.res
 ```

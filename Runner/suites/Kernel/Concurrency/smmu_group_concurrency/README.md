@@ -1,7 +1,7 @@
 # smmu_group_concurrency
 
 Concurrency validation of the IOMMU group sysfs ABI. The single-pass ABI
-checks are in [smmu_group_abi](../smmu_group_abi).
+checks are in [smmu_group_abi](../../Baseport/smmu_group_abi).
 
 ## What is checked
 

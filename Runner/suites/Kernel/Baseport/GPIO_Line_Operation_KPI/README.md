@@ -51,7 +51,7 @@ within 1 us of the floor on fast TLMM controllers and are only judged
 against their ceilings.
 
 Lines are selected as described in
-[GPIO_Line_Concurrent_Request_Validation](../GPIO_Line_Concurrent_Request_Validation/README.md#line-selection),
+[GPIO_Line_Concurrent_Request_Validation](../../Concurrency/GPIO_Line_Concurrent_Request_Validation/README.md#line-selection),
 or given with `--lines`. A listed line that the board uses is refused with a
 SKIP unless `--allow-board-lines 1` is given, which is unsafe for the same
 reason as there. The edge event latency flips the line's pull and

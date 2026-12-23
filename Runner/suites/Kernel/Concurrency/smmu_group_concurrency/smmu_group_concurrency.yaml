@@ -17,6 +17,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/smmu_group_concurrency
+    - cd Runner/suites/Kernel/Concurrency/smmu_group_concurrency
     - ./run.sh --workers "${WORKERS}" --rounds "${ROUNDS}" --cpu-load "${CPU_LOAD}" --io-load "${IO_LOAD}" --timeout "${TIMEOUT}" || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh smmu_group_concurrency.res || true

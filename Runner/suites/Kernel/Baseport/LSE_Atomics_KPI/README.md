@@ -25,7 +25,7 @@ on the cpufreq governor and the core types; compare runs on the same board
 and build.
 
 The workers are the bundled `Runner/utils/arm64_hardening_client.py`, see
-[LSE_Atomics_Concurrency_Validation](../LSE_Atomics_Concurrency_Validation/README.md).
+[LSE_Atomics_Concurrency_Validation](../../Concurrency/LSE_Atomics_Concurrency_Validation/README.md).
 
 ## Usage
 

@@ -5,7 +5,7 @@ atomic SCM call must be in flight together with another SCM call, each call
 must still complete successfully, and none may be lost or left stuck.
 
 ```sh
-cd Runner/suites/Kernel/Baseport/QCOM_SCM_Concurrent_Call_Validation
+cd Runner/suites/Kernel/Concurrency/QCOM_SCM_Concurrent_Call_Validation
 ./run.sh
 ./run.sh --workers 4 --iterations 50
 ./run.sh --smcinvoke-client /opt/minkipc/smcinvoke_client

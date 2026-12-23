@@ -23,6 +23,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/GPIO_Line_Concurrent_Request_Validation
+    - cd Runner/suites/Kernel/Concurrency/GPIO_Line_Concurrent_Request_Validation
     - ./run.sh --workers "${WORKERS}" --cycles "${CYCLES}" --racers "${RACERS}" --race-rounds "${RACE_ROUNDS}" --watch-seconds "${WATCH_SECONDS}" --drive-output "${DRIVE_OUTPUT}" ${GPIO_LINE_LIST:+--lines "${GPIO_LINE_LIST}"} --allow-board-lines "${ALLOW_BOARD_LINES}" --bias-stimulus "${BIAS_STIMULUS}" --timeout "${TIMEOUT}" || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh GPIO_Line_Concurrent_Request_Validation.res || true

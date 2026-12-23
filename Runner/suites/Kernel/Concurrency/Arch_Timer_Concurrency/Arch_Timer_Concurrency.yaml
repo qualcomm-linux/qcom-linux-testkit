@@ -16,6 +16,6 @@ params:
 run:
     steps:
         - REPO_PATH=$PWD
-        - cd Runner/suites/Kernel/Baseport/Arch_Timer_Concurrency
+        - cd Runner/suites/Kernel/Concurrency/Arch_Timer_Concurrency
         - ./run.sh --sleep-seconds "${SLEEP_SECONDS}" --tolerance-cs "${SLEEP_TOLERANCE_CS}" --max-workers "${MAX_WORKERS}" --bg-load "${BG_LOAD}" || true
         - $REPO_PATH/Runner/utils/send-to-lava.sh Arch_Timer_Concurrency.res || true

@@ -1,7 +1,7 @@
 # BTI_Concurrency_Validation
 
 Validates Armv8.5 Branch Target Identification enforcement for user space on
-every CPU with many tasks at once. [BTI_Validation](../BTI_Validation/README.md)
+every CPU with many tasks at once. [BTI_Validation](../../Baseport/BTI_Validation/README.md)
 checks the capability, the kernel configuration and that BTI-marked image
 binaries get guarded mappings. This test proves that the guard is enforced.
 

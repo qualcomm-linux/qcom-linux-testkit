@@ -15,6 +15,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/SoCinfo_Concurrent_Read_Validation
+    - cd Runner/suites/Kernel/Concurrency/SoCinfo_Concurrent_Read_Validation
     - ./run.sh --readers "${READERS}" --loops "${LOOPS}" --cpu-load "${CPU_LOAD}" || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh SoCinfo_Concurrent_Read_Validation.res || true
