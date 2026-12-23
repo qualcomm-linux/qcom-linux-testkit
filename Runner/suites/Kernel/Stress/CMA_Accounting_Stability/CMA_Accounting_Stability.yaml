@@ -1,0 +1,18 @@
+metadata:
+  name: CMA_Accounting_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of bounded repetition of CMA accounting reads: CmaTotal constant, CmaFree within it, sysfs counters monotonic, fd, kernel memory trend and dmesg health. Params: ITERATIONS."
+  os:
+    - linux
+  scope:
+    - stability
+
+params:
+    ITERATIONS: "200"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Stress/CMA_Accounting_Stability
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CMA_Accounting_Stability.res || true
