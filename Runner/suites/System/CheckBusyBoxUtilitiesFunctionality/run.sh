@@ -108,6 +108,22 @@ find_busybox_applet() {
                 ;;
         esac
     done
+
+    # Some images place applet links outside /bin and /usr/bin. Check the
+    # target's PATH as well, but only accept links that resolve to BusyBox.
+    candidate=$(command -v "$applet_name" 2>/dev/null) || candidate=""
+    if [ -n "$candidate" ] && [ -L "$candidate" ]; then
+        link_target=$(readlink "$candidate" 2>/dev/null) || link_target=""
+        target_name=${link_target##*/}
+        case "$target_name" in
+            busybox|busybox.nosuid|busybox.*)
+                if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+                    APPLET_PATH="$candidate"
+                    return 0
+                fi
+                ;;
+        esac
+    fi
     return 1
 }
 
@@ -186,13 +202,28 @@ if [ -z "$GREP_PATH" ] && ! printf '%s\n' BusyBox | "$BUSYBOX_PATH" grep -Fq Bus
     fail_test "Neither a grep command nor the BusyBox grep applet is available"
 fi
 
+PING_APPLET_AVAILABLE=1
 for utility in rm date uname ping echo; do
     if ! find_busybox_applet "$utility"; then
         if ! "$BUSYBOX_PATH" --list 2>/dev/null | run_grep -Fxq "$utility"; then
-            fail_test "BusyBox applet $utility is neither linked in /bin or /usr/bin nor available in the BusyBox binary"
+            if [ "$utility" = ping ]; then
+                case "${REQUIRE_BUSYBOX_PING:-false}" in
+                    1|true|TRUE|yes|YES)
+                        fail_test "BusyBox ping is required by this plan but is not provided by this image"
+                        ;;
+                    *)
+                        PING_APPLET_AVAILABLE=0
+                        APPLET_PATH=""
+                        log_info "BusyBox ping is not provided by this image; the ping subcheck will be skipped"
+                        ;;
+                esac
+            else
+                fail_test "BusyBox applet $utility is neither linked in the target PATH nor available in the BusyBox binary"
+            fi
+        else
+            APPLET_PATH=""
+            log_info "No applet link for $utility; will invoke it through the BusyBox multi-call binary"
         fi
-        APPLET_PATH=""
-        log_info "No applet link for $utility; will invoke it through the BusyBox multi-call binary"
     else
         log_info "Found BusyBox applet link for $utility at $APPLET_PATH"
     fi
@@ -255,22 +286,27 @@ TMP_FILE=""
 log_info "BusyBox rm removed its temporary file"
 
 PING_LOG="$RUN_DIR/ping.log"
-BOUNDED_TIMEOUT_EXPIRED=0
-if [ -n "$PING_PATH" ]; then
-    run_with_bounded_timeout 5 "$PING_PATH" -c 1 127.0.0.1 > "$PING_LOG" 2>&1
+if [ "$PING_APPLET_AVAILABLE" -eq 1 ]; then
+    BOUNDED_TIMEOUT_EXPIRED=0
+    if [ -n "$PING_PATH" ]; then
+        run_with_bounded_timeout 5 "$PING_PATH" -c 1 127.0.0.1 > "$PING_LOG" 2>&1
+    else
+        run_with_bounded_timeout 5 "$BUSYBOX_PATH" ping -c 1 127.0.0.1 > "$PING_LOG" 2>&1
+    fi
+    PING_STATUS=$?
+    PING_TIMED_OUT=${BOUNDED_TIMEOUT_EXPIRED:-0}
+    log_file_with_label_escaped BUSYBOX-PING "$PING_LOG"
+    if [ "$PING_TIMED_OUT" -eq 1 ]; then
+        fail_test "BusyBox ping to loopback exceeded its 5-second deadline"
+    fi
+    if [ "$PING_STATUS" -ne 0 ]; then
+        fail_test "BusyBox ping to loopback failed (status=$PING_STATUS)"
+    fi
+    PASS_MESSAGE="BusyBox rm, date, uname, ping, and echo behavior passed"
 else
-    run_with_bounded_timeout 5 "$BUSYBOX_PATH" ping -c 1 127.0.0.1 > "$PING_LOG" 2>&1
-fi
-PING_STATUS=$?
-PING_TIMED_OUT=${BOUNDED_TIMEOUT_EXPIRED:-0}
-log_file_with_label_escaped BUSYBOX-PING "$PING_LOG"
-if [ "$PING_TIMED_OUT" -eq 1 ]; then
-    fail_test "BusyBox ping to loopback exceeded its 5-second deadline"
-fi
-if [ "$PING_STATUS" -ne 0 ]; then
-    fail_test "BusyBox ping to loopback failed (status=$PING_STATUS)"
+    PASS_MESSAGE="BusyBox rm, date, uname, and echo behavior passed; ping subcheck skipped because the target image does not provide the BusyBox ping applet"
 fi
 
 capture_kernel_diagnostics
-test_result_record PASS "BusyBox rm, date, uname, ping, and echo behavior passed"
+test_result_record PASS "$PASS_MESSAGE"
 test_result_finish

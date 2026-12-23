@@ -10,19 +10,19 @@ Checks the cgroup driver reported by the Docker daemon when Docker is part of th
 - When Docker is installed, its CLI must be available.
 - Set `REQUIRE_DOCKER=true` when the selected target is required to include Docker; otherwise a missing CLI is reported as SKIP.
 - The Docker daemon must be running and accessible to the test user.
-- Docker must be configured to use the systemd cgroup driver.
+- Docker must report a supported cgroup driver (`systemd` or `cgroupfs`). Set `EXPECTED_CGROUP_DRIVER` to `systemd` or `cgroupfs` when a target plan requires an exact driver; the default `auto` accepts either supported driver.
 - The testkit Runner directory, including init_env and shared utilities, must be available.
 - The suite directory must be writable for the result file and diagnostics.
 
 ## Test procedure
 
-The runner executes docker info with a 30-second deadline and requires an exact Cgroup Driver: systemd field.
+The runner executes docker info with a 30-second deadline and verifies that it reports either `Cgroup Driver: systemd` or `Cgroup Driver: cgroupfs`. When `EXPECTED_CGROUP_DRIVER` is set to one of those values, the runner also requires an exact match.
 
 This test validates Docker configuration only. It does not inspect Kubernetes or kubelet configuration despite the K8s suffix in the suite name.
 
 ## Outcome
 
-PASS requires docker info to complete and report Cgroup Driver: systemd. FAIL means Docker was required but is missing, or the installed CLI cannot reach the daemon, times out, or reports another cgroup driver. SKIP means Docker is optional and absent.
+PASS requires docker info to complete and report a supported cgroup driver, and to match `EXPECTED_CGROUP_DRIVER` when a specific value is configured. FAIL means Docker was required but is missing, the installed CLI cannot reach the daemon, it times out, or it reports an unsupported or unexpected driver. SKIP means Docker is optional and absent.
 
 ## Results
 

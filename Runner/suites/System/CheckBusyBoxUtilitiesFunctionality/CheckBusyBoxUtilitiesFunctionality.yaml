@@ -4,12 +4,13 @@
 metadata:
   name: CheckBusyBoxUtilitiesFunctionality
   format: "Lava-Test Test Definition 1.0"
-  description: "Validate selected BusyBox applets and basic command behavior on standalone or symlinked installations"
+  description: "Validate selected BusyBox applets and basic command behavior; check ping when the target BusyBox provides it"
   maintainer:
     - "Qualcomm Linux Testkit"
 
 params:
   REQUIRE_BUSYBOX: "false"
+  REQUIRE_BUSYBOX_PING: "false"
 
 run:
   steps:
@@ -17,7 +18,7 @@ run:
     - cd "$REPO_PATH/Runner/suites/System/CheckBusyBoxUtilitiesFunctionality"
     - rm -f CheckBusyBoxUtilitiesFunctionality.res
     - chmod +x ./run.sh
-    - REQUIRE_BUSYBOX="${REQUIRE_BUSYBOX:-false}" ./run.sh || true
+    - REQUIRE_BUSYBOX="${REQUIRE_BUSYBOX:-false}" REQUIRE_BUSYBOX_PING="${REQUIRE_BUSYBOX_PING:-false}" ./run.sh || true
     - grep -Eq '^CheckBusyBoxUtilitiesFunctionality (PASS|FAIL|SKIP)$' CheckBusyBoxUtilitiesFunctionality.res
     - cat CheckBusyBoxUtilitiesFunctionality.res
     - '"$REPO_PATH/Runner/utils/send-to-lava.sh" CheckBusyBoxUtilitiesFunctionality.res --strict --expected-testcase-id CheckBusyBoxUtilitiesFunctionality'

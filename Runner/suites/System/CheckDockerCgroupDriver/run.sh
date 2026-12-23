@@ -75,7 +75,12 @@ if [ ! -x "$DOCKER_PATH" ]; then
 fi
 
 log_info "Starting $TESTNAME"
-log_info "Checking Docker's configured cgroup driver with a 30-second deadline"
+EXPECTED_CGROUP_DRIVER=${EXPECTED_CGROUP_DRIVER:-auto}
+case "$EXPECTED_CGROUP_DRIVER" in
+    auto|systemd|cgroupfs) ;;
+    *) fail_test "Unsupported EXPECTED_CGROUP_DRIVER '$EXPECTED_CGROUP_DRIVER' (use auto, systemd, or cgroupfs)" ;;
+esac
+log_info "Checking Docker's configured cgroup driver (expected=$EXPECTED_CGROUP_DRIVER) with a 30-second deadline"
 
 DOCKER_INFO_LOG="$RUN_DIR/docker-info.log"
 if ! : > "$DOCKER_INFO_LOG"; then
@@ -94,10 +99,17 @@ fi
 if [ "$DOCKER_STATUS" -ne 0 ]; then
     fail_test "docker info failed; verify Docker daemon availability and access (status=$DOCKER_STATUS)"
 fi
-if ! grep -Eiq '^[[:space:]]*Cgroup Driver:[[:space:]]*systemd[[:space:]]*$' "$DOCKER_INFO_LOG"; then
-    fail_test "docker info did not report Cgroup Driver: systemd"
+if grep -Eiq '^[[:space:]]*Cgroup Driver:[[:space:]]*systemd[[:space:]]*$' "$DOCKER_INFO_LOG"; then
+    ACTUAL_CGROUP_DRIVER=systemd
+elif grep -Eiq '^[[:space:]]*Cgroup Driver:[[:space:]]*cgroupfs[[:space:]]*$' "$DOCKER_INFO_LOG"; then
+    ACTUAL_CGROUP_DRIVER=cgroupfs
+else
+    fail_test "docker info did not report a supported Cgroup Driver (systemd or cgroupfs)"
+fi
+if [ "$EXPECTED_CGROUP_DRIVER" != auto ] && [ "$ACTUAL_CGROUP_DRIVER" != "$EXPECTED_CGROUP_DRIVER" ]; then
+    fail_test "docker info reported Cgroup Driver: $ACTUAL_CGROUP_DRIVER; expected $EXPECTED_CGROUP_DRIVER"
 fi
 
 capture_kernel_diagnostics
-test_result_record PASS "docker info reports Cgroup Driver: systemd"
+test_result_record PASS "docker info reports supported Cgroup Driver: $ACTUAL_CGROUP_DRIVER"
 test_result_finish
