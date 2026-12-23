@@ -1,0 +1,21 @@
+metadata:
+  name: BTI_Concurrency_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate user-space BTI for many tasks: workers on every online CPU, migrating for LOAD_SECONDS under an exec and context-switch load, check the bt VmFlag of PROT_BTI mappings, call a landing pad and expect an indirect call to a non-landing-pad instruction to trap with SIGILL on every CPU"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  WORKERS_PER_CPU: "1"
+  PASSES: "3"
+  LOAD_SECONDS: "30"
+  TIMEOUT: "300"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Concurrency/BTI_Concurrency_Validation
+    - ./run.sh --workers-per-cpu "${WORKERS_PER_CPU}" --passes "${PASSES}" --load-seconds "${LOAD_SECONDS}" --timeout "${TIMEOUT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh BTI_Concurrency_Validation.res || true

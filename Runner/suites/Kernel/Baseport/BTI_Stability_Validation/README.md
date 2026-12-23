@@ -1,7 +1,7 @@
 # BTI_Stability_Validation
 
 Repeats the worker round of
-[BTI_Concurrency_Validation](../BTI_Concurrency_Validation/README.md), one
+[BTI_Concurrency_Validation](../../Concurrency/BTI_Concurrency_Validation/README.md), one
 worker per online CPU, until `--iterations` or `--duration` is reached,
 whichever comes first. Every iteration needs the `bt` VmFlag on every
 guarded mapping, the landing pad accepted and the indirect call without one
@@ -42,7 +42,7 @@ capability is system-wide only when every core type has it).
 | `--timeout` | 300 | Limit per round in seconds |
 
 Prerequisites are those of
-[BTI_Concurrency_Validation](../BTI_Concurrency_Validation/README.md#prerequisites),
+[BTI_Concurrency_Validation](../../Concurrency/BTI_Concurrency_Validation/README.md#prerequisites),
 plus root and a hotpluggable secondary CPU for the hotplug rounds. Evidence
 is under `./results/BTI_Stability_Validation/run-*`, and the result in
 `BTI_Stability_Validation.res`.

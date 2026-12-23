@@ -60,7 +60,7 @@ start, half-run and end values, `resources-series.txt` the health snapshots
 with the line cycles done at each.
 
 Lines are selected as described in
-[GPIO_Line_Concurrent_Request_Validation](../GPIO_Line_Concurrent_Request_Validation/README.md#line-selection),
+[GPIO_Line_Concurrent_Request_Validation](../../Concurrency/GPIO_Line_Concurrent_Request_Validation/README.md#line-selection),
 up to `--lines-per-chip` per chip, or given with `--lines`.
 
 ## Prerequisites

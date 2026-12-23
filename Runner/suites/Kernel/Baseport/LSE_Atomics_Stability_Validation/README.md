@@ -1,7 +1,7 @@
 # LSE_Atomics_Stability_Validation
 
 Repeats the mixed round of
-[LSE_Atomics_Concurrency_Validation](../LSE_Atomics_Concurrency_Validation/README.md)
+[LSE_Atomics_Concurrency_Validation](../../Concurrency/LSE_Atomics_Concurrency_Validation/README.md)
 until `--iterations` or `--duration` is reached, whichever comes first. In
 every iteration one worker pinned to each online CPU increments one shared
 counter with LSE `LDADDAL` and `CASAL`, LL/SC `LDAXR`/`STLXR` and the
@@ -26,7 +26,7 @@ per iteration.
 
 ## Prerequisites
 
-As for [LSE_Atomics_Concurrency_Validation](../LSE_Atomics_Concurrency_Validation/README.md#prerequisites).
+As for [LSE_Atomics_Concurrency_Validation](../../Concurrency/LSE_Atomics_Concurrency_Validation/README.md#prerequisites).
 CPU hotplug needs root and a hotpluggable secondary CPU, otherwise those
 rounds are skipped.
 

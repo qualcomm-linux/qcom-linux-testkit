@@ -25,7 +25,7 @@ configuration gap, or no system-wide support, with the CPU MIDRs (a
 capability is system-wide only when every core type has it).
 
 The loops are run by the bundled `Runner/utils/arm64_hardening_client.py`,
-see [PAuth_Concurrency_Validation](../PAuth_Concurrency_Validation/README.md#prerequisites)
+see [PAuth_Concurrency_Validation](../../Concurrency/PAuth_Concurrency_Validation/README.md#prerequisites)
 for its prerequisites.
 
 ## Usage
