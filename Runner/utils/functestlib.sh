@@ -12362,6 +12362,7 @@ kernel_log_filter_faults() (
                 ;;
             in_atomic\(\):*|preempt_count:*|RCU\ nest\ depth:*|\
             Preemption\ disabled\ at:*|CPU:*|Hardware\ name:*|\
+            Tainted:*|Workqueue:*|Stopper:*|Read\ of\ size*|Write\ of\ size*|\
             Modules\ linked\ in:*|pstate:*|sp\ :*|x[0-9]*|r[0-9]*|\
             Mem\ abort\ info:*|ESR\ =*|EC\ =*|SET\ =*|FSC\ =*|\
             ISV\ =*|ISS\ =*|CM\ =*|user\ pgtable:*|'<TASK>'|'</TASK>')
