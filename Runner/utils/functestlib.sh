@@ -5346,6 +5346,54 @@ dt_list_disabled_compatible_nodes() {
 }
 
 ###############################################################################
+# dt_compatible_node_status <dt-root> <extended-regex>
+# Prints "<node-dir>|<status>" for every device-tree node below <dt-root>
+# with a compatible entry that matches <extended-regex>, whether or not the
+# node is enabled. <status> is okay when the node and all its ancestors are
+# available, otherwise the first other status value found walking up, such
+# as disabled or fail. Returns 0 when a node matches, 1 when none does and 3
+# for missing arguments.
+###############################################################################
+dt_compatible_node_status() {
+    [ -d "${1:-}" ] && [ -n "${2:-}" ] || return 3
+    dcns_root=$(readlink -f "$1") || return 3
+    dcns_found=1
+    dcns_files=$(find "$dcns_root" -type f -name compatible 2>/dev/null | sort)
+    while IFS= read -r dcns_file; do
+        [ -n "$dcns_file" ] || continue
+        dcns_node=${dcns_file%/compatible}
+        tr '\000' '\n' <"$dcns_file" 2>/dev/null | grep -Eq -- "$2" || continue
+        dcns_status=okay
+        dcns_dir=$dcns_node
+        while :; do
+            dcns_value=$(dt_property_text "$dcns_dir" status 2>/dev/null || true)
+            case "$dcns_value" in
+                ''|okay|ok)
+                    ;;
+                *)
+                    dcns_status=$dcns_value
+                    break
+                    ;;
+            esac
+            [ "$dcns_dir" = "$dcns_root" ] && break
+            dcns_dir=${dcns_dir%/*}
+            case "$dcns_dir" in
+                "$dcns_root"|"$dcns_root"/*)
+                    ;;
+                *)
+                    break
+                    ;;
+            esac
+        done
+        printf '%s|%s\n' "$dcns_node" "$dcns_status"
+        dcns_found=0
+    done <<DCNS_FILES
+$dcns_files
+DCNS_FILES
+    return "$dcns_found"
+}
+
+###############################################################################
 # dt_build_runtime_indexes <dt-root> <result-dir>
 # Builds reusable enabled-compatible, provider-property, and platform-device
 # indexes. The files are retained with the suite artifacts for diagnosis.
@@ -9983,6 +10031,146 @@ find_image_firmware() {
 }
 
 ###############################################################################
+# firmware_read_head <firmware-path> <bytes> <output-file>
+# Copies the first <bytes> bytes of an image firmware file to <output-file>,
+# decompressing .xz and .zst files as the firmware loader does, and prints the
+# full uncompressed size in bytes. Returns 0 on success, 1 when the file
+# cannot be read, 2 when the needed decompressor is missing and 3 for invalid
+# arguments.
+###############################################################################
+firmware_read_head() {
+    [ -n "$1" ] && [ -n "$3" ] || return 3
+    case "$2" in
+        ''|*[!0-9]*|0) return 3 ;;
+    esac
+    [ -r "$1" ] || return 1
+    case "$1" in
+        *.xz) frh_tool=xz ;;
+        *.zst) frh_tool=zstd ;;
+        *) frh_tool="" ;;
+    esac
+    if [ -z "$frh_tool" ]; then
+        head -c "$2" "$1" >"$3" 2>/dev/null || return 1
+        frh_size=$(wc -c <"$1" | tr -d ' ')
+    else
+        command -v "$frh_tool" >/dev/null 2>&1 || return 2
+        "$frh_tool" -dc "$1" 2>/dev/null | head -c "$2" >"$3"
+        frh_size=$("$frh_tool" -dc "$1" 2>/dev/null | wc -c | tr -d ' ')
+    fi
+    [ -s "$3" ] && [ -n "$frh_size" ] || return 1
+    printf '%s\n' "$frh_size"
+}
+
+###############################################################################
+# elf32_program_headers <file-head> <full-size> <output-file>
+# Validates an ELF32 header the way the Qualcomm MDT loader does
+# (mdt_header_valid(): ELF magic, 32-byte program headers, and program and
+# section header tables inside the full file) and writes one line per program
+# header: "<index> <type> <offset> <vaddr> <paddr> <filesz> <memsz> <flags>",
+# decimal, little-endian as the loader reads them. <file-head> holds the first
+# bytes of the file and <full-size> is its whole length. Returns 0 on success,
+# 1 when <file-head> is too short to hold the program header table, 2 for a
+# header the loader rejects and 3 for invalid arguments.
+###############################################################################
+elf32_program_headers() {
+    [ -r "$1" ] && [ -n "$3" ] || return 3
+    case "$2" in
+        ''|*[!0-9]*) return 3 ;;
+    esac
+    eph_have=$(wc -c <"$1" | tr -d ' ')
+    [ "$2" -ge 52 ] && [ "$eph_have" -ge 52 ] || return 2
+    od -An -v -tu1 "$1" | awk -v full="$2" -v have="$eph_have" '
+        function u(o, n,   i, v) {
+            v = 0
+            for (i = n - 1; i >= 0; i--) v = v * 256 + b[o + i + 1]
+            return v
+        }
+        { for (i = 1; i <= NF; i++) b[++k] = $i }
+        END {
+            if (b[1] != 127 || b[2] != 69 || b[3] != 76 || b[4] != 70) exit 2
+            phoff = u(28, 4); shoff = u(32, 4)
+            phentsize = u(42, 2); phnum = u(44, 2)
+            shentsize = u(46, 2); shnum = u(48, 2)
+            if (phentsize != 32 || phoff + phnum * 32 > full) exit 2
+            if ((shentsize || shnum) && (shentsize != 40 || shoff + shnum * 40 > full)) exit 2
+            if (phoff + phnum * 32 > have) exit 1
+            for (p = 0; p < phnum; p++) {
+                o = phoff + p * 32
+                printf "%d %.0f %.0f %.0f %.0f %.0f %.0f %.0f\n", p, u(o, 4), u(o + 4, 4),
+                    u(o + 8, 4), u(o + 12, 4), u(o + 16, 4), u(o + 20, 4), u(o + 24, 4)
+            }
+        }
+    ' >"$3"
+}
+
+###############################################################################
+# qcom_mdt_layout <program-headers> <file-size> <carveout-start> <carveout-size>
+# Applies the placement rules of qcom_mdt_load_no_init() to program headers
+# written by elf32_program_headers and prints the result:
+#   relocatable 0|1        any loadable segment has QCOM_MDT_RELOCATABLE
+#   min <addr>             lowest loadable p_paddr
+#   max <addr>             end of the highest loadable segment, 4 KiB aligned
+#   reloc_base <addr>      min for relocatable images, else the carveout start
+#   hash_segment <index>   first segment after the ELF header with the hash
+#                          type, or "none"
+#   first_type <type>      p_type of program header 0
+#   split 0|1              segment data lies beyond the file, so the loader
+#                          reads .bNN files
+#   segment <index> <paddr> <memsz> <filesz> <load-address> ok|outside|filesz
+# A segment is loadable when it is PT_LOAD, not the hash segment and has a
+# nonzero p_memsz. Its load address is the carveout start plus the offset of
+# p_paddr from reloc_base. "outside" means the segment does not fit in the
+# carveout and "filesz" that p_filesz exceeds p_memsz; the kernel refuses to
+# load both. All values are decimal. Returns 0 when every loadable segment can
+# be loaded, 1 when one cannot, 2 when there is no loadable segment and 3 for
+# invalid arguments.
+###############################################################################
+qcom_mdt_layout() {
+    [ -r "$1" ] || return 3
+    case "$2$3$4" in
+        ''|*[!0-9]*) return 3 ;;
+    esac
+    awk -v fsize="$2" -v cstart="$3" -v csize="$4" '
+        function mdt_type(f) { return int(f / 16777216) % 8 }
+        {
+            n++
+            idx[n] = $1; type[n] = $2; off[n] = $3; paddr[n] = $5
+            filesz[n] = $6; memsz[n] = $7; flags[n] = $8
+        }
+        END {
+            reloc = 0; min = -1; max = 0; hash = "none"; is_split = 0; loadable = 0
+            for (i = 1; i <= n; i++) {
+                if (idx[i] > 0 && hash == "none" && mdt_type(flags[i]) == 2) hash = idx[i]
+                if (filesz[i] > 0 && (off[i] > fsize || off[i] + filesz[i] > fsize)) is_split = 1
+                load[i] = type[i] == 1 && mdt_type(flags[i]) != 2 && memsz[i] > 0
+                if (!load[i]) continue
+                loadable++
+                if (int(flags[i] / 134217728) % 2) reloc = 1
+                if (min < 0 || paddr[i] < min) min = paddr[i]
+                top = paddr[i] + memsz[i]
+                top = int((top + 4095) / 4096) * 4096
+                if (top > max) max = top
+            }
+            if (!loadable) exit 2
+            base = reloc ? min : cstart
+            printf "relocatable %d\nmin %.0f\nmax %.0f\nreloc_base %.0f\n", reloc, min, max, base
+            printf "hash_segment %s\nfirst_type %.0f\nsplit %d\n", hash, n ? type[1] : -1, is_split
+            bad = 0
+            for (i = 1; i <= n; i++) {
+                if (!load[i]) continue
+                o = paddr[i] - base
+                verdict = "ok"
+                if (o < 0 || o + memsz[i] > csize) verdict = "outside"
+                else if (filesz[i] > memsz[i]) verdict = "filesz"
+                if (verdict != "ok") bad = 1
+                printf "segment %d %.0f %.0f %.0f %.0f %s\n", idx[i], paddr[i], memsz[i], filesz[i], cstart + o, verdict
+            }
+            exit bad
+        }
+    ' "$1"
+}
+
+###############################################################################
 # smp2p_runtime_devices
 # Prints bound platform-device names owned by the qcom_smp2p driver. Returns 0
 # if at least one device is bound, otherwise 1.
@@ -10455,6 +10643,34 @@ qcom_uefisecapp_efivar() {
 ###############################################################################
 qcom_qtee_bound() {
     [ -e /sys/bus/platform/drivers/qcomtee/qcomtee ]
+}
+
+# remoteproc_for_dt_node <dt-node-dir>
+# Prints the /sys/class/remoteproc entry registered by the device that was
+# probed from <dt-node-dir>. Returns 1 when no remote processor belongs to
+# the node and 3 when the argument is omitted.
+remoteproc_for_dt_node() {
+    [ -n "${1:-}" ] || return 3
+    rfdn_want=$(readlink -f "$1" 2>/dev/null) || return 1
+    for rfdn_path in /sys/class/remoteproc/remoteproc*; do
+        [ -e "$rfdn_path/device/of_node" ] || continue
+        rfdn_node=$(readlink -f "$rfdn_path/device/of_node" 2>/dev/null) || continue
+        [ "$rfdn_node" = "$rfdn_want" ] || continue
+        printf '%s\n' "$rfdn_path"
+        return 0
+    done
+    return 1
+}
+
+# remoteproc_boot_attempted <kernel-log> <remoteprocN>
+# Succeeds when the kernel log shows the remoteproc core starting the given
+# processor ("powering up" or "Booting fw image"), either at registration for
+# auto-booted processors or when started later. A processor whose driver does
+# not auto-boot it and that nothing has started has no such line. Returns 1
+# without a boot attempt and 3 for an unreadable log or missing argument.
+remoteproc_boot_attempted() {
+    [ -r "${1:-}" ] && [ -n "${2:-}" ] || return 3
+    grep -Eq -- "remoteproc $2: (powering up |Booting fw image )" "$1"
 }
 
 # Find the remoteproc path for a given firmware substring (e.g., "adsp", "cdsp", "gdsp").
@@ -11099,6 +11315,75 @@ find_rpmsg_ctrl_for_rproc() (
     done
     return 1
 )
+
+# remoteproc_ipc_edge_channels <remoteproc-sysfs-path> <outfile>
+# Finds the GLINK or SMD edge that the Qualcomm remoteproc drivers register
+# below the remote processor's device while it runs, named
+# "<platform-device>:glink-edge" or "remoteprocN:smd-edge", and prints the
+# edge name. Writes "<edge> <channel>" to <outfile> for each rpmsg channel on
+# that edge. The transports only create a channel device once the remote side
+# opens the channel, so the list shows which channels the remote firmware
+# brought up. The per-edge control devices rpmsg_chrdev, rpmsg_ctrl and
+# rpmsg_ns are left out. Returns 0 with at least one channel, 1 when no edge
+# is registered, 2 when the edge has no channel and 3 for bad arguments.
+remoteproc_ipc_edge_channels() {
+    [ -n "${1:-}" ] && [ -n "${2:-}" ] || return 3
+    : >"$2" || return 3
+    riec_dir=$(readlink -f "$1" 2>/dev/null) || return 1
+    riec_edge=""
+    for riec_candidate in "$riec_dir"/*:glink-edge "$riec_dir"/*:smd-edge; do
+        [ -d "$riec_candidate" ] || continue
+        riec_edge=$riec_candidate
+        break
+    done
+    [ -n "$riec_edge" ] || return 1
+    riec_name=${riec_edge##*/}
+    for riec_channel in "$riec_edge/$riec_name".*; do
+        [ -d "$riec_channel" ] || continue
+        # Device names are <edge>.<channel>.<src>.<dst>.
+        riec_id=${riec_channel##*/}
+        riec_id=${riec_id#"$riec_name".}
+        riec_id=${riec_id%.*.*}
+        case "$riec_id" in
+            ''|rpmsg_chrdev|rpmsg_ctrl|rpmsg_ns)
+                continue
+                ;;
+        esac
+        printf '%s %s\n' "$riec_name" "$riec_id" >>"$2" || return 3
+    done
+    printf '%s\n' "$riec_name"
+    [ -s "$2" ] || return 2
+}
+
+###############################################################################
+# remoteproc_log_failure_evidence <remoteproc-path> <out-dir> [kernel-log]
+# Records and replays to stdout the evidence behind a remote processor
+# failure: its state, recovery setting and the devices registered under it,
+# and the lines of <kernel-log> that name its platform device or the
+# remoteproc instance. Always returns 0, so it never changes the verdict.
+###############################################################################
+remoteproc_log_failure_evidence() {
+    [ -d "$1" ] && [ -n "$2" ] || return 0
+    mkdir -p "$2" 2>/dev/null || return 0
+    rlfe_children=""
+    for rlfe_child in "$1"/*; do
+        [ -d "$rlfe_child" ] || continue
+        rlfe_children="${rlfe_children:+$rlfe_children }${rlfe_child##*/}"
+    done
+    {
+        printf 'state=%s\n' "$(cat "$1/state" 2>/dev/null || printf unreadable)"
+        printf 'recovery=%s\n' "$(cat "$1/recovery" 2>/dev/null || printf unreadable)"
+        printf 'children=%s\n' "${rlfe_children:-none}"
+    } >"$2/remoteproc-sysfs.txt"
+    log_file_with_label REMOTEPROC-SYSFS "$2/remoteproc-sysfs.txt"
+    [ -n "${3:-}" ] && [ -r "$3" ] || return 0
+    rlfe_dev=$(readlink -f "$1/device" 2>/dev/null) || rlfe_dev=""
+    grep -F -e "${1##*/}:" ${rlfe_dev:+-e "${rlfe_dev##*/}"} "$3" >"$2/remoteproc-kernel.log" 2>/dev/null || true
+    if [ -s "$2/remoteproc-kernel.log" ]; then
+        log_file_with_label REMOTEPROC-KLOG "$2/remoteproc-kernel.log" 20
+    fi
+    return 0
+}
 
 # rpmsg_validate_echo <remoteproc-path> <output-directory>
 # Run an explicitly configured image client against an existing named echo
