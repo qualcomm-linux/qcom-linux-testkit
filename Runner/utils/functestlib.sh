@@ -12756,6 +12756,23 @@ isroot() { uid="$(id -u 2>/dev/null || echo 1)"; [ "$uid" -eq 0 ]; }
 
 iswritabledir() { d="$1"; [ -d "$d" ] && [ -w "$d" ]; }
 
+# file_create_error <file>
+# Create or truncate <file> the way a shell redirect does, which also fails on
+# a filesystem the kernel remounted read-only after an I/O error, where
+# "test -w" on the directory can still pass. A redirect that fails runs
+# nothing, so call this before a command whose stderr or result goes to
+# <file>, to tell an evidence directory that cannot be written from a failed
+# command. Prints nothing and returns 0 when <file> could be created, else
+# prints the shell's error text (e.g. "Read-only file system") and returns 1.
+# shellcheck disable=SC2317
+file_create_error() {
+    if fce_err=$( { : >"$1"; } 2>&1 ); then
+        return 0
+    fi
+    printf '%s\n' "${fce_err##*: }"
+    return 1
+}
+
 mountpointfor() {
   p="$1"
   awk -v p="$p" '
@@ -14448,6 +14465,9 @@ cpu_hotplug_read_state() {
 # $2 - state: 0 or 1
 # $3 - action tag
 # $4 - output directory
+# Returns 0 for an accepted write, 1 for a rejected or timed-out write (its
+# error text on stdout), 2 when the error file cannot be created in out_dir
+# and the write was not made (the reason on stdout).
 # shellcheck disable=SC2317
 cpu_hotplug_write_state() {
     cpu_index="$1"
@@ -14458,6 +14478,12 @@ cpu_hotplug_write_state() {
     err_file="$out_dir/hotplug_cpu${cpu_index}_${action_tag}.err"
 
     rm -f "$err_file" 2>/dev/null
+    # The redirect below would fail before the write is made, which would
+    # read as a rejected request.
+    if ! cpu_evid_err=$(file_create_error "$err_file"); then
+        printf 'the evidence directory %s is not writable (%s)\n' "$out_dir" "${cpu_evid_err:-unknown error}"
+        return 2
+    fi
 
     cpu_write_timeout=6
     if [ "$cpu_state" = 0 ] && [ -n "${CPU_HOTPLUG_DEADLINE:-}" ]; then
@@ -14559,7 +14585,9 @@ cpu_hotplug_cleanup_registered() {
 #
 # Return:
 # 0 - offline request accepted
-# 1 - offline failed with non-EBUSY error
+# 1 - offline failed with a non-EBUSY error, the run deadline was reached, or
+#     the request was not made because the evidence directory is not
+#     writable (logged with log_fail)
 # 2 - offline returned EBUSY after retries; caller may defer and retry later
 # shellcheck disable=SC2317
 cpu_hotplug_try_offline_with_retry() {
@@ -14583,6 +14611,10 @@ cpu_hotplug_try_offline_with_retry() {
         if [ "$offline_rc" -eq 0 ]; then
             log_info "CPU$cpu_index offline request accepted on attempt $attempt"
             return 0
+        fi
+        if [ "$offline_rc" -eq 2 ]; then
+            log_fail "CPU$cpu_index offline request not made: $offline_output"
+            return 1
         fi
  
         log_warn "CPU$cpu_index offline attempt $attempt failed: ${offline_output:-<no stderr>}"
@@ -14867,6 +14899,76 @@ cpu_hotplug_capable_cpus() {
     return "$chcc_found"
 }
 
+# cpu_hotplug_boot_cpu_last <cpu>...
+# Print the CPUs space separated in the given order, with the boot CPU moved
+# to the end. Logical CPU 0 is the boot CPU (arm64 smp_setup_processor_id()
+# maps the booting core to it). Cycling it last keeps a boot CPU that fails
+# to come back from ending a pass before the other CPUs were cycled.
+# Returns 0.
+# shellcheck disable=SC2317
+cpu_hotplug_boot_cpu_last() {
+    chbl_rest=""
+    chbl_boot=""
+    for chbl_cpu in "$@"; do
+        if [ "$chbl_cpu" = 0 ]; then
+            chbl_boot=0
+        else
+            chbl_rest="${chbl_rest:+$chbl_rest }$chbl_cpu"
+        fi
+    done
+    printf '%s\n' "$chbl_rest${chbl_boot:+${chbl_rest:+ }$chbl_boot}"
+}
+
+# cpu_hotplug_without_boot_cpu <cpu>...
+# Print the CPUs space separated in the given order without the boot CPU
+# (logical CPU 0), for a suite that leaves it out unless selected. Returns 0
+# when the boot CPU was in the list, 1 when it was not.
+# shellcheck disable=SC2317
+cpu_hotplug_without_boot_cpu() {
+    chwb_rest=""
+    chwb_found=1
+    for chwb_cpu in "$@"; do
+        if [ "$chwb_cpu" = 0 ]; then
+            chwb_found=0
+        else
+            chwb_rest="${chwb_rest:+$chwb_rest }$chwb_cpu"
+        fi
+    done
+    printf '%s\n' "$chwb_rest"
+    return "$chwb_found"
+}
+
+# cpu_hotplug_boot_cpu_lost [cpu]...
+# Print why the run left the system degraded and return 0 when the boot CPU
+# (logical CPU 0) has an online control that reads 0. Call it after restoring
+# the CPUs, with the CPUs the run cycled: a boot CPU the run did not cycle
+# was not lost by it. Returns 1 when the boot CPU is online, not
+# hot-pluggable, or not among the given CPUs.
+# shellcheck disable=SC2317
+cpu_hotplug_boot_cpu_lost() {
+    if [ "$#" -gt 0 ]; then
+        case " $* " in
+            *" 0 "*) ;;
+            *) return 1 ;;
+        esac
+    fi
+    [ -e "$(cpu_hotplug_control_file 0)" ] || return 1
+    [ "$(cpu_hotplug_read_state 0)" = 0 ] || return 1
+    printf 'the boot CPU0 is still offline, it stays offline until reboot and later tests in this boot run without it\n'
+}
+
+# cpu_hotplug_boot_cpu_offline_note <online-cpu-list>
+# Print a note and return 0 when the boot CPU (logical CPU 0) has an online
+# control but is not in <online-cpu-list>, the online mask at the start of a
+# run: an earlier test of this boot left it offline, and this run cannot
+# cycle it. Returns 1 otherwise.
+# shellcheck disable=SC2317
+cpu_hotplug_boot_cpu_offline_note() {
+    [ -e "$(cpu_hotplug_control_file 0)" ] || return 1
+    ! expand_cpu_list "$1" | grep -qx 0 || return 1
+    printf 'the boot CPU0 is offline before the run (online CPUs %s): it was taken offline earlier in this boot, and this run does not cycle it\n' "$1"
+}
+
 # cpu_hotplug_timed_write <cpu> <0|1> <result-file> <timeout-seconds> [control-file]
 # Write the CPU online control in a bounded child shell that reads the clock
 # right before and after the write, so the 1 s polling of the timeout helper
@@ -14874,13 +14976,19 @@ cpu_hotplug_capable_cpus() {
 # calibrate the clock and shell overhead against a regular file.
 # Stdout: elapsed nanoseconds. Stderr: the write error text.
 # Returns: 0 for an accepted write, 1 for a rejected write or a missing
-# nanosecond clock, 124 when the write did not return within the timeout.
+# nanosecond clock, 2 when <result-file>.err cannot be created (the
+# evidence directory is not writable) and the write was not made, 124 when
+# the write did not return within the timeout.
 # Side effects: replaces <result-file> and <result-file>.err/.process.
 # shellcheck disable=SC2317
 cpu_hotplug_timed_write() {
     chtw_file="${5:-$(cpu_hotplug_control_file "$1")}"
     chtw_result="$3"
     rm -f "$chtw_result" "$chtw_result.err"
+    if ! chtw_evid=$(file_create_error "$chtw_result.err"); then
+        printf 'the evidence directory %s is not writable (%s), the write of %s to %s was not made\n' "$(dirname "$chtw_result")" "${chtw_evid:-unknown error}" "$2" "$chtw_file" >&2
+        return 2
+    fi
     # shellcheck disable=SC2016 # Positional arguments belong to the child shell.
     run_with_bounded_timeout_capture "$4" "$chtw_result.process" sh -c '
         t0=$(date +%s%N)
@@ -14946,6 +15054,10 @@ cpu_hotplug_cycle_once() {
     chco_log="$chco_dir/cpu$chco_cpu-offline.log"
     chco_pol=$(readlink -f "/sys/devices/system/cpu/cpu$chco_cpu/cpufreq" 2>/dev/null || true)
     chco_midr=$(cpu_midr_el1 "$chco_cpu" || true)
+    if ! chco_evid=$(file_create_error "$chco_log"); then
+        printf 'offline request not made: the evidence directory %s is not writable (%s)\n' "$chco_dir" "${chco_evid:-unknown error}"
+        return 1
+    fi
     if ! cpu_hotplug_try_offline_with_retry "$chco_cpu" 3 1 "$chco_dir" >"$chco_log" 2>&1; then
         printf 'offline request failed: %s\n' "$(grep -E 'FAIL|WARN' "$chco_log" | tail -n 1 | sed 's/^.*\] *//')"
         return 1
@@ -14972,10 +15084,18 @@ cpu_hotplug_cycle_once() {
                 ;;
         esac
     fi
-    if ! chco_out=$(cpu_hotplug_write_state "$chco_cpu" 1 online "$chco_dir" 2>&1); then
-        printf 'online request failed: %s\n' "${chco_out:-no error text}"
-        return 1
-    fi
+    chco_out=$(cpu_hotplug_write_state "$chco_cpu" 1 online "$chco_dir" 2>&1)
+    case $? in
+        0) ;;
+        2)
+            printf 'online request not made: %s\n' "$chco_out"
+            return 1
+            ;;
+        *)
+            printf 'online request failed: %s\n' "${chco_out:-no error text}"
+            return 1
+            ;;
+    esac
     chco_state=$(cpu_hotplug_read_state "$chco_cpu")
     if [ "$chco_state" != 1 ]; then
         printf 'cpu%s/online reads "%s" after online\n' "$chco_cpu" "$chco_state"
@@ -16019,21 +16139,79 @@ kernel_cmdline_param() {
     ' /proc/cmdline
 }
 
-# kernel_boot_log_capture <output-file>
-# Save the kernel log of the current boot with "[seconds.fraction]" monotonic
-# timestamps. Prefers journalctl -k -b -o short-monotonic, which keeps early
-# boot after the dmesg ring buffer wraps, then dmesg. Returns 0 when the saved
-# log reaches the boot banner, 2 when it is unavailable or no longer covers
-# early boot.
-# shellcheck disable=SC2317
+# kernel_boot_log_capture <output-file> [printk]
+# Save the kernel log of the current boot with "[seconds.fraction]" leading
+# timestamps and set KERNEL_BOOT_LOG_SOURCE to the source used.
+# Default mode: prefers journalctl -k -b -o short-monotonic, which keeps early
+# boot after the dmesg ring buffer wraps, then dmesg. short-monotonic prints
+# when journald received each message, not its printk time, so use this mode
+# only for message content.
+# "printk" mode: the timestamps are the kernel printk times. Prefers dmesg
+# when its boot banner is timestamped, then the journal's
+# _SOURCE_BOOTTIME_TIMESTAMP (or the older _SOURCE_MONOTONIC_TIMESTAMP) of
+# each kernel record, which journald copies from /dev/kmsg. Use this mode to
+# measure intervals between boot messages.
+# Returns 0 when the saved log reaches the boot banner, 2 when it is
+# unavailable or no longer covers early boot.
+# shellcheck disable=SC2317,SC2034 # KERNEL_BOOT_LOG_SOURCE is read by the caller.
 kernel_boot_log_capture() {
+    KERNEL_BOOT_LOG_SOURCE=none
     : >"$1" 2>/dev/null || return 2
     kblc_banner='Booting Linux on physical CPU|Linux version '
+    if [ "${2:-}" = "printk" ]; then
+        kblc_stamped="^\\[ *[0-9]+\\.[0-9]+\\] .*($kblc_banner)"
+        if command -v dmesg >/dev/null 2>&1; then
+            dmesg >"$1" 2>/dev/null || : >"$1"
+            if grep -Eq "$kblc_stamped" "$1" 2>/dev/null; then
+                KERNEL_BOOT_LOG_SOURCE=dmesg
+                return 0
+            fi
+        fi
+        command -v journalctl >/dev/null 2>&1 || return 2
+        for kblc_fields in \
+            --output-fields=_SOURCE_BOOTTIME_TIMESTAMP,_SOURCE_MONOTONIC_TIMESTAMP,MESSAGE ""; do
+            # shellcheck disable=SC2086 # empty kblc_fields drops the option
+            journalctl -k -b -o export --no-pager $kblc_fields 2>/dev/null |
+                awk '
+                    function flush(t, n) {
+                        if (have_msg) {
+                            t = (boot != "") ? boot : mono
+                            if (t ~ /^[0-9]+$/) {
+                                n = length(t)
+                                if (n < 7) {
+                                    t = substr("0000000", 1, 7 - n) t
+                                    n = 7
+                                }
+                                printf "[%5s.%s] %s\n", substr(t, 1, n - 6), substr(t, n - 5), msg
+                            } else {
+                                print msg
+                            }
+                        }
+                        boot = ""
+                        mono = ""
+                        msg = ""
+                        have_msg = 0
+                    }
+                    $0 == "" { flush(); next }
+                    index($0, "_SOURCE_BOOTTIME_TIMESTAMP=") == 1 { boot = substr($0, 28); next }
+                    index($0, "_SOURCE_MONOTONIC_TIMESTAMP=") == 1 { mono = substr($0, 29); next }
+                    index($0, "MESSAGE=") == 1 { msg = substr($0, 9); have_msg = 1; next }
+                    END { flush() }
+                ' >"$1" 2>/dev/null || : >"$1"
+            if grep -Eq "$kblc_stamped" "$1" 2>/dev/null; then
+                KERNEL_BOOT_LOG_SOURCE=journal-printk
+                return 0
+            fi
+        done
+        return 2
+    fi
     if command -v journalctl >/dev/null 2>&1; then
         journalctl -k -b -o short-monotonic --no-pager >"$1" 2>/dev/null || : >"$1"
+        KERNEL_BOOT_LOG_SOURCE=journal-receive
     fi
     if ! grep -Eq "$kblc_banner" "$1" 2>/dev/null && command -v dmesg >/dev/null 2>&1; then
         dmesg >"$1" 2>/dev/null || : >"$1"
+        KERNEL_BOOT_LOG_SOURCE=dmesg
     fi
     grep -Eq "$kblc_banner" "$1" 2>/dev/null || return 2
     return 0

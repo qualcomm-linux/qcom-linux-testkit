@@ -454,14 +454,30 @@ hardening_hotplug_candidate() {
 # Sets HARDENING_REASON. Returns 0 when the CPU reached the state, 1 otherwise.
 hardening_cpu_set_online() {
     if [ "$2" -eq 0 ]; then
+        # The error file of the first attempt: when it cannot be created the
+        # request is not made and no .err file names the reason.
+        if ! hcso_err=$(file_create_error "$3/hotplug_cpu$1_offline_attempt1.err"); then
+            HARDENING_REASON="CPU$1 offline request not made: the evidence directory $3 is not writable (${hcso_err:-unknown error})"
+            return 1
+        fi
         cpu_hotplug_record_offlined_cpu "$1"
         if ! cpu_hotplug_try_offline_with_retry "$1" 3 1 "$3"; then
             HARDENING_REASON="CPU$1 could not be taken offline, see $3/hotplug_cpu$1_*.err"
             return 1
         fi
-    elif ! hcso_err=$(cpu_hotplug_write_state "$1" 1 online "$3" 2>&1); then
-        HARDENING_REASON="CPU$1 could not be brought back online: ${hcso_err:-write to $(cpu_hotplug_control_file "$1") failed}"
-        return 1
+    else
+        hcso_err=$(cpu_hotplug_write_state "$1" 1 online "$3" 2>&1)
+        case $? in
+            0) ;;
+            2)
+                HARDENING_REASON="CPU$1 online request not made: $hcso_err"
+                return 1
+                ;;
+            *)
+                HARDENING_REASON="CPU$1 could not be brought back online: ${hcso_err:-write to $(cpu_hotplug_control_file "$1") failed}"
+                return 1
+                ;;
+        esac
     fi
     hcso_deadline=$(($(get_monotonic_seconds) + 10))
     while :; do

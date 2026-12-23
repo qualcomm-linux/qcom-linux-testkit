@@ -57,7 +57,8 @@ Usage: $0 [--iterations N] [--duration S] [--cpus LIST] [--timeout S] [--idle-wa
 
   --iterations N  Offline/online cycles per CPU, 1 to 10000 (default $ITERATIONS)
   --duration S    Run iterations until S seconds have passed instead of a
-                  fixed count, 0 to 86400 (default $DURATION, use --iterations)
+                  fixed count, 0 to 86400 (default $DURATION, use --iterations),
+                  must be below --timeout
   --cpus LIST     Hot-pluggable CPUs to cycle, Linux CPU list such as 1-3,5
                   (default: every online CPU with a writable cpuN/online)
   --timeout S     Bound for the whole run, 60 to 86400 (default $TIMEOUT)
@@ -109,6 +110,9 @@ check_range --iterations "$ITERATIONS" 1 10000
 check_range --duration "$DURATION" 0 86400
 check_range --timeout "$TIMEOUT" 60 86400
 check_range --idle-wait "$IDLE_WAIT" 1 60
+if [ "$DURATION" -gt 0 ] && [ "$DURATION" -ge "$TIMEOUT" ]; then
+    test_result_finish FAIL "--duration $DURATION must be below --timeout $TIMEOUT, which bounds the whole run, set --timeout (HOTPLUG_TIMEOUT) above the duration plus one iteration"
+fi
 
 if ! CHECK_DEPS_NO_EXIT=1 check_dependencies awk grep sed tr cat sort taskset wc find date sleep readlink; then
     test_result_finish SKIP "Image-provided utilities for CPU hotplug are unavailable (awk grep sed tr cat sort taskset wc find date sleep readlink)"
@@ -147,12 +151,17 @@ if [ -n "$SEL_CPUS" ]; then
 else
     SELECTED=$CAPABLE
 fi
+# shellcheck disable=SC2086 # Split the CPU list.
+SELECTED=$(cpu_hotplug_boot_cpu_last $SELECTED)
 sel_count=$(printf '%s\n' "$SELECTED" | wc -w | tr -d '[:space:]')
 if [ "$sel_count" -ge "$online_count" ]; then
     log_info "Every online CPU is hot-pluggable, they are cycled one at a time so $((online_count - 1)) stay online"
 fi
 log_info "Kernel: $(uname -r) cpuidle driver: $(read_first_line /sys/devices/system/cpu/cpuidle/current_driver || true) online: $BASE_ONLINE"
-log_info "Hot-pluggable CPUs: $CAPABLE, cycled: $SELECTED"
+log_info "Hot-pluggable CPUs: $CAPABLE, cycled in order: $SELECTED (boot CPU last)"
+if boot_off=$(cpu_hotplug_boot_cpu_offline_note "$BASE_ONLINE"); then
+    log_warn "$boot_off"
+fi
 
 cpu_hotplug_reset_registry
 # cleanup
@@ -192,20 +201,52 @@ first_fail=""
 warm=""
 iter=0
 cycles_ok=0
+iter_max_s=0
+# A later iteration can take longer than the longest so far: every cycled CPU
+# may add up to --idle-wait seconds of idle-entry wait and 3 s of EBUSY
+# offline retries (cpu_hotplug_cycle_once).
+iter_margin_s=$((sel_count * (IDLE_WAIT + 3)))
+# Without that margin left after --duration, the run would stop short of it.
+if [ "$DURATION" -gt 0 ] && [ $((DURATION + iter_margin_s)) -ge "$TIMEOUT" ]; then
+    test_result_finish FAIL "--duration $DURATION plus the $iter_margin_s s iteration margin ($sel_count CPUs x (--idle-wait $IDLE_WAIT + 3 s)) must be below --timeout $TIMEOUT, or the run stops before the duration; set --timeout (HOTPLUG_TIMEOUT) above $((DURATION + iter_margin_s)) plus one iteration or lower --duration"
+fi
+partial=""
+short=""
 
 while :; do
     iter=$((iter + 1))
+    iter_start=$(get_monotonic_seconds)
     if [ "$DURATION" -gt 0 ]; then
-        [ "$iter" -eq 1 ] || [ $(($(get_monotonic_seconds) - start_s)) -lt "$DURATION" ] || break
+        if [ "$iter" -gt 1 ]; then
+            [ $((iter_start - start_s)) -lt "$DURATION" ] || break
+            # Do not start an iteration that the run bound could cut short.
+            if [ $((iter_start + iter_max_s + iter_margin_s)) -ge "$deadline" ]; then
+                log_warn "Stopping at $((iter_start - start_s)) s of --duration $DURATION: the next iteration (longest so far $iter_max_s s plus a $iter_margin_s s margin) could reach --timeout $TIMEOUT"
+                short=", stopped at $((iter_start - start_s)) s before --duration $DURATION to stay within --timeout $TIMEOUT"
+                break
+            fi
+        fi
     else
         [ "$iter" -le "$ITERATIONS" ] || break
     fi
     mark=$(kernel_log_mark 2>/dev/null || printf '0\n')
+    iter_ok=""
     for hp_cpu in $SELECTED; do
-        if [ "$(get_monotonic_seconds)" -ge "$deadline" ]; then
+        now_s=$(get_monotonic_seconds)
+        if [ "$now_s" -ge "$deadline" ]; then
+            # Once --duration has passed, the run bound only ends the run.
+            if [ "$DURATION" -gt 0 ] && [ $((now_s - start_s)) -ge "$DURATION" ]; then
+                partial="iteration $iter reached --timeout $TIMEOUT before CPU$hp_cpu, after --duration $DURATION had passed"
+                log_warn "Ending the run: $partial, the incomplete iteration is not counted"
+                break
+            fi
             first_fail="$iter: run deadline of $TIMEOUT s reached before CPU$hp_cpu"
             break
         fi
+        # The console log is the only evidence left when the boot CPU does
+        # not come back or the kernel panics bringing it online.
+        [ "$hp_cpu" != 0 ] ||
+            log_info "Iteration $iter: CPUs ${iter_ok:-none} passed in this iteration, $cycles_ok cycles so far, cycling the boot CPU0 now"
         base_freq=$(cpufreq_cpu_policy_state "$hp_cpu" || true)
         base_idle=$(cpuidle_cpu_state_signature "$hp_cpu" || true)
         cpu_hotplug_record_offlined_cpu "$hp_cpu"
@@ -260,6 +301,7 @@ while :; do
         fi
         printf '%s\t%s\tPASS\t%s\n' "$iter" "$hp_cpu" "${detail# }" >>"$CYCLES"
         cycles_ok=$((cycles_ok + 1))
+        iter_ok="${iter_ok:+$iter_ok }$hp_cpu"
     done
     if kernel_log_since "$mark" "$OUT_DIR/kernel-iter$iter.log" 2>/dev/null; then
         if cpu_hotplug_scan_kernel_faults "$OUT_DIR/kernel-iter$iter.log" "$OUT_DIR/kernel-faults-iter$iter.log" "$OUT_DIR/kernel-other-iter$iter.log"; then
@@ -284,14 +326,23 @@ while :; do
     fi
     log_info "Iteration $iter: $cycles_ok cycles passed so far, $snap"
     [ -z "$first_fail" ] || break
+    [ -z "$partial" ] || break
+    iter_s=$(($(get_monotonic_seconds) - iter_start))
+    [ "$iter_s" -le "$iter_max_s" ] || iter_max_s=$iter_s
 done
 iter_done=$iter
 [ -n "$first_fail" ] || iter_done=$((iter - 1))
+elapsed_s=$(($(get_monotonic_seconds) - start_s))
 
+# Restore before the verdict, so it can say whether the boot CPU came back.
+restore_ok=1
+cpu_hotplug_cleanup_registered || restore_ok=0
+# shellcheck disable=SC2086 # Split the CPU list.
+boot_lost=$(cpu_hotplug_boot_cpu_lost $SELECTED || true)
 if [ -n "$first_fail" ]; then
-    test_result_record FAIL "First failing iteration $first_fail, see $CYCLES"
+    test_result_record FAIL "First failing iteration $first_fail${boot_lost:+, $boot_lost}, see $CYCLES"
 else
-    test_result_record PASS "$iter_done iterations, $cycles_ok offline/online cycles on CPUs $SELECTED: each CPU left and rejoined the online mask, ran a pinned task again and got its CPUFreq policy and cpuidle states back"
+    test_result_record PASS "$iter_done iterations in $elapsed_s s$short, $cycles_ok offline/online cycles on CPUs $SELECTED: each CPU left and rejoined the online mask, ran a pinned task again and got its CPUFreq policy and cpuidle states back"
 fi
 
 # Resource health from the end of the first (warm-up) iteration to the end.
@@ -326,12 +377,17 @@ if [ "$iter_done" -ge 2 ] && [ -n "$warm" ]; then
     fi
 fi
 
-if ! cpu_hotplug_cleanup_registered; then
-    test_result_record FAIL "Not every CPU could be brought back online"
+if [ "$restore_ok" -eq 0 ]; then
+    test_result_record FAIL "Not every CPU could be brought back online${boot_lost:+, $boot_lost}"
 fi
 final_online=$(read_first_line /sys/devices/system/cpu/online)
 if [ "$final_online" != "$BASE_ONLINE" ]; then
     test_result_record FAIL "Online CPUs are '$final_online' after the run, expected '$BASE_ONLINE'"
 fi
 
+if [ "$restore_ok" -eq 0 ]; then
+    # The failed restore makes shared finalization replace the verdict line,
+    # keep the first failure, which names a lost boot CPU, in it instead.
+    test_result_finish FAIL "$(test_result_default_message FAIL)"
+fi
 test_result_finish
