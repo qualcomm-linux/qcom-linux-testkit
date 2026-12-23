@@ -205,13 +205,16 @@ log_info "SCM waitqueue: $waitq"
 
 if [ -n "$mark" ] && kernel_log_since "$mark" "$OUT_DIR/kernel-during-test.log" 2>/dev/null; then
     qcom_scm_log_errors "$OUT_DIR/kernel-during-test.log" "$OUT_DIR/scm-errors.log" || true
-    kernel_log_filter_faults "$OUT_DIR/kernel-during-test.log" 'qcom_scm|qseecom|qcuefi' >"$OUT_DIR/kernel-faults.log" || true
+    kernel_fault_report "$OUT_DIR/kernel-during-test.log" 'qcom_scm|qseecom|qcuefi' "$OUT_DIR" "the SCM call path"
+    faults=$?
     if [ -s "$OUT_DIR/scm-errors.log" ]; then
         test_result_record FAIL "qcom_scm logged an error during the SCM calls: $(head -n 1 "$OUT_DIR/scm-errors.log")"
-    elif [ -s "$OUT_DIR/kernel-faults.log" ]; then
+    elif [ "$faults" -eq 0 ]; then
         test_result_record FAIL "The kernel faulted in the SCM call path: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
+    elif [ "$faults" -eq 2 ]; then
+        : # kernel_fault_report warned that the log could not be checked, no PASS
     else
-        test_result_record PASS "The kernel logged no SCM error or fault during the calls"
+        test_result_record PASS "The kernel logged no SCM error, and no fault in the SCM call path, during the calls"
     fi
 else
     log_warn "Kernel log is unavailable, SCM errors during the calls were not checked"

@@ -9,7 +9,7 @@
 # must succeed, the
 # SCM calls must be issued from several CPUs and all complete with a zero
 # result, no call or waitqueue sleep may be left unfinished, and the kernel
-# must log no SCM error, fault or hung task.
+# must log no SCM error, and no fault or hung task in the SCM call path.
 
 SCRIPT_DIR="$(
     cd "$(dirname "$0")" || exit 1
@@ -519,16 +519,18 @@ log_info "SCM waitqueue: $(awk '$1 == "WAITQ" { print $2 " sleep(s), " $3 " resu
 
 if [ -n "$mark" ] && kernel_log_since "$mark" "$OUT_DIR/kernel-during-test.log" 2>/dev/null; then
     qcom_scm_log_errors "$OUT_DIR/kernel-during-test.log" "$OUT_DIR/scm-errors.log" || true
-    grep -iE 'blocked for more than|soft lockup|hung_task' "$OUT_DIR/kernel-during-test.log" >"$OUT_DIR/hangs.log" || true
-    kernel_log_filter_faults "$OUT_DIR/kernel-during-test.log" 'qcom_scm|qseecom|qcuefi|qcomtee' >"$OUT_DIR/kernel-faults.log" || true
+    # Hung tasks, lockups and stalls are fault blocks too: they count when
+    # their stack is in the SCM path and are reported, not counted, otherwise.
+    kernel_fault_report "$OUT_DIR/kernel-during-test.log" 'qcom_scm|qseecom|qcuefi|qcomtee' "$OUT_DIR" "the concurrent SCM calls"
+    faults=$?
     if [ -s "$OUT_DIR/scm-errors.log" ]; then
         test_result_record FAIL "qcom_scm logged an error during the concurrent calls: $(head -n 1 "$OUT_DIR/scm-errors.log")"
-    elif [ -s "$OUT_DIR/hangs.log" ]; then
-        test_result_record FAIL "A task hung during the concurrent SCM calls: $(head -n 1 "$OUT_DIR/hangs.log")"
-    elif [ -s "$OUT_DIR/kernel-faults.log" ]; then
-        test_result_record FAIL "The kernel faulted in the SCM call path: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
+    elif [ "$faults" -eq 0 ]; then
+        test_result_record FAIL "The kernel faulted or a task hung in the SCM call path: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
+    elif [ "$faults" -eq 2 ]; then
+        : # kernel_fault_report warned that the log could not be checked, no PASS
     else
-        test_result_record PASS "The kernel logged no SCM error, fault or hung task during the concurrent calls"
+        test_result_record PASS "The kernel logged no SCM error, and no fault or hung task in the SCM call path, during the concurrent calls"
     fi
 else
     log_warn "Kernel log is unavailable, SCM errors during the concurrent calls were not checked"

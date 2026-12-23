@@ -343,7 +343,7 @@ else
 fi
 
 if kernel_log_since "$LOG_MARK" "$OUT_DIR/kernel-during-test.log"; then
-    kernel_log_filter_faults "$OUT_DIR/kernel-during-test.log" 'qcom_eud|eud_' >"$OUT_DIR/kernel-faults.log" || true
+    kernel_fault_report "$OUT_DIR/kernel-during-test.log" 'qcom_eud|eud_' "$OUT_DIR" "the EUD driver"
     grep -E "qcom_eud|$eud_name" "$OUT_DIR/kernel-during-test.log" |
         grep -Ev "$EUD_EXPECTED_MSG" |
         grep -Ei 'fail|error|unable|timed out|not supported' >>"$OUT_DIR/kernel-faults.log" || true

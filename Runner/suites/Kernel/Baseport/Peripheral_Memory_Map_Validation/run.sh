@@ -166,8 +166,9 @@ unverified=$(wc -l <"$OUT_DIR/unverified.txt" | tr -d ' ')
 log_info "Checked $checked driver-claimed regions, $amba_checked of them from AMBA (CoreSight) devices, see checked.txt"
 
 if kernel_log_since "$LOG_MARK" "$OUT_DIR/kernel-during-test.log" 2>/dev/null; then
-    kernel_log_filter_faults "$OUT_DIR/kernel-during-test.log" 'r_show|r_start|r_next|iomem' >"$OUT_DIR/kernel-faults.log" || true
-    if [ -s "$OUT_DIR/kernel-faults.log" ]; then
+    # Whole symbols only: dev_attr_show or hrtimer_start are not /proc/iomem.
+    # kernel_fault_report itself warns when the log cannot be checked.
+    if kernel_fault_report "$OUT_DIR/kernel-during-test.log" '(^|[^[:alnum:]_])(r_show|r_start|r_next)\+|iomem' "$OUT_DIR" "the /proc/iomem reads"; then
         test_result_record FAIL "Reading /proc/iomem faulted the kernel: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
     fi
 else
