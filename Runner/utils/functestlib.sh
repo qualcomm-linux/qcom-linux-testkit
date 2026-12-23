@@ -5882,6 +5882,32 @@ device_driver_availability() {
     return 1
 }
 
+# device_driver_control_device [bus]
+# Print a device on [bus] (default platform) that is bound to a driver and
+# whose modalias resolves through the image's alias database, for use as the
+# <control-device-dir> of device_driver_availability and device_unbound_reason.
+# At most 32 candidates are resolved. Returns 1 when no device qualifies or
+# modprobe -R is unavailable.
+device_driver_control_device() {
+    ddcd_tries=0
+    for ddcd_dev in /sys/bus/"${1:-platform}"/devices/*; do
+        [ -L "$ddcd_dev/driver" ] || continue
+        ddcd_alias=$(cat "$ddcd_dev/modalias" 2>/dev/null) || continue
+        [ -n "$ddcd_alias" ] || continue
+        ddcd_tries=$((ddcd_tries + 1))
+        [ "$ddcd_tries" -le 32 ] || return 1
+        kernel_modules_for_modalias "$ddcd_alias" >/dev/null 2>&1
+        case $? in
+            0)
+                readlink -f "$ddcd_dev"
+                return 0
+                ;;
+            2) return 1 ;;
+        esac
+    done
+    return 1
+}
+
 # device_unbound_reason <device-dir> <kernel-log> <control-device-dir> [devices-deferred-file] [modules-dir]
 # Tell why the device <device-dir> has no driver bound. Prints one
 # "<class> <detail>" line:
@@ -16582,17 +16608,19 @@ count_interrupt_cpu_counts() {
 # Partition / mount validation helpers
 # ---------------------------------------------------------------------------
 
-# Check whether a mountpoint exists in /proc/mounts.
+# partition_mount_exists <mountpoint> [mounts-file]
+# Check whether a mountpoint exists in [mounts-file] (default /proc/mounts).
 partition_mount_exists() {
     part_path="$1"
+    part_mounts="${2:-/proc/mounts}"
 
     [ -n "$part_path" ] || return 1
-    [ -r /proc/mounts ] || return 1
+    [ -r "$part_mounts" ] || return 1
 
     awk -v p="$part_path" '
         $2 == p { found=1; exit }
         END { exit(found ? 0 : 1) }
-    ' /proc/mounts 2>/dev/null
+    ' "$part_mounts" 2>/dev/null
 }
 
 # Print the mount source for a mountpoint.
