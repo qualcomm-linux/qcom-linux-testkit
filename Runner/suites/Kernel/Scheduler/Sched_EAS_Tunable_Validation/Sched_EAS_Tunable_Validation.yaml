@@ -1,0 +1,23 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: sched-eas-tunable-validation
+    description: "Functional validation of the sched_energy_aware tunable ABI: default, 0/1 write and readback, invalid writes, toggle cycling with capacity and energy model cross-check, restore. Default build."
+    os:
+        - linux
+    scope:
+        - functional
+    level: functional
+    area: Kernel/Scheduler
+    requirements:
+        - PR54687
+
+params:
+    CYCLES: "10"
+    EXPECT_DEFAULT: "1"
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Scheduler/Sched_EAS_Tunable_Validation
+        - ./run.sh --cycles "${CYCLES}" --expect-default "${EXPECT_DEFAULT}" || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Sched_EAS_Tunable_Validation.res || true
