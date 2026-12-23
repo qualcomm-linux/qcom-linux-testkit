@@ -18933,6 +18933,33 @@ system_resource_trend_growth() {
         }'
 }
 
+# system_resource_series_count_rate <series-file>
+# Print the counts per second, with three decimals, of a "<count>
+# <system_resource_snapshot> mono_ms=<get_monotonic_ms>" series, from its
+# first to its last numbered sample with a mono_ms field, for example
+# iterations per second to turn a system_resource_step_rate per count into
+# a rate per second. Returns 1 when fewer than two such samples exist or no
+# time passed between them.
+# shellcheck disable=SC2317
+system_resource_series_count_rate() {
+    awk '
+        $1 ~ /^[0-9]+$/ {
+            for (f = 2; f <= NF; f++) {
+                if ($f ~ /^mono_ms=[0-9]+$/) {
+                    ms = substr($f, 9) + 0
+                    if (!n++) { c0 = $1; m0 = ms }
+                    c1 = $1
+                    m1 = ms
+                    break
+                }
+            }
+        }
+        END {
+            if (n < 2 || m1 <= m0) exit 1
+            printf "%.3f\n", (c1 - c0) * 1000 / (m1 - m0)
+        }' "$1"
+}
+
 # system_resource_series_field <series-file> <counter>
 # Print one counter of a "<count> <system_resource_snapshot>" series on one
 # line, as "<count>:<value>" pairs, for the console log of a stability run.
@@ -19184,6 +19211,42 @@ kernel_log_new_errors() {
     fi
     [ -s "$4" ] && return 0
     return 1
+}
+
+# kernel_log_record_new_errors <before-dir> <after-dir> <module-regex> <output> <label> [line-regex] [fault-regex]
+# Record the kernel log verdict of a test step with test_result_record,
+# using kernel_log_new_errors against the scan_dmesg_errors baseline in
+# <before-dir>: FAIL with the first new error and the new error lines in the
+# console log, PASS when none was logged, or WARN and SKIP when the kernel
+# log is unavailable, because a clean log cannot be claimed. <label> names
+# the step, as in "during <label>". Lines matching [line-regex] that were
+# logged since the baseline also FAIL, for messages the error patterns do
+# not match, such as a pr_crit without "error"; pass "" to skip it while
+# giving [fault-regex], which is forwarded to kernel_log_new_errors to
+# attribute fault splats (default <module-regex>). Returns the
+# kernel_log_new_errors status: 0 new errors, 1 clean, 2 unavailable.
+# shellcheck disable=SC2317
+kernel_log_record_new_errors() {
+    kernel_log_new_errors "$1" "$2" "$3" "$4" "${7:-$3}"
+    klrne_rc=$?
+    if [ "$klrne_rc" -ne 2 ] && [ -n "${6:-}" ] &&
+       kernel_log_select_lines "$2/dmesg_snapshot.log" "$6" "$1/dmesg_snapshot.log" >>"$4"; then
+        klrne_rc=0
+    fi
+    case "$klrne_rc" in
+        0)
+            log_file_with_label "kernel" "$4" 20
+            test_result_record FAIL "New kernel errors during $5: $(head -n 1 "$4")"
+            ;;
+        1)
+            test_result_record PASS "No new kernel errors or faults were logged during $5"
+            ;;
+        *)
+            log_warn "Kernel log unavailable after $5: DMESG_ACCESS_STATUS=${DMESG_ACCESS_STATUS:-unknown} provider=${DMESG_ACCESS_PROVIDER:-none} rc=${DMESG_ACCESS_RC:-unknown}, see $2/dmesg_access.log"
+            test_result_record SKIP "The kernel log is unavailable (DMESG_ACCESS_STATUS=${DMESG_ACCESS_STATUS:-unknown}), new kernel errors during $5 cannot be checked"
+            ;;
+    esac
+    return "$klrne_rc"
 }
 
 # kernel_log_device_message_counts <log-file> <message>
