@@ -59,19 +59,35 @@ if ! command -v grep >/dev/null 2>&1; then
     fail_test "grep command not found on the DUT"
 fi
 
-DOCKER_PATH=$(command -v docker 2>/dev/null) || DOCKER_PATH=""
+DOCKER_PATH=""
+if [ -n "${DOCKER_BINARY:-}" ]; then
+    DOCKER_PATH="$DOCKER_BINARY"
+    if [ ! -f "$DOCKER_PATH" ] || [ ! -x "$DOCKER_PATH" ]; then
+        fail_test "Configured Docker binary '$DOCKER_BINARY' is not an executable file"
+    fi
+else
+    DOCKER_PATH=$(command -v docker 2>/dev/null) || DOCKER_PATH=""
+    if [ -z "$DOCKER_PATH" ]; then
+        for candidate in /usr/bin/docker /usr/local/bin/docker /bin/docker /usr/sbin/docker /sbin/docker /opt/docker/bin/docker /usr/libexec/docker/docker; do
+            if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+                DOCKER_PATH="$candidate"
+                break
+            fi
+        done
+    fi
+fi
 if [ -z "$DOCKER_PATH" ]; then
     case "${REQUIRE_DOCKER:-false}" in
         1|true|TRUE|yes|YES)
-            fail_test "Docker is required by this plan but is not installed on the DUT"
+            fail_test "Docker CLI is required by this plan but was not found in PATH or standard locations"
             ;;
         *)
-            test_result_finish SKIP "Docker is not installed on this DUT; set REQUIRE_DOCKER=true when this plan requires Docker"
+            test_result_finish SKIP "Docker CLI was not found in PATH or standard locations; set DOCKER_BINARY to its path or REQUIRE_DOCKER=true when this plan requires Docker"
             ;;
     esac
 fi
 if [ ! -x "$DOCKER_PATH" ]; then
-    fail_test "docker was found at $DOCKER_PATH but is not executable"
+    fail_test "Docker CLI was found at $DOCKER_PATH but is not executable"
 fi
 
 log_info "Starting $TESTNAME"

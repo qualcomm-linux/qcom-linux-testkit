@@ -10,6 +10,7 @@ metadata:
 
 params:
   REQUIRE_DOCKER: "false"
+  DOCKER_BINARY: ""
   EXPECTED_CGROUP_DRIVER: "auto"
 
 run:
@@ -18,7 +19,7 @@ run:
     - cd "$REPO_PATH/Runner/suites/System/CheckDockerCgroupDriver"
     - rm -f CheckDockerCgroupDriver.res
     - chmod +x ./run.sh
-    - REQUIRE_DOCKER="${REQUIRE_DOCKER:-false}" EXPECTED_CGROUP_DRIVER="${EXPECTED_CGROUP_DRIVER:-auto}" ./run.sh || true
+    - REQUIRE_DOCKER="${REQUIRE_DOCKER:-false}" DOCKER_BINARY="${DOCKER_BINARY:-}" EXPECTED_CGROUP_DRIVER="${EXPECTED_CGROUP_DRIVER:-auto}" ./run.sh || true
     - grep -Eq '^CheckDockerCgroupDriver (PASS|FAIL|SKIP)$' CheckDockerCgroupDriver.res
     - cat CheckDockerCgroupDriver.res
     - '"$REPO_PATH/Runner/utils/send-to-lava.sh" CheckDockerCgroupDriver.res --strict --expected-testcase-id CheckDockerCgroupDriver'

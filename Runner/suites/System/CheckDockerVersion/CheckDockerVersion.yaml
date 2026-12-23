@@ -10,6 +10,7 @@ metadata:
 
 params:
   REQUIRE_DOCKER: "false"
+  DOCKER_BINARY: ""
 
 run:
   steps:
@@ -17,7 +18,7 @@ run:
     - cd "$REPO_PATH/Runner/suites/System/CheckDockerVersion"
     - rm -f CheckDockerVersion.res
     - chmod +x ./run.sh
-    - REQUIRE_DOCKER="${REQUIRE_DOCKER:-false}" ./run.sh || true
+    - REQUIRE_DOCKER="${REQUIRE_DOCKER:-false}" DOCKER_BINARY="${DOCKER_BINARY:-}" ./run.sh || true
     - grep -Eq '^CheckDockerVersion (PASS|FAIL|SKIP)$' CheckDockerVersion.res
     - cat CheckDockerVersion.res
     - '"$REPO_PATH/Runner/utils/send-to-lava.sh" CheckDockerVersion.res --strict --expected-testcase-id CheckDockerVersion'
