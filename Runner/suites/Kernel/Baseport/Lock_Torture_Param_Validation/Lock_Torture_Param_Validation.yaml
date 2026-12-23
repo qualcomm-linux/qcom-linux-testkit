@@ -1,0 +1,18 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: lock-torture-param-validation
+    description: "Locktorture module parameter ABI: unknown torture_type and zero locking threads are refused with the kernel message, boundary values (one writer, stat_interval 0 and 1) run clean, and a valid load works after the rejected loads. Default build; SKIP when CONFIG_LOCK_TORTURE_TEST is not built as a module."
+    os:
+        - linux
+    scope:
+        - functional
+
+params:
+    RUN_SECONDS: "6"
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Baseport/Lock_Torture_Param_Validation
+        - ./run.sh --run-seconds "${RUN_SECONDS}" || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Lock_Torture_Param_Validation.res || true
