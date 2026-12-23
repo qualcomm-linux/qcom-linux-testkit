@@ -1,0 +1,27 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: sched-eas-placement-kpi
+    description: "KPI measurement of EAS placement with sched_energy_aware 1 and 0: light task ratio on the CPUs of the perf domain the energy model makes cheapest and on little CPUs, heavy task big ratio, cross-cluster migrations, the expected-CPU ratio of a big-pinned light task after its affinity is widened, and with EAS=1 the fork CPU capacity and the time to the first expected CPU of a newly forked light task. Warm-up plus SAMPLES, a sample kept from running by CPUs busier than 0.80 is retried up to SAMPLES times, median/min/max, optional LIGHT_GOAL, WIDEN_GOAL and HEAVY_GOAL on the EAS=1 medians. SKIP when fewer than SAMPLES samples could run, unless a FAIL was already recorded. Default build."
+    os:
+        - linux
+    scope:
+        - kpi
+    level: kpi
+    area: Kernel/Scheduler
+    requirements:
+        - PR54687
+
+params:
+    SAMPLES: "5"
+    DURATION: "6"
+    RAMP: "2"
+    LIGHT_GOAL: null  # optional goal for the EAS=1 light expected-CPU ratio median
+    HEAVY_GOAL: null  # optional goal for the EAS=1 heavy big ratio median
+    WIDEN_GOAL: null  # optional goal for the EAS=1 widened light task expected-CPU ratio median
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Scheduler/Sched_EAS_Placement_KPI
+        - ./run.sh --samples "${SAMPLES}" --duration "${DURATION}" --ramp "${RAMP}" ${LIGHT_GOAL:+--light-goal "${LIGHT_GOAL}"} ${HEAVY_GOAL:+--heavy-goal "${HEAVY_GOAL}"} ${WIDEN_GOAL:+--widen-goal "${WIDEN_GOAL}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Sched_EAS_Placement_KPI.res || true
