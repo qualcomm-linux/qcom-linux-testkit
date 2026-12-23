@@ -132,7 +132,9 @@ find_busybox_binary() {
     BUSYBOX_CANDIDATE_FOUND=0
 
     for candidate in /bin/busybox /usr/bin/busybox /bin/busybox.nosuid /usr/bin/busybox.nosuid; do
-        [ -f "$candidate" ] && [ -x "$candidate" ] || continue
+        if [ ! -f "$candidate" ] || [ ! -x "$candidate" ]; then
+            continue
+        fi
         BUSYBOX_CANDIDATE_FOUND=1
         candidate_help=$("$candidate" --help 2>&1) || :
         case "$candidate_help" in
