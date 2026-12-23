@@ -132,123 +132,6 @@ parse_args() {
     done
 }
 
-# rtc_read_value <path> [fallback]
-# Prints one whitespace-trimmed sysfs value. Diagnostics are intentionally not
-# written to stdout because callers use command substitution.
-rtc_read_value() {
-    rtc_value_path="$1"
-    rtc_value_fallback="${2:-unavailable}"
-
-    if [ -r "$rtc_value_path" ]; then
-        tr -d '\r\n' <"$rtc_value_path" 2>/dev/null || \
-            printf '%s\n' "$rtc_value_fallback"
-    else
-        printf '%s\n' "$rtc_value_fallback"
-    fi
-}
-
-# rtc_capture_inventory <artifact>
-# Records every Linux RTC class device and its runtime relationships. Sets
-# selection counters used by rtc_select_device and returns success.
-rtc_capture_inventory() {
-    rtc_inventory_file="$1"
-    RTC_USABLE_COUNT=0
-    RTC_HCTOSYS_COUNT=0
-    RTC_ONLY_USABLE=""
-    RTC_ONLY_HCTOSYS=""
-
-    printf 'rtc\tdevnode\tcharacter\treadable\thctosys\tname\tdriver\twakeup\tirq\tsince_epoch\n' \
-        >"$rtc_inventory_file"
-
-    for rtc_class_dir in /sys/class/rtc/rtc*; do
-        [ -d "$rtc_class_dir" ] || continue
-        rtc_class_name=$(basename "$rtc_class_dir")
-        rtc_devnode="/dev/$rtc_class_name"
-        rtc_character=0
-        rtc_readable=0
-        rtc_hctosys=$(rtc_read_value "$rtc_class_dir/hctosys" 0)
-        rtc_name=$(rtc_read_value "$rtc_class_dir/name")
-        rtc_since_epoch=$(rtc_read_value "$rtc_class_dir/since_epoch")
-        rtc_device_dir=$(readlink -f "$rtc_class_dir/device" 2>/dev/null || true)
-        rtc_driver="unbound"
-        rtc_wakeup="unavailable"
-        rtc_irq="unavailable"
-
-        [ -c "$rtc_devnode" ] && rtc_character=1
-        [ -r "$rtc_devnode" ] && rtc_readable=1
-
-        if [ -n "$rtc_device_dir" ]; then
-            rtc_driver_path=$(readlink -f "$rtc_device_dir/driver" 2>/dev/null || true)
-            if [ -n "$rtc_driver_path" ]; then
-                rtc_driver=$(basename "$rtc_driver_path")
-            fi
-            rtc_wakeup=$(rtc_read_value "$rtc_device_dir/power/wakeup")
-            rtc_irq=$(rtc_read_value "$rtc_device_dir/irq")
-        fi
-
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-            "$rtc_class_name" \
-            "$rtc_devnode" \
-            "$rtc_character" \
-            "$rtc_readable" \
-            "$rtc_hctosys" \
-            "$rtc_name" \
-            "$rtc_driver" \
-            "$rtc_wakeup" \
-            "$rtc_irq" \
-            "$rtc_since_epoch" \
-            >>"$rtc_inventory_file"
-
-        log_info "[RTC-DEVICE] rtc=$rtc_class_name devnode=$rtc_devnode character=$rtc_character readable=$rtc_readable hctosys=$rtc_hctosys name=$rtc_name driver=$rtc_driver wakeup=$rtc_wakeup irq=$rtc_irq since_epoch=$rtc_since_epoch"
-
-        if [ "$rtc_character" -eq 1 ] && [ "$rtc_readable" -eq 1 ]; then
-            RTC_USABLE_COUNT=$((RTC_USABLE_COUNT + 1))
-            RTC_ONLY_USABLE="$rtc_devnode"
-            if [ "$rtc_hctosys" = "1" ]; then
-                RTC_HCTOSYS_COUNT=$((RTC_HCTOSYS_COUNT + 1))
-                RTC_ONLY_HCTOSYS="$rtc_devnode"
-            fi
-        fi
-    done
-}
-
-# rtc_select_device
-# Selects an explicit RTC, the unique hctosys RTC, or the sole usable RTC.
-# Returns 0 on selection, 1 for an invalid explicit path, and 2 when automatic
-# selection is not applicable or is ambiguous.
-rtc_select_device() {
-    if [ "$RTC_DEVICE" != "auto" ]; then
-        rtc_explicit_real=$(readlink -f "$RTC_DEVICE" 2>/dev/null || true)
-        case "$rtc_explicit_real" in
-            /dev/rtc*)
-                ;;
-            *)
-                return 1
-                ;;
-        esac
-        if [ ! -c "$rtc_explicit_real" ] || [ ! -r "$rtc_explicit_real" ]; then
-            return 2
-        fi
-        SELECTED_RTC="$rtc_explicit_real"
-        SELECTED_RTC_SOURCE="explicit"
-        return 0
-    fi
-
-    if [ "$RTC_HCTOSYS_COUNT" -eq 1 ]; then
-        SELECTED_RTC="$RTC_ONLY_HCTOSYS"
-        SELECTED_RTC_SOURCE="unique-hctosys"
-        return 0
-    fi
-
-    if [ "$RTC_USABLE_COUNT" -eq 1 ]; then
-        SELECTED_RTC="$RTC_ONLY_USABLE"
-        SELECTED_RTC_SOURCE="sole-usable-device"
-        return 0
-    fi
-
-    return 2
-}
-
 # rtc_report_value <report> <key>
 # Prints the first value for a report key and no diagnostics.
 rtc_report_value() {
@@ -350,7 +233,7 @@ fi
 rtc_capture_inventory "$RESULT_DIR/rtc_devices.tsv"
 log_info "[RTC-DISCOVERY] usable=$RTC_USABLE_COUNT hctosys=$RTC_HCTOSYS_COUNT artifact=$RESULT_DIR/rtc_devices.tsv"
 
-rtc_select_device
+rtc_select_device "$RTC_DEVICE"
 rtc_select_rc=$?
 case "$rtc_select_rc" in
     0)
