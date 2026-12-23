@@ -1,0 +1,25 @@
+metadata:
+  name: PCIe_Endpoint_Rebind_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate PCIe endpoint rebind under overlap: WORKERS parallel rescan writers while one worker per safe endpoint unbinds and rebinds its driver, with one CPU busy loop per core (LOAD=1). Every worker's result is collected, each endpoint must keep identity, driver and link, and the kernel log must have no AER, SMMU fault or oops. Base build"
+  os:
+    - linux
+  scope:
+    - functional
+    - stress
+
+params:
+  WORKERS: "4"
+  ROUNDS: "10"
+  LOAD: "1"
+  TIMEOUT: "20"
+  BDFS: null
+  EXCLUDE: null
+  ALLOW_STORAGE: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/PCIe_Endpoint_Rebind_Concurrency
+    - ./run.sh --workers "${WORKERS}" --rounds "${ROUNDS}" --load "${LOAD}" --timeout "${TIMEOUT}" ${BDFS:+--bdfs "${BDFS}"} ${EXCLUDE:+--exclude "${EXCLUDE}"} --allow-storage "${ALLOW_STORAGE}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh PCIe_Endpoint_Rebind_Concurrency.res || true
