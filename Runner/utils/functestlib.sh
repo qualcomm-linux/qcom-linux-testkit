@@ -5709,6 +5709,32 @@ device_unbound_reason() {
     return 0
 }
 
+# device_node_holders <device-path>...
+# Print "<pid>(<comm>)" for every process with an open file descriptor on
+# one of the device paths, space-separated, such as systemd holding
+# /dev/watchdog0 for RuntimeWatchdogSec. Parses one "ls -l" listing of all
+# /proc/<pid>/fd directories ("<dir>:" headers and "<fd> -> <target>"
+# lines, the same in GNU and BusyBox ls). The caller's own descriptor and
+# the copies its subshells inherit are listed too, so call it with the
+# device closed to find other holders. Without root only the caller's own
+# processes are visible. Returns 1 when no holder is found.
+# shellcheck disable=SC2317,SC2012 # ls lists fd symlinks: their names are numbers.
+device_node_holders() {
+    dnh_pids=$(ls -l /proc/[0-9]*/fd 2>/dev/null | awk -v want=" $* " '
+        /^\/proc\/[0-9]+\/fd:$/ { split($0, p, "/"); pid = p[3]; next }
+        pid != "" && index($0, " -> ") {
+            target = substr($0, index($0, " -> ") + 4)
+            if (index(want, " " target " ") && !seen[pid]++) print pid
+        }')
+    dnh_out=""
+    for dnh_pid in $dnh_pids; do
+        dnh_comm=$(cat "/proc/$dnh_pid/comm" 2>/dev/null) || dnh_comm="?"
+        dnh_out="${dnh_out:+$dnh_out }$dnh_pid($dnh_comm)"
+    done
+    [ -n "$dnh_out" ] || return 1
+    printf '%s\n' "$dnh_out"
+}
+
 # iommu_validate_runtime_devices <result-directory> [all|registered]
 # Validate enabled DT DMA contexts against their exact runtime bus devices.
 # Container parents need no group when the DT assigns DMA to child contexts.
@@ -11601,6 +11627,132 @@ systemd_service_stdout_since() {
         echo "=============================="
     } | tee -a "$logfile"
 }
+
+# systemd_bus_error_kind <error-text>
+# Classify a busctl or dbus-send error for the systemd_manager_property
+# helpers. Prints "transport" when no answer came from the manager (bus
+# connect error, timeout, no reply), "unknown" for an unknown property or
+# interface, "refused" when the manager or the bus policy rejected the call
+# (read-only property, access denied or not permitted, invalid argument),
+# otherwise "other". Only D-Bus error names and messages are matched, not
+# bare words that a property name such as DefaultTimeoutStartUSec contains.
+# shellcheck disable=SC2317
+systemd_bus_error_kind() {
+    case "$1" in
+        *"Failed to connect"*|*"Failed to open connection"*|*"timed out"*|*"Timed out"*|\
+        *.Error.Timeout*|*NoReply*|*"No reply"*|*"Did not receive a reply"*|*ServiceUnknown*|\
+        *"Connection refused"*|*"Transport endpoint"*|*Disconnected*|*"Broken pipe"*)
+            echo transport ;;
+        *UnknownProperty*|*"Unknown property"*|*UnknownInterface*|*"Unknown interface"*|\
+        *UnknownObject*|*UnknownMethod*)
+            echo unknown ;;
+        *PropertyReadOnly*|*"not writable"*|*read-only*|*AccessDenied*|*"Access denied"*|\
+        *InvalidArgs*|*"Invalid argument"*|*NotSupported*|*"not permitted"*|\
+        *"Rejected send message"*)
+            echo refused ;;
+        *)
+            echo other ;;
+    esac
+}
+
+# systemd_manager_property_get <property>
+# Read one property of the systemd manager (org.freedesktop.systemd1.Manager
+# on the system bus) through busctl, else dbus-send, each bounded to 10 s.
+# systemctl has no verb for manager properties, and "systemctl show" prints
+# time spans rather than raw values. Sets SYSTEMD_BUS_TOOL to the tool used
+# and SYSTEMD_PROPERTY_VALUE to the value without its type, such as
+# 30000000 for RuntimeWatchdogUSec; single-word values only (numbers,
+# booleans, names). On failure SYSTEMD_BUS_ERROR holds the tool output.
+# Returns 0; 1 when the call failed (bus connect error, timeout, no or an
+# unparsable answer); 2 when neither busctl nor dbus-send is installed; 3
+# when the manager has no such property.
+# shellcheck disable=SC2317,SC2034 # The SYSTEMD_* values are output for the caller.
+systemd_manager_property_get() {
+    SYSTEMD_PROPERTY_VALUE=""
+    SYSTEMD_BUS_ERROR=""
+    if command -v busctl >/dev/null 2>&1; then
+        SYSTEMD_BUS_TOOL=busctl
+        smpg_out=$(busctl --timeout=10 get-property org.freedesktop.systemd1 \
+            /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager "$1" 2>&1)
+        smpg_rc=$?
+    elif command -v dbus-send >/dev/null 2>&1; then
+        SYSTEMD_BUS_TOOL=dbus-send
+        smpg_out=$(dbus-send --system --print-reply=literal --reply-timeout=10000 \
+            --dest=org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+            org.freedesktop.DBus.Properties.Get \
+            string:org.freedesktop.systemd1.Manager "string:$1" 2>&1)
+        smpg_rc=$?
+    else
+        SYSTEMD_BUS_TOOL=""
+        SYSTEMD_BUS_ERROR="neither busctl nor dbus-send is installed"
+        return 2
+    fi
+    if [ "$smpg_rc" -ne 0 ]; then
+        SYSTEMD_BUS_ERROR="$SYSTEMD_BUS_TOOL get $1 failed (rc=$smpg_rc): $(printf '%s' "$smpg_out" | tr '\n' ' ')"
+        [ "$(systemd_bus_error_kind "$smpg_out")" != unknown ] || return 3
+        return 1
+    fi
+    # busctl prints "t 30000000", dbus-send "variant uint64 30000000".
+    smpg_val=$(printf '%s\n' "$smpg_out" | awk 'NF { v = $NF } END { gsub(/"/, "", v); print v }')
+    if [ -z "$smpg_val" ]; then
+        SYSTEMD_BUS_ERROR="$SYSTEMD_BUS_TOOL get $1 returned no value: $(printf '%s' "$smpg_out" | tr '\n' ' ')"
+        return 1
+    fi
+    SYSTEMD_PROPERTY_VALUE=$smpg_val
+    return 0
+}
+
+# systemd_manager_property_set <property> <signature> <value>
+# Set one writable systemd manager property through busctl, else dbus-send,
+# as systemd_manager_property_get reads it. <signature> is t, u, x, i, b or
+# s. On failure SYSTEMD_BUS_ERROR holds the tool output. Returns 0; 1 when
+# the call failed without an answer from the manager (bus connect error,
+# timeout) or for an unclassified error, so the value may or may not have
+# changed; 2 when neither tool is installed or the signature is
+# unsupported; 3 when the manager refused it (read-only property on an
+# older systemd, unknown property, access denied, invalid argument).
+# shellcheck disable=SC2317,SC2034 # The SYSTEMD_* values are output for the caller.
+systemd_manager_property_set() {
+    SYSTEMD_BUS_ERROR=""
+    case "$2" in
+        t) smps_type=uint64 ;;
+        u) smps_type=uint32 ;;
+        x) smps_type=int64 ;;
+        i) smps_type=int32 ;;
+        b) smps_type=boolean ;;
+        s) smps_type=string ;;
+        *)
+            SYSTEMD_BUS_ERROR="unsupported D-Bus signature '$2'"
+            return 2
+            ;;
+    esac
+    if command -v busctl >/dev/null 2>&1; then
+        SYSTEMD_BUS_TOOL=busctl
+        smps_out=$(busctl --timeout=10 set-property org.freedesktop.systemd1 \
+            /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager "$1" "$2" "$3" 2>&1)
+        smps_rc=$?
+    elif command -v dbus-send >/dev/null 2>&1; then
+        SYSTEMD_BUS_TOOL=dbus-send
+        smps_out=$(dbus-send --system --print-reply --reply-timeout=10000 \
+            --dest=org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+            org.freedesktop.DBus.Properties.Set \
+            string:org.freedesktop.systemd1.Manager "string:$1" "variant:$smps_type:$3" 2>&1)
+        smps_rc=$?
+    else
+        SYSTEMD_BUS_TOOL=""
+        SYSTEMD_BUS_ERROR="neither busctl nor dbus-send is installed"
+        return 2
+    fi
+    if [ "$smps_rc" -ne 0 ]; then
+        SYSTEMD_BUS_ERROR="$SYSTEMD_BUS_TOOL set $1=$3 failed (rc=$smps_rc): $(printf '%s' "$smps_out" | tr '\n' ' ')"
+        case "$(systemd_bus_error_kind "$smps_out")" in
+            refused|unknown) return 3 ;;
+        esac
+        return 1
+    fi
+    return 0
+}
+
 # Ensure udhcpc default.script exists, create if missing
 ensure_udhcpc_script() {
     udhcpc_dir="/usr/share/udhcpc"
@@ -18051,6 +18203,468 @@ EOF
         fi
     done
     test_result_finish FAIL "No watchdog registered under /sys/class/watchdog although the device tree enables $(printf '%s\n' "$wfu_nodes" | tr '\n' ';' | sed 's/;$//'): $wfu_reasons"
+}
+
+# watchdog_timeleft_sample <sysfs-dir> <seconds> <output>
+# Read timeleft and state of one watchdog once per second, <seconds> + 1
+# times, writing "<second> <timeleft> <state>" lines to <output>. Prints
+# "samples=<n> min=<n> max=<n> rises=<n> zeros=<n> unreadable=<n>": rises
+# counts samples above the one before, which a ping causes, and zeros the
+# samples at 0. Returns 1 when timeleft is absent or <output> cannot be
+# written.
+# shellcheck disable=SC2317
+watchdog_timeleft_sample() {
+    [ -e "$1/timeleft" ] || return 1
+    : >"$3" || return 1
+    wts_i=0
+    while [ "$wts_i" -le "$2" ]; do
+        [ "$wts_i" -eq 0 ] || sleep 1
+        wts_tl=$(kernel_attribute_value "$1/timeleft") || wts_tl=""
+        wts_st=$(kernel_attribute_value "$1/state") || wts_st=""
+        printf '%s %s %s\n' "$wts_i" "${wts_tl:-unreadable}" "${wts_st:-unreadable}" >>"$3"
+        wts_i=$((wts_i + 1))
+    done
+    awk '
+        $2 !~ /^[0-9]+$/ { bad++; next }
+        {
+            n++
+            v = $2 + 0
+            if (n == 1 || v < mn) mn = v
+            if (n == 1 || v > mx) mx = v
+            if (n > 1 && v > prev) rises++
+            if (v == 0) zeros++
+            prev = v
+        }
+        END { printf "samples=%d min=%d max=%d rises=%d zeros=%d unreadable=%d\n", n, mn, mx, rises, zeros, bad }
+    ' "$3"
+}
+
+# watchdog_timeleft_kept_alive <summary>
+# Judge a watchdog_timeleft_sample summary of an active watchdog over at
+# least two ping intervals: return 0 when every sample was readable, none
+# was 0 and timeleft rose at least once, which a ping causes. Otherwise 1.
+# shellcheck disable=SC2317
+watchdog_timeleft_kept_alive() {
+    printf '%s\n' "$1" | awk '
+        {
+            for (f = 1; f <= NF; f++) if (split($f, kv, "=") == 2) v[kv[1]] = kv[2]
+        }
+        END {
+            ok = (v["samples"] + 0 > 1 && v["unreadable"] == "0" && v["zeros"] == "0" && v["rises"] + 0 > 0)
+            exit !ok
+        }'
+}
+
+# watchdog_dev_open <char-device> <error-file>
+# Open a watchdog character device for writing on file descriptor 3. The
+# open starts (arms) the watchdog: keep it fed with watchdog_dev_ping and
+# always end with watchdog_dev_magic_close, also from signal and exit traps.
+# "command exec" keeps a non-interactive shell alive when the open fails.
+# Commands started while it is open inherit descriptor 3; the watchdog is
+# released when the last copy closes. Returns 0 when open, otherwise 1 with
+# the errno text in <error-file>, such as "Device or resource busy" (glibc)
+# or "Resource busy" (musl) while another process (systemd
+# RuntimeWatchdogSec) holds the device.
+# shellcheck disable=SC2317
+watchdog_dev_open() {
+    if [ "${WATCHDOG_DEV_OPEN:-0}" = 1 ]; then
+        printf 'descriptor 3 already holds an open watchdog\n' >"$2"
+        return 1
+    fi
+    if [ ! -c "$1" ]; then
+        printf '%s is not a character device\n' "$1" >"$2"
+        return 1
+    fi
+    if { command exec 3>"$1"; } 2>"$2"; then
+        WATCHDOG_DEV_OPEN=1
+        : >"$2"
+        return 0
+    fi
+    wdo_err=$(sed '$!d; s/.*: //' "$2")
+    printf '%s\n' "${wdo_err:-open failed}" >"$2"
+    return 1
+}
+
+# watchdog_dev_ping
+# Send one keepalive to the watchdog open on descriptor 3. Any write pings
+# (watchdog_write), and a byte other than V withdraws an earlier magic
+# character. Returns 1 when no watchdog is open, else the write status.
+# shellcheck disable=SC2317
+watchdog_dev_ping() {
+    [ "${WATCHDOG_DEV_OPEN:-0}" = 1 ] || return 1
+    printf '.' >&3
+}
+
+# watchdog_dev_magic_close
+# Write the magic character V to the watchdog open on descriptor 3 and close
+# it, so that watchdog_release stops a watchdog whose options have
+# WDIOF_MAGICCLOSE unless nowayout is set. Does nothing when no watchdog is
+# open, so signal and exit traps can always call it. Returns the status of
+# the V write.
+# shellcheck disable=SC2317
+watchdog_dev_magic_close() {
+    [ "${WATCHDOG_DEV_OPEN:-0}" = 1 ] || return 0
+    printf 'V' >&3 2>/dev/null
+    wdmc_rc=$?
+    exec 3>&-
+    WATCHDOG_DEV_OPEN=0
+    return "$wdmc_rc"
+}
+
+# watchdog_keepalive_preflight <sysfs-dir> <interval>
+# Decide whether a watchdog may be armed and fed every <interval> seconds.
+# Sets WATCHDOG_NODE (watchdog_provider_node), WATCHDOG_TIMEOUT,
+# WATCHDOG_PRETIMEOUT (0 without the attribute) and WATCHDOG_STAGE, the
+# seconds from a keepalive to the first expiry stage: timeout - pretimeout,
+# because qcom-wdt barks pretimeout seconds before the bite and the default
+# pretimeout governor panics. Returns 0 when it may be armed; 1 when it is
+# broken (no character device, or watchdog_sysfs_attrs_valid fails); 2 when
+# arming it is unsafe: nowayout=1, so the magic close cannot stop it, or a
+# stage shorter than three keepalive intervals. WATCHDOG_PREFLIGHT_REASON
+# says why for 1 and 2.
+# shellcheck disable=SC2317,SC2034 # The WATCHDOG_* values are output for the caller.
+watchdog_keepalive_preflight() {
+    wkp_name="${1##*/}"
+    WATCHDOG_PREFLIGHT_REASON=""
+    WATCHDOG_PRETIMEOUT=0
+    if ! WATCHDOG_NODE=$(watchdog_provider_node "$1"); then
+        WATCHDOG_PREFLIGHT_REASON="no character device /dev/$wkp_name for the registered watchdog, or its identity is unreadable"
+        return 1
+    fi
+    if ! watchdog_sysfs_attrs_valid "$1"; then
+        WATCHDOG_PREFLIGHT_REASON="sysfs attributes invalid: $WATCHDOG_ATTR_REASON"
+        return 1
+    fi
+    WATCHDOG_TIMEOUT=$(kernel_attribute_value "$1/timeout")
+    if [ -e "$1/pretimeout" ]; then
+        WATCHDOG_PRETIMEOUT=$(kernel_attribute_value "$1/pretimeout")
+    fi
+    WATCHDOG_STAGE=$((WATCHDOG_TIMEOUT - WATCHDOG_PRETIMEOUT))
+    if [ "$(kernel_attribute_value "$1/nowayout")" = 1 ]; then
+        WATCHDOG_PREFLIGHT_REASON="nowayout=1, a magic close cannot stop it once armed"
+        return 2
+    fi
+    if [ $(($2 * 3)) -gt "$WATCHDOG_STAGE" ]; then
+        WATCHDOG_PREFLIGHT_REASON="timeout=$WATCHDOG_TIMEOUT - pretimeout=$WATCHDOG_PRETIMEOUT leaves ${WATCHDOG_STAGE}s to the first expiry stage, shorter than three keepalive intervals of ${2}s"
+        return 2
+    fi
+    return 0
+}
+
+# watchdog_dev_keepalive <sysfs-dir> <pings> <interval>
+# Feed the watchdog open on descriptor 3 (watchdog_dev_open) <pings> times,
+# every <interval> seconds, logging timeleft before and after each
+# keepalive and the state. Each keepalive must leave the state active and,
+# when the timeleft attribute exists, find timeleft readable and above 0,
+# then raise it to at most timeout. Sets WATCHDOG_KEEPALIVE_DONE to the
+# keepalives sent, WATCHDOG_KEEPALIVE_MIN to the lowest timeleft read
+# before a keepalive (empty without timeleft) and WATCHDOG_KEEPALIVE_REASON
+# on failure. Returns 0 when every keepalive passed, else 1 at the first
+# failure; the caller still sends the magic close.
+# shellcheck disable=SC2317,SC2034 # The WATCHDOG_KEEPALIVE_* values are output for the caller.
+watchdog_dev_keepalive() {
+    wdk_name="${1##*/}"
+    wdk_timeout=$(kernel_attribute_value "$1/timeout") || wdk_timeout=""
+    WATCHDOG_KEEPALIVE_DONE=0
+    WATCHDOG_KEEPALIVE_MIN=""
+    WATCHDOG_KEEPALIVE_REASON=""
+    wdk_p=1
+    while [ "$wdk_p" -le "$2" ]; do
+        sleep "$3"
+        wdk_before=$(kernel_attribute_value "$1/timeleft" 2>/dev/null) || wdk_before=""
+        if ! watchdog_dev_ping; then
+            WATCHDOG_KEEPALIVE_REASON="keepalive write $wdk_p failed"
+            return 1
+        fi
+        WATCHDOG_KEEPALIVE_DONE=$wdk_p
+        wdk_after=$(kernel_attribute_value "$1/timeleft" 2>/dev/null) || wdk_after=""
+        wdk_state=$(kernel_attribute_value "$1/state") || wdk_state=""
+        log_info "$wdk_name ping $wdk_p: timeleft before=$wdk_before after=$wdk_after state=$wdk_state"
+        if [ "$wdk_state" != active ]; then
+            WATCHDOG_KEEPALIVE_REASON="state='$wdk_state' after keepalive $wdk_p, expected active"
+            return 1
+        fi
+        if [ -e "$1/timeleft" ]; then
+            if ! is_unsigned_number "$wdk_before" || ! is_unsigned_number "$wdk_after"; then
+                WATCHDOG_KEEPALIVE_REASON="timeleft unreadable around keepalive $wdk_p: before='$wdk_before' after='$wdk_after'"
+                return 1
+            fi
+            if [ -z "$WATCHDOG_KEEPALIVE_MIN" ] || [ "$wdk_before" -lt "$WATCHDOG_KEEPALIVE_MIN" ]; then
+                WATCHDOG_KEEPALIVE_MIN=$wdk_before
+            fi
+            if [ "$wdk_before" -eq 0 ] || [ "$wdk_after" -le "$wdk_before" ] ||
+               { is_unsigned_number "$wdk_timeout" && [ "$wdk_after" -gt "$wdk_timeout" ]; }; then
+                WATCHDOG_KEEPALIVE_REASON="keepalive $wdk_p: timeleft before=$wdk_before after=$wdk_after with timeout=$wdk_timeout, expected above 0 before, a rise after, and at most the timeout"
+                return 1
+            fi
+        fi
+        wdk_p=$((wdk_p + 1))
+    done
+    return 0
+}
+
+# watchdog_dev_holders <watchdog-name> <char-device>
+# Print the device_node_holders of a watchdog character device. For
+# watchdog0 the legacy /dev/watchdog node, which the watchdog core creates
+# for the first watchdog only, is included, so a holder of /dev/watchdog is
+# not attributed to another watchdog. Returns 1 when no holder is found.
+# shellcheck disable=SC2317
+watchdog_dev_holders() {
+    if [ "$1" = watchdog0 ]; then
+        device_node_holders "$2" /dev/watchdog
+    else
+        device_node_holders "$2"
+    fi
+}
+
+# watchdog_systemd_release <sysfs-dir> <char-device> <evidence-prefix>
+# Hand PID 1's hold on a watchdog to the caller, for a test that must open
+# the device itself. Applies only when the sole holder (watchdog_dev_holders)
+# is 1(systemd), its RuntimeWatchdogSec runtime watchdog, and nowayout is 0:
+# with nowayout=1 the close would leave the watchdog running and unfed.
+# Saves the manager property RuntimeWatchdogUSec, logs "systemctl show -p
+# RuntimeWatchdogUSec" and sets the property to 0, so that systemd disarms
+# the watchdog (WDIOS_DISABLECARD and the magic close) and closes it, then
+# waits up to 10 s for no holder. Register watchdog_systemd_restore in the
+# cleanup (TEST_RESULT_CLEANUP) and EXIT trap first: WATCHDOG_SYSTEMD_RELEASED
+# is 1 from just before the set until the restore. Sets
+# WATCHDOG_SYSTEMD_REASON, and WATCHDOG_SYSTEMD_SAVED, _DIR, _NODE and
+# _EVIDENCE for the restore. Returns 0 when released; 2 when the hand-off
+# does not apply and nothing changed: other or invisible holders,
+# nowayout=1, RuntimeWatchdogUSec unknown, not a count or 0, neither
+# busctl nor dbus-send, or a set the manager refused that reads back
+# unchanged (not writable); 1 when the hand-off was attempted and failed:
+# a bus call without an answer (connect error, timeout) or another bus
+# error, with the tool output in the reason, the property changed but the
+# device stayed held, or timeout or pretimeout changed, so the keepalive
+# cadence the caller checked no longer applies. Restore after 1; it does
+# nothing when the property is known to be unchanged.
+# shellcheck disable=SC2317,SC2034 # The WATCHDOG_SYSTEMD_* values are output for the caller.
+watchdog_systemd_release() {
+    wsr_name="${1##*/}"
+    WATCHDOG_SYSTEMD_REASON=""
+    wsr_holders=$(watchdog_dev_holders "$wsr_name" "$2" 2>/dev/null) || wsr_holders=""
+    if [ "$wsr_holders" != "1(systemd)" ]; then
+        WATCHDOG_SYSTEMD_REASON="the holder is not PID 1 systemd alone (holders: ${wsr_holders:-not visible}), so RuntimeWatchdogUSec cannot release it"
+        return 2
+    fi
+    wsr_nowayout=$(kernel_attribute_value "$1/nowayout" 2>/dev/null) || wsr_nowayout=""
+    if [ "$wsr_nowayout" != 0 ]; then
+        WATCHDOG_SYSTEMD_REASON="nowayout=${wsr_nowayout:-unreadable}: once systemd closes it the watchdog keeps running with nobody feeding it"
+        return 2
+    fi
+    systemd_manager_property_get RuntimeWatchdogUSec
+    case $? in
+        0) ;;
+        2)
+            WATCHDOG_SYSTEMD_REASON="RuntimeWatchdogUSec cannot be set: neither busctl nor dbus-send is installed, and systemctl has no verb for manager properties"
+            return 2
+            ;;
+        3)
+            WATCHDOG_SYSTEMD_REASON="this systemd has no manager property RuntimeWatchdogUSec: $SYSTEMD_BUS_ERROR"
+            return 2
+            ;;
+        *)
+            WATCHDOG_SYSTEMD_REASON="reading RuntimeWatchdogUSec over the system bus failed: $SYSTEMD_BUS_ERROR"
+            return 1
+            ;;
+    esac
+    wsr_saved=$SYSTEMD_PROPERTY_VALUE
+    case "$wsr_saved" in
+        0)
+            WATCHDOG_SYSTEMD_REASON="RuntimeWatchdogUSec is already 0, so the PID 1 hold is not its runtime watchdog"
+            return 2
+            ;;
+        *[!0-9]*)
+            WATCHDOG_SYSTEMD_REASON="RuntimeWatchdogUSec='$wsr_saved' is not a microsecond count"
+            return 2
+            ;;
+    esac
+    wsr_show="systemctl unavailable"
+    if command -v systemctl >/dev/null 2>&1; then
+        wsr_show=$(systemctl show -p RuntimeWatchdogUSec 2>&1 | tr '\n' ' ' | sed 's/ *$//')
+    fi
+    wsr_timeout=$(kernel_attribute_value "$1/timeout" 2>/dev/null) || wsr_timeout=""
+    wsr_pre=$(kernel_attribute_value "$1/pretimeout" 2>/dev/null) || wsr_pre=""
+    WATCHDOG_SYSTEMD_SAVED=$wsr_saved
+    WATCHDOG_SYSTEMD_DIR=$1
+    WATCHDOG_SYSTEMD_NODE=$2
+    WATCHDOG_SYSTEMD_EVIDENCE=$3
+    log_info "$wsr_name: held by 1(systemd) with RuntimeWatchdogUSec=$wsr_saved ($wsr_show), timeout=$wsr_timeout pretimeout=${wsr_pre:-none}; setting it to 0 through $SYSTEMD_BUS_TOOL so that systemd disarms and closes $2"
+    WATCHDOG_SYSTEMD_RELEASED=1
+    systemd_manager_property_set RuntimeWatchdogUSec t 0
+    wsr_rc=$?
+    if [ "$wsr_rc" -ne 0 ]; then
+        wsr_err=$SYSTEMD_BUS_ERROR
+        wsr_back="unreadable"
+        if systemd_manager_property_get RuntimeWatchdogUSec; then
+            wsr_back=$SYSTEMD_PROPERTY_VALUE
+        fi
+        # A read-back equal to the saved value proves nothing changed, so
+        # there is nothing to restore.
+        [ "$wsr_back" != "$wsr_saved" ] || WATCHDOG_SYSTEMD_RELEASED=0
+        if [ "$wsr_rc" -eq 3 ] && [ "$wsr_back" = "$wsr_saved" ]; then
+            WATCHDOG_SYSTEMD_REASON="RuntimeWatchdogUSec is not writable: $wsr_err"
+            return 2
+        fi
+        WATCHDOG_SYSTEMD_REASON="setting RuntimeWatchdogUSec=0 over the system bus failed, the value read back is '$wsr_back': $wsr_err"
+        return 1
+    fi
+    wsr_i=0
+    while wsr_now=$(watchdog_dev_holders "$wsr_name" "$2" 2>/dev/null); do
+        if [ "$wsr_i" -ge 10 ]; then
+            WATCHDOG_SYSTEMD_REASON="systemd accepted RuntimeWatchdogUSec=0 but $2 is still held after ${wsr_i}s (holders: $wsr_now)"
+            return 1
+        fi
+        sleep 1
+        wsr_i=$((wsr_i + 1))
+    done
+    wsr_timeout2=$(kernel_attribute_value "$1/timeout" 2>/dev/null) || wsr_timeout2=""
+    wsr_pre2=$(kernel_attribute_value "$1/pretimeout" 2>/dev/null) || wsr_pre2=""
+    wsr_state=$(kernel_attribute_value "$1/state" 2>/dev/null) || wsr_state=""
+    if [ "$wsr_timeout2" != "$wsr_timeout" ] || [ "$wsr_pre2" != "$wsr_pre" ]; then
+        WATCHDOG_SYSTEMD_REASON="timeout/pretimeout changed from $wsr_timeout/${wsr_pre:-none} to $wsr_timeout2/${wsr_pre2:-none} when systemd released $2, so the keepalive cadence checked before no longer applies"
+        return 1
+    fi
+    WATCHDOG_SYSTEMD_REASON="systemd released $2 within ${wsr_i}s (RuntimeWatchdogUSec $wsr_saved -> 0, state=$wsr_state timeout=$wsr_timeout2)"
+    log_info "$wsr_name: $WATCHDOG_SYSTEMD_REASON"
+    return 0
+}
+
+# watchdog_systemd_restore
+# Hand a watchdog released by watchdog_systemd_release back to systemd. Does
+# nothing and returns 0 unless WATCHDOG_SYSTEMD_RELEASED=1, so cleanup and
+# EXIT traps can always call it. Close the test's own descriptor first
+# (watchdog_dev_magic_close), else systemd cannot reopen the device. Sets
+# RuntimeWatchdogUSec to USEC_INFINITY, which drops the runtime override and
+# returns to the configured value, and sets the saved value itself when the
+# read-back differs. Clears WATCHDOG_SYSTEMD_RELEASED after that attempt.
+# Then requires, within timeout/2 + 5 s and at least 10 s (systemd
+# rate-limits reopening), PID 1 alone holding the device and state active,
+# and, when the timeleft attribute exists, watchdog_timeleft_kept_alive over
+# timeout/2 + 3 s sampled to <evidence>-systemd-timeleft.txt, since systemd
+# pings every quarter to half of timeout - pretimeout. Sets
+# WATCHDOG_SYSTEMD_REASON. Returns 0 when systemd holds and feeds it again.
+# Otherwise records FAIL with the manual recovery command, because the
+# system watchdog may stay disarmed, and returns 1.
+# shellcheck disable=SC2317,SC2034 # WATCHDOG_SYSTEMD_REASON is output for the caller.
+watchdog_systemd_restore() {
+    [ "${WATCHDOG_SYSTEMD_RELEASED:-0}" = 1 ] || return 0
+    wsrs_dir=$WATCHDOG_SYSTEMD_DIR
+    wsrs_node=$WATCHDOG_SYSTEMD_NODE
+    wsrs_name="${wsrs_dir##*/}"
+    wsrs_saved=$WATCHDOG_SYSTEMD_SAVED
+    wsrs_err=""
+    if systemd_manager_property_set RuntimeWatchdogUSec t 18446744073709551615 &&
+       systemd_manager_property_get RuntimeWatchdogUSec &&
+       [ "$SYSTEMD_PROPERTY_VALUE" = "$wsrs_saved" ]; then
+        wsrs_how="the configured RuntimeWatchdogUSec=$wsrs_saved (runtime override dropped)"
+    elif systemd_manager_property_set RuntimeWatchdogUSec t "$wsrs_saved"; then
+        wsrs_how="RuntimeWatchdogUSec=$wsrs_saved set as a runtime override"
+    else
+        wsrs_err="setting RuntimeWatchdogUSec back to $wsrs_saved failed: $SYSTEMD_BUS_ERROR"
+    fi
+    WATCHDOG_SYSTEMD_RELEASED=0
+    wsrs_timeout=$(kernel_attribute_value "$wsrs_dir/timeout" 2>/dev/null) || wsrs_timeout=""
+    is_unsigned_number "$wsrs_timeout" || wsrs_timeout=0
+    wsrs_wait=$((wsrs_timeout / 2 + 5))
+    [ "$wsrs_wait" -ge 10 ] || wsrs_wait=10
+    wsrs_holders=""
+    wsrs_i=0
+    while [ -z "$wsrs_err" ]; do
+        wsrs_holders=$(watchdog_dev_holders "$wsrs_name" "$wsrs_node" 2>/dev/null) || wsrs_holders=""
+        [ "$wsrs_holders" != "1(systemd)" ] || break
+        if [ "$wsrs_i" -ge "$wsrs_wait" ]; then
+            wsrs_err="PID 1 systemd did not hold $wsrs_node alone within ${wsrs_wait}s after $wsrs_how (holders: ${wsrs_holders:-none})"
+            break
+        fi
+        sleep 1
+        wsrs_i=$((wsrs_i + 1))
+    done
+    if [ -z "$wsrs_err" ]; then
+        wsrs_state=$(kernel_attribute_value "$wsrs_dir/state" 2>/dev/null) || wsrs_state=""
+        [ "$wsrs_state" = active ] ||
+            wsrs_err="systemd holds $wsrs_node again but state='$wsrs_state', expected active"
+    fi
+    wsrs_fed="timeleft not reported, the systemd keepalive is not sampled"
+    if [ -z "$wsrs_err" ] && [ -e "$wsrs_dir/timeleft" ]; then
+        wsrs_win=$((wsrs_timeout / 2 + 3))
+        wsrs_sum=$(watchdog_timeleft_sample "$wsrs_dir" "$wsrs_win" "$WATCHDOG_SYSTEMD_EVIDENCE-systemd-timeleft.txt") || wsrs_sum=""
+        log_info "$wsrs_name systemd keepalive timeleft second:value: $(awk '{ printf "%s%s:%s", sep, $1, $2; sep = " " }' "$WATCHDOG_SYSTEMD_EVIDENCE-systemd-timeleft.txt" 2>/dev/null)"
+        if watchdog_timeleft_kept_alive "$wsrs_sum"; then
+            wsrs_fed="timeleft kept alive over ${wsrs_win}s: $wsrs_sum"
+        else
+            wsrs_err="systemd holds $wsrs_node again but did not keep it fed over ${wsrs_win}s: ${wsrs_sum:-timeleft unreadable}, see $WATCHDOG_SYSTEMD_EVIDENCE-systemd-timeleft.txt"
+        fi
+    fi
+    if [ -n "$wsrs_err" ]; then
+        WATCHDOG_SYSTEMD_REASON=$wsrs_err
+        test_result_record FAIL "SAFETY: $wsrs_name was not handed back to systemd: $wsrs_err. The system watchdog may stay disarmed until reboot: run 'busctl set-property org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager RuntimeWatchdogUSec t $wsrs_saved' or reboot the board"
+        return 1
+    fi
+    WATCHDOG_SYSTEMD_REASON="systemd holds $wsrs_node again within ${wsrs_i}s with $wsrs_how, state active, $wsrs_fed"
+    log_info "$wsrs_name: $WATCHDOG_SYSTEMD_REASON"
+    return 0
+}
+
+# watchdog_dev_acquire <sysfs-dir> <char-device> <evidence-prefix> <release-systemd 0|1>
+# Open a watchdog on descriptor 3 (watchdog_dev_open), with the open error
+# in <evidence-prefix>-open.err. When it is busy and <release-systemd> is 1,
+# hand PID 1's hold over with watchdog_systemd_release and open it again.
+# The caller ends with watchdog_dev_magic_close, then
+# watchdog_systemd_restore, and has watchdog_dev_cleanup in its cleanup and
+# EXIT trap. Sets WATCHDOG_ACQUIRE_REASON. Returns 0 when open
+# (WATCHDOG_SYSTEMD_RELEASED=1 after a hand-off); 2 when another process
+# holds it and the hand-off was not requested or does not apply, the reason
+# says which; 1 when the open failed otherwise or the hand-off failed, after
+# handing the device back to systemd.
+# shellcheck disable=SC2317,SC2034 # WATCHDOG_ACQUIRE_REASON is output for the caller.
+watchdog_dev_acquire() {
+    WATCHDOG_ACQUIRE_REASON=""
+    watchdog_dev_open "$2" "$3-open.err" && return 0
+    wda_err=$(cat "$3-open.err" 2>/dev/null) || wda_err=""
+    case "$wda_err" in
+        *[Bb]usy*) ;;
+        *)
+            WATCHDOG_ACQUIRE_REASON="opening $2 failed: ${wda_err:-unknown error}"
+            return 1
+            ;;
+    esac
+    wda_holders=$(watchdog_dev_holders "${1##*/}" "$2" 2>/dev/null) || wda_holders="not visible"
+    wda_held="$2 is held open by another process ($wda_err, holders: $wda_holders; for example systemd RuntimeWatchdogSec)"
+    if [ "$4" != 1 ]; then
+        WATCHDOG_ACQUIRE_REASON="$wda_held and the systemd hand-off was not requested"
+        return 2
+    fi
+    watchdog_systemd_release "$1" "$2" "$3"
+    case $? in
+        0) ;;
+        2)
+            WATCHDOG_ACQUIRE_REASON="$wda_held and the systemd hand-off does not apply: $WATCHDOG_SYSTEMD_REASON"
+            return 2
+            ;;
+        *)
+            WATCHDOG_ACQUIRE_REASON="$wda_held and the systemd hand-off failed: $WATCHDOG_SYSTEMD_REASON"
+            watchdog_systemd_restore || true
+            return 1
+            ;;
+    esac
+    if watchdog_dev_open "$2" "$3-open.err"; then
+        return 0
+    fi
+    WATCHDOG_ACQUIRE_REASON="opening $2 failed after systemd released it: $(cat "$3-open.err" 2>/dev/null)"
+    watchdog_systemd_restore || true
+    return 1
+}
+
+# watchdog_dev_cleanup
+# Cleanup for suites that arm a watchdog, for TEST_RESULT_CLEANUP and the
+# EXIT trap: watchdog_dev_magic_close, then watchdog_systemd_restore.
+# Returns 1 when the restore failed, which it records as FAIL.
+# shellcheck disable=SC2317
+watchdog_dev_cleanup() {
+    watchdog_dev_magic_close
+    watchdog_systemd_restore
 }
 
 # kernel_capture_evidence <output-root> [module-regex] [exclude-regex]
