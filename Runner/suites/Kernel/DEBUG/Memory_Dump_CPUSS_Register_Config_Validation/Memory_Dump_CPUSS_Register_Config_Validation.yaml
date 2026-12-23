@@ -1,0 +1,19 @@
+metadata:
+  name: Memory_Dump_CPUSS_Register_Config_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of the CPUSS register dump interface of Memory Dump V2: register_config commands and listing order, rejected requests, core_reg_num semantics and capacity bounds, register_reset"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  REQUIRED: "0"
+  FILL_LIMIT: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/Memory_Dump_CPUSS_Register_Config_Validation
+    - ./run.sh --required "${REQUIRED}" --fill-limit "${FILL_LIMIT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Memory_Dump_CPUSS_Register_Config_Validation.res || true
