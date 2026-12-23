@@ -1,7 +1,7 @@
 metadata:
   name: DDR_Freq_Residency_KPI
   format: "Lava-Test Test Definition 1.0"
-  description: "Report DDR frequency residency and average frequency in an idle window and a memory bandwidth load window from qcom_stats ddr_stats"
+  description: "Report DDR frequency residency and average frequency in an idle window and a memory bandwidth load window from qcom_stats ddr_stats, and fail when DDR does not scale above its idle level under load"
   os:
     - linux
   scope:
@@ -13,7 +13,7 @@ params:
   WORKERS: "auto"  # Memory bandwidth workers, auto uses the online CPU count
   MIN_LOAD_AVG_MHZ: null  # Optional minimum load window average DDR frequency in MHz
   MIN_AVG_MHZ_RISE: null  # Optional minimum rise of the average DDR frequency under load in MHz
-  MIN_LOAD_RISE_ANY: "0"  # 1 fails when DDR never runs above the idle average frequency under load
+  MIN_LOAD_RISE_ANY: "1"  # 1 fails when DDR does not scale above its idle level under load or has never changed frequency since boot, SKIP when the idle median is already at the highest listed frequency
   REQUIRED: "0"  # 1 reports FAIL instead of SKIP when the target has no DDR statistics interface
 
 run:
