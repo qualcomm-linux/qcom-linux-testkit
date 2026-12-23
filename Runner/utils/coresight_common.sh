@@ -842,3 +842,87 @@ coresight_etr_allocated_mode() {
         }
     ' "$1"
 }
+
+# coresight_try_write <attribute> <value> <error-file>
+# Write <value> to a sysfs attribute and keep the shell's error text in
+# <error-file> (the strerror of the failing errno, for the console log).
+# Return 0 when the write was accepted, 1 when the kernel rejected it.
+coresight_try_write() {
+    ( printf '%s\n' "$2" >"$1" ) 2>"$3"
+}
+
+# coresight_tmc_devices <sysfs-root>
+# Print each registered TMC device directory (ETB, ETR or ETF), named tmc_*
+# by the driver and exporting mgmt/devid (CTI and STM also have a mgmt dir). Return 1 when none exists.
+coresight_tmc_devices() {
+    ctd_found=1
+    for ctd_dev in "$1"/tmc_*/mgmt/devid; do
+        [ -e "$ctd_dev" ] || continue
+        ctd_dir=${ctd_dev%/mgmt/devid}
+        printf '%s\n' "$ctd_dir"
+        ctd_found=0
+    done
+    return "$ctd_found"
+}
+
+# coresight_tmc_config_type <tmc-dir>
+# Print etb, etr or etf from the CONFIGTYPE field (DEVID bits 7:6) of the TMC
+# hardware, as tmc_get_config_type() in coresight-tmc-core.c decodes it.
+# Return 1 when mgmt/devid is unreadable or not a hex number.
+coresight_tmc_config_type() {
+    cct_v=""
+    read -r cct_v 2>/dev/null <"$1/mgmt/devid" || return 1
+    case "$cct_v" in
+        0x[0-9a-fA-F]*) ;;
+        *) return 1 ;;
+    esac
+    case $(( (cct_v >> 6) & 3 )) in
+        0) printf 'etb\n' ;;
+        1) printf 'etr\n' ;;
+        2) printf 'etf\n' ;;
+        *) printf 'unknown\n' ;;
+    esac
+}
+
+# coresight_save_attr <restore-file> <attribute>
+# Record "<attribute>|<current value>" once, before the first change, for
+# coresight_restore_attrs. Return 1 when the value cannot be read or saved.
+coresight_save_attr() {
+    ! grep -q "^$2|" "$1" 2>/dev/null || return 0
+    csa_v=$(cat "$2" 2>/dev/null) || return 1
+    printf '%s|%s\n' "$2" "$csa_v" >>"$1"
+}
+
+# coresight_restore_attrs <restore-file>
+# Write every saved attribute back in reverse order of recording, then empty
+# the file. An attribute that no longer exists counts as already restored.
+# Return 1 when one could not be restored (each is logged).
+coresight_restore_attrs() {
+    cra_rc=0
+    [ -s "$1" ] || return 0
+    sed '1!G;h;$!d' "$1" >"$1.rev"
+    while IFS='|' read -r cra_attr cra_val; do
+        [ -n "$cra_attr" ] || continue
+        [ -e "$cra_attr" ] || continue
+        cra_cur=$(cat "$cra_attr" 2>/dev/null) || cra_cur=""
+        # Unchanged value (for example a rejected write): nothing to restore,
+        # and read-only-in-practice attributes such as an ETF buffer_size
+        # must not be written.
+        [ "$cra_cur" != "$cra_val" ] || continue
+        case "$cra_attr:$cra_val" in
+            */buf_mode_preferred:resrv)
+                # Selecting resrv invalidates the reserved crash data
+                # (buf_mode_set_resrv), so it is never written back implicitly.
+                log_warn "Original $cra_attr was resrv: not restored, writing it would invalidate reserved crash data"
+                continue
+                ;;
+        esac
+        if ! coresight_write "$cra_attr" "$cra_val"; then
+            log_fail "Could not restore $cra_attr to '$cra_val'"
+            cra_rc=1
+        fi
+    done <"$1.rev"
+    rm -f "$1.rev"
+    : >"$1"
+    return "$cra_rc"
+}
