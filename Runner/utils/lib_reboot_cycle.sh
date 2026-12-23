@@ -903,6 +903,34 @@ reboot_previous_boot_log() {
     [ -s "$1" ] && ! grep -q 'No journal boot entry found\|Specifying boot ID or boot offset has no effect' "$1"
 }
 
+# reboot_marker_boot_log <marker> <output-file> [max-boots]
+# Find the most recent earlier boot whose persisted kernel log contains
+# <marker>, searching up to [max-boots] (default 5) boots back, save its log in
+# <output-file> and print its offset: 1 when it is the previous boot, more when
+# Linux booted again in between. Returns 1 when no searched boot contains it,
+# and 2 when the journal keeps no earlier boot.
+reboot_marker_boot_log() {
+    command -v journalctl >/dev/null 2>&1 || return 2
+    rmbl_n=1
+    rmbl_seen=0
+    while [ "$rmbl_n" -le "${3:-5}" ]; do
+        if journalctl -k -b "-$rmbl_n" --no-pager >"$2" 2>/dev/null && [ -s "$2" ] &&
+           ! grep -q 'No journal boot entry found\|Specifying boot ID or boot offset has no effect' "$2"; then
+            rmbl_seen=1
+            if grep -qF -- "$1" "$2"; then
+                printf '%s\n' "$rmbl_n"
+                return 0
+            fi
+        elif [ "$rmbl_seen" -eq 0 ]; then
+            return 2
+        else
+            return 1
+        fi
+        rmbl_n=$((rmbl_n + 1))
+    done
+    return 1
+}
+
 # reboot_seconds_since_arm <min-seconds>
 # Print the seconds between the recorded arm time and this boot's start. The
 # real-time clock of many targets restarts from a fixed date and is not set
