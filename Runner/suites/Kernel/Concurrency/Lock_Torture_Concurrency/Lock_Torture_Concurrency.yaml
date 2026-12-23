@@ -1,0 +1,22 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: lock-torture-concurrency
+    description: "Locktorture with 2 x online CPUs writers while CPU hog, fork and procfs/sysfs reader clients run at the same time: torture must end SUCCESS with no attributed fault and every background client must keep progressing. Default build; SKIP when CONFIG_LOCK_TORTURE_TEST is not built as a module."
+    os:
+        - linux
+    scope:
+        - functional
+
+params:
+    DURATION: "30"
+    STAT_INTERVAL: "10"
+    TYPES: "spin_lock rw_lock mutex_lock"
+    WRITERS: "auto"
+    HOGS: "auto"
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Concurrency/Lock_Torture_Concurrency
+        - ./run.sh --duration "${DURATION}" --stat-interval "${STAT_INTERVAL}" --types "${TYPES}" --writers "${WRITERS}" --hogs "${HOGS}" || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Lock_Torture_Concurrency.res || true
