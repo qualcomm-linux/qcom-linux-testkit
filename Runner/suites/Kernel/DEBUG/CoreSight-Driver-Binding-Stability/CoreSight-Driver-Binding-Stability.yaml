@@ -1,0 +1,23 @@
+metadata:
+  name: CoreSight-Driver-Binding-Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of CoreSight driver binding stability: repeated binding snapshots must keep the baseline state, file descriptors and kernel memory trend stable with no CoreSight kernel error. Debug build (distro=debug) required."
+  os:
+    - linux
+  scope:
+    - stability
+    - coresight
+
+params:
+  ITERATIONS: "30"
+  DURATION: "0"
+  INTERVAL: "1"
+  KERNEL_GROWTH_KB: ""
+  EXCLUDE_CSDEV: "^arm,coresight-cpu-debug$"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/CoreSight-Driver-Binding-Stability
+    - ./run.sh ${ITERATIONS:+--iterations "${ITERATIONS}"} ${DURATION:+--duration "${DURATION}"} ${INTERVAL:+--interval "${INTERVAL}"} ${KERNEL_GROWTH_KB:+--kernel-growth-kb "${KERNEL_GROWTH_KB}"} ${EXCLUDE_CSDEV:+--exclude-csdev "${EXCLUDE_CSDEV}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CoreSight-Driver-Binding-Stability.res || true
