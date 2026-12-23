@@ -624,6 +624,90 @@ unload_kernel_module() {
     return 1
 }
 
+# test_elf_matches_host <file>
+# Check, without executing it, that a supplied file is an ELF for the running
+# CPU architecture. Uses file(1), then readelf, then the raw ELF header via od,
+# so images without binutils are still checked.
+# Output: one evidence line on stdout naming the method and what was found.
+# Returns: 0 when it matches, 1 for an ELF built for another machine, 2 when
+# the host architecture is unmapped or no inspection tool can read the file,
+# 3 when the file is not an ELF.
+test_elf_matches_host() {
+    temh_file=$1
+    temh_host=$(uname -m 2>/dev/null || true)
+    case "$temh_host" in
+        aarch64|arm64)
+            temh_machine=183
+            temh_file_token="ARM aarch64"
+            temh_readelf_token="AArch64"
+            ;;
+        x86_64|amd64)
+            temh_machine=62
+            temh_file_token="x86-64"
+            temh_readelf_token="X86-64"
+            ;;
+        *)
+            printf '%s\n' "host machine ${temh_host:-unknown} is not mapped to an ELF machine, architecture not checked"
+            return 2
+            ;;
+    esac
+    if command -v file >/dev/null 2>&1; then
+        temh_desc=$(file -L -b "$temh_file" 2>/dev/null || true)
+        if [ -n "$temh_desc" ]; then
+            printf '%s\n' "file: $temh_desc"
+            case "$temh_desc" in
+                *ELF*"$temh_file_token"*)
+                    return 0
+                    ;;
+                *ELF*)
+                    return 1
+                    ;;
+            esac
+            return 3
+        fi
+    fi
+    if command -v readelf >/dev/null 2>&1; then
+        if temh_desc=$(readelf -h "$temh_file" 2>/dev/null); then
+            temh_desc=$(printf '%s\n' "$temh_desc" | sed -n 's/^ *Machine: *//p')
+            printf '%s\n' "readelf: Machine ${temh_desc:-unknown}"
+            case "$temh_desc" in
+                *"$temh_readelf_token"*)
+                    return 0
+                    ;;
+            esac
+            return 1
+        fi
+    fi
+    if command -v od >/dev/null 2>&1; then
+        temh_desc=$(od -An -v -tu1 -N20 "$temh_file" 2>/dev/null | awk '
+            { for (i = 1; i <= NF; i++) b[++n] = $i }
+            END {
+                if (n < 20) { print "short"; exit }
+                if (b[1] != 127 || b[2] != 69 || b[3] != 76 || b[4] != 70) { print "not-elf"; exit }
+                if (b[6] == 2) print b[19] * 256 + b[20]
+                else print b[20] * 256 + b[19]
+            }')
+        case "$temh_desc" in
+            short|not-elf)
+                printf '%s\n' "ELF header: $temh_desc"
+                return 3
+                ;;
+            "$temh_machine")
+                printf '%s\n' "ELF header: e_machine=$temh_desc, host $temh_host"
+                return 0
+                ;;
+            '')
+                ;;
+            *)
+                printf '%s\n' "ELF header: e_machine=$temh_desc, host $temh_host expects $temh_machine"
+                return 1
+                ;;
+        esac
+    fi
+    printf '%s\n' "no file, readelf or od could read $temh_file, architecture not checked"
+    return 2
+}
+
 # --- Dependency check ---
 check_dependencies() {
     if [ "${TESTKIT_IMAGE_ONLY:-0}" = 1 ]; then
