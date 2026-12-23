@@ -1,0 +1,24 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: lock-torture-kpi
+    description: "Locktorture writer acquisition rate (writes per second) per lock type with a discarded warm-up and several samples, median, min and max reported. Thresholds are optional. Default build; SKIP when CONFIG_LOCK_TORTURE_TEST is not built as a module."
+    os:
+        - linux
+    scope:
+        - performance
+
+params:
+    SAMPLES: "3"
+    SAMPLE_SECONDS: "10"
+    WARMUP_SECONDS: "5"
+    STAT_INTERVAL: "5"
+    TYPES: "spin_lock mutex_lock"
+    WRITERS: "auto"
+    MIN_RATE: "0"
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/KPI/Lock_Torture_KPI
+        - ./run.sh --samples "${SAMPLES}" --sample-seconds "${SAMPLE_SECONDS}" --warmup-seconds "${WARMUP_SECONDS}" --stat-interval "${STAT_INTERVAL}" --types "${TYPES}" --writers "${WRITERS}" --min-rate "${MIN_RATE}" || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Lock_Torture_KPI.res || true
