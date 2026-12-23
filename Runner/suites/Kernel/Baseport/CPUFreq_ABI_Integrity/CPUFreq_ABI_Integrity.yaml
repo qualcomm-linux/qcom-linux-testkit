@@ -1,0 +1,18 @@
+metadata:
+  name: cpufreq-abi-integrity
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional cross-check of every cpufreq policy: related/affected CPU membership against cpuN/cpufreq links, cpuinfo and scaling limit ordering, current frequency range, governor and frequency table consistency, and rejection of invalid governor and frequency writes with restoration of the original settings. Base build."
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  NEGATIVE: "1"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/CPUFreq_ABI_Integrity
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CPUFreq_ABI_Integrity.res
