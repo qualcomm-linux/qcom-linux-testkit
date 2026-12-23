@@ -23,7 +23,7 @@ Stability test for the Qualcomm socinfo interface (`drivers/soc/qcom/socinfo.c`)
   again and requires the soc device back. `qcom_socinfo_probe()` re-reads SMEM
   on every bind, so the values must be identical. This is disabled by default
   because it removes the soc device briefly.
-  [SoCinfo_Driver_Rebind_Validation](../SoCinfo_Driver_Rebind_Validation)
+  [SoCinfo_Driver_Rebind_Validation](../../Baseport/SoCinfo_Driver_Rebind_Validation)
   runs this path as its own test.
 - File handles and tasks (`/proc/loadavg`) must not grow by more than 128
   and 32 over the run.

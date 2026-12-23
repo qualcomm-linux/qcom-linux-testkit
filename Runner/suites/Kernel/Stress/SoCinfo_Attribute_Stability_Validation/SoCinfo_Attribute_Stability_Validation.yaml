@@ -16,6 +16,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/SoCinfo_Attribute_Stability_Validation
+    - cd Runner/suites/Kernel/Stress/SoCinfo_Attribute_Stability_Validation
     - ./run.sh --iterations "${ITERATIONS}" --min-iterations "${MIN_ITERATIONS}" --duration "${DURATION}" --rebind "${REBIND}" || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh SoCinfo_Attribute_Stability_Validation.res || true

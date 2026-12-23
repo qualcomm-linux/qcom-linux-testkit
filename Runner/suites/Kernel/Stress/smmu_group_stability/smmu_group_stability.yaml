@@ -15,6 +15,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/smmu_group_stability
+    - cd Runner/suites/Kernel/Stress/smmu_group_stability
     - ./run.sh --iterations "${ITERATIONS}" --duration "${DURATION}" --reads "${READS}" || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh smmu_group_stability.res || true

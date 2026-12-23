@@ -27,6 +27,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/GPIO_Line_Request_Stability_Validation
+    - cd Runner/suites/Kernel/Stress/GPIO_Line_Request_Stability_Validation
     - ./run.sh --iterations "${ITERATIONS}" --duration "${DURATION}" --cycles "${CYCLES}" --lines-per-chip "${LINES_PER_CHIP}" --drive-output "${DRIVE_OUTPUT}" ${GPIO_LINE_LIST:+--lines "${GPIO_LINE_LIST}"} --allow-board-lines "${ALLOW_BOARD_LINES}" --health-every "${HEALTH_EVERY}" ${CLIENT_TIMEOUT:+--client-timeout "${CLIENT_TIMEOUT}"} ${MAX_FILE_GROWTH:+--max-file-growth "${MAX_FILE_GROWTH}"} ${MAX_SLAB_GROWTH_KB:+--max-slab-growth-kb "${MAX_SLAB_GROWTH_KB}"} ${MAX_UNRECLAIM_BYTES_PER_CYCLE:+--max-unreclaim-bytes-per-cycle "${MAX_UNRECLAIM_BYTES_PER_CYCLE}"} ${MIN_SLOPE_CYCLES:+--min-slope-cycles "${MIN_SLOPE_CYCLES}"} ${MAX_KERNEL_GROWTH_KB:+--max-kernel-growth-kb "${MAX_KERNEL_GROWTH_KB}"} || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh GPIO_Line_Request_Stability_Validation.res || true

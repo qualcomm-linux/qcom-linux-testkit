@@ -16,6 +16,6 @@ params:
 run:
     steps:
         - REPO_PATH=$PWD
-        - cd Runner/suites/Kernel/Baseport/Arch_Timer_Stability
+        - cd Runner/suites/Kernel/Stress/Arch_Timer_Stability
         - ./run.sh --iterations "${ITERATIONS}" --sleep-seconds "${SLEEP_SECONDS}" --tolerance-cs "${SLEEP_TOLERANCE_CS}" --mem-growth-kb "${MEM_GROWTH_KB}" || true
         - $REPO_PATH/Runner/utils/send-to-lava.sh Arch_Timer_Stability.res || true

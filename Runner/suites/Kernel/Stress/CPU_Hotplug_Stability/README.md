@@ -7,7 +7,7 @@ hot-pluggable CPU offline and back online through
 `cpu_disable`/`cpu_kill`, the `cpuidle-psci` hotplug callbacks).
 
 ```sh
-cd Runner/suites/Kernel/Baseport/CPU_Hotplug_Stability
+cd Runner/suites/Kernel/Stress/CPU_Hotplug_Stability
 ./run.sh [--iterations N | --duration S] [--cpus LIST] [--timeout S] [--idle-wait S]
 cat CPU_Hotplug_Stability.res
 ```

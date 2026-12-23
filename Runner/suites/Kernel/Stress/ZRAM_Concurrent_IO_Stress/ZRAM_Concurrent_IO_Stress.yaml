@@ -22,6 +22,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/ZRAM_Concurrent_IO_Stress
+    - cd Runner/suites/Kernel/Stress/ZRAM_Concurrent_IO_Stress
     - ./run.sh --devices "${DEVICES}" --workers "${WORKERS}" --iterations "${ITERATIONS}" --duration "${DURATION}" --size-mb "${SIZE_MB}" --suspend-cycles "${SUSPEND_CYCLES}" --suspend-seconds "${SUSPEND_SECONDS}" --timeout "${TIMEOUT}" --required "${REQUIRED}" || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh ZRAM_Concurrent_IO_Stress.res || true

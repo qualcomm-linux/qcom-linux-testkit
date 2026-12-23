@@ -17,6 +17,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/CPU_Hotplug_Stability
+    - cd Runner/suites/Kernel/Stress/CPU_Hotplug_Stability
     - ./run.sh ${ITERATIONS:+--iterations "${ITERATIONS}"} ${DURATION:+--duration "${DURATION}"} ${HOTPLUG_CPUS:+--cpus "${HOTPLUG_CPUS}"} ${HOTPLUG_TIMEOUT:+--timeout "${HOTPLUG_TIMEOUT}"} || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh CPU_Hotplug_Stability.res || true

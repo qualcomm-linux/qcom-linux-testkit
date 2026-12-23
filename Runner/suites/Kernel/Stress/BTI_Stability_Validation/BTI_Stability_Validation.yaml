@@ -1,7 +1,7 @@
 metadata:
-  name: PAuth_Stability_Validation
+  name: BTI_Stability_Validation
   format: "Lava-Test Test Definition 1.0"
-  description: "Validate pointer authentication stability: repeat rounds of executed workers on every online CPU that sign, authenticate, check fork and key reset and trap forgeries, for a bounded duration with periodic hotplug of a secondary CPU, checking resources and the kernel log"
+  description: "Validate BTI stability: repeat rounds of workers on every online CPU that check guarded mappings, landing pads and the SIGILL trap, for a bounded duration with periodic hotplug of a secondary CPU, checking resources and the kernel log"
   os:
     - linux
   scope:
@@ -20,6 +20,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/PAuth_Stability_Validation
+    - cd Runner/suites/Kernel/Stress/BTI_Stability_Validation
     - ./run.sh --iterations "${ITERATIONS}" --duration "${DURATION}" --hotplug-every "${HOTPLUG_EVERY}" --health-every "${HEALTH_EVERY}" --max-file-growth "${MAX_FILE_GROWTH}" --max-slab-growth-kb "${MAX_SLAB_GROWTH_KB}" --max-task-growth "${MAX_TASK_GROWTH}" --timeout "${TIMEOUT}" || true
-    - $REPO_PATH/Runner/utils/send-to-lava.sh PAuth_Stability_Validation.res || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh BTI_Stability_Validation.res || true

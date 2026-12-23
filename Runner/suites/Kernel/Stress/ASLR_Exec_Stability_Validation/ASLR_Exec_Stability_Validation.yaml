@@ -15,6 +15,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/ASLR_Exec_Stability_Validation
+    - cd Runner/suites/Kernel/Stress/ASLR_Exec_Stability_Validation
     - ./run.sh --iterations "${ITERATIONS}" --launches "${LAUNCHES}" --duration "${DURATION}" || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh ASLR_Exec_Stability_Validation.res || true

@@ -9,7 +9,7 @@ Stability test for userspace address space layout randomization.
 - In every batch each randomized region (stack, vDSO, PIE base, mmap base and,
   at level 2, the brk offset) must keep the kernel randomization width in
   varying bits, without more repeats than a uniform source allows. The widths
-  are those documented in [ASLR_Entropy_KPI](../ASLR_Entropy_KPI). The first
+  are those documented in [ASLR_Entropy_KPI](../../Baseport/ASLR_Entropy_KPI). The first
   failing iteration and its samples are kept.
 - Over all executions, no region and no full layout (stack, PIE, mmap and brk
   together) may repeat more often than a uniform source allows.

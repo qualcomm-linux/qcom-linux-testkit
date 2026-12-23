@@ -13,6 +13,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/CPUFreq_Governor_Stability
+    - cd Runner/suites/Kernel/Stress/CPUFreq_Governor_Stability
     - ./run.sh --iterations "${ITERATIONS}" || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh CPUFreq_Governor_Stability.res

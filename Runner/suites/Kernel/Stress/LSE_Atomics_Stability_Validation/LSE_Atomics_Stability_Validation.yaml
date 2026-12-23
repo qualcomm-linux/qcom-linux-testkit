@@ -22,6 +22,6 @@ params:
 run:
   steps:
     - REPO_PATH=$PWD
-    - cd Runner/suites/Kernel/Baseport/LSE_Atomics_Stability_Validation
+    - cd Runner/suites/Kernel/Stress/LSE_Atomics_Stability_Validation
     - ./run.sh --iterations "${ITERATIONS}" --duration "${DURATION}" --round-iterations "${ROUND_ITERATIONS}" --futex-iterations "${FUTEX_ITERATIONS}" --hotplug-every "${HOTPLUG_EVERY}" --health-every "${HEALTH_EVERY}" --max-file-growth "${MAX_FILE_GROWTH}" --max-slab-growth-kb "${MAX_SLAB_GROWTH_KB}" --max-task-growth "${MAX_TASK_GROWTH}" --timeout "${TIMEOUT}" || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh LSE_Atomics_Stability_Validation.res || true
