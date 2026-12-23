@@ -1,0 +1,21 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: lock-torture-validation
+    description: "Locktorture stress of spin_lock, spin_lock_irq, rw_lock and mutex_lock with 2 x online CPUs writers: each type must end SUCCESS with writes, no failures and no lockdep, BUG or stall block attributed to the module. Default build; SKIP when CONFIG_LOCK_TORTURE_TEST is not built as a module."
+    os:
+        - linux
+    scope:
+        - functional
+
+params:
+    DURATION: "60"
+    STAT_INTERVAL: "15"
+    TYPES: "spin_lock spin_lock_irq rw_lock mutex_lock"
+    WRITERS: "auto"
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Stress/Lock_Torture_Validation
+        - ./run.sh --duration "${DURATION}" --stat-interval "${STAT_INTERVAL}" --types "${TYPES}" --writers "${WRITERS}" || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Lock_Torture_Validation.res || true
