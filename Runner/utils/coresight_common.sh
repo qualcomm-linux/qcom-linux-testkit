@@ -490,6 +490,49 @@ coresight_out_targets() {
     done
 }
 
+# coresight_route_traceid <sysfs-root> <device-name>
+# Print the trace ID that tags data leaving a TraceNoC: its own traceid, or
+# for an interconnect TNOC without one, the traceid of the nearest
+# downstream TraceNoC. A TPDA re-tags data without exporting its ID, so the
+# search stops there. Return 1 when the ID is not known.
+coresight_route_traceid() {
+    crt_root=$1
+    crt_frontier=$2
+    crt_depth=0
+    while [ -n "$crt_frontier" ] && [ "$crt_depth" -lt 8 ]; do
+        crt_next=""
+        for crt_dev in $crt_frontier; do
+            if [ -r "$crt_root/$crt_dev/traceid" ]; then
+                cat "$crt_root/$crt_dev/traceid" 2>/dev/null && return 0
+            fi
+            case "$crt_dev" in
+                tpda*) continue ;;
+            esac
+            crt_next="$crt_next $(coresight_out_targets "$crt_root/$crt_dev" | tr '\n' ' ')"
+        done
+        crt_frontier=$crt_next
+        crt_depth=$((crt_depth + 1))
+    done
+    return 1
+}
+
+# coresight_id_bytes <trace-ids-file> <id>
+# Print the data byte count recorded for one decimal trace ID in a
+# coresight_frame_id_bytes or coresight_frame_id_summary file, 0 when absent.
+coresight_id_bytes() {
+    awk -v id="$2" '$1 == id { n = $2 } END { print n + 0 }' "$1"
+}
+
+# coresight_grown_ids <control-ids> <test-ids> <min-bytes>
+# Print "<id> <test-bytes> <control-bytes>" for every trace ID whose data grew
+# by at least <min-bytes> from the control capture to the test capture.
+coresight_grown_ids() {
+    awk -v min="$3" '
+        FILENAME == ARGV[1] { ctl[$1] = $2; next }
+        $2 - ctl[$1] >= min { print $1, $2, ctl[$1] + 0 }
+    ' "$1" "$2"
+}
+
 # coresight_cpu_sources <sysfs-root> [name-glob]
 # Print "<name> <cpu>" for every CPU trace source (ETMv4 or ETE, a source with
 # a cpu attribute) whose CPU is online and schedulable, in CPU order. The
@@ -645,6 +688,207 @@ coresight_stm_release() {
     return "$csr_rc"
 }
 
+# coresight_stm_write <dev-node> <count> <output-file> [stm-sysfs-dir]
+# Write <count> fixed 32-byte messages to an STM class device through one
+# open file, as a logging client does, then write two more messages with
+# one open each. Saves the total bytes written as the first line of
+# <output-file>; a rejected reopened write adds "reopen: <error>" as the
+# second line, with the STM's enable_source value when [stm-sysfs-dir] is
+# given. Return 1 when a write through the held file is rejected, naming
+# the message number and the error in <output-file>.
+coresight_stm_write() (
+    csw_err="$3.err"
+    if ! exec 3>"$1"; then
+        printf 'failed to open %s\n' "$1" >"$3"
+        exit 1
+    fi
+    csw_n=0
+    while [ "$csw_n" -lt "$2" ]; do
+        csw_n=$((csw_n + 1))
+        if ! printf 'testkit-stm-message-%011d\n' "$csw_n" 2>"$csw_err" >&3; then
+            printf 'failed at message %s: %s\n' "$csw_n" "$(tr '\n' ' ' <"$csw_err")" >"$3"
+            exit 1
+        fi
+    done
+    exec 3>&-
+    csw_bytes=$((csw_n * 32))
+    csw_note=""
+    for csw_r in 1 2; do
+        if printf 'testkit-stm-reopen-%012d\n' "$csw_r" 2>"$csw_err" >"$1"; then
+            csw_bytes=$((csw_bytes + 32))
+        else
+            csw_note="reopen: write $csw_r through a new open failed: $(tr '\n' ' ' <"$csw_err")"
+            [ -z "${4:-}" ] || csw_note="$csw_note; ${4##*/}/enable_source now reads $(cat "$4/enable_source" 2>/dev/null || printf 'unreadable')"
+            break
+        fi
+    done
+    rm -f "$csw_err"
+    printf '%s\n' "$csw_bytes" >"$3"
+    [ -z "$csw_note" ] || printf '%s\n' "$csw_note" >>"$3"
+)
+
+# coresight_active_sink_for <device-dir> <active-sinks> [depth]
+# Print the sink the kernel selects for a sysfs session of <device-dir> while
+# the space-separated sink names in <active-sinks> are enabled: the first
+# enabled sink found depth-first along the output connections in port order,
+# as coresight_find_activated_sysfs_sink does. Return 1 when none is reachable.
+coresight_active_sink_for() (
+    cas_dev=$(CDPATH='' cd "$1" && pwd -P) || exit 1
+    case " $2 " in
+        *" ${cas_dev##*/} "*)
+            printf '%s\n' "${cas_dev##*/}"
+            exit 0
+            ;;
+    esac
+    cas_depth=${3:-0}
+    [ "$cas_depth" -lt 16 ] || exit 1
+    cas_links=$(for cas_l in "$cas_dev"/connections/out:* "$cas_dev"/out:*; do
+                    [ -e "$cas_l" ] && printf '%s\t%s\n' "${cas_l##*out:}" "$cas_l"
+                done | sort -n | cut -f2-)
+    for cas_link in $cas_links; do
+        coresight_active_sink_for "$cas_link" "$2" $((cas_depth + 1)) && exit 0
+    done
+    exit 1
+)
+
+# coresight_multi_capture <sysfs-root> <dev-root> <outdir> <sinks> <sources> [workload-loops] [stm-messages]
+# Trace several sources at once. Every listed sink and source must be idle.
+# Enables the space-separated sink directories <sinks>, then every source
+# named in <sources>, holding each CPU source's CPU out of power-down idle,
+# and saves "<name> <trace-id> <cpu|->" per source to <outdir>/sources.txt.
+# It then starts, at the same time, one finite workload of [workload-loops]
+# (default 20000) shell iterations pinned to each CPU source's CPU and, for
+# an STM source, [stm-messages] (default 200) writes to its STM device, and
+# waits for every worker. The worker window is saved to <outdir>/window.txt
+# as "<start-ns> <end-ns> <start-uptime> <end-uptime>" for clock_ns_interval. Sources are disabled and each sink is read to
+# <outdir>/<sink-name>.bin. Owned controls are restored on every exit.
+# Logs stdout. Return 0 captured, 1 failed, 4 when a component is busy.
+coresight_multi_capture() (
+    cm_root=$1
+    cm_devs=$2
+    cm_out=$3
+    cm_sinks=$4
+    cm_sources=$5
+    cm_loops=${6:-20000}
+    cm_msgs=${7:-200}
+    for cm_s in $cm_sinks; do
+        if [ "$(cat "$cm_s/enable_sink" 2>/dev/null)" != 0 ]; then
+            echo "Sink ${cm_s##*/} is not idle, leave existing tracing untouched"
+            exit 4
+        fi
+    done
+    for cm_n in $cm_sources; do
+        if [ "$(cat "$cm_root/$cm_n/enable_source" 2>/dev/null)" != 0 ]; then
+            echo "Source $cm_n is not idle, leave existing tracing untouched"
+            exit 4
+        fi
+    done
+    cm_owned=""
+    cm_sinks_on=""
+    cm_idle=""
+    cm_f=""
+    cm_rc=0
+    trap 'cm_rc=$?
+        trap - 0
+        for cm_n in $cm_owned; do
+            coresight_write "$cm_root/$cm_n/enable_source" 0 || { echo "Could not disable $cm_n" >&2; cm_rc=1; }
+        done
+        for cm_s in $cm_sinks_on; do
+            coresight_write "$cm_s/enable_sink" 0 || { echo "Could not disable ${cm_s##*/}" >&2; cm_rc=1; }
+        done
+        for cm_f in $cm_idle; do
+            cpuidle_restore "$cm_f" || { echo "Could not restore cpuidle from $cm_f" >&2; cm_rc=1; }
+        done
+        exit "$cm_rc"' 0
+    trap 'exit 1' HUP INT TERM
+    : >"$cm_out/sources.txt" || exit 1
+    for cm_s in $cm_sinks; do
+        cm_sinks_on="$cm_s $cm_sinks_on"
+        if ! coresight_write "$cm_s/enable_sink" 1; then
+            echo "Cannot enable sink ${cm_s##*/}"
+            exit 1
+        fi
+    done
+    cm_stm=""
+    for cm_n in $cm_sources; do
+        cm_cpu=-
+        if [ -r "$cm_root/$cm_n/cpu" ]; then
+            cm_cpu=$(cat "$cm_root/$cm_n/cpu") || exit 1
+            cpuidle_hold_shallow "$cm_cpu" "$cm_out/cpuidle-$cm_n.txt"
+            case $? in
+                0|2) cm_idle="$cm_idle $cm_out/cpuidle-$cm_n.txt" ;;
+                *)
+                    echo "Could not hold CPU $cm_cpu out of power-down idle for $cm_n"
+                    exit 1
+                    ;;
+            esac
+        elif [ -c "/dev/$cm_n" ]; then
+            cm_stm=$cm_n
+        fi
+        cm_owned="$cm_n $cm_owned"
+        if ! coresight_write "$cm_root/$cm_n/enable_source" 1; then
+            echo "Cannot enable source $cm_n"
+            exit 1
+        fi
+        cm_id=$(coresight_source_traceid "$cm_root/$cm_n") || cm_id=-
+        printf '%s %s %s\n' "$cm_n" "$cm_id" "$cm_cpu" >>"$cm_out/sources.txt"
+    done
+    echo "Tracing $(tr '\n' ';' <"$cm_out/sources.txt") into$(for cm_s in $cm_sinks; do printf ' %s' "${cm_s##*/}"; done)"
+    cm_pids=""
+    read -r cm_u0 _ </proc/uptime || cm_u0=""
+    cm_c0=$(get_clock_ns) || cm_c0=""
+    while read -r cm_n cm_id cm_cpu; do
+        [ "$cm_cpu" = - ] && continue
+        # shellcheck disable=SC2016 # Expanded by the pinned shell.
+        taskset -c "$cm_cpu" sh -c 'n=0; while [ "$n" -lt "$1" ]; do n=$((n + 1)); done' sh "$cm_loops" &
+        cm_pids="$cm_pids $!"
+    done <"$cm_out/sources.txt"
+    if [ -n "$cm_stm" ]; then
+        coresight_stm_write "/dev/$cm_stm" "$cm_msgs" "$cm_out/stm-written.txt" "$cm_root/$cm_stm" &
+        cm_pids="$cm_pids $!"
+    fi
+    # shellcheck disable=SC2086 # PID list.
+    if ! wait_pids_bounded 120 "$cm_out/workers.txt" $cm_pids; then
+        echo "A trace workload did not finish within 120 s, see $cm_out/workers.txt"
+        exit 1
+    fi
+    if awk '$2 != 0 { bad = 1 } END { exit !bad }' "$cm_out/workers.txt"; then
+        echo "A trace workload failed (pid status: $(tr '\n' ';' <"$cm_out/workers.txt")) $(cat "$cm_out/stm-written.txt" 2>/dev/null)"
+        exit 1
+    fi
+    cm_c1=$(get_clock_ns) || cm_c1=""
+    read -r cm_u1 _ </proc/uptime || cm_u1=""
+    printf '%s %s %s %s\n' "$cm_c0" "$cm_c1" "$cm_u0" "$cm_u1" >"$cm_out/window.txt" || exit 1
+    for cm_n in $cm_owned; do
+        if ! coresight_write "$cm_root/$cm_n/enable_source" 0; then
+            echo "Cannot disable source $cm_n"
+            exit 1
+        fi
+    done
+    cm_owned=""
+    for cm_s in $cm_sinks; do
+        if ! run_with_managed_timeout 30 "$cm_out" coresight-read cat "$cm_devs/${cm_s##*/}" >"$cm_out/${cm_s##*/}.bin"; then
+            echo "Reading sink ${cm_s##*/} failed"
+            exit 1
+        fi
+        echo "Read $(wc -c <"$cm_out/${cm_s##*/}.bin" | tr -d ' ') bytes from ${cm_s##*/}"
+    done
+)
+
+# coresight_tmc_full <sink-dir>
+# Return 0 when the TMC status register (mgmt/sts) reports the trace buffer
+# full, that is the write pointer has wrapped, 1 when it does not, 2 when the
+# register is unreadable.
+coresight_tmc_full() {
+    ctf_sts=""
+    read -r ctf_sts 2>/dev/null <"$1/mgmt/sts" || return 2
+    case "$ctf_sts" in
+        0x[0-9a-fA-F]*|[0-9]*) ;;
+        *) return 2 ;;
+    esac
+    [ $((ctf_sts & 1)) -eq 1 ]
+}
+
 # coresight_sink_capacity <sink-dir>
 # Print the trace buffer size of a TMC sink in bytes: an ETR's buffer_size,
 # else the TMC RAM size (mgmt/rsz, in 32-bit words). Return 1 when unknown.
@@ -663,6 +907,316 @@ coresight_sink_capacity() {
     esac
     [ $((csc_v)) -gt 0 ] || return 1
     printf '%s\n' "$((csc_v * 4))"
+}
+
+# coresight_sink_drain <sink-dir> <dev-root> <work-dir>
+# Read a disabled sink once and discard the data. A read with the sink
+# disabled hands an ETR's retained sysfs buffer back to the driver, which
+# frees it (tmc_read_unprepare_etr). Enabled or unreadable sinks are left.
+coresight_sink_drain() {
+    [ -c "$2/${1##*/}" ] || return 0
+    [ "$(cat "$1/enable_sink" 2>/dev/null)" = 0 ] || return 0
+    run_with_managed_timeout 30 "$3" etr-drain cat "$2/${1##*/}" >/dev/null 2>&1 || true
+}
+
+# coresight_sink_fill_time <sysfs-root> <dev-root> <outdir> <cpu-source> <sink-dir> <timeout-s>
+# Measure how long a CPU trace source takes to fill a TMC sink. With the
+# source's CPU held out of power-down idle, enables the sink and the source,
+# starts a workload pinned to the CPU and polls mgmt/sts until the buffer
+# reports Full (write pointer wrapped) or <timeout-s> seconds of
+# /proc/uptime pass. The source is then disabled, the sink read to
+# <outdir>/fill.bin and disabled, and the owned controls are restored on
+# every exit. Saves "<start-ns> <full-ns> <start-uptime> <full-uptime>" to
+# <outdir>/fill.txt for clock_ns_interval and the source trace ID to
+# <outdir>/traceid.txt; an ETR keeps its buffer until coresight_sink_drain.
+# Logs stdout. Return 0 filled, 3 not full within the
+# timeout, 1 failed, 4 when the source or sink is busy.
+coresight_sink_fill_time() (
+    cf_root=$1
+    cf_devs=$2
+    cf_out=$3
+    cf_src=$cf_root/$4
+    cf_sink=$5
+    cf_limit=$6
+    for cf_flag in "$cf_src/enable_source" "$cf_sink/enable_sink"; do
+        if [ "$(cat "$cf_flag" 2>/dev/null)" != 0 ]; then
+            echo "Trace component not idle: $cf_flag, leave existing tracing untouched"
+            exit 4
+        fi
+    done
+    cf_cpu=$(cat "$cf_src/cpu" 2>/dev/null) || { echo "$4 has no cpu attribute"; exit 1; }
+    cf_src_on=0
+    cf_sink_on=0
+    cf_idle=""
+    cf_pid=""
+    cf_rc=0
+    trap 'cf_rc=$?
+        trap - 0
+        if [ -n "$cf_pid" ]; then
+            kill -KILL "$cf_pid" 2>/dev/null
+            wait "$cf_pid" 2>/dev/null
+        fi
+        if [ "$cf_src_on" -eq 1 ] && ! coresight_write "$cf_src/enable_source" 0; then
+            echo "Could not disable $4" >&2
+            cf_rc=1
+        fi
+        if [ "$cf_sink_on" -eq 1 ] && ! coresight_write "$cf_sink/enable_sink" 0; then
+            echo "Could not disable ${cf_sink##*/}" >&2
+            cf_rc=1
+        fi
+        if [ -n "$cf_idle" ] && ! cpuidle_restore "$cf_idle"; then
+            echo "Could not restore cpuidle from $cf_idle" >&2
+            cf_rc=1
+        fi
+        exit "$cf_rc"' 0
+    trap 'exit 1' HUP INT TERM
+    cpuidle_hold_shallow "$cf_cpu" "$cf_out/cpuidle-restore.txt"
+    case $? in
+        0|2) cf_idle="$cf_out/cpuidle-restore.txt" ;;
+        *)
+            echo "Could not hold CPU $cf_cpu out of power-down idle"
+            exit 1
+            ;;
+    esac
+    cf_sink_on=1
+    coresight_write "$cf_sink/enable_sink" 1 || { echo "Cannot enable sink ${cf_sink##*/}"; exit 1; }
+    cf_src_on=1
+    coresight_write "$cf_src/enable_source" 1 || { echo "Cannot enable source $4"; exit 1; }
+    coresight_source_traceid "$cf_src" >"$cf_out/traceid.txt" 2>/dev/null || : >"$cf_out/traceid.txt"
+    read -r cf_u0 _ </proc/uptime || exit 1
+    cf_c0=$(get_clock_ns) || exit 1
+    # The pinned workload runs until it is killed once the buffer is full;
+    # its loop count only bounds it if this shell is killed first.
+    # shellcheck disable=SC2016 # Expanded by the pinned shell.
+    taskset -c "$cf_cpu" sh -c 'n=0; while [ "$n" -lt 400000000 ]; do n=$((n + 1)); done' &
+    cf_pid=$!
+    cf_deadline=${cf_u0%.*}
+    cf_deadline=$((cf_deadline + cf_limit))
+    cf_full=0
+    while :; do
+        cf_sts=""
+        read -r cf_sts 2>/dev/null <"$cf_sink/mgmt/sts" || { echo "Cannot read ${cf_sink##*/}/mgmt/sts"; exit 1; }
+        case "$cf_sts" in
+            0x[0-9a-fA-F]*|[0-9]*) ;;
+            *) echo "Unexpected ${cf_sink##*/}/mgmt/sts value '$cf_sts'"; exit 1 ;;
+        esac
+        if [ $((cf_sts & 1)) -eq 1 ]; then
+            cf_c1=$(get_clock_ns) || exit 1
+            read -r cf_u1 _ </proc/uptime || exit 1
+            cf_full=1
+            break
+        fi
+        read -r cf_u1 _ </proc/uptime || exit 1
+        [ "${cf_u1%.*}" -lt "$cf_deadline" ] || break
+        kill -0 "$cf_pid" 2>/dev/null || { echo "The pinned trace workload exited early"; exit 1; }
+    done
+    kill -KILL "$cf_pid" 2>/dev/null
+    wait "$cf_pid" 2>/dev/null
+    cf_pid=""
+    coresight_write "$cf_src/enable_source" 0 || { echo "Cannot disable source $4"; exit 1; }
+    cf_src_on=0
+    if ! run_with_managed_timeout 60 "$cf_out" coresight-read cat "$cf_devs/${cf_sink##*/}" >"$cf_out/fill.bin"; then
+        echo "Reading sink ${cf_sink##*/} failed"
+        exit 1
+    fi
+    coresight_write "$cf_sink/enable_sink" 0 || { echo "Cannot disable sink ${cf_sink##*/}"; exit 1; }
+    cf_sink_on=0
+    echo "Read $(wc -c <"$cf_out/fill.bin" | tr -d ' ') bytes from ${cf_sink##*/}"
+    if [ "$cf_full" -eq 0 ]; then
+        echo "${cf_sink##*/} did not report Full within ${cf_limit}s of tracing $4"
+        exit 3
+    fi
+    printf '%s %s %s %s\n' "$cf_c0" "$cf_c1" "$cf_u0" "$cf_u1" >"$cf_out/fill.txt" || exit 1
+)
+
+# coresight_idle_hold_all <restore-file>
+# Hold every online CPU out of power-down idle for a whole trace run, not
+# only the traced CPU: on CPU PM entry coresight_pm_save() disables the path
+# up to the sink, ETF links included, from the idle task. Logs the states
+# held per CPU. Returns as cpuidle_hold_shallow_online.
+coresight_idle_hold_all() {
+    cpuidle_hold_shallow_online "$1"
+    cih_rc=$?
+    case "$cih_rc" in
+        0)
+            cpuidle_state_report "$1" >"$1.held"
+            log_info "cpuidle held at WFI on every online CPU for the run, so no CPU PM save runs on the trace path:"
+            log_file_with_label "cpuidle-held" "$1.held" 64
+            ;;
+        2) log_info "No online CPU exposes a cpuidle state deeper than WFI, tracing with the default idle" ;;
+        *) log_fail "Could not hold every online CPU out of power-down idle (needs root and cpuidle sysfs), see $1" ;;
+    esac
+    return "$cih_rc"
+}
+
+# coresight_idle_release_all <restore-file>
+# Restore the cpuidle states held by coresight_idle_hold_all and log them.
+# Does nothing when they are already restored, so the normal path and an
+# EXIT trap can both call it. Return 1 when a state could not be restored.
+coresight_idle_release_all() {
+    [ -s "$1" ] || return 0
+    if cpuidle_release "$1" "$1.restored"; then
+        log_info "cpuidle states restored on every online CPU:"
+        log_file_with_label "cpuidle-restored" "$1.restored" 64
+        return 0
+    fi
+    log_fail "Could not restore the cpuidle states recorded in $1"
+    return 1
+}
+
+# coresight_uptime
+# Print the first /proc/uptime field, the clock the kernel log timestamps
+# follow closely, to bound a capture window. Prints 0 when it is unreadable.
+coresight_uptime() {
+    awk '{ print $1; exit }' /proc/uptime 2>/dev/null || printf '0\n'
+}
+
+# coresight_capture_window <tsv> <id> <group> <start-uptime> <bytes> <intact> [bytes-per-s]
+# Append one capture to <tsv> for coresight_tmc_ready_verdict: its id, the
+# group of captures whose bytes are comparable (same sink and settings), the
+# uptime at its start and now, the bytes read, whether the suite's integrity
+# checks passed (1), failed (0) or did not run (-), and the measured
+# throughput when the suite has a more precise one than the window.
+coresight_capture_window() {
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$2" "$3" "$4" "$(coresight_uptime)" "$5" "$6" "${7:--}" >>"$1"
+}
+
+# coresight_tmc_ready_split <faults-file> <tmc-ready-file> <other-file>
+# Split coresight_kernel_faults evidence into the "timeout while waiting for
+# TMC to be Ready" lines and everything else. A TMC logs that line when its
+# TMCReady poll (about 100 us) ends before the formatter and FIFO drained,
+# which very high ETM/ETE trace throughput causes (qualcomm-linux/kernel#1726).
+# Return 0 when other faults remain.
+coresight_tmc_ready_split() {
+    cts_re='coresight(-[a-z0-9-]+)? tmc_[a-z]+[0-9]*: timeout while waiting for TMC to be Ready'
+    grep -E "$cts_re" "$1" >"$2" 2>/dev/null
+    grep -vE "$cts_re" "$1" >"$3" 2>/dev/null
+    [ -s "$3" ]
+}
+
+# coresight_tmc_ready_verdict <tmc-ready-file> <windows-tsv> <report-file>
+# Attribute every TMC ready timeout line to the capture window of
+# coresight_capture_window that contains its kernel timestamp (0.1 s slack)
+# and judge whether those captures lost trace data. A capture with timeouts
+# lost data when its integrity checks failed, or when it read less than 75%
+# of the bytes of the smallest timeout-free intact capture of its group: the
+# bytes of a fixed workload vary between captures, so only a gross shortfall
+# is attributed to the timeout, and the integrity checks catch the rest.
+# Writes to
+# <report-file> one "group=..." line per group with timeouts (captures,
+# timeouts, lost and unchecked counts, bytes against the timeout-free
+# captures, and the throughput in bytes/s of the captures with timeouts),
+# one "lost ..." line per capture that lost data and "outside_captures=<n>"
+# for timeouts outside every window. Return 1 when a capture lost data.
+coresight_tmc_ready_verdict() {
+    : >"$3" || return 1
+    [ -s "$1" ] || return 0
+    [ -e "$2" ] || : >"$2"
+    awk -F '\t' -v report="$3" '
+        FILENAME == ARGV[1] {
+            if (match($0, /\[ *[0-9]+\.[0-9]+\]/)) {
+                ts = substr($0, RSTART + 1, RLENGTH - 2)
+                gsub(/ /, "", ts)
+                t[++nt] = ts + 0
+            }
+            next
+        }
+        {
+            n++
+            id[n] = $1; grp[n] = $2; s[n] = $3 + 0; e[n] = $4 + 0
+            b[n] = $5; ok[n] = $6; bps[n] = $7
+            if (!($2 in seen)) { seen[$2] = 1; order[++ng] = $2 }
+        }
+        END {
+            outside = 0
+            for (i = 1; i <= nt; i++) {
+                hit = 0
+                for (r = n; r >= 1; r--) {
+                    if (t[i] >= s[r] - 0.1 && t[i] <= e[r] + 0.1) { hit = r; break }
+                }
+                if (hit) to[hit]++; else outside++
+            }
+            lost_any = 0
+            for (r = 1; r <= n; r++) {
+                g = grp[r]
+                cap[g]++
+                if (to[r] == 0 && ok[r] == "1" && b[r] ~ /^[0-9]+$/) {
+                    if (!(g in cmin) || b[r] + 0 < cmin[g]) cmin[g] = b[r] + 0
+                }
+            }
+            for (r = 1; r <= n; r++) {
+                if (to[r] == 0) continue
+                g = grp[r]
+                wt[g]++
+                tt[g] += to[r]
+                if (b[r] ~ /^[0-9]+$/) {
+                    if (!(g in bmin) || b[r] + 0 < bmin[g]) bmin[g] = b[r] + 0
+                    if (!(g in bmax) || b[r] + 0 > bmax[g]) bmax[g] = b[r] + 0
+                    rate = (bps[r] ~ /^[0-9.]+$/) ? bps[r] + 0 : ((e[r] > s[r]) ? b[r] / (e[r] - s[r]) : -1)
+                    if (rate >= 0) {
+                        if (!(g in rmin) || rate < rmin[g]) rmin[g] = rate
+                        if (!(g in rmax) || rate > rmax[g]) rmax[g] = rate
+                    }
+                }
+                if (ok[r] == "0" || (ok[r] == "1" && (g in cmin) && b[r] ~ /^[0-9]+$/ && b[r] + 0 < cmin[g] * 0.75)) {
+                    lost[g]++
+                    lost_any = 1
+                    printf "lost id=%s group=%s timeouts=%d bytes=%s integrity=%s clean_min_bytes=%s\n", \
+                        id[r], g, to[r], b[r], (ok[r] == "1" ? "ok" : "failed"), ((g in cmin) ? cmin[g] : "none") >report
+                } else if (ok[r] == "1") {
+                    intact[g]++
+                } else {
+                    unchecked[g]++
+                }
+            }
+            for (k = 1; k <= ng; k++) {
+                g = order[k]
+                if (!wt[g]) continue
+                printf "group=%s captures=%d with_timeout=%d timeouts=%d intact=%d lost=%d unchecked=%d timeout_bytes=%s clean_min_bytes=%s timeout_throughput_Bps=%s\n", \
+                    g, cap[g], wt[g], tt[g], intact[g] + 0, lost[g] + 0, unchecked[g] + 0, \
+                    ((g in bmin) ? bmin[g] ".." bmax[g] : "-"), ((g in cmin) ? cmin[g] : "none"), \
+                    ((g in rmin) ? sprintf("%.0f..%.0f", rmin[g], rmax[g]) : "-") >report
+            }
+            if (outside) printf "outside_captures=%d\n", outside >report
+            exit lost_any
+        }
+    ' "$1" "$2"
+}
+
+# coresight_tmc_ready_report <kernel-faults> <windows-tsv> <outdir> <label> [known-file]
+# Shared kernel-fault verdict of the CPU trace suites, which trace with every
+# online CPU held out of power-down idle. Faults other than the TMC ready
+# timeout are a FAIL. TMC ready timeouts alone are the known high-throughput
+# behaviour of kernel#1726: a WARN with the throughput when every capture they
+# hit kept its trace data, a FAIL when one lost or corrupted it. [known-file]
+# is the known-issue file of coresight_kernel_faults: the ETF timeouts it
+# keeps out of <kernel-faults> are judged here too, so a capture they hit
+# still fails when it lost trace data. Logs the evidence and records the
+# result through test_result_record.
+coresight_tmc_ready_report() {
+    ctr_dir=$3
+    ctr_in=$1
+    if [ -n "${5:-}" ] && [ -s "$5" ]; then
+        ctr_in=$ctr_dir/kernel-faults-with-known.log
+        cat "$1" "$5" >"$ctr_in" 2>/dev/null || :
+    fi
+    if coresight_tmc_ready_split "$ctr_in" "$ctr_dir/tmc-ready-timeouts.log" "$ctr_dir/kernel-faults-other.log"; then
+        log_file_with_label "kernel-fault" "$ctr_dir/kernel-faults-other.log" 40
+        test_result_record FAIL "Kernel logged CoreSight errors during the $4, see $1: $(head -n 1 "$ctr_dir/kernel-faults-other.log")"
+    fi
+    [ -s "$ctr_dir/tmc-ready-timeouts.log" ] || return 0
+    ctr_n=$(wc -l <"$ctr_dir/tmc-ready-timeouts.log" | tr -d ' ')
+    log_file_with_label "tmc-ready-timeout" "$ctr_dir/tmc-ready-timeouts.log" 20
+    coresight_tmc_ready_verdict "$ctr_dir/tmc-ready-timeouts.log" "$2" "$ctr_dir/tmc-ready-verdict.txt"
+    ctr_rc=$?
+    log_file_with_label "tmc-ready-verdict" "$ctr_dir/tmc-ready-verdict.txt" 40
+    ctr_rates=$(awk '/^group=/ { for (i = 1; i <= NF; i++) if ($i ~ /^timeout_throughput_Bps=/) { sub(/^[^=]*=/, "", $i); printf "%s%s", sep, $i; sep = ", " } }' "$ctr_dir/tmc-ready-verdict.txt")
+    if [ "$ctr_rc" -ne 0 ]; then
+        test_result_record FAIL "$ctr_n TMC ready timeouts with cpuidle held on every online CPU, and a capture they hit lost or corrupted trace data (kernel#1726), throughput ${ctr_rates:-unknown} bytes/s, see $ctr_dir/tmc-ready-verdict.txt"
+    else
+        ctr_out=$(sed -n 's/^outside_captures=//p' "$ctr_dir/tmc-ready-verdict.txt")
+        log_warn "known high-throughput TMC ready timeout (kernel#1726): $ctr_n timeouts with cpuidle held on every online CPU at ${ctr_rates:-unknown} bytes/s, the captures they hit kept their trace data${ctr_out:+, $ctr_out outside a checked capture}, see $ctr_dir/tmc-ready-verdict.txt"
+    fi
 }
 
 # coresight_ctcu_prepare <sysfs-root>
@@ -784,6 +1338,24 @@ coresight_kernel_faults() {
         log_warn "Known kernel issue $CORESIGHT_KNOWN_FAULT_ISSUE, not counted as a test failure: $ckf_known 'timeout while waiting for TMC to be Ready' messages from an ETF, the end of a capture can be truncated; first: $ckf_first${3:+, see $3}"
     fi
     [ -s "$2" ]
+}
+
+# coresight_tpdm_tnoc_routes <sysfs-root> <tnoc-names>
+# Print "<tpdm> <tnoc> <tpdm-dt-node>" for every TPDM with an
+# integration_test control whose output port feeds one of the
+# space-separated TraceNoC device names directly, so its data carries that
+# TraceNoC's trace ID. Nothing is enabled.
+coresight_tpdm_tnoc_routes() {
+    for cttr_src in "$1"/tpdm*; do
+        [ -e "$cttr_src/enable_source" ] || continue
+        [ -e "$cttr_src/integration_test" ] || continue
+        cttr_node=$(coresight_dt_node "$cttr_src" || printf 'none')
+        for cttr_tgt in $(coresight_out_targets "$cttr_src"); do
+            case " $2 " in
+                *" $cttr_tgt "*) printf '%s %s %s\n' "${cttr_src##*/}" "$cttr_tgt" "${cttr_node##*/}" ;;
+            esac
+        done
+    done
 }
 
 # coresight_etr_set_buffer <etr-dir> <size> <restore-file>

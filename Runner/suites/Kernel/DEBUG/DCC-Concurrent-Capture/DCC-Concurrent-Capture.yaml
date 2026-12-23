@@ -1,0 +1,26 @@
+metadata:
+  name: DCC-Concurrent-Capture
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of concurrent Qualcomm DCC use: two free link lists enabled together while a software trigger loop, debugfs config readers and SRAM dump readers run at the same time under CPU load, checking every trigger and read, that both lists capture into SRAM and that the driver default lists are restored"
+  os:
+    - linux
+  scope:
+    - functional
+    - stress
+
+params:
+  TRIGGERS: "200"
+  READERS: "4"
+  READS: "300"
+  SRAM_READERS: "2"
+  SRAM_READS: "50"
+  LOAD: "1"
+  ADDRESS: null
+  WORDS: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/DCC-Concurrent-Capture
+    - ./run.sh --triggers "${TRIGGERS}" --readers "${READERS}" --reads "${READS}" --sram-readers "${SRAM_READERS}" --sram-reads "${SRAM_READS}" --load "${LOAD}" ${ADDRESS:+--address "${ADDRESS}"} ${WORDS:+--words "${WORDS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh DCC-Concurrent-Capture.res || true

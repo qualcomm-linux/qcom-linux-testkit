@@ -299,3 +299,189 @@ dcc_sram_cleared() {
     od -An -v -tx1 "$1" 2>/dev/null |
         awk '{ for (i = 1; i <= NF; i++) if ($i != "00") { nz = 1; exit } } END { exit nz }'
 }
+
+# dcc_free_lists <snapshot-dir>
+# Print every list that has no configuration and is disabled in the
+# snapshot, highest-numbered first, so test lists stay clear of the driver's
+# default lists. Return 1 when none is free.
+dcc_free_lists() {
+    dfls_any=1
+    for dfls in $(dcc_lists | sort -rn); do
+        [ -s "$1/list-$dfls.config" ] && continue
+        [ "$(cat "$1/list-$dfls.enable")" = "Y" ] && continue
+        printf '%s\n' "$dfls"
+        dfls_any=0
+    done
+    return "$dfls_any"
+}
+
+# dcc_disable_enabled_lists
+# Disable every enabled list and print their numbers on one line. A software
+# trigger runs every enabled list, and the kernel default lists read
+# registers that are not safe at runtime (a trigger with them enabled reset
+# several boards), so tests disable them first and restore them from the
+# dcc_snapshot afterwards. Return 1 when a list could not be disabled.
+dcc_disable_enabled_lists() {
+    ddel_out=""
+    for ddel in $(dcc_lists); do
+        dcc_list_enabled "$ddel" || continue
+        dcc_write "$DCC_DEV_DIR/$ddel/enable" 0 || return 1
+        ddel_out="$ddel_out $ddel"
+    done
+    printf '%s\n' "${ddel_out# }"
+}
+
+# dcc_first_live_word <sram-file>
+# Print the index of the first 32-bit SRAM word that does not hold the
+# driver's 0xdededede fill pattern, or -1 when every word holds it. Right
+# after the first list is enabled, the SRAM is freshly filled, so this is
+# where the driver placed that list's linked list.
+dcc_first_live_word() {
+    od -An -v -tx4 "$1" 2>/dev/null |
+        awk '{ for (i = 1; i <= NF; i++) { if ($i != "dededede") { print n + 0; f = 1; exit } n++ } } END { if (!f) print -1 }'
+}
+
+# dcc_sram_log_changes <before-file> <after-file> <label> [max-lines]
+# Log on the console the first live word of each dump and every 32-bit SRAM
+# word that differs between them as "[label] word <n>: 0x<before> ->
+# 0x<after>", at most [max-lines] (default 16) with a count of the rest.
+# The changed words are what the triggers captured (or overwrote).
+dcc_sram_log_changes() {
+    log_info "[$3] list placement: first live word $(dcc_first_live_word "$1") before, $(dcc_first_live_word "$2") after, $(dcc_poison_words "$1") -> $(dcc_poison_words "$2") fill words of $(($(wc -c <"$1" | tr -d ' ') / 4))"
+    od -An -v -tx4 "$1" 2>/dev/null | tr -s ' ' '\n' | sed '/^$/d' >"$2.words-before"
+    od -An -v -tx4 "$2" 2>/dev/null | tr -s ' ' '\n' | sed '/^$/d' >"$2.words-after"
+    awk -v max="${4:-16}" -v l="$3" '
+        NR == FNR { b[FNR] = $1; next }
+        $1 != b[FNR] { n++; if (n <= max) printf "[%s] word %d: 0x%s -> 0x%s\n", l, FNR - 1, b[FNR], $1 }
+        END { if (n > max) printf "[%s] ... %d of %d changed words omitted\n", l, n - max, n; if (!n) printf "[%s] no SRAM word changed\n", l }
+    ' "$2.words-before" "$2.words-after" >"$2.changes"
+    while IFS= read -r dslc_line; do
+        log_info "$dslc_line"
+    done <"$2.changes"
+    rm -f "$2.words-before" "$2.words-after" "$2.changes"
+    return 0
+}
+
+# dcc_config_reader <list> <expected-config> <reads> <output-file>
+# Read the list's config, enable and the global ready file <reads> times, as
+# a concurrent debugfs client would, and write "reads=N config_mismatch=N
+# enable_mismatch=N ready_mismatch=N errors=N" to <output-file>. The list is
+# expected to stay enabled with <expected-config> and DCC ready. Return 1
+# when any read failed or did not match.
+dcc_config_reader() {
+    dcr_n=0
+    dcr_cfg=0
+    dcr_en=0
+    dcr_rdy=0
+    dcr_err=0
+    while [ "$dcr_n" -lt "$3" ]; do
+        dcr_n=$((dcr_n + 1))
+        if dcr_val=$(cat "$DCC_DEV_DIR/$1/config" 2>/dev/null); then
+            [ "$dcr_val" = "$2" ] || dcr_cfg=$((dcr_cfg + 1))
+        else
+            dcr_err=$((dcr_err + 1))
+        fi
+        if dcr_val=$(cat "$DCC_DEV_DIR/$1/enable" 2>/dev/null); then
+            [ "$dcr_val" = Y ] || dcr_en=$((dcr_en + 1))
+        else
+            dcr_err=$((dcr_err + 1))
+        fi
+        if dcr_val=$(tr -d '\0\n' <"$DCC_DEBUGFS_ROOT/ready" 2>/dev/null); then
+            [ "$dcr_val" = Y ] || dcr_rdy=$((dcr_rdy + 1))
+        else
+            dcr_err=$((dcr_err + 1))
+        fi
+    done
+    printf 'reads=%s config_mismatch=%s enable_mismatch=%s ready_mismatch=%s errors=%s\n' \
+        "$dcr_n" "$dcr_cfg" "$dcr_en" "$dcr_rdy" "$dcr_err" >"$4"
+    [ $((dcr_cfg + dcr_en + dcr_rdy + dcr_err)) -eq 0 ]
+}
+
+# dcc_kernel_faults <kernel-log> <output-file>
+# Save DCC fault evidence from a kernel log window: fault blocks whose header
+# or stack names the qcom-dcc driver, and its busy, access-error or rejection
+# messages, anchored on the "qcom-dcc <device>: " prefix. Return 0 when
+# evidence was found.
+dcc_kernel_faults() {
+    {
+        kernel_log_filter_faults "$1" 'qcom_dcc|dcc_' 2>/dev/null
+        grep -E '(^|[] ])qcom-dcc [^ :]+: .*([Bb]usy|[Ee]rror|[Ii]nvalid|[Mm]alformed|[Ff]ail)' "$1" 2>/dev/null
+    } >"$2"
+    [ -s "$2" ]
+}
+
+# dcc_enable_list <list>
+# Enable a programmed list. When the driver rejects it, return 3 if the
+# kernel reports the list hardware-locked ("List N is already locked"), so
+# another DCC owner such as firmware holds it, else 1. Sets DCC_REASON.
+dcc_enable_list() {
+    del_mark=$(kernel_log_mark 2>/dev/null || printf '0\n')
+    dcc_write "$DCC_DEV_DIR/$1/enable" 1 && return 0
+    del_log=$(mktemp "${TMPDIR:-/tmp}/dcc-enable.XXXXXX") || del_log=""
+    if [ -n "$del_log" ] && kernel_log_since "$del_mark" "$del_log" &&
+       grep -q "List $1 is already locked" "$del_log"; then
+        rm -f "$del_log"
+        DCC_REASON="DCC list $1 is locked by another DCC owner (the kernel logged 'List $1 is already locked')"
+        return 3
+    fi
+    [ -z "$del_log" ] || rm -f "$del_log"
+    DCC_REASON="Enabling DCC list $1 was rejected, see the kernel log for qcom-dcc errors"
+    return 1
+}
+
+# dcc_program_read <list> <address> <words> <bus>
+# Append the read instruction "R <address> <words> <bus>" to a list and check
+# that the driver reports it in its normalized "R 0x%x 0x%x <bus>" form,
+# which is printed on stdout. Sets DCC_REASON and returns 1 when the write
+# is rejected or reads back differently.
+dcc_program_read() {
+    dpr_want=$(printf 'R 0x%x 0x%x %s' "$(($2))" "$(($3))" "$4")
+    if ! dcc_write "$DCC_DEV_DIR/$1/config" "R $2 $3 $4"; then
+        DCC_REASON="DCC list $1 rejected the read instruction 'R $2 $3 $4'"
+        return 1
+    fi
+    dpr_got=$(cat "$DCC_DEV_DIR/$1/config" 2>/dev/null)
+    if [ "$dpr_got" != "$dpr_want" ]; then
+        DCC_REASON="DCC list $1 config reads '$dpr_got', expected '$dpr_want'"
+        return 1
+    fi
+    printf '%s\n' "$dpr_want"
+}
+
+# dcc_trigger_repeat <count> <output-file>
+# Fire the software trigger <count> times and write "triggers=N failed=N" to
+# <output-file>. Return 1 when a trigger failed.
+dcc_trigger_repeat() {
+    dtr_n=0
+    dtr_fail=0
+    while [ "$dtr_n" -lt "$1" ]; do
+        dtr_n=$((dtr_n + 1))
+        dcc_write "$DCC_DEBUGFS_ROOT/trigger" 1 || dtr_fail=$((dtr_fail + 1))
+    done
+    printf 'triggers=%s failed=%s\n' "$dtr_n" "$dtr_fail" >"$2"
+    [ "$dtr_fail" -eq 0 ]
+}
+
+# dcc_sram_reader <count> <scratch-file> <output-file>
+# Read the whole SRAM <count> times through the scratch file, as a
+# concurrent dump client would, and write "reads=N failed=N short=N" to
+# <output-file>. A read is short when its size differs from the first one.
+# Return 1 when a read failed or was short.
+dcc_sram_reader() {
+    dsr_n=0
+    dsr_fail=0
+    dsr_short=0
+    dsr_size=""
+    while [ "$dsr_n" -lt "$1" ]; do
+        dsr_n=$((dsr_n + 1))
+        if ! dcc_read_sram "$2"; then
+            dsr_fail=$((dsr_fail + 1))
+            continue
+        fi
+        dsr_now=$(wc -c <"$2" | tr -d ' ')
+        [ -n "$dsr_size" ] || dsr_size=$dsr_now
+        [ "$dsr_now" = "$dsr_size" ] || dsr_short=$((dsr_short + 1))
+    done
+    printf 'reads=%s failed=%s short=%s bytes=%s\n' "$dsr_n" "$dsr_fail" "$dsr_short" "${dsr_size:-0}" >"$3"
+    [ $((dsr_fail + dsr_short)) -eq 0 ]
+}

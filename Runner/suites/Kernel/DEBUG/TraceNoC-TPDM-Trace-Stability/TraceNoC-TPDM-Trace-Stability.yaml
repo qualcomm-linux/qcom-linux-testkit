@@ -1,0 +1,22 @@
+metadata:
+  name: TraceNoC-TPDM-Trace-Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of TraceNoC stability on one TPDM to TraceNoC route: after a control capture, repeated enable, TPDM integration-test data, disable and sink read for ITERATIONS (bounded, one route only because TPDM route scans have reset SoCs), each capture checked for the test data under the route trace ID, with TPDM and sink release, file handle, slab and task health and a clean CoreSight kernel log, reporting the first failing capture"
+  os:
+    - linux
+  scope:
+    - functional
+    - stress
+
+params:
+  ITERATIONS: "10"
+  DURATION: "0"
+  TPDM: null
+  HEALTH_EVERY: "5"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TraceNoC-TPDM-Trace-Stability
+    - ./run.sh --iterations "${ITERATIONS}" --duration "${DURATION}" ${TPDM:+--tpdm "${TPDM}"} --health-every "${HEALTH_EVERY}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TraceNoC-TPDM-Trace-Stability.res || true

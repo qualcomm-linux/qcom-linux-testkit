@@ -2181,6 +2181,22 @@ get_clock_ns() {
     printf '%s\n' "$gcn_value"
 }
 
+# clock_ns_interval <start-ns> <end-ns> <start-uptime> <end-uptime>
+# Print the nanoseconds between two get_clock_ns readings, given the
+# /proc/uptime seconds read next to each of them. Return 1 when the two
+# intervals differ by more than 0.5 s, for example after an NTP step of the
+# wall clock, so a short measurement is discarded instead of reported skewed.
+clock_ns_interval() {
+    awk -v s="$1" -v e="$2" -v us="$3" -v ue="$4" 'BEGIN {
+        if (s !~ /^[0-9]+$/ || e !~ /^[0-9]+$/) exit 1
+        if (us !~ /^[0-9]+(\.[0-9]+)?$/ || ue !~ /^[0-9]+(\.[0-9]+)?$/) exit 1
+        d = e - s
+        u = (ue - us) * 1000000000
+        if (d < 0 || d - u > 500000000 || u - d > 500000000) exit 1
+        printf "%.0f\n", d
+    }'
+}
+
 # Print how far the wall clock moved beyond the monotonic duration of an
 # interval, in either direction. Malformed input reports 0, no step detected.
 #
@@ -16039,6 +16055,66 @@ cpuidle_restore() {
     return "$cr_rc"
 }
 
+# cpuidle_hold_shallow_online <restore-file>
+# Hold every online CPU out of its cpuidle states deeper than WFI, as
+# cpuidle_hold_shallow does for one CPU, so no CPU PM notifier runs while
+# trace flows through shared links and sinks. Every previous disable value is
+# recorded in <restore-file> for cpuidle_release. Return 0 when at least one
+# CPU was held, 2 when no online CPU exposes a deeper state, 1 when a state
+# could not be read or disabled (the states already changed stay recorded).
+cpuidle_hold_shallow_online() {
+    cho_file=$1
+    : >"$cho_file" || return 1
+    cho_rc=2
+    for cho_cpu in $(get_online_cpus); do
+        cpuidle_hold_shallow "$cho_cpu" "$cho_file.cpu"
+        cho_one=$?
+        cat "$cho_file.cpu" >>"$cho_file" 2>/dev/null || cho_one=1
+        case "$cho_one" in
+            0) [ "$cho_rc" -eq 1 ] || cho_rc=0 ;;
+            2) ;;
+            *) cho_rc=1 ;;
+        esac
+    done
+    rm -f "$cho_file.cpu"
+    return "$cho_rc"
+}
+
+# cpuidle_state_report <restore-file>
+# Print one line per CPU recorded by cpuidle_hold_shallow or
+# cpuidle_hold_shallow_online: "cpu<N>: <state>:<name> disable=<now>
+# before=<recorded>, ..." with the current and the recorded disable value of
+# every state.
+cpuidle_state_report() {
+    [ -s "$1" ] || return 0
+    while read -r csr_attr csr_old; do
+        [ -n "$csr_attr" ] || continue
+        csr_state=${csr_attr%/disable}
+        csr_cpu=${csr_attr#*/cpu/cpu}
+        csr_cpu=${csr_cpu%%/*}
+        csr_name=$(cat "$csr_state/name" 2>/dev/null) || csr_name=unknown
+        csr_now=$(cat "$csr_attr" 2>/dev/null) || csr_now=unreadable
+        printf 'cpu%s %s:%s disable=%s before=%s\n' "$csr_cpu" "${csr_state##*/}" "$csr_name" "$csr_now" "$csr_old"
+    done <"$1" | awk '
+        !($1 in row) { order[++n] = $1; row[$1] = "" }
+        { key = $1; $1 = ""; row[key] = row[key] (row[key] == "" ? "" : ", ") substr($0, 2) }
+        END { for (i = 1; i <= n; i++) print order[i] ": " row[order[i]] }
+    '
+}
+
+# cpuidle_release <restore-file> [report-file]
+# Restore the states recorded in <restore-file> and empty it, so a second
+# call, for example from an EXIT trap after the normal path, does nothing.
+# With [report-file], the restored states are written there in the
+# cpuidle_state_report format. Return 1 when a value could not be written;
+# the file is then kept for another attempt.
+cpuidle_release() {
+    [ -s "$1" ] || return 0
+    cpuidle_restore "$1" || return 1
+    [ -z "${2:-}" ] || cpuidle_state_report "$1" >"$2"
+    : >"$1"
+}
+
 # Return CPU online control path.
 # shellcheck disable=SC2317
 cpu_hotplug_control_file() {
@@ -16997,6 +17073,30 @@ numeric_min_median_max_censored() {
             }
             printf "%d %s %s %s\n", NR, show(v[1], c[1]), med, show(v[NR], c[NR])
         }'
+}
+
+# tsv_group_summary <tsv-file> <value-column> <key-column>...
+# For a tab-separated file with a header row, print one line per distinct
+# combination of the key columns: "<keys> rows=N <value-name> min=X avg=Y
+# max=Z" over the rows whose value column is numeric. Columns are 1-based.
+# Used to put a per-iteration table on the console in a few lines.
+tsv_group_summary() {
+    tgs_file=$1
+    tgs_val=$2
+    shift 2
+    awk -F '\t' -v v="$tgs_val" -v keys="$*" '
+        BEGIN { nk = split(keys, kc, " ") }
+        NR == 1 { vname = $v; next }
+        $v ~ /^[0-9]+(\.[0-9]+)?$/ {
+            k = ""
+            for (i = 1; i <= nk; i++) k = k (i > 1 ? " " : "") $kc[i]
+            n[k]++
+            s[k] += $v
+            if (!(k in mn) || $v + 0 < mn[k]) mn[k] = $v + 0
+            if ($v + 0 > mx[k]) mx[k] = $v + 0
+        }
+        END { for (k in n) printf "%s rows=%d %s min=%s avg=%.1f max=%s\n", k, n[k], vname, mn[k], s[k] / n[k], mx[k] }
+    ' "$tgs_file" | sort
 }
 
 # ns_delta_ms <nanoseconds> [subtract-nanoseconds]
