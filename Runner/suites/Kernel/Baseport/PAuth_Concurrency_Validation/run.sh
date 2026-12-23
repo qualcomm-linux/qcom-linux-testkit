@@ -6,7 +6,8 @@
 # switch load, sign and authenticate pointers while migrating through every
 # CPU, check that fork inherits and PR_PAC_RESET_KEYS replaces their keys, and
 # expect a forged pointer and a corrupted signed return address to trap in
-# child processes. Every executed worker must have its own keys.
+# child processes. The workers keep migrating for as long as the load runs.
+# Every executed worker must have its own keys.
 
 SCRIPT_DIR="$(
     cd "$(dirname "$0")" || exit 1
@@ -51,9 +52,11 @@ usage() {
 Usage: $0 [options]
 
   --workers-per-cpu N  Workers homed on each online CPU (default $WORKERS_PER_CPU)
-  --passes N           Migrations of every worker through all online CPUs (default $PASSES)
-  --load-seconds S     Background exec and context-switch load, 0 disables it (default $LOAD_SECONDS)
-  --timeout S          Limit for the workers (default $TIMEOUT)
+  --passes N           Minimum migrations of every worker through all online CPUs (default $PASSES)
+  --load-seconds S     Background exec and context-switch load, during which the
+                       workers keep migrating, 0 disables it (default $LOAD_SECONDS)
+  --timeout S          Limit for the workers, at least --load-seconds + 10
+                       (default $TIMEOUT)
 EOF
 }
 
@@ -92,6 +95,8 @@ for spec in "workers-per-cpu:$WORKERS_PER_CPU:1" "passes:$PASSES:1" "load-second
     esac
     [ "$val" -ge "$min" ] || test_result_finish FAIL "--$name must be at least $min, got $val"
 done
+[ "$TIMEOUT" -ge $((LOAD_SECONDS + 10)) ] ||
+    test_result_finish FAIL "--timeout $TIMEOUT must be at least --load-seconds + 10 ($((LOAD_SECONDS + 10))), the workers run for --load-seconds"
 
 if ! CHECK_DEPS_NO_EXIT=1 check_dependencies awk grep sed sort uniq tr cat uname wc; then
     test_result_finish SKIP "Image-provided utilities for pointer authentication concurrency validation are unavailable (awk grep sed sort uniq tr cat uname wc)"
@@ -108,9 +113,10 @@ if [ "$(hardening_kv "$HARDENING_PROBE" paca)" != 1 ]; then
     test_result_finish SKIP "No Armv8.3 address authentication for user space (no paca hwcap): $HARDENING_REASON. The pointer authentication workers cannot run"
 fi
 level=$(hardening_kv "$HARDENING_PROBE" pauth_level)
+field=$(hardening_kv "$HARDENING_PROBE" pauth_field)
 case "$level" in
-    [4-9]) log_info "ID_AA64ISAR1_EL1 address authentication level $level: FPAC, a failed AUT instruction traps itself" ;;
-    *) log_info "ID_AA64ISAR1_EL1 address authentication level $level: a failed AUT instruction corrupts the pointer, which then faults" ;;
+    [4-9]) log_info "Address authentication level $level (${field:-ID_AA64ISAR1_EL1}): FPAC, a failed AUT instruction traps itself" ;;
+    *) log_info "Address authentication level $level (${field:-ID_AA64ISAR1_EL1}): a failed AUT instruction corrupts the pointer, which then faults" ;;
 esac
 for exe in python3 cat; do
     path=$(command -v "$exe" 2>/dev/null) || continue
@@ -135,8 +141,9 @@ if [ "$LOAD_SECONDS" -gt 0 ]; then
     hardening_load_start "$LOAD_SECONDS" "$NCPU" "$OUT_DIR/load.log"
     log_info "Background load: $NCPU exec loops and, when installed, stress-ng --switch $NCPU for ${LOAD_SECONDS}s"
 fi
-log_info "$((NCPU * WORKERS_PER_CPU)) workers on CPUs $CPUS, $PASSES migration passes each"
-if hardening_worker_round "$RDIR" "$CPUS" "$WORKERS_PER_CPU" "$TIMEOUT" pac-worker --cpus "$CPUS" --passes "$PASSES"; then
+log_info "$((NCPU * WORKERS_PER_CPU)) workers on CPUs $CPUS, at least $PASSES migration passes each, repeated for ${LOAD_SECONDS}s"
+if hardening_worker_round "$RDIR" "$CPUS" "$WORKERS_PER_CPU" "$TIMEOUT" pac-worker --cpus "$CPUS" --passes "$PASSES" \
+        --seconds "$LOAD_SECONDS"; then
     # shellcheck disable=SC2086 # The log list is split on purpose.
     traps=$(sed -n 's/^result ok .*forged_pointer=\([^ ]*\) corrupted_return=\([^ ]*\).*/forged pointer \1, corrupted return \2/p' $HARDENING_WORKER_LOGS | sort -u | tr '\n' ';' | sed 's/;$//')
     test_result_record PASS "$HARDENING_ROUND_SUMMARY: each signed, authenticated and stripped 8 pointers with identical signatures on every CPU, kept its keys across fork, got new keys from PR_PAC_RESET_KEYS and trapped ($traps)"

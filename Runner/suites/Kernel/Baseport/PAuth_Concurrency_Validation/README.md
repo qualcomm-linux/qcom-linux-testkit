@@ -11,8 +11,9 @@ executed process, waits for a common start and then:
 
 1. signs 8 pointer and modifier pairs with `PACIA` and `PACGA`, and checks
    that `AUTIA` and `XPACI` give back each pointer;
-2. migrates through every online CPU `--passes` times and checks that every
-   CPU produces the same signatures and authenticates them;
+2. migrates through every online CPU at least `--passes` times, and for as
+   long as the background load runs, and checks that every CPU produces the
+   same signatures and authenticates them;
 3. forks a child that signs the same pairs (fork keeps the keys), calls
    `prctl(PR_PAC_RESET_KEYS)` and signs again (new keys), without returning
    through frames signed with the old keys;
@@ -25,11 +26,17 @@ executed process, waits for a common start and then:
 Meanwhile a background load of exec loops and `stress-ng --switch` (when
 installed) keeps new processes with their own keys switching on every CPU.
 
-The test passes when every worker passed, the workers overlapped, every
-worker's signature set differs from all others (exec gives each process its
-own keys), the background load ran without a failure and the kernel log has
-no fault attributed to pointer authentication, signal or user fault
-handling. Without the `paca` hwcap the test is skipped.
+Every `AUTIA` that must succeed runs in a child process too, so a wrong
+trap is reported as a named failure, and every failure is printed as soon as
+it is found.
+
+The test passes when every worker passed, the workers ran together for at
+least 80 % of `--load-seconds` (the background load starts before them and
+lasts `--load-seconds`, so it covers most of that window), every worker's
+signature set differs from all others (exec gives each process its own keys),
+the background load ran without a failure and the kernel log has no fault
+attributed to pointer authentication, the FPAC trap or the signal generation
+and frame setup of user faults. Without the `paca` hwcap the test is skipped.
 The skip reason names the cause: a kernel command line override (such as
 `arm64.nopauth`), a disabled kernel option, which is a platform
 configuration gap, or no system-wide support, with the CPU MIDRs (a
@@ -54,9 +61,9 @@ whether the image's `python3` and `cat` are built with PAC and BTI markings.
 | Option | Default | Meaning |
 |---|---|---|
 | `--workers-per-cpu` | 1 | Workers homed on each online CPU |
-| `--passes` | 3 | Migrations of each worker through all CPUs |
-| `--load-seconds` | 30 | Background load, 0 disables it |
-| `--timeout` | 300 | Limit for the workers in seconds |
+| `--passes` | 3 | Minimum migrations of each worker through all CPUs |
+| `--load-seconds` | 30 | Background load, during which the workers keep migrating, 0 disables it |
+| `--timeout` | 300 | Limit for the workers in seconds, at least `--load-seconds` + 10 |
 
 Evidence is under `./results/PAuth_Concurrency_Validation/run-*`, and the
 result in `PAuth_Concurrency_Validation.res`.

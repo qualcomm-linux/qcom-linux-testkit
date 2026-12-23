@@ -13,6 +13,8 @@
 
 # shellcheck disable=SC2034 # HARDENING_* and LKDTM_* results are read by sourcing runners.
 HARDENING_REASON=""
+HARDENING_FEATURE_STATE=""
+HARDENING_FEATURE_SOURCE=""
 LKDTM_TRIGGER=""
 LKDTM_MODULE_LOADED=0
 LKDTM_CRASH_RAN=0
@@ -51,6 +53,27 @@ hardening_cpuinfo_flag_count() {
             printf "%d %d\n", with, total
         }
     ' /proc/cpuinfo 2>/dev/null
+}
+
+# hardening_cpu_feature_state <boot-log|""> <description-ERE> <hwcap>
+# Decide whether the CPUs implement a feature from the boot capability line,
+# or from the /proc/cpuinfo hwcap once the boot messages have left the kernel
+# log. Pass "" when no boot log could be captured. Sets
+# HARDENING_FEATURE_STATE to 1, 0 or unknown (no Features lines) and
+# HARDENING_FEATURE_SOURCE to the evidence used.
+hardening_cpu_feature_state() {
+    if [ -n "$1" ] && hardening_cpu_feature_detected "$1" "$2"; then
+        HARDENING_FEATURE_STATE=1
+        HARDENING_FEATURE_SOURCE="boot capability '$2'"
+        return 0
+    fi
+    hcfs_count=$(hardening_cpuinfo_flag_count "$3")
+    case "$hcfs_count" in
+        0\ [1-9]*) HARDENING_FEATURE_STATE=0 ;;
+        [1-9]*\ [1-9]*) HARDENING_FEATURE_STATE=1 ;;
+        *) HARDENING_FEATURE_STATE=unknown ;;
+    esac
+    HARDENING_FEATURE_SOURCE="$3 hwcap on ${hcfs_count%% *} of ${hcfs_count##* } CPUs"
 }
 
 # hardening_config_state <CONFIG_NAME>
@@ -343,7 +366,8 @@ hardening_kv() {
 # hardening_native_ready <work-dir>
 # Check that the bundled client can map and run its routines from a file in
 # <work-dir>. Sets HARDENING_PROBE to its hwcap line, for example
-# "hwcap atomics=1 paca=1 pacg=1 bti=1 cpuid=1 pauth_level=3", and
+# "hwcap atomics=1 paca=1 pacg=1 bti=1 cpuid=1 pauth_level=3
+# pauth_field=ID_AA64ISAR1_EL1.APA", and
 # HARDENING_REASON. Returns 0 ready, 2 when python3, its ctypes module or an
 # executable file mapping in <work-dir> is unavailable.
 hardening_native_ready() {
@@ -565,18 +589,30 @@ hardening_workers_overlap_ms() {
     ' "$@"
 }
 
-# hardening_atomic_round <dir> <cpus> <workers-per-cpu> <operations> <iterations> <futex-iterations> <timeout-seconds>
+# hardening_overlap_covers <overlap-ms> <busy-seconds>
+# Return 0 when the workers overlapped: for more than 0 ms, or for at least
+# 80 % of <busy-seconds> when they were asked to keep working that long. Sets
+# HARDENING_OVERLAP_MIN_MS to the required overlap.
+hardening_overlap_covers() {
+    HARDENING_OVERLAP_MIN_MS=$(awk -v s="${2:-0}" 'BEGIN { printf "%.1f\n", s * 800 }')
+    awk -v o="${1:-0}" -v m="$HARDENING_OVERLAP_MIN_MS" 'BEGIN { exit !(o > 0 && o >= m) }'
+}
+
+# hardening_atomic_round <dir> <cpus> <workers-per-cpu> <operations> <iterations> <futex-iterations> <timeout-seconds> [busy-seconds]
 # Run one round of bundled-client atomic workers on a shared counter in
 # <dir>: <workers-per-cpu> workers pinned to each CPU of the comma-separated
 # <cpus>, worker N using entry N modulo the space-separated <operations>
 # (ldadd, cas, llsc or futex) for batches of <iterations> increments,
 # <futex-iterations> for futex, repeated until every worker has started so
-# that all of them increment at the same time however fast the CPUs are. The
-# workers are released together and waited for at most <timeout-seconds>.
-# The round then needs the exact total of the increments the workers report,
-# overlapping workers and, without futex workers, every increment reading a
-# distinct previous value. Sets HARDENING_ROUND_SUMMARY on success, HARDENING_REASON
-# otherwise. Returns 0 when the round passed, 1 when it failed.
+# that all of them increment at the same time however fast the CPUs are, and
+# for at least [busy-seconds] (default 0) after the start. The workers are
+# released together and waited for at most <timeout-seconds>. The round then
+# needs the exact total of the increments the workers report (modulo 2^32 with
+# futex workers, whose FUTEX_WAKE_OP adds to the low 32-bit word), workers
+# overlapping as hardening_overlap_covers requires and, without futex workers,
+# every increment reading a distinct previous value. Sets
+# HARDENING_ROUND_SUMMARY on success, HARDENING_REASON otherwise. Returns 0
+# when the round passed, 1 when it failed.
 hardening_atomic_round() {
     har_dir=$1
     har_cpus=$2
@@ -585,6 +621,7 @@ hardening_atomic_round() {
     har_iterations=$5
     har_futex_iterations=$6
     har_timeout=$7
+    har_busy=${8:-0}
     har_counter="$1/counter"
     HARDENING_ROUND_SUMMARY=""
     mkdir -p "$har_dir" || {
@@ -609,7 +646,7 @@ hardening_atomic_round() {
             [ "$1" = futex ] && har_n=$har_futex_iterations
             hardening_worker_start "$har_dir/worker-$har_w.log" atomic-worker --workdir "$har_dir" \
                 --counter "$har_counter" --op "$1" --iterations "$har_n" --workers "$har_count" \
-                --cpu "$har_cpu" --go "$har_dir/go"
+                --seconds "$har_busy" --cpu "$har_cpu" --go "$har_dir/go"
             har_w=$((har_w + 1))
             har_k=$((har_k + 1))
         done
@@ -639,8 +676,8 @@ hardening_atomic_round() {
     fi
     # shellcheck disable=SC2086 # The log list is split on purpose.
     har_overlap=$(hardening_workers_overlap_ms $HARDENING_WORKER_LOGS)
-    if ! awk -v o="${har_overlap:-0}" 'BEGIN { exit !(o > 0) }'; then
-        HARDENING_REASON="the counter is exact but the workers did not run at the same time (overlap ${har_overlap:-unknown} ms)"
+    if ! hardening_overlap_covers "$har_overlap" "$har_busy"; then
+        HARDENING_REASON="the counter is exact but the workers did not run at the same time long enough (overlap ${har_overlap:-unknown} ms, required more than 0 and at least $HARDENING_OVERLAP_MIN_MS ms)"
         return 1
     fi
     har_total=$(sed -n 's/^counter observed=\([0-9]*\) .*/\1/p' "$har_dir/verify.log")
@@ -648,6 +685,9 @@ hardening_atomic_round() {
     har_ops=$(sed -n 's/^worker op=\([a-z]*\) .*/\1/p' $HARDENING_WORKER_LOGS | sort | uniq -c |
         awk '{ printf "%s%s x%s", (NR > 1 ? ", " : ""), $2, $1 }')
     HARDENING_ROUND_SUMMARY="$har_w workers ($har_ops) overlapped for $har_overlap ms, the shared counter reached exactly $har_total"
+    if grep -q '^counter exact modulo' "$har_dir/verify.log"; then
+        HARDENING_ROUND_SUMMARY="$HARDENING_ROUND_SUMMARY modulo 2^32"
+    fi
     if grep -q '^fetched values distinct' "$har_dir/verify.log"; then
         HARDENING_ROUND_SUMMARY="$HARDENING_ROUND_SUMMARY and every increment read a distinct previous value"
     fi
@@ -659,16 +699,23 @@ hardening_atomic_round() {
 # <workers-per-cpu> workers homed on each CPU of the comma-separated <cpus>,
 # each started with "--cpu <home> --go <dir>/go" and the args, released
 # together and waited for at most <timeout-seconds>. Every worker must exit 0
-# with a "result ok" line, and all of them must overlap. Leaves the logs in
-# HARDENING_WORKER_LOGS. Sets HARDENING_ROUND_SUMMARY on success,
-# HARDENING_REASON with the first worker failure otherwise. Returns 0 when
-# the round passed, 1 when it failed.
+# with a "result ok" line, and all of them must overlap as
+# hardening_overlap_covers requires, for "--seconds S" among the args at
+# least 80 % of S. Leaves the logs in HARDENING_WORKER_LOGS. Sets
+# HARDENING_ROUND_SUMMARY on success, HARDENING_REASON with the first worker
+# failure otherwise. Returns 0 when the round passed, 1 when it failed.
 hardening_worker_round() {
     hwrd_dir=$1
     hwrd_cpus=$2
     hwrd_per=$3
     hwrd_timeout=$4
     shift 4
+    hwrd_busy=0
+    hwrd_prev=""
+    for hwrd_arg in "$@"; do
+        [ "$hwrd_prev" = "--seconds" ] && hwrd_busy=$hwrd_arg
+        hwrd_prev=$hwrd_arg
+    done
     HARDENING_ROUND_SUMMARY=""
     mkdir -p "$hwrd_dir" || {
         HARDENING_REASON="cannot create $hwrd_dir"
@@ -707,8 +754,8 @@ hardening_worker_round() {
     fi
     # shellcheck disable=SC2086 # The log list is split on purpose.
     hwrd_overlap=$(hardening_workers_overlap_ms $HARDENING_WORKER_LOGS)
-    if ! awk -v o="${hwrd_overlap:-0}" 'BEGIN { exit !(o > 0) }'; then
-        HARDENING_REASON="every worker passed but they did not run at the same time (overlap ${hwrd_overlap:-unknown} ms), raise the passes so that they overlap"
+    if ! hardening_overlap_covers "$hwrd_overlap" "$hwrd_busy"; then
+        HARDENING_REASON="every worker passed but they did not run at the same time long enough (overlap ${hwrd_overlap:-unknown} ms, required more than 0 and at least $HARDENING_OVERLAP_MIN_MS ms), raise the passes or the seconds so that they overlap"
         return 1
     fi
     HARDENING_ROUND_SUMMARY="$hwrd_w workers overlapped for $hwrd_overlap ms"
@@ -756,14 +803,21 @@ hardening_load_start() {
 
 # hardening_scan_kernel_faults <kernel-log> <output>
 # Save to <output> the kernel faults of a native-client run: fault blocks
-# attributed through their header or stack to user fault and signal
-# handling, futex, pointer authentication, BTI, atomics or CPU hotplug and
-# feature code; unhandled user exceptions of python3 tasks, which run the
-# client with their own trap handlers; and capability conflicts of a CPU
-# brought online. Returns 0 when something was found.
+# whose header or stack names the code under test, that is a BTI or FPAC
+# kernel oops, the EL0 BTI and FPAC trap handlers, the signal generation and
+# frame setup of a user fault (force_signal_inject, arm64_force_sig_*,
+# force_sig_fault, setup_rt_frame, setup_return), the signal frame restore of
+# rt_sigreturn, pointer authentication key handling, futex code, or CPU
+# hotplug and feature code; unhandled user exceptions of python3 tasks, which
+# run the client with their own trap handlers; and capability conflicts of a
+# CPU brought online. Generic syscall entry (el0_svc) and the exit-to-user
+# path (get_signal, arch_do_signal_or_restart, exit_to_user_mode_loop, or
+# do_notify_resume and do_signal on older kernels), which end every splat
+# raised from user space, do not attribute a fault. Returns 0 when something was
+# found.
 hardening_scan_kernel_faults() {
     {
-        kernel_log_filter_faults "$1" 'futex|ptrauth|pointer_auth|bti|fpac|el0_|do_el0|do_mem_abort|do_sp_pc_abort|force_sig|signal|cpufeature|cpuhp|_cpu_up|_cpu_down|secondary_start|atomic|lse' 2>/dev/null
+        kernel_log_filter_faults "$1" 'Oops - (BTI|FPAC)|el[01]_bti|el[01]_fpac|force_signal_inject|arm64_force_sig|force_sig_fault|setup_rt_frame|setup_sigframe|setup_return|restore_sigframe|rt_sigreturn|ptrauth|pointer_auth|futex|cpufeature|cpuhp|_cpu_up|_cpu_down|secondary_start' 2>/dev/null
         grep -E 'python3[.0-9]*\[[0-9]+\]: unhandled exception|CPU[0-9]+: (Detected conflict for capability|missing HWCAP)' "$1" 2>/dev/null
     } >"$2"
     [ -s "$2" ]
