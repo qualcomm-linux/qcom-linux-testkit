@@ -1,0 +1,15 @@
+metadata:
+  name: CMA_Area_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation that CMA is enabled and consistent: /proc/meminfo CmaTotal/CmaFree, sysfs per-area counters and, when debugfs exists, per-area geometry cross-checked against CmaTotal. Debugfs checks need the debug build."
+  os:
+    - linux
+  scope:
+    - functional
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/CMA_Area_Validation
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CMA_Area_Validation.res || true
