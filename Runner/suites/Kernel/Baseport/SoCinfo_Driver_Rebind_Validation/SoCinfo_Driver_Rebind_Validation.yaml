@@ -1,0 +1,18 @@
+metadata:
+  name: SoCinfo_Driver_Rebind_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate the Qualcomm socinfo driver across repeated unbind and bind cycles: the soc device and debugfs qcom_socinfo are removed and registered again, every probe reads SMEM to the reference values with the same entries, the soc device index is reused and kmemleak (when present) reports nothing from socinfo, with no new kernel errors. Root only, it removes the soc device briefly in each cycle"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  CYCLES: "100"  # Unbind and bind cycles of qcom-socinfo
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/SoCinfo_Driver_Rebind_Validation
+    - ./run.sh --cycles "${CYCLES}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh SoCinfo_Driver_Rebind_Validation.res || true

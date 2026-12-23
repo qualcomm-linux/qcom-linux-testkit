@@ -5795,6 +5795,75 @@ socinfo_require_driver() {
     return 0
 }
 
+# socinfo_driver_rebind [driver-dir] [qcom_socinfo-debugfs-dir]
+# Unbind the qcom-socinfo platform device from its driver and bind it again,
+# which runs qcom_socinfo_remove() and qcom_socinfo_probe(): probe reads the
+# SMEM socinfo item again and registers a new soc device. The Snapdragon soc
+# device must disappear after the unbind, with [qcom_socinfo-debugfs-dir]
+# when given, and both must be registered again after the bind. <driver-dir>
+# defaults to /sys/bus/platform/drivers/qcom-socinfo. Sets SOCINFO_SOC_DIR to
+# the new soc device, SOCINFO_REBIND_PENDING to 1 while this call left the
+# device unbound and SOCINFO_REASON on failure. Returns 0 on success, 1 on
+# failure.
+# shellcheck disable=SC2034 # SOCINFO_* results are read by the socinfo runners.
+socinfo_driver_rebind() {
+    sdr_drv=${1:-/sys/bus/platform/drivers/qcom-socinfo}
+    sdr_dbg=${2:-}
+    SOCINFO_REASON=""
+    SOCINFO_SOC_DIR=""
+    if ! printf 'qcom-socinfo\n' >"$sdr_drv/unbind" 2>/dev/null; then
+        SOCINFO_REASON="unbinding qcom-socinfo through $sdr_drv/unbind failed"
+        return 1
+    fi
+    SOCINFO_REBIND_PENDING=1
+    if socinfo_find_soc_device /sys/bus/soc/devices >/dev/null; then
+        SOCINFO_REASON="the Snapdragon soc device remained after unbinding qcom-socinfo"
+        return 1
+    fi
+    if [ -n "$sdr_dbg" ] && [ -e "$sdr_dbg" ]; then
+        SOCINFO_REASON="$sdr_dbg remained after unbinding qcom-socinfo"
+        return 1
+    fi
+    if ! printf 'qcom-socinfo\n' >"$sdr_drv/bind" 2>/dev/null; then
+        SOCINFO_REASON="rebinding qcom-socinfo through $sdr_drv/bind failed"
+        return 1
+    fi
+    SOCINFO_REBIND_PENDING=0
+    if ! SOCINFO_SOC_DIR=$(socinfo_find_soc_device /sys/bus/soc/devices); then
+        SOCINFO_REASON="no Snapdragon soc device was registered after rebinding qcom-socinfo"
+        return 1
+    fi
+    if [ -n "$sdr_dbg" ] && [ ! -d "$sdr_dbg" ]; then
+        SOCINFO_REASON="$sdr_dbg was not created again after rebinding qcom-socinfo"
+        return 1
+    fi
+    return 0
+}
+
+# socinfo_driver_restore [driver-dir]
+# Cleanup for tests that rebind qcom-socinfo: bind the platform device again
+# when socinfo_driver_rebind left it unbound (SOCINFO_REBIND_PENDING=1), and
+# unload the socinfo module only when socinfo_require_driver loaded it
+# (SOCINFO_MODULE_LOADED=1) and the device is bound again. Returns 1 when
+# the device could not be bound again.
+socinfo_driver_restore() {
+    sdre_drv=${1:-/sys/bus/platform/drivers/qcom-socinfo}
+    if [ "${SOCINFO_REBIND_PENDING:-0}" -eq 1 ]; then
+        if printf 'qcom-socinfo\n' >"$sdre_drv/bind" 2>/dev/null ||
+           [ -L "${SOCINFO_PLATFORM_DEVICE:-/sys/bus/platform/devices/qcom-socinfo}/driver" ]; then
+            SOCINFO_REBIND_PENDING=0
+        else
+            log_fail "Could not bind qcom-socinfo to its driver again"
+            return 1
+        fi
+    fi
+    if [ "${SOCINFO_MODULE_LOADED:-0}" -eq 1 ]; then
+        SOCINFO_MODULE_LOADED=0
+        modprobe -r socinfo >/dev/null 2>&1 || log_warn "The socinfo module loaded by this test could not be unloaded"
+    fi
+    return 0
+}
+
 # socinfo_find_soc_device <soc-bus-devices-dir>
 # Print the soc device directory registered by the Qualcomm socinfo driver,
 # identified by the family string that socinfo.c sets ("Snapdragon"). Other
@@ -5880,6 +5949,29 @@ socinfo_debugfs_value_kind() {
         build_id|chip_id|pmic_model|pmic_die_rev|pmic_model_array) printf '%s\n' text ;;
         *) printf '%s\n' u32 ;;
     esac
+}
+
+# socinfo_live_smem_entries <path-list-file> <qcom_socinfo-debugfs-dir>
+# Print on one line, space separated, the top-level debugfs entries of a path list that
+# socinfo.c reads from SMEM on every read: the seq_file entries (build_id,
+# chip_id, pmic_model, pmic_die_rev, pmic_model_array) show the SMEM item
+# itself. The soc device attributes and the u32/x32 entries are copies taken
+# at probe. Prints nothing without a debugfs directory.
+socinfo_live_smem_entries() {
+    [ -n "${2:-}" ] && [ -r "${1:-}" ] || return 0
+    slse_out=""
+    while IFS= read -r slse_file; do
+        case "$slse_file" in
+            "$2"/*) slse_name=${slse_file#"$2"/} ;;
+            *) continue ;;
+        esac
+        case "$slse_name" in
+            */*) continue ;;
+        esac
+        [ "$(socinfo_debugfs_value_kind "$slse_name")" = text ] && slse_out="$slse_out $slse_name"
+    done <"$1"
+    [ -z "$slse_out" ] || printf '%s\n' "${slse_out# }"
+    return 0
 }
 
 # socinfo_value_well_formed <hex|u32|text> <value>
@@ -16206,6 +16298,49 @@ kernel_log_has_pattern() {
     grep -Eiq "$1" "$KERNEL_DMESG_SNAPSHOT"
 }
 
+# kmemleak_clear [debugfs-root]
+# Mark every object kmemleak currently reports as already seen, so a later
+# kmemleak_report lists only leaks from the operation in between. Returns 1
+# when /sys/kernel/debug/kmemleak (or <debugfs-root>/kmemleak) is not
+# writable, for example without CONFIG_DEBUG_KMEMLEAK or with kmemleak off.
+# shellcheck disable=SC2317
+kmemleak_clear() {
+    kmc_file=${1:-/sys/kernel/debug}/kmemleak
+    [ -w "$kmc_file" ] || return 1
+    printf 'clear\n' >>"$kmc_file" 2>/dev/null
+}
+
+# kmemleak_report <output> <extended-regex> [debugfs-root]
+# Run a synchronous kmemleak scan and write to <output> every reported
+# unreferenced object whose record (header, hex dump and backtrace) matches
+# <extended-regex>, records separated by a blank line. Objects younger than
+# the kmemleak minimum age (5 s) are not reported yet. Returns 0 when a
+# matching object was written, 1 when none was, 2 when kmemleak is
+# unavailable or the scan could not run. Commands are written in append
+# mode, which the kmemleak file accepts like any write.
+# shellcheck disable=SC2317
+kmemleak_report() {
+    kmr_file=${3:-/sys/kernel/debug}/kmemleak
+    [ -w "$kmr_file" ] && [ -r "$kmr_file" ] || return 2
+    printf 'scan\n' >>"$kmr_file" 2>/dev/null || return 2
+    : >"$1" || return 2
+    awk -v re="$2" -v out="$1" '
+        function flush() {
+            if (rec != "" && rec ~ re) {
+                printf "%s\n\n", rec >> out
+                found = 1
+            }
+            rec = ""
+        }
+        /^unreferenced object/ { flush() }
+        { rec = (rec == "" ? $0 : rec "\n" $0) }
+        END {
+            flush()
+            exit !found
+        }
+    ' "$kmr_file"
+}
+
 # system_resource_snapshot
 # Print one line of system-wide resource counters for stability tests:
 # "mem_available_kb=N slab_kb=N sunreclaim_kb=N file_handles=N tasks=N
@@ -16499,24 +16634,57 @@ memory_load_workers_stop() {
     [ "${MEMORY_LOAD_FAILED:-0}" -eq 0 ]
 }
 
-# file_read_batch_ns <file> <count>
-# Read <file> <count> times with the shell read builtin, each read opening,
-# reading one line and closing the file in this process (no fork). Sets
-# FILE_READ_BATCH_NS to the elapsed nanoseconds from get_clock_ns and
-# FILE_READ_LAST_VALUE to the last line read. Call it directly, not in a
-# command substitution, so both variables reach the caller. A count of 0
-# measures the clock overhead alone. Returns 1 when the clock is unavailable.
+# file_read_batch_ns <file> <count> [<expected-first-line>]
+# Read <file> <count> times in one awk process. Each read opens the file,
+# reads it to the end through buffered getline (one read() of the contents
+# and one at end of file, as any reader does) and closes it, so the batch
+# times the kernel open, read and release path rather than the one-byte
+# read() calls of the shell read builtin. Sets FILE_READ_BATCH_NS to the
+# elapsed nanoseconds from get_clock_ns around the awk process and
+# FILE_READ_LAST_VALUE to the first line of the last read, empty when that
+# read failed. With <expected-first-line>, FILE_READ_MISMATCHES counts the
+# reads whose first line differs from it as a string, failed reads
+# included, otherwise it is empty. A count of 0 measures the clock and awk
+# start-up overhead alone, for subtraction. Call it directly, not in a
+# command substitution, so the variables reach the caller. Returns 1 when
+# the clock is unavailable.
 # shellcheck disable=SC2317,SC2034
 file_read_batch_ns() {
     FILE_READ_BATCH_NS=""
     FILE_READ_LAST_VALUE=""
-    frb_t0=$(get_clock_ns) || return 1
-    frb_i=0
-    while [ "$frb_i" -lt "$2" ]; do
-        IFS= read -r FILE_READ_LAST_VALUE <"$1" || :
-        frb_i=$((frb_i + 1))
-    done
-    frb_t1=$(get_clock_ns) || return 1
+    FILE_READ_MISMATCHES=""
+    frb_check=0
+    [ "$#" -ge 3 ] && frb_check=1
+    frb_out=$(
+        get_clock_ns || exit 1
+        FRB_WANT=${3:-} awk -v f="$1" -v n="$2" -v chk="$frb_check" '
+            BEGIN {
+                want = ENVIRON["FRB_WANT"] ""
+                v = ""
+                bad = 0
+                for (i = 0; i < n; i++) {
+                    first = 1
+                    v = ""
+                    while ((getline line < f) > 0) {
+                        if (first) {
+                            v = line
+                            first = 0
+                        }
+                    }
+                    close(f)
+                    if (chk && (v "") != want) bad++
+                }
+                print v
+                print bad
+            }
+        ' </dev/null
+        get_clock_ns || exit 1
+    ) || return 1
+    frb_t0=$(printf '%s\n' "$frb_out" | sed -n 1p)
+    frb_t1=$(printf '%s\n' "$frb_out" | sed -n '$p')
+    is_unsigned_number "$frb_t0" && is_unsigned_number "$frb_t1" || return 1
+    FILE_READ_LAST_VALUE=$(printf '%s\n' "$frb_out" | sed -n 2p)
+    [ "$frb_check" -eq 1 ] && FILE_READ_MISMATCHES=$(printf '%s\n' "$frb_out" | sed -n 3p)
     FILE_READ_BATCH_NS=$((frb_t1 - frb_t0))
 }
 
@@ -16532,26 +16700,31 @@ clock_ns_resolution() {
     esac
 }
 
-# system_resource_growth <before> <after> <max-file-handles> <max-tasks> <max-slab-kB> <max-kernel-kB>
+# system_resource_growth <before> <after> <max-file-handles> <max-tasks> <max-slab-kB> <max-kernel-kB> [<max-sunreclaim-kB>]
 # Compare two system_resource_snapshot lines and print one line per counter
 # whose growth exceeds its limit, as "<counter> <before> -> <after> (limit +<n>)".
-# File handles, tasks, slab_kb and kernel_kb are judged. MemAvailable is not:
-# it also falls when page cache or unrelated processes grow. A judged counter
-# unreadable in either snapshot is reported as "<counter> unreadable".
+# File handles, tasks, slab_kb and kernel_kb are judged against their
+# limits. An empty or "-" limit leaves that counter unjudged, for a caller
+# that only reports it. sunreclaim_kb is judged only when the optional
+# seventh limit is given. MemAvailable is not judged: it also falls when
+# page cache or unrelated processes grow. A judged counter unreadable in
+# either snapshot is reported as "<counter> unreadable".
 # Returns 1 when anything was printed.
 # shellcheck disable=SC2317
 system_resource_growth() {
-    printf '%s\n%s\n' "$1" "$2" | awk -v lfh="$3" -v lth="$4" -v lsl="$5" -v lkm="$6" '
+    printf '%s\n%s\n' "$1" "$2" | awk -v lfh="$3" -v lth="$4" -v lsl="$5" -v lkm="$6" -v lsu="${7:-}" '
         {
             for (f = 1; f <= NF; f++) {
                 if (split($f, kv, "=") == 2) v[NR, kv[1]] = kv[2]
             }
         }
         END {
-            split("file_handles tasks slab_kb kernel_kb", name, " ")
-            lim[1] = lfh; lim[2] = lth; lim[3] = lsl; lim[4] = lkm
+            split("file_handles tasks slab_kb kernel_kb sunreclaim_kb", name, " ")
+            lim[1] = lfh; lim[2] = lth; lim[3] = lsl; lim[4] = lkm; lim[5] = lsu
             bad = 0
-            for (i = 1; i <= 4; i++) {
+            for (i = 1; i <= 5; i++) {
+                # An empty or "-" limit reports the counter without judging it.
+                if (lim[i] == "" || lim[i] == "-") continue
                 b = v[1, name[i]]; a = v[2, name[i]]
                 if (b !~ /^[0-9]+$/ || a !~ /^[0-9]+$/) {
                     printf "%s unreadable\n", name[i]
@@ -16579,6 +16752,139 @@ system_resource_summary() {
         srsu_out="$srsu_out${srsu_out:+, }$srsu_f $(system_resource_field "$1" "$srsu_f") -> $(system_resource_field "$2" "$srsu_f")"
     done
     printf '%s\n' "$srsu_out"
+}
+
+# system_resource_slope <counter> <series-file>
+# Fit a kB counter of system_resource_snapshot lines, such as sunreclaim_kb,
+# against a work count by least squares and print "<bytes per count>
+# <samples> <count span>". <series-file> holds one "<count> <snapshot>" line
+# per sample, for example the line cycles done when the snapshot was taken.
+# A slope judges steady growth over many samples, which a comparison of two
+# snapshots cannot separate from the noise of other kernel users. Samples
+# whose counter is unreadable are skipped. Returns 1 when fewer than 3
+# samples remain or their counts do not differ.
+# shellcheck disable=SC2317
+system_resource_slope() {
+    awk -v c="$1" '
+        $1 ~ /^[0-9]+$/ {
+            for (f = 2; f <= NF; f++) {
+                if (split($f, kv, "=") == 2 && kv[1] == c && kv[2] ~ /^[0-9]+$/) {
+                    n++
+                    x[n] = $1
+                    y[n] = kv[2] * 1024
+                    sx += x[n]
+                    sy += y[n]
+                    break
+                }
+            }
+        }
+        END {
+            if (n < 3) exit 1
+            mx = sx / n
+            my = sy / n
+            for (i = 1; i <= n; i++) {
+                sxx += (x[i] - mx) * (x[i] - mx)
+                sxy += (x[i] - mx) * (y[i] - my)
+            }
+            if (sxx <= 0) exit 1
+            lo = x[1]; hi = x[1]
+            for (i = 2; i <= n; i++) {
+                if (x[i] < lo) lo = x[i]
+                if (x[i] > hi) hi = x[i]
+            }
+            printf "%.1f %d %d\n", sxy / sxx, n, hi - lo
+        }' "$2"
+}
+
+# system_resource_series_from <series-file> <from-count> <out-file>
+# Select the part of a series of "<count> <system_resource_snapshot>" lines,
+# in increasing count, that starts at the last sample taken at or before
+# <from-count>, for example the second half of a stability run. Writes that
+# sample and every later one to <out-file> and prints the start sample.
+# Lines whose count is not a number, such as "end", are ignored. Returns 1
+# when no sample is at or before <from-count>.
+# shellcheck disable=SC2317
+system_resource_series_from() {
+    awk -v from="$2" -v out="$3" '
+        $1 ~ /^[0-9]+$/ { n++; c[n] = $1; line[n] = $0 }
+        END {
+            s = 0
+            for (i = 1; i <= n; i++) if (c[i] + 0 <= from + 0) s = i
+            printf "" > out
+            if (!s) exit 1
+            for (i = s; i <= n; i++) print line[i] > out
+            print line[s]
+        }' "$1"
+}
+
+# system_resource_step_rate <counter> <series-file>
+# Print "<median> <trimmed mean> <intervals> <count span>" for a kB counter
+# of a "<count> <system_resource_snapshot>" series, such as sunreclaim_kb,
+# in bytes per count. The median is taken over consecutive samples of the
+# counter increment divided by the count increment. The trimmed mean is the
+# growth per count of all intervals but the one with the largest rate. A
+# single step of another kernel user changes one interval and neither
+# statistic, while a leak raises the median when it shows in most
+# intervals and the trimmed mean when it shows in more than one. A second
+# step of another kernel user does enter the trimmed mean. Samples with an
+# unreadable counter (not an unsigned number, such as -1) are skipped and
+# do not count as intervals. Returns 1 when fewer than 2 intervals remain.
+# shellcheck disable=SC2317
+system_resource_step_rate() {
+    awk -v c="$1" '
+        $1 ~ /^[0-9]+$/ {
+            for (f = 2; f <= NF; f++) {
+                if (split($f, kv, "=") == 2 && kv[1] == c) {
+                    if (kv[2] !~ /^[0-9]+$/) break
+                    if (have && $1 > px) {
+                        n++
+                        dy[n] = (kv[2] - py) * 1024
+                        dx[n] = $1 - px
+                        r[n] = dy[n] / dx[n]
+                        sy += dy[n]
+                        span += dx[n]
+                    }
+                    if (!have || $1 > px) {
+                        px = $1
+                        py = kv[2]
+                    }
+                    have = 1
+                    break
+                }
+            }
+        }
+        END {
+            if (n < 2) exit 1
+            top = 1
+            for (i = 2; i <= n; i++) if (r[i] > r[top]) top = i
+            trim = (sy - dy[top]) / (span - dx[top])
+            for (i = 1; i <= n; i++) s[i] = r[i]
+            for (i = 2; i <= n; i++) {
+                v = s[i]
+                for (j = i - 1; j >= 1 && s[j] > v; j--) s[j + 1] = s[j]
+                s[j + 1] = v
+            }
+            m = (n % 2) ? s[(n + 1) / 2] : (s[n / 2] + s[n / 2 + 1]) / 2
+            printf "%.1f %.1f %d %d\n", m, trim, n, span
+        }' "$2"
+}
+
+# system_resource_series_field <series-file> <counter>
+# Print one counter of a "<count> <system_resource_snapshot>" series on one
+# line, as "<count>:<value>" pairs, for the console log of a stability run.
+# shellcheck disable=SC2317
+system_resource_series_field() {
+    awk -v c="$2" '
+        $1 ~ /^[0-9]+$/ {
+            for (f = 2; f <= NF; f++) {
+                if (split($f, kv, "=") == 2 && kv[1] == c) {
+                    out = out sep $1 ":" kv[2]
+                    sep = " "
+                    break
+                }
+            }
+        }
+        END { print out }' "$1"
 }
 
 # cpu_load_start <cpu>...
@@ -16655,6 +16961,43 @@ worker_barrier_close() {
     exec 9>&-
     rm -f "$WORKER_BARRIER_FIFO" 2>/dev/null
     WORKER_BARRIER_FIFO=""
+}
+
+# worker_time_window <time-file>...
+# Read "<start> <end>" in seconds (for example /proc/uptime values) from the
+# first line of every worker time file and print
+#   "<workers> <last-start> <first-end> <common-window> <min-runtime> <max-runtime> <start-spread>"
+# with two decimals. common-window is first-end less last-start, the time
+# during which every worker was running (0 or less when some workers never
+# ran together), and start-spread is the latest less the earliest start.
+# Returns 1 when no file is given or a file is unreadable or has no numeric
+# start and end.
+# shellcheck disable=SC2317
+worker_time_window() {
+    [ "$#" -gt 0 ] || return 1
+    for wtw_file in "$@"; do
+        [ -r "$wtw_file" ] || return 1
+    done
+    awk -v want="$#" '
+        FNR == 1 {
+            files++
+            if ($1 !~ /^[0-9]+(\.[0-9]+)?$/ || $2 !~ /^[0-9]+(\.[0-9]+)?$/) {
+                bad = 1
+                next
+            }
+            s = $1 + 0
+            e = $2 + 0
+            if (files == 1 || s > ls) ls = s
+            if (files == 1 || s < fs) fs = s
+            if (files == 1 || e < fe) fe = e
+            if (files == 1 || e - s < mind) mind = e - s
+            if (files == 1 || e - s > maxd) maxd = e - s
+        }
+        END {
+            if (bad || files != want) exit 1
+            printf "%d %.2f %.2f %.2f %.2f %.2f %.2f\n", files, ls, fe, fe - ls, mind, maxd, ls - fs
+        }
+    ' "$@"
 }
 
 # kernel_log_new_errors <before-dir> <after-dir> <module-regex> <output> [fault-regex]

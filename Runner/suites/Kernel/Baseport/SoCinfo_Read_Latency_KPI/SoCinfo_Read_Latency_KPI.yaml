@@ -1,7 +1,7 @@
 metadata:
   name: SoCinfo_Read_Latency_KPI
   format: "Lava-Test Test Definition 1.0"
-  description: "KPI: read latency (median, min, max in microseconds) of every Qualcomm socinfo soc device attribute and top-level debugfs qcom_socinfo entry, with an optional median goal"
+  description: "KPI: read latency (median, min, max and median over a regular-file control, in microseconds) of every Qualcomm socinfo soc device attribute and top-level debugfs qcom_socinfo entry, each read a buffered open/read/close, with an optional median goal"
   os:
     - linux
   scope:
@@ -9,7 +9,7 @@ metadata:
 
 params:
   SAMPLES: "15"  # Timed batches per attribute
-  BATCH: "200"  # Reads per batch
+  BATCH: "1000"  # Reads per batch
   MAX_MEDIAN_US: null  # Optional goal for every median, in microseconds
 
 run:
