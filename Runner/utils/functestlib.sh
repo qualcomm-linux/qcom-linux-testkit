@@ -17794,7 +17794,8 @@ sched_debug_cpu_util() {
 # Cap scaling_max_freq of every CPUFreq policy at its cpuinfo_min_freq, so the
 # CPUs and any bandwidth vote tied to their OPPs drop to the lowest level. The
 # original limits are recorded in <state-file> ("<policy-dir> <kHz>" lines)
-# the first time; later calls keep them. Undo with
+# the first time (cpufreq_policy_user_max_khz, so an active thermal cap is not
+# recorded as the user limit); later calls keep them. Undo with
 # cpufreq_policies_restore_max. The CPU sysfs root is CPUFREQ_SYS_CPU_ROOT
 # when set (e.g. for a test fixture). Return 2 when there is no policy, 1 when
 # a limit cannot be read or written.
@@ -17807,8 +17808,7 @@ cpufreq_policies_cap_min() {
         cpcm_min=$(read_first_line "$cpcm_p/cpuinfo_min_freq")
         is_unsigned_number "$cpcm_min" || return 1
         if ! grep -q "^$cpcm_p " "$1" 2>/dev/null; then
-            cpcm_max=$(read_first_line "$cpcm_p/scaling_max_freq")
-            is_unsigned_number "$cpcm_max" || return 1
+            cpcm_max=$(cpufreq_policy_user_max_khz "$cpcm_p") || return 1
             printf '%s %s\n' "$cpcm_p" "$cpcm_max" >>"$1" || return 1
         fi
         printf '%s\n' "$cpcm_min" >"$cpcm_p/scaling_max_freq" 2>/dev/null || return 1
@@ -17888,6 +17888,59 @@ cpufreq_policy_spread_freqs() {
                 }
             }
         '
+}
+
+# cpufreq_cooling_active <policy-dir>
+# Print "<cooling_deviceN> type=<type> cur_state=<n>" for the first thermal
+# cooling device of type cpufreq-cpuN (drivers/thermal/cpufreq_cooling.c)
+# whose CPU is in the policy's related_cpus and whose cur_state is above 0.
+# Such a device holds a frequency QoS maximum on the policy, and
+# scaling_max_freq reads the lowest of all maximum requests, so it then shows
+# the thermal cap rather than the user limit. The thermal class root is
+# THERMAL_SYS_ROOT when set (host fixtures). Returns 1 when no such device is
+# active.
+# shellcheck disable=SC2317
+cpufreq_cooling_active() {
+    cca_rel=$(read_first_line "${1:-}/related_cpus" 2>/dev/null)
+    [ -n "$cca_rel" ] || cca_rel=$(read_first_line "$1/affected_cpus" 2>/dev/null)
+    for cca_dev in "${THERMAL_SYS_ROOT:-/sys/class/thermal}"/cooling_device[0-9]*; do
+        [ -r "$cca_dev/type" ] || continue
+        cca_type=$(read_first_line "$cca_dev/type")
+        case "$cca_type" in
+            cpufreq-cpu[0-9]*) cca_cpu=${cca_type#cpufreq-cpu} ;;
+            *) continue ;;
+        esac
+        is_unsigned_number "$cca_cpu" || continue
+        case " $cca_rel " in
+            *" $cca_cpu "*) ;;
+            *) continue ;;
+        esac
+        cca_state=$(read_first_line "$cca_dev/cur_state")
+        is_unsigned_number "$cca_state" || continue
+        if [ "$cca_state" -gt 0 ]; then
+            printf '%s type=%s cur_state=%s\n' "${cca_dev##*/}" "$cca_type" "$cca_state"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# cpufreq_policy_user_max_khz <policy-dir>
+# Print the scaling_max_freq value to save as the user's maximum request
+# before a test changes it: scaling_max_freq itself, or cpuinfo_max_freq
+# (which includes the boost frequencies while boost is enabled) when an active
+# cpufreq cooling device (cpufreq_cooling_active) makes scaling_max_freq read
+# the thermal cap, so a restore does not turn that cap into a lasting user
+# limit. Returns 1 when the value is not readable.
+# shellcheck disable=SC2317
+cpufreq_policy_user_max_khz() {
+    if cpufreq_cooling_active "${1:-}" >/dev/null; then
+        cpumk_v=$(read_first_line "$1/cpuinfo_max_freq")
+    else
+        cpumk_v=$(read_first_line "$1/scaling_max_freq")
+    fi
+    is_unsigned_number "$cpumk_v" || return 1
+    printf '%s\n' "$cpumk_v"
 }
 
 # cpufreq_limit_churn_start <state-file> <period-ms> <seconds> <log-file>
