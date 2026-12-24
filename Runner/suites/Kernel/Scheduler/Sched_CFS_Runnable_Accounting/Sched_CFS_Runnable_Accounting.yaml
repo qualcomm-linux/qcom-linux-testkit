@@ -1,0 +1,18 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: Sched_CFS_Runnable_Accounting
+    description: "Check the CFS runnable task accounting: in two copies of debugfs sched/debug, before and after a fork, exec and exit workload on every allowed CPU, every root cfs_rq that prints h_nr_runnable counts at most h_nr_queued tasks. A CPU above it in both copies FAILs as a runnable accounting leak, which inflates the PELT runnable_avg so idle CPUs report full utilization to schedutil and load balancing. SKIP when not root, without sched/debug or without the h_nr_runnable field. Default build."
+    os:
+        - linux
+    scope:
+        - functional
+
+params:
+    RUNNABLE_FORKS: "200"  # fork/exec/exit cycles per allowed CPU
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Scheduler/Sched_CFS_Runnable_Accounting
+        - ./run.sh ${RUNNABLE_FORKS:+--forks "${RUNNABLE_FORKS}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Sched_CFS_Runnable_Accounting.res || true
