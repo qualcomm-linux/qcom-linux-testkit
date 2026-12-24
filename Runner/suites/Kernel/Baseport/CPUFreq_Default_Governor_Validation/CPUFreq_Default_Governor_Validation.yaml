@@ -1,0 +1,23 @@
+metadata:
+  name: cpufreq-default-governor-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional check that after boot settles every cpufreq policy uses the expected governor (default: the one selected by CONFIG_CPU_FREQ_DEFAULT_GOV_*), that it is listed in scaling_available_governors, is built in, and that all related CPUs of a policy agree. Base build."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+  requirements:
+    - PR43018
+
+params:
+  EXPECTED: ""
+  SETTLE: "120"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/CPUFreq_Default_Governor_Validation
+    - ./run.sh ${EXPECTED:+--expected "$EXPECTED"} --settle "${SETTLE:-120}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CPUFreq_Default_Governor_Validation.res
