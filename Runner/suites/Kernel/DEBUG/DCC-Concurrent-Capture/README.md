@@ -13,8 +13,8 @@ The test:
    DCC-Software-Trigger-Capture does, and disables the kernel default lists
    for the run (a software trigger with them enabled reset several boards).
 2. Programs the two highest free lists with the same safe read (one word of
-   the GCC GPLL0 mode register by default) and enables both, the dual-list
-   SRAM capture of the Axiom DccDualSramSinksSW case.
+   the GCC GPLL0 mode register by default) and enables both, a dual-list
+   SRAM capture.
 3. Starts these workers together and waits for every one of them:
    - one software trigger loop (`--triggers`);
    - `--readers` debugfs readers, alternating between the two lists, that

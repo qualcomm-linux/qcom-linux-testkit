@@ -1,8 +1,8 @@
 #!/bin/sh
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: BSD-3-Clause
-# Validate concurrent DCC use: two free link lists enabled together (the
-# dual-list SRAM capture of Axiom DccDualSramSinksSW) while a software
+# Validate concurrent DCC use: two free link lists enabled together (a
+# dual-list SRAM capture) while a software
 # trigger loop, several debugfs config readers and SRAM dump readers run at
 # the same time, optionally under CPU load. Every trigger and read must
 # succeed with consistent state, both lists must capture into SRAM and the

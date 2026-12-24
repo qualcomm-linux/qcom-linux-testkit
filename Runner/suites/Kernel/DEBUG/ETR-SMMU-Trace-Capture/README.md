@@ -21,8 +21,8 @@ For every ETR (a CoreSight device with `buf_modes_available`) whose DT node has
 - The TMC device must be in an IOMMU group with a translating `DMA` or `DMA-FQ`
   domain. A missing group, or an `identity` or `blocked` domain, fails.
 - In each of the `flat` and `tmc-sg` buffer modes the ETR offers, the suite sets
-  `buf_mode_preferred` and `buffer_size` (default `0x400000`, as the Axiom
-  "config ETR memory buffer size from user space" case uses). It then captures
+  `buf_mode_preferred` and `buffer_size` (default `0x400000`, a buffer size
+  configured from user space). It then captures
   a short CPU workload from an idle ETM/ETE through a route ending at that ETR.
   The trace read from `/dev/<etr>` is decoded from its CoreSight formatter
   frames, and the source's trace ID (`mgmt/trctraceid`) must carry data with
