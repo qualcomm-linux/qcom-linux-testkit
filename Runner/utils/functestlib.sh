@@ -16390,7 +16390,9 @@ is_decimal_in_range() {
 # the attribute is missing or unreadable.
 sysfs_attr_read() {
     sar_value=$(cat "$1" 2>/dev/null) || return 1
-    printf '%s\n' "$sar_value" | tr -d '[:space:]'
+    # explicit characters: busybox tr built without class support would
+    # delete the letters of "[:space:]" instead
+    printf '%s\n' "$sar_value" | tr -d ' \t\r\n'
 }
 
 # sysfs_attr_read_error <file> <error-file>
