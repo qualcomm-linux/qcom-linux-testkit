@@ -1,0 +1,23 @@
+metadata:
+  name: SoCinfo_Serial_ChipID_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Read the SoC serial number (sysfs) and chip id (debugfs) through the Qualcomm socinfo driver and require identical values across sequential and concurrent reads"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  READS: "20"
+  READERS: "4"
+  EXERCISE: "0"
+  ALLOW_ZERO_SERIAL: "0"
+  EXPECT_SERIAL: null
+  EXPECT_CHIP_ID: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/SoCinfo_Serial_ChipID_Validation
+    - ./run.sh --reads "${READS}" --readers "${READERS}" --exercise "${EXERCISE}" --allow-zero-serial "${ALLOW_ZERO_SERIAL}" ${EXPECT_SERIAL:+--expect-serial "${EXPECT_SERIAL}"} ${EXPECT_CHIP_ID:+--expect-chip-id "${EXPECT_CHIP_ID}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh SoCinfo_Serial_ChipID_Validation.res || true

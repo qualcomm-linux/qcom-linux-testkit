@@ -1,0 +1,20 @@
+metadata:
+  name: CMA_Accounting_Read_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of the /proc/meminfo read cost (includes CmaTotal/CmaFree accounting; not an allocator metric) (median/min/max in us). Params: SAMPLES, READS, MAX_READ_US."
+  os:
+    - linux
+  scope:
+    - kpi
+
+params:
+    SAMPLES: "7"
+    READS: "300"
+    MAX_READ_US: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/KPI/CMA_Accounting_Read_KPI
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CMA_Accounting_Read_KPI.res || true

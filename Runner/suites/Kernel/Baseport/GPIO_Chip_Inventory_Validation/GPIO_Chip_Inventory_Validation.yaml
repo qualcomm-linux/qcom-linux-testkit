@@ -1,0 +1,18 @@
+metadata:
+  name: GPIO_Chip_Inventory_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate that every enabled device-tree GPIO controller registers a gpiochip with a character device, at least the lines declared by gpio-ranges, and gpio-reserved-ranges lines reported as unavailable"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  IGNORE_COMPATIBLE: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/GPIO_Chip_Inventory_Validation
+    - ./run.sh ${IGNORE_COMPATIBLE:+--ignore-compatible "${IGNORE_COMPATIBLE}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh GPIO_Chip_Inventory_Validation.res || true

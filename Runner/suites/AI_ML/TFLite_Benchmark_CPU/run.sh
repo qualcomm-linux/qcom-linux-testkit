@@ -60,4 +60,9 @@ parse_args "$@" || {
     usage >&2
     exit 2
 }
+# Model variant definitions publish their own result name.
+if [ -n "$TFLITE_BENCH_RESULT_NAME" ]; then
+    TESTNAME="$TFLITE_BENCH_RESULT_NAME"
+    RES_FILE="$SCRIPT_DIR/$TESTNAME.res"
+fi
 tflite_benchmark_execute "$TESTNAME" "$RES_FILE" "$SCRIPT_DIR"

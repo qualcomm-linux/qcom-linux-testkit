@@ -1,0 +1,19 @@
+metadata:
+  name: BWMON_OPP_Vote_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate that every qcom-bwmon interconnect vote is an OPP of its device-tree table, never 0, equal on every node of its path and changed only by monitor interrupts, over idle, memory load and recovery windows"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  IDLE_SECONDS: "3"
+  LOAD_SECONDS: "6"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/BWMON_OPP_Vote_Validation
+    - ./run.sh --idle-seconds "${IDLE_SECONDS}" --load-seconds "${LOAD_SECONDS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh BWMON_OPP_Vote_Validation.res || true

@@ -4,6 +4,7 @@
   "target_ref": "master",
   "excluded_targets": ["qcm6490-idp"],
   "artifact_workflows": ["nightly-build.yml", "extended-build.yml"],
+  "artifact_fallback_days": 14,
   "native_images": {
     "debian": {
       "repository": "qualcomm-linux/qcom-deb-images",
@@ -26,14 +27,18 @@
   },
   "artifact_prefix": "https://qli-prod-artifacts.qualcomm.com/qcom-prd-gh-artifacts/qualcomm-linux/meta-qcom/",
   "media_urls": {
-    "audio": "https://qli-prod-artifacts.qualcomm.com/qli-prd-kernel-gh-artifacts/test/test-media-assets/AudioClips.tar.gz",
+    "audio": "https://qli-prod-artifacts.qualcomm.com/qli-prd-kernel-gh-artifacts/test/Audio/AudioClips.tar.gz",
     "video": "https://qli-prod-artifacts.qualcomm.com/qli-prd-kernel-gh-artifacts/test/test-media-assets/video_clips_iris.tar.gz",
-    "test_binaries": "https://qli-prod-artifacts.qualcomm.com/qli-prd-kernel-gh-artifacts/test/Test_binaries.tar.gz"
+    "test_binaries": "https://qli-prod-artifacts.qualcomm.com/qli-prd-kernel-gh-artifacts/test/Test_binaries.tar.gz",
+    "aiml": "https://qli-prod-artifacts.qualcomm.com/qli-prd-kernel-gh-artifacts/test/AI_ML/classification.tar.gz"
   },
   "postprocess_image": "ghcr.io/mwasilew/docker-mkbootimage:master",
   "groups": ["pre-merge-basic", "pre-merge-audio", "pre-merge-bt", "pre-merge-camera", "pre-merge-display-gfx", "pre-merge-gstr-video"],
+  "flash_variants": {"pre-merge-camera": {"rb3gen2-core-kit": "vision-kit"}},
   "targets": {
+    "eliza-evk-emmc": "eliza-evk-emmc",
     "glymur-crd": "glymur-crd",
+    "hawi-mtp": "hawi-mtp",
     "rb3gen2-core-kit": "qcs6490-rb3gen2",
     "iq-9075-evk": "lemans-evk",
     "iq-8275-evk": "monaco-evk",
@@ -42,6 +47,9 @@
     "iq-x7181-evk": "hamoa-iot-evk",
     "shikra-evk": "shikra-iqs-evk",
     "kaanapali-mtp": "kaanapali-mtp",
+    "mahua-crd": "mahua-crd",
+    "nord-rrd": "nord-ride-embedded",
+    "purwa-iot-evk": "purwa-iot-evk",
     "qcs615-ride": "qcs615-ride",
     "qcs8300-ride-sx": "monaco-ride",
     "qcs9100-ride-sx": "qcs9100-ride",

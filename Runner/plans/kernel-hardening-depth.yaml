@@ -1,0 +1,34 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: kernel-hardening-depth
+    description: "Depth coverage for LSE atomics, user pointer authentication and BTI: concurrency on every CPU under load, bounded stability with secondary CPU hotplug, and per-cluster KPIs"
+    maintainer:
+        - Qualcomm Linux Testkit
+    os:
+        - linux
+    scope:
+        - functional
+        - performance
+
+run:
+    steps:
+        - cd Runner
+        - $PWD/suites/Kernel/Baseport/LSE_Atomics_Concurrency_Validation/run.sh || true
+        - $PWD/utils/send-to-lava.sh $PWD/suites/Kernel/Baseport/LSE_Atomics_Concurrency_Validation/LSE_Atomics_Concurrency_Validation.res || true
+        - $PWD/suites/Kernel/Baseport/LSE_Atomics_Stability_Validation/run.sh --hotplug-every 5 || true
+        - $PWD/utils/send-to-lava.sh $PWD/suites/Kernel/Baseport/LSE_Atomics_Stability_Validation/LSE_Atomics_Stability_Validation.res || true
+        - $PWD/suites/Kernel/Baseport/LSE_Atomics_KPI/run.sh || true
+        - $PWD/utils/send-to-lava.sh $PWD/suites/Kernel/Baseport/LSE_Atomics_KPI/LSE_Atomics_KPI.res || true
+        - $PWD/suites/Kernel/Baseport/PAuth_Concurrency_Validation/run.sh || true
+        - $PWD/utils/send-to-lava.sh $PWD/suites/Kernel/Baseport/PAuth_Concurrency_Validation/PAuth_Concurrency_Validation.res || true
+        - $PWD/suites/Kernel/Baseport/PAuth_Stability_Validation/run.sh --hotplug-every 5 || true
+        - $PWD/utils/send-to-lava.sh $PWD/suites/Kernel/Baseport/PAuth_Stability_Validation/PAuth_Stability_Validation.res || true
+        - $PWD/suites/Kernel/Baseport/PAuth_KPI/run.sh || true
+        - $PWD/utils/send-to-lava.sh $PWD/suites/Kernel/Baseport/PAuth_KPI/PAuth_KPI.res || true
+        - $PWD/suites/Kernel/Baseport/BTI_Concurrency_Validation/run.sh || true
+        - $PWD/utils/send-to-lava.sh $PWD/suites/Kernel/Baseport/BTI_Concurrency_Validation/BTI_Concurrency_Validation.res || true
+        - $PWD/suites/Kernel/Baseport/BTI_Stability_Validation/run.sh --hotplug-every 5 || true
+        - $PWD/utils/send-to-lava.sh $PWD/suites/Kernel/Baseport/BTI_Stability_Validation/BTI_Stability_Validation.res || true
+        - $PWD/suites/Kernel/Baseport/BTI_KPI/run.sh || true
+        - $PWD/utils/send-to-lava.sh $PWD/suites/Kernel/Baseport/BTI_KPI/BTI_KPI.res || true
+        - $PWD/utils/result_parse.sh

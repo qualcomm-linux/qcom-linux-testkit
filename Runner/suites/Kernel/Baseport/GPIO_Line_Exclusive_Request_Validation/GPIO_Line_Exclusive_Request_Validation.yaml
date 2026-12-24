@@ -1,0 +1,19 @@
+metadata:
+  name: GPIO_Line_Exclusive_Request_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate GPIO line ownership: a held line refuses a second requester with EBUSY and names its consumer, separate lines are held concurrently, a released line can be requested again and a kernel-owned line refuses user space with EBUSY, on gpio-sim or, without it, on two unused lines of one gpiochip that the board does not use"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  GPIO_CHIP: null
+  GPIO_LINES: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/GPIO_Line_Exclusive_Request_Validation
+    - ./run.sh ${GPIO_CHIP:+--chip "${GPIO_CHIP}"} ${GPIO_LINES:+--lines "${GPIO_LINES}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh GPIO_Line_Exclusive_Request_Validation.res || true

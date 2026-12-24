@@ -1,0 +1,22 @@
+metadata:
+  name: CPU_Hotplug_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Repeat CPU offline/online on every hot-pluggable CPU and check each cycle restores the online mask, pinned-task scheduling, CPUFreq policy and cpuidle states, with no new kernel errors or resource growth"
+  os:
+    - linux
+  scope:
+    - functional
+    - stress
+
+params:
+  ITERATIONS: "5"  # offline/online cycles per CPU
+  DURATION: null  # seconds to keep iterating instead of a fixed count, must be below HOTPLUG_TIMEOUT
+  HOTPLUG_CPUS: null  # Linux CPU list to cycle, default every hot-pluggable CPU
+  HOTPLUG_TIMEOUT: "1200"  # bound for the whole run, in seconds, raise it above DURATION plus one iteration
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/CPU_Hotplug_Stability
+    - ./run.sh ${ITERATIONS:+--iterations "${ITERATIONS}"} ${DURATION:+--duration "${DURATION}"} ${HOTPLUG_CPUS:+--cpus "${HOTPLUG_CPUS}"} ${HOTPLUG_TIMEOUT:+--timeout "${HOTPLUG_TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CPU_Hotplug_Stability.res || true

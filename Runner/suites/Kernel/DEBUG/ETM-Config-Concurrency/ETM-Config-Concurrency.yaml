@@ -1,0 +1,18 @@
+metadata:
+  name: ETM-Config-Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of etm4x sysfs configuration Concurrency on every CPU trace source (debug build required). Attributes are restored afterwards."
+  os:
+    - linux
+  scope:
+    - concurrency
+
+params:
+  ROUNDS: "100"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/ETM-Config-Concurrency
+    - ./run.sh --rounds "${ROUNDS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ETM-Config-Concurrency.res || true

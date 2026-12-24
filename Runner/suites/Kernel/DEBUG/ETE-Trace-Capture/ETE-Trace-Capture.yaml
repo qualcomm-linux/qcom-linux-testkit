@@ -1,0 +1,18 @@
+metadata:
+  name: ETE-Trace-Capture
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation: verify every registered Armv9 ETE CoreSight source (system-register or memory-mapped trace unit) reports the ETE architecture in TRCDEVARCH and every enabled ETE DT node has a source, and that a sysfs capture holds a framed stream for its trace ID with an alignment synchronization packet."
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  SOURCE: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/ETE-Trace-Capture
+    - ./run.sh ${SOURCE:+--source "${SOURCE}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ETE-Trace-Capture.res || true

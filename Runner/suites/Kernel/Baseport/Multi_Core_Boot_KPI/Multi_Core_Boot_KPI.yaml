@@ -1,0 +1,19 @@
+metadata:
+  name: Multi_Core_Boot_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Measure secondary CPU bring-up time at boot from kernel printk timestamps, with optional maximum thresholds"
+  os:
+    - linux
+  scope:
+    - performance
+
+params:
+  MAX_TOTAL_MS: null  # fail when bringing up all secondary CPUs takes longer, in ms
+  MAX_CPU_MS: null  # fail when one secondary CPU takes longer to boot, in ms
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Multi_Core_Boot_KPI
+    - ./run.sh ${MAX_TOTAL_MS:+--max-total-ms "${MAX_TOTAL_MS}"} ${MAX_CPU_MS:+--max-cpu-ms "${MAX_CPU_MS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Multi_Core_Boot_KPI.res || true

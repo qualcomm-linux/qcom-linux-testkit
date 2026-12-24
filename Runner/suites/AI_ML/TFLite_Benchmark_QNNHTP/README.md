@@ -20,6 +20,10 @@ requires a user-provisioned graph on Yocto and desktop distributions. An
 explicit `--fetch-model` request fails with that explanation rather than
 silently selecting a different model.
 
+`AI_ML_Tflite_Benchmark_QNNHTP_1_thread_fcn_resnet50_quantized.tflite.yaml`
+runs the same benchmark with `fcn-resnet50-w8a8.tflite` and publishes that
+result name with `--result-name`.
+
 ```sh
 # Automatic detection, Config 2 is required
 ./run.sh --auto --model /home/qcom/AIML/yolov8_det_w8a8.tflite

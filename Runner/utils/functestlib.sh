@@ -14,6 +14,100 @@ log_error() { log "ERROR" "$@"; }
 log_skip()  { log "SKIP"  "$@"; }
 log_warn()  { log "WARN"  "$@"; }
 
+# get_version_from_output <log-file> [label]
+# Print the major.minor version from the first Version: line in a tool's
+# version output. Diagnostics go to stderr so callers can capture stdout.
+get_version_from_output() {
+    if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+        printf '%s\n' "[ERROR] get_version_from_output requires a log file and optional label" >&2
+        return 2
+    fi
+
+    gvfo_log="$1"
+    gvfo_label=version
+    if [ "$#" -eq 2 ]; then
+        gvfo_label="$2"
+        if [ -z "$gvfo_label" ]; then
+            gvfo_label=version
+        fi
+    fi
+
+    if [ ! -r "$gvfo_log" ]; then
+        printf '%s\n' "[ERROR] $gvfo_label output is not readable: $gvfo_log" >&2
+        return 1
+    fi
+
+    gvfo_version=$(awk '
+        /^[[:space:]]*Version:[[:space:]]*/ {
+            value = $0
+            sub(/^[^:]*:[[:space:]]*/, "", value)
+            if (match(value, /[0-9]+([.][0-9]+)+/)) {
+                version = substr(value, RSTART, RLENGTH)
+                split(version, parts, /[.]/)
+                print parts[1] "." parts[2]
+                exit
+            }
+        }
+    ' "$gvfo_log")
+
+    if [ -z "$gvfo_version" ]; then
+        printf '%s\n' "[ERROR] Could not parse a major.minor version from $gvfo_label output: $gvfo_log" >&2
+        return 1
+    fi
+
+    printf '%s\n' "$gvfo_version"
+}
+
+# version_at_least <version> <minimum>
+# Compare dotted numeric versions component by component. Missing trailing
+# components are treated as zero (for example, 2.4 equals 2.4.0).
+version_at_least() {
+    if [ "$#" -ne 2 ]; then
+        return 2
+    fi
+
+    printf '%s\n%s\n' "$1" "$2" | awk '
+        NR == 1 {
+            actual_version = $0
+            if (actual_version !~ /^[0-9]+([.][0-9]+)*$/) {
+                invalid = 1
+                next
+            }
+            actual_count = split(actual_version, actual, /[.]/)
+            next
+        }
+        NR == 2 {
+            minimum_version = $0
+            if (minimum_version !~ /^[0-9]+([.][0-9]+)*$/) {
+                invalid = 1
+                next
+            }
+            minimum_count = split(minimum_version, minimum, /[.]/)
+        }
+        END {
+            if (invalid || NR != 2) {
+                exit 2
+            }
+
+            count = actual_count > minimum_count ? actual_count : minimum_count
+            for (i = 1; i <= count; i++) {
+                actual_part = (i <= actual_count) ? actual[i] : "0"
+                minimum_part = (i <= minimum_count) ? minimum[i] : "0"
+                sub(/^0+/, "", actual_part)
+                sub(/^0+/, "", minimum_part)
+                if (actual_part == "") actual_part = "0"
+                if (minimum_part == "") minimum_part = "0"
+
+                if (length(actual_part) > length(minimum_part)) exit 0
+                if (length(actual_part) < length(minimum_part)) exit 1
+                if (("x" actual_part) > ("x" minimum_part)) exit 0
+                if (("x" actual_part) < ("x" minimum_part)) exit 1
+            }
+
+            exit 0
+        }
+    '
+}
 # test_result_valid_name <value>
 # Check that a testcase id or result file-name fragment is a single safe token.
 # The value ends up both in a file name and in a LAVA signal line, so a path
@@ -46,6 +140,47 @@ test_create_run_directory() {
     printf '%s\n' "$tcrd_run"
 }
 
+# test_resolve_executable <command-name> <optional-explicit-file>
+# Resolve an external command without installing packages. Only an explicit,
+# readable nonempty regular file may have its owner execute bit repaired.
+# Output: selected absolute path on stdout, diagnostics on stderr.
+# Returns: 0 when usable, 1 when discovery is absent, 2 for an invalid override.
+# Side effects: chmod u+x on the explicit file only when execution is missing.
+test_resolve_executable() {
+    tre_name=$1
+    tre_explicit=${2:-}
+    if [ -n "$tre_explicit" ]; then
+        tre_path=$tre_explicit
+        if [ ! -f "$tre_path" ]; then
+            tre_path=$(command -v "$tre_explicit" 2>/dev/null || true)
+        fi
+        if [ ! -f "$tre_path" ] || [ ! -r "$tre_path" ] || [ ! -s "$tre_path" ]; then
+            log_error "Invalid executable override=$tre_explicit, provide a readable nonempty regular file" >&2
+            return 2
+        fi
+        if [ ! -x "$tre_path" ]; then
+            if ! chmod u+x "$tre_path" || [ ! -x "$tre_path" ]; then
+                log_error "Cannot make executable override=$tre_explicit usable, check ownership and mount permissions" >&2
+                return 2
+            fi
+        fi
+    else
+        tre_path=$(command -v "$tre_name" 2>/dev/null || true)
+        if [ ! -f "$tre_path" ] || [ ! -r "$tre_path" ] || [ ! -s "$tre_path" ] || [ ! -x "$tre_path" ]; then
+            return 1
+        fi
+    fi
+    case "$tre_path" in
+        /*)
+            ;;
+        *)
+            tre_path="$PWD/$tre_path"
+            ;;
+    esac
+    printf '%s\n' "$tre_path"
+    return 0
+}
+
 # test_result_init <test-name> <result-file>
 # Initializes shared testcase result state and removes any stale result file.
 test_result_init() {
@@ -54,6 +189,8 @@ test_result_init() {
     TEST_RESULT_PASS_COUNT=0
     TEST_RESULT_FAIL_COUNT=0
     TEST_RESULT_SKIP_COUNT=0
+    TEST_RESULT_FIRST_FAIL=""
+    TEST_RESULT_FIRST_SKIP=""
     TEST_RESULT_INITIALIZED=0
     TEST_RESULT_FINALIZED=0
     TEST_RESULT_FINAL_STATUS=""
@@ -84,7 +221,9 @@ test_result_init() {
 }
 
 # test_result_record <PASS|FAIL|SKIP> <message>
-# Logs one subcheck and updates the shared result counters.
+# Logs one subcheck and updates the shared result counters. The first FAIL and
+# the first SKIP message are kept, so the final verdict line can repeat why the
+# test failed or skipped.
 test_result_record() {
     test_result_status="$1"
     test_result_message="$2"
@@ -97,10 +236,16 @@ test_result_record() {
         FAIL)
             log_fail "$test_result_message"
             TEST_RESULT_FAIL_COUNT=$((TEST_RESULT_FAIL_COUNT + 1))
+            if [ -z "${TEST_RESULT_FIRST_FAIL:-}" ]; then
+                TEST_RESULT_FIRST_FAIL="$test_result_message"
+            fi
             ;;
         SKIP)
             log_skip "$test_result_message"
             TEST_RESULT_SKIP_COUNT=$((TEST_RESULT_SKIP_COUNT + 1))
+            if [ -z "${TEST_RESULT_FIRST_SKIP:-}" ]; then
+                TEST_RESULT_FIRST_SKIP="$test_result_message"
+            fi
             ;;
         *)
             log_error "Unsupported testcase result status: $test_result_status"
@@ -109,16 +254,63 @@ test_result_record() {
     esac
 }
 
+# test_result_default_message <PASS|FAIL|SKIP>
+# Print the default final verdict line: the counters and, for FAIL and SKIP,
+# the first recorded FAIL or SKIP reason with the number of further ones, so
+# the console shows why the test did not pass next to its result. A FAIL or
+# SKIP without any recorded reason says so instead of printing only counters.
+# Inputs: the final status. Output: one line on stdout. Returns: 0.
+# Side effects: none.
+test_result_default_message() {
+    trdm_counts="passed=${TEST_RESULT_PASS_COUNT:-0} failed=${TEST_RESULT_FAIL_COUNT:-0} skipped=${TEST_RESULT_SKIP_COUNT:-0}"
+    trdm_reason=""
+    trdm_count=0
+    case "$1" in
+        FAIL)
+            trdm_reason="${TEST_RESULT_FIRST_FAIL:-}"
+            trdm_count="${TEST_RESULT_FAIL_COUNT:-0}"
+            ;;
+        SKIP)
+            trdm_reason="${TEST_RESULT_FIRST_SKIP:-}"
+            trdm_count="${TEST_RESULT_SKIP_COUNT:-0}"
+            ;;
+    esac
+
+    if [ -z "$trdm_reason" ] && { [ "$1" = FAIL ] || [ "$1" = SKIP ]; }; then
+        printf '%s %s: no %s reason recorded (%s)\n' "${TEST_RESULT_NAME:-test}" \
+            "$1" "$1" "$trdm_counts"
+    elif [ -z "$trdm_reason" ]; then
+        printf '%s %s: %s\n' "${TEST_RESULT_NAME:-test}" "$1" "$trdm_counts"
+    elif [ "$trdm_count" -gt 1 ]; then
+        printf '%s %s: %s (and %s more; %s)\n' "${TEST_RESULT_NAME:-test}" "$1" \
+            "$trdm_reason" "$((trdm_count - 1))" "$trdm_counts"
+    else
+        printf '%s %s: %s (%s)\n' "${TEST_RESULT_NAME:-test}" "$1" \
+            "$trdm_reason" "$trdm_counts"
+    fi
+    return 0
+}
+
 # test_result_finalize [PASS|FAIL|SKIP] [message]
 # Write the final result without exiting, for signal and cleanup handlers.
+# Runs TEST_RESULT_CLEANUP once first; when it fails the result is FAIL, with
+# the caller's FAIL message or else the first recorded FAIL reason.
 test_result_finalize() {
     if [ -n "${TEST_RESULT_CLEANUP:-}" ] &&
        [ "${TEST_RESULT_CLEANUP_DONE:-0}" -ne 1 ]; then
         TEST_RESULT_CLEANUP_DONE=1
         if ! "$TEST_RESULT_CLEANUP"; then
             test_result_record FAIL "Test-owned state restoration failed"
-            # A requested PASS/SKIP must not replace cleanup failure.
-            set -- FAIL "Test-owned state restoration failed"
+            # A requested PASS/SKIP must not replace cleanup failure. Keep a
+            # caller's FAIL reason. Otherwise the default line repeats the
+            # first recorded FAIL, so a test FAIL found before cleanup stays
+            # the reason and the restoration failure, logged just above,
+            # counts among the "more"; alone, it becomes the reason.
+            if [ "${1:-}" = FAIL ] && [ -n "${2:-}" ]; then
+                set -- FAIL "$2"
+            else
+                set -- FAIL ""
+            fi
         fi
     fi
     test_result_status="${1:-}"
@@ -144,7 +336,7 @@ test_result_finalize() {
     esac
 
     if [ -z "$test_result_message" ]; then
-        test_result_message="$TEST_RESULT_NAME $test_result_status: passed=$TEST_RESULT_PASS_COUNT failed=$TEST_RESULT_FAIL_COUNT skipped=$TEST_RESULT_SKIP_COUNT"
+        test_result_message="$(test_result_default_message "$test_result_status")"
     fi
 
     case "$test_result_status" in
@@ -175,6 +367,27 @@ test_result_finalize() {
 test_result_finish() {
     test_result_finalize "$@" || exit 1
     exit 0
+}
+
+# test_result_finish_unavailable <required 0|1> <reason>
+# Finish with SKIP for an absent optional capability, or with FAIL when the
+# caller's --required 1 policy makes that capability mandatory.
+test_result_finish_unavailable() {
+    if [ "$1" = 1 ]; then
+        test_result_finish FAIL "$2"
+    fi
+    test_result_finish SKIP "$2"
+}
+
+# test_result_finish_skip_unless_failed <reason>
+# Finish a test whose central check did not run. Inventory PASS records made
+# before it must not turn the result into PASS, so finish with SKIP and
+# <reason>, or with FAIL when a FAIL was recorded.
+test_result_finish_skip_unless_failed() {
+    if [ "${TEST_RESULT_FAIL_COUNT:-0}" -gt 0 ]; then
+        test_result_finish FAIL
+    fi
+    test_result_finish SKIP "$1"
 }
 
 # --- Kernel Log Collection ---
@@ -313,6 +526,53 @@ load_kernel_module() {
     fi
 
     log_error "modprobe failed: $(cat modprobe_err.log)"
+    return 1
+}
+
+# kernel_module_builtin <module>
+# Return 0 when modules.builtin of the running kernel lists <module>,
+# treating - and _ in the name as equivalent.
+kernel_module_builtin() {
+    kmb_list="/lib/modules/$(uname -r)/modules.builtin"
+    [ -r "$kmb_list" ] || return 1
+    kmb_pat=$(printf '%s\n' "$1" | sed 's/[-_]/[-_]/g')
+    grep -Eq "/${kmb_pat}\.ko(\.[^./]+)?$" "$kmb_list"
+}
+
+# kernel_module_ensure_loaded <module> <config-state> <log-file>
+# Make a driver module available before checking a device binding.
+# <config-state> is the kernel_config_state value (y, m, n or unknown).
+# Returns 0 when the driver is built in, already loaded or loaded now, 2 when
+# it is disabled or the running kernel has no module file, and 1 when
+# modprobe is unavailable or fails, with its output in <log-file>. Sets
+# KERNEL_MODULE_LOADED=1 only when this call loaded the module, so the caller
+# can unload it again, and KERNEL_MODULE_REASON when it returns 1 or 2.
+# shellcheck disable=SC2034 # Results are read by the caller.
+kernel_module_ensure_loaded() {
+    KERNEL_MODULE_LOADED=0
+    KERNEL_MODULE_REASON=""
+    case "$2" in
+        y) return 0 ;;
+        n)
+            KERNEL_MODULE_REASON="the kernel configuration disables $1"
+            return 2
+            ;;
+    esac
+    kernel_module_builtin "$1" && return 0
+    is_module_loaded "$1" && return 0
+    if [ -z "$(find_kernel_module "$1" running 2>/dev/null)" ]; then
+        KERNEL_MODULE_REASON="the image has no $1 module for kernel $(uname -r)"
+        return 2
+    fi
+    if ! command -v modprobe >/dev/null 2>&1; then
+        KERNEL_MODULE_REASON="modprobe is unavailable to load $1"
+        return 1
+    fi
+    if modprobe "$1" >"$3" 2>&1; then
+        KERNEL_MODULE_LOADED=1
+        return 0
+    fi
+    KERNEL_MODULE_REASON="modprobe $1 failed: $(head -n 1 "$3" 2>/dev/null)"
     return 1
 }
 
@@ -536,6 +796,53 @@ interrupt_counter_delta() {
     '
 }
 
+# interrupt_action_total <action-name> [chip]
+# Print the sum of every per-CPU count in /proc/interrupts over all lines whose
+# action list names <action-name> exactly. Action names can contain spaces,
+# such as "q6v5 ready", and one line can list several actions separated by
+# commas. With [chip], only lines whose chip column equals it are counted;
+# SMP2P prints the name of its own device there, such as smp2p-adsp, which
+# tells the interrupts of different remote processors apart. Returns 1 when
+# /proc/interrupts is unreadable, 2 when no line names the action and 3 for
+# an empty name.
+interrupt_action_total() {
+    [ -n "$1" ] || return 3
+    [ -r /proc/interrupts ] || return 1
+    awk -v want="$1" -v chip="${2:-}" '
+        NR == 1 { ncpu = NF; next }
+        {
+            if (chip != "") {
+                onchip = 0
+                for (i = ncpu + 2; i <= NF; i++) if ($i == chip) { onchip = 1; break }
+                if (!onchip) next
+            }
+            line = $0
+            rest = line
+            hit = 0
+            while ((pos = index(rest, want)) > 0) {
+                before = pos > 1 ? substr(rest, pos - 1, 1) : ""
+                after = substr(rest, pos + length(want), 1)
+                if ((before == " " || before == "," || before == "\t") &&
+                    (after == "" || after == ",")) {
+                    hit = 1
+                    break
+                }
+                rest = substr(rest, pos + length(want))
+            }
+            if (!hit) next
+            lines++
+            for (i = 2; i <= ncpu + 1 && i <= NF; i++) {
+                if ($i !~ /^[0-9]+$/) break
+                total += $i
+            }
+        }
+        END {
+            if (!lines) exit 2
+            print total + 0
+        }
+    ' /proc/interrupts
+}
+
 # Compare per-CPU interrupt counters from two /proc/interrupts lines.
 #
 # Arguments:
@@ -729,8 +1036,10 @@ run_pinned_cpu_workload() (
         done
         exit "$rpcw_status"' 0
     trap 'exit 1' HUP INT TERM
-    taskset -c "$rpcw_cpu" sh -c 'while :; do :; done' >/dev/null 2>&1 &
-    rpcw_busy=$!
+    # The loop ends by itself shortly after the timer, even if this shell is
+    # killed before its trap can stop it.
+    pinned_busy_loop_start "$rpcw_cpu" "$((rpcw_seconds + 5))" || exit 1
+    rpcw_busy=$PINNED_BUSY_LOOP_PID
     # A pinned timer wakeup exercises tickless CPUs too, without relying on idle ticks.
     taskset -c "$rpcw_cpu" sleep "$rpcw_seconds" >/dev/null 2>&1 &
     rpcw_timer=$!
@@ -738,6 +1047,51 @@ run_pinned_cpu_workload() (
     rpcw_timer=""
     kill -0 "$rpcw_busy" 2>/dev/null || exit 1
 )
+
+# pinned_busy_loop_start <cpu> <seconds>
+# Start a background shell loop pinned to <cpu> that keeps it busy for at most
+# <seconds> of /proc/uptime time and set PINNED_BUSY_LOOP_PID to its pid, for
+# the caller to kill and wait for. The loop checks its own deadline with the
+# read builtin, so it ends even when the caller is killed before its cleanup
+# can stop it. Returns 2 when taskset is missing, 1 for bad arguments.
+# shellcheck disable=SC2317
+pinned_busy_loop_start() {
+    PINNED_BUSY_LOOP_PID=""
+    command -v taskset >/dev/null 2>&1 || return 2
+    is_unsigned_number "$1" && is_unsigned_number "$2" || return 1
+    read -r pbls_up _ </proc/uptime || return 1
+    # shellcheck disable=SC2016 # The loop variables belong to the child shell.
+    taskset -c "$1" sh -c '
+        while read -r up _ </proc/uptime && [ "${up%.*}" -lt "$1" ]; do
+            i=0
+            while [ "$i" -lt 2000 ]; do i=$((i + 1)); done
+        done' sh "$((${pbls_up%.*} + $2))" >/dev/null 2>&1 &
+    PINNED_BUSY_LOOP_PID=$!
+}
+
+# interrupt_cpu_count_advance <irq-name> <cpu> <baseline> <timeout-seconds>
+# Wait until the <irq-name> count of <cpu> in /proc/interrupts is above
+# <baseline>, running 100 ms sleeps pinned to <cpu> so that its local timer
+# has to fire, at most <timeout-seconds> of monotonic time. Prints the last
+# count read (empty when the CPU has no column). Returns 0 once the count
+# advanced, 1 when it did not, 2 when taskset is missing.
+# shellcheck disable=SC2317
+interrupt_cpu_count_advance() {
+    command -v taskset >/dev/null 2>&1 || return 2
+    icca_end=$(($(get_monotonic_seconds) + $4))
+    icca_now=""
+    while :; do
+        icca_now=$(get_interrupt_cpu_count "$1" "$2" 2>/dev/null || true)
+        if is_unsigned_number "$icca_now" && is_unsigned_number "$3" && [ "$icca_now" -gt "$3" ]; then
+            printf '%s\n' "$icca_now"
+            return 0
+        fi
+        [ "$(get_monotonic_seconds)" -lt "$icca_end" ] || break
+        taskset -c "$2" sleep 0.1 >/dev/null 2>&1 || sleep 1
+    done
+    printf '%s\n' "$icca_now"
+    return 1
+}
 
 # Log CPU topology and timer/tick diagnostics.
 #
@@ -1639,6 +1993,135 @@ ensure_reasonable_clock() {
 }
 
 ###############################################################################
+# RTC class device inventory and selection
+###############################################################################
+
+# rtc_read_value <path> [fallback]
+# Prints one whitespace-trimmed sysfs value. Diagnostics are intentionally not
+# written to stdout because callers use command substitution.
+rtc_read_value() {
+    rtc_value_path="$1"
+    rtc_value_fallback="${2:-unavailable}"
+
+    if [ -r "$rtc_value_path" ]; then
+        tr -d '\r\n' <"$rtc_value_path" 2>/dev/null || \
+            printf '%s\n' "$rtc_value_fallback"
+    else
+        printf '%s\n' "$rtc_value_fallback"
+    fi
+}
+
+# rtc_capture_inventory <artifact>
+# Records every Linux RTC class device and its runtime relationships. Sets
+# selection counters used by rtc_select_device (RTC_USABLE_COUNT,
+# RTC_HCTOSYS_COUNT, RTC_ONLY_USABLE, RTC_ONLY_HCTOSYS) and RTC_FIRST_USABLE,
+# the first readable RTC character device, and returns success.
+rtc_capture_inventory() {
+    rtc_inventory_file="$1"
+    RTC_USABLE_COUNT=0
+    RTC_HCTOSYS_COUNT=0
+    RTC_ONLY_USABLE=""
+    RTC_ONLY_HCTOSYS=""
+    RTC_FIRST_USABLE=""
+
+    printf 'rtc\tdevnode\tcharacter\treadable\thctosys\tname\tdriver\twakeup\tirq\tsince_epoch\n' \
+        >"$rtc_inventory_file"
+
+    for rtc_class_dir in /sys/class/rtc/rtc*; do
+        [ -d "$rtc_class_dir" ] || continue
+        rtc_class_name=$(basename "$rtc_class_dir")
+        rtc_devnode="/dev/$rtc_class_name"
+        rtc_character=0
+        rtc_readable=0
+        rtc_hctosys=$(rtc_read_value "$rtc_class_dir/hctosys" 0)
+        rtc_name=$(rtc_read_value "$rtc_class_dir/name")
+        rtc_since_epoch=$(rtc_read_value "$rtc_class_dir/since_epoch")
+        rtc_device_dir=$(readlink -f "$rtc_class_dir/device" 2>/dev/null || true)
+        rtc_driver="unbound"
+        rtc_wakeup="unavailable"
+        rtc_irq="unavailable"
+
+        [ -c "$rtc_devnode" ] && rtc_character=1
+        [ -r "$rtc_devnode" ] && rtc_readable=1
+
+        if [ -n "$rtc_device_dir" ]; then
+            rtc_driver_path=$(readlink -f "$rtc_device_dir/driver" 2>/dev/null || true)
+            if [ -n "$rtc_driver_path" ]; then
+                rtc_driver=$(basename "$rtc_driver_path")
+            fi
+            rtc_wakeup=$(rtc_read_value "$rtc_device_dir/power/wakeup")
+            rtc_irq=$(rtc_read_value "$rtc_device_dir/irq")
+        fi
+
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$rtc_class_name" \
+            "$rtc_devnode" \
+            "$rtc_character" \
+            "$rtc_readable" \
+            "$rtc_hctosys" \
+            "$rtc_name" \
+            "$rtc_driver" \
+            "$rtc_wakeup" \
+            "$rtc_irq" \
+            "$rtc_since_epoch" \
+            >>"$rtc_inventory_file"
+
+        log_info "[RTC-DEVICE] rtc=$rtc_class_name devnode=$rtc_devnode character=$rtc_character readable=$rtc_readable hctosys=$rtc_hctosys name=$rtc_name driver=$rtc_driver wakeup=$rtc_wakeup irq=$rtc_irq since_epoch=$rtc_since_epoch"
+
+        if [ "$rtc_character" -eq 1 ] && [ "$rtc_readable" -eq 1 ]; then
+            RTC_USABLE_COUNT=$((RTC_USABLE_COUNT + 1))
+            RTC_ONLY_USABLE="$rtc_devnode"
+            [ -n "$RTC_FIRST_USABLE" ] || RTC_FIRST_USABLE="$rtc_devnode"
+            if [ "$rtc_hctosys" = "1" ]; then
+                RTC_HCTOSYS_COUNT=$((RTC_HCTOSYS_COUNT + 1))
+                RTC_ONLY_HCTOSYS="$rtc_devnode"
+            fi
+        fi
+    done
+}
+
+# rtc_select_device <device|auto>
+# Selects an explicit RTC, the unique hctosys RTC, or the sole usable RTC from
+# the counters rtc_capture_inventory set, and sets SELECTED_RTC and
+# SELECTED_RTC_SOURCE. Returns 0 on selection, 1 for an invalid explicit path
+# (an empty argument is one), and 2 when automatic selection is not
+# applicable or is ambiguous.
+# shellcheck disable=SC2034 # SELECTED_RTC* are this helper's output.
+rtc_select_device() {
+    rtc_requested="${1-}"
+    if [ "$rtc_requested" != "auto" ]; then
+        rtc_explicit_real=$(readlink -f "$rtc_requested" 2>/dev/null || true)
+        case "$rtc_explicit_real" in
+            /dev/rtc*)
+                ;;
+            *)
+                return 1
+                ;;
+        esac
+        if [ ! -c "$rtc_explicit_real" ] || [ ! -r "$rtc_explicit_real" ]; then
+            return 2
+        fi
+        SELECTED_RTC="$rtc_explicit_real"
+        SELECTED_RTC_SOURCE="explicit"
+        return 0
+    fi
+
+    if [ "$RTC_HCTOSYS_COUNT" -eq 1 ]; then
+        SELECTED_RTC="$RTC_ONLY_HCTOSYS"
+        SELECTED_RTC_SOURCE="unique-hctosys"
+        return 0
+    fi
+
+    if [ "$RTC_USABLE_COUNT" -eq 1 ]; then
+        SELECTED_RTC="$RTC_ONLY_USABLE"
+        SELECTED_RTC_SOURCE="sole-usable-device"
+        return 0
+    fi
+
+    return 2
+}
+
+###############################################################################
 # Monotonic time and wall-clock step helpers
 #
 # Boards without a valid RTC boot at the epoch and get stepped to real time
@@ -1663,6 +2146,55 @@ get_monotonic_seconds() {
     fi
 
     printf '%s\n' "$gms_value"
+}
+
+# get_monotonic_ms
+# Print milliseconds since boot from /proc/uptime, which has 10 ms
+# resolution, falling back to get_monotonic_seconds multiplied by 1000.
+get_monotonic_ms() {
+    gmm_value=""
+    if [ -r /proc/uptime ]; then
+        gmm_value=$(awk '{ printf "%.0f", $1 * 1000 }' /proc/uptime 2>/dev/null)
+    fi
+    if ! is_unsigned_number "$gmm_value"; then
+        gmm_value=$(($(get_monotonic_seconds) * 1000))
+    fi
+    printf '%s\n' "$gmm_value"
+}
+
+# get_clock_ns
+# Print the current time in nanoseconds for short throughput measurements.
+# Uses date +%s%N when it gives nanoseconds, otherwise /proc/uptime with
+# centisecond resolution. Callers compare two readings from the same run.
+get_clock_ns() {
+    gcn_value=$(date +%s%N 2>/dev/null || true)
+    case "$gcn_value" in
+        ''|*[!0-9]*)
+            gcn_value=$(awk '{ printf "%.0f", $1 * 1000000000 }' /proc/uptime 2>/dev/null || true)
+            ;;
+    esac
+    case "$gcn_value" in
+        ''|*[!0-9]*)
+            return 1
+            ;;
+    esac
+    printf '%s\n' "$gcn_value"
+}
+
+# clock_ns_interval <start-ns> <end-ns> <start-uptime> <end-uptime>
+# Print the nanoseconds between two get_clock_ns readings, given the
+# /proc/uptime seconds read next to each of them. Return 1 when the two
+# intervals differ by more than 0.5 s, for example after an NTP step of the
+# wall clock, so a short measurement is discarded instead of reported skewed.
+clock_ns_interval() {
+    awk -v s="$1" -v e="$2" -v us="$3" -v ue="$4" 'BEGIN {
+        if (s !~ /^[0-9]+$/ || e !~ /^[0-9]+$/) exit 1
+        if (us !~ /^[0-9]+(\.[0-9]+)?$/ || ue !~ /^[0-9]+(\.[0-9]+)?$/) exit 1
+        d = e - s
+        u = (ue - us) * 1000000000
+        if (d < 0 || d - u > 500000000 || u - d > 500000000) exit 1
+        printf "%.0f\n", d
+    }'
 }
 
 # Print how far the wall clock moved beyond the monotonic duration of an
@@ -3714,18 +4246,16 @@ bounded_timeout_pid_running() {
         return 1
     fi
     kill -0 "$1" 2>/dev/null || return 1
-    if [ -r "/proc/$1/status" ]; then
-        while read -r btp_key btp_value; do
-            if [ "$btp_key" = "State:" ]; then
-                case "$btp_value" in
-                    Z*|X*)
-                        return 1
-                        ;;
-                esac
-                break
-            fi
-        done <"/proc/$1/status"
-    fi
+    # Read the state in a child process. A bash read loop that stops early
+    # leaves the rest of the file in the read builtin's buffer when the
+    # process exits meanwhile and the buffer cannot be seeked back, and the
+    # next read builtin in this shell, from any file, returns that leftover.
+    btp_status=$(sed -n 's/^State:[[:space:]]*//p' "/proc/$1/status" 2>/dev/null)
+    case "$btp_status" in
+        Z*|X*)
+            return 1
+            ;;
+    esac
     return 0
 }
 
@@ -3763,7 +4293,12 @@ bounded_timeout_cancel() {
 # Callers must invoke bounded_timeout_cancel from their exit/signal cleanup
 # before restoring resources. Existing managed-timeout consumers are unchanged.
 # Return command status, 124 on expiry, or 125 on invalid input/cleanup failure.
-# BOUNDED_TIMEOUT_PID remains set when cleanup fails. Poll at one-second intervals.
+# BOUNDED_TIMEOUT_PID remains set when cleanup fails. Poll at one-second intervals,
+# or every BOUNDED_TIMEOUT_POLL_INTERVAL seconds when it is set to a fraction
+# from 0.001 to 0.999 (for example 0.02), so that a short command in a loop
+# is not held for a whole second. Any other value, a sleep without fractional
+# support or a deadline over 999999 s keeps one-second polls. The deadline
+# counts polls, so time spent between them only extends it.
 # BOUNDED_TIMEOUT_EXPIRED distinguishes our deadline from a command exiting 124.
 run_with_bounded_timeout() {
     BOUNDED_TIMEOUT_EXPIRED=0
@@ -3778,6 +4313,28 @@ run_with_bounded_timeout() {
     [ "$#" -gt 0 ] || return 125
     # Do not lose ownership of a previous child that could not be stopped.
     [ -z "${BOUNDED_TIMEOUT_PID:-}" ] || return 125
+    rbt_sleep=1
+    rbt_polls=$rbt_seconds
+    case "${BOUNDED_TIMEOUT_POLL_INTERVAL:-}" in
+        0.[0-9]|0.[0-9][0-9]|0.[0-9][0-9][0-9])
+            rbt_ms=${BOUNDED_TIMEOUT_POLL_INTERVAL#0.}
+            while [ "${#rbt_ms}" -lt 3 ]; do
+                rbt_ms="${rbt_ms}0"
+            done
+            # The leading 1 keeps "020" from being read as octal.
+            rbt_ms=$((1$rbt_ms - 1000))
+            if [ -z "${rbt_fraction_ok:-}" ]; then
+                # BusyBox without FEATURE_FLOAT_SLEEP rejects a fraction.
+                rbt_fraction_ok=0
+                sleep 0.001 2>/dev/null && rbt_fraction_ok=1
+            fi
+            if [ "$rbt_ms" -gt 0 ] && [ "$rbt_fraction_ok" = 1 ] &&
+               [ "${#rbt_seconds}" -le 6 ]; then
+                rbt_sleep=$BOUNDED_TIMEOUT_POLL_INTERVAL
+                rbt_polls=$(((rbt_seconds * 1000 + rbt_ms - 1) / rbt_ms))
+            fi
+            ;;
+    esac
     # POSIX asynchronous lists may replace stdin with /dev/null before applying
     # child redirections. Save it in the parent, then restore the caller's fd 3.
     {
@@ -3786,7 +4343,7 @@ run_with_bounded_timeout() {
     } 3<&0
     rbt_elapsed=0
     while bounded_timeout_pid_running "$BOUNDED_TIMEOUT_PID"; do
-        if [ "$rbt_elapsed" -ge "$rbt_seconds" ]; then
+        if [ "$rbt_elapsed" -ge "$rbt_polls" ]; then
             # shellcheck disable=SC2034  # Public result consumed by the caller.
             BOUNDED_TIMEOUT_EXPIRED=1
             printf '[TIMEOUT] command exceeded %ss, pid=%s: %s\n' \
@@ -3802,7 +4359,7 @@ run_with_bounded_timeout() {
             bounded_timeout_cancel || return 125
             return 124
         fi
-        sleep 1
+        sleep "$rbt_sleep"
         rbt_elapsed=$((rbt_elapsed + 1))
     done
     wait "$BOUNDED_TIMEOUT_PID"
@@ -3919,6 +4476,32 @@ run_with_bounded_timeout_capture() {
     return "$rbtc_status"
 }
 
+# bounded_timeout_log_wait_state LABEL FILE
+# Replay where a timed out command was waiting, from the process state retained
+# in FILE by run_with_bounded_timeout_capture(): its State line, wchan, syscall
+# and kernel stack, e.g. to name the driver blocking a sysfs write in a console
+# log. The lines are kept in FILE.wait and replayed with LAVA records escaped.
+# Returns: 0. A missing or empty FILE replays nothing.
+bounded_timeout_log_wait_state() {
+    btlws_label="$1"
+    btlws_file="$2"
+
+    [ -s "$btlws_file" ] || return 0
+    awk '
+        /^--- / {
+            keep = ($0 ~ /\/(wchan|syscall|stack) ---$/)
+            if (keep) {
+                print
+            }
+            next
+        }
+        keep || /^State:/ {
+            print
+        }
+    ' "$btlws_file" >"$btlws_file.wait" 2>/dev/null || return 0
+    log_file_with_label_escaped "$btlws_label" "$btlws_file.wait" 80
+}
+
 # Purpose: Run a command with a timeout and capture stdout and stderr.
 # Arguments:
 #   $1 - Timeout in seconds.
@@ -3981,6 +4564,75 @@ log_file_with_label() {
     if [ "$lfwl_max_lines" -gt 0 ] &&
        [ "$lfwl_total" -gt "$lfwl_emitted" ]; then
         log_info "[$lfwl_label] omitted=$((lfwl_total - lfwl_emitted)) total=$lfwl_total artifact=$lfwl_file"
+    fi
+
+    return 0
+}
+
+# log_file_tail_with_label <label> <file> <max-lines>
+# Replay the last <max-lines> lines of <file> through log_info() like
+# log_file_with_label(), for captured stderr whose final lines name the
+# error. A note with the omitted count comes first when lines are left out.
+# Returns 0; an unreadable file is treated as empty.
+# shellcheck disable=SC2317
+log_file_tail_with_label() {
+    [ -r "$2" ] || return 0
+    lftwl_max="$3"
+    case "$lftwl_max" in
+        ''|*[!0-9]*|0) log_file_with_label "$1" "$2"; return 0 ;;
+    esac
+    lftwl_total=$(awk 'END { print NR }' "$2" 2>/dev/null)
+    case "$lftwl_total" in ''|*[!0-9]*) lftwl_total=0 ;; esac
+    if [ "$lftwl_total" -gt "$lftwl_max" ]; then
+        log_info "[$1] omitted=$((lftwl_total - lftwl_max)) first lines of total=$lftwl_total artifact=$2"
+    fi
+    tail -n "$lftwl_max" "$2" 2>/dev/null | while IFS= read -r lftwl_line || [ -n "$lftwl_line" ]; do
+        log_info "[$1] $lftwl_line"
+    done
+    return 0
+}
+
+# log_file_with_label_escaped LABEL FILE [MAX_LINES]
+# Replay a file like log_file_with_label(), for captured output such as kernel
+# logs or test tool output. LAVA acts on its protocol records, e.g.
+# <LAVA_SIGNAL_TESTCASE ...>, anywhere in the console output, so a space is
+# inserted after the "<" of every "<LAVA_" in the replayed lines, and a
+# captured record is not acted on again. FILE itself is left unchanged.
+# Returns: 0 after replaying the file. An unreadable file is treated as empty.
+log_file_with_label_escaped() {
+    lfwle_label="$1"
+    lfwle_file="$2"
+    lfwle_max_lines="${3:-0}"
+
+    [ -r "$lfwle_file" ] || return 0
+    case "$lfwle_max_lines" in
+        ''|*[!0-9]*)
+            lfwle_max_lines=0
+            ;;
+    esac
+
+    lfwle_total=$(awk 'END { print NR }' "$lfwle_file" 2>/dev/null)
+    case "$lfwle_total" in
+        ''|*[!0-9]*)
+            lfwle_total=0
+            ;;
+    esac
+
+    awk -v max="$lfwle_max_lines" '
+        max > 0 && NR > max {
+            exit
+        }
+        {
+            gsub(/<LAVA_/, "< LAVA_")
+            print
+        }
+    ' "$lfwle_file" 2>/dev/null | while IFS= read -r lfwle_line; do
+        log_info "[$lfwle_label] $lfwle_line"
+    done
+
+    if [ "$lfwle_max_lines" -gt 0 ] &&
+       [ "$lfwle_total" -gt "$lfwle_max_lines" ]; then
+        log_info "[$lfwle_label] omitted=$((lfwle_total - lfwle_max_lines)) total=$lfwle_total artifact=$lfwle_file"
     fi
 
     return 0
@@ -4561,15 +5213,16 @@ get_remoteproc_by_firmware() {
 #   Return:
 #     0 = DT describes this remoteproc firmware
 #     1 = DT does not describe it
+#     2 = unknown: no runtime DT, or it could not be scanned
 #     3 = misuse (no argument)
 # ------------------------------------------------------------------------------
 dt_has_remoteproc_fw() (
     dtfw_name="${1:-}"
     [ -n "$dtfw_name" ] || return 3
-    dtfw_root=$(dt_runtime_root) || return 1
-    dtfw_files=$(mktemp "$PWD/.remoteproc-dt.XXXXXX") || return 1
+    dtfw_root=$(dt_runtime_root) || return 2
+    dtfw_files=$(mktemp "$PWD/.remoteproc-dt.XXXXXX") || return 2
     trap 'rm -f "$dtfw_files"' 0
-    find "$dtfw_root" -type d >"$dtfw_files" || return 1
+    find "$dtfw_root" -type d >"$dtfw_files" || return 2
     while IFS= read -r dtfw_node; do
         dtfw_text="${dtfw_node##*/}"
         for dtfw_property in firmware-name qcom,firmware-name; do
@@ -4589,6 +5242,44 @@ dt_has_remoteproc_fw() (
 )
 
 ###############################################################################
+# dt_graph_unconnected_ports <node>
+# Print the OF graph ports of a DT node, "port" or "port@N" under the node or
+# its ports child, whose endpoints carry no remote-endpoint, one per line.
+# Returns 1 when every port is connected or the node has no graph port.
+dt_graph_unconnected_ports() {
+    dgup_found=1
+    for dgup_port in "$1"/port "$1"/port@* "$1"/ports/port "$1"/ports/port@*; do
+        [ -d "$dgup_port" ] || continue
+        dgup_linked=0
+        for dgup_ep in "$dgup_port"/endpoint*; do
+            [ -s "$dgup_ep/remote-endpoint" ] && dgup_linked=1
+        done
+        if [ "$dgup_linked" -eq 0 ]; then
+            printf '%s\n' "${dgup_port##*/}"
+            dgup_found=0
+        fi
+    done
+    return "$dgup_found"
+}
+
+# dt_graph_port_connected <node> <port>
+# Return 0 when the OF graph port <port> ("port@2" for example) of a DT node,
+# directly under the node or under its ports child, has an endpoint whose
+# remote-endpoint resolves to an enabled device, as of_graph_get_remote_node()
+# requires: the remote endpoint's port parent, above a "ports" node when there
+# is one, must be available. Return 1 otherwise.
+dt_graph_port_connected() {
+    for dgpc_ep in "$1/$2"/endpoint* "$1/ports/$2"/endpoint*; do
+        [ -s "$dgpc_ep/remote-endpoint" ] || continue
+        dgpc_phandle=$(dt_property_hex "$dgpc_ep" remote-endpoint) || continue
+        dgpc_remote=$(dt_phandle_node "$dgpc_phandle") || continue
+        dgpc_dev=${dgpc_remote%/*}
+        dgpc_dev=${dgpc_dev%/*}
+        [ "${dgpc_dev##*/}" = ports ] && dgpc_dev=${dgpc_dev%/*}
+        dt_node_enabled "$dgpc_dev" && return 0
+    done
+    return 1
+}
 # dt_list_compatible_nodes <compatible-pattern> [fixed|regex]
 # Prints one enabled device-tree node directory per line from both standard DT
 # roots. The default mode performs a fixed substring match. Returns 0 when at
@@ -4645,6 +5336,77 @@ dt_list_compatible_nodes() {
     done
 
     [ "$dtlc_found" -eq 1 ]
+}
+
+# dt_list_disabled_compatible_nodes <compatible>
+# Prints one runtime device-tree node directory per line for nodes listing the
+# exact <compatible> string that their own or an ancestor's status disables.
+# Returns 0 when at least one is found, 1 when none are found, and 3 for a
+# missing argument.
+dt_list_disabled_compatible_nodes() {
+    [ -n "$1" ] || return 3
+    dtld_root=$(dt_runtime_root) || return 1
+    # Read each compatible as text: BusyBox grep -a stops at the NUL between
+    # strings, so a content search misses a compatible that is not listed first.
+    dtld_nodes=$(find "$dtld_root" -type f -name compatible 2>/dev/null |
+        while IFS= read -r dtld_file; do
+            dtld_node=${dtld_file%/compatible}
+            case " $(dt_property_text "$dtld_node" compatible 2>/dev/null) " in
+                *" $1 "*) ;;
+                *) continue ;;
+            esac
+            dt_node_enabled "$dtld_node" || printf '%s\n' "$dtld_node"
+        done)
+    [ -n "$dtld_nodes" ] || return 1
+    printf '%s\n' "$dtld_nodes"
+}
+
+###############################################################################
+# dt_compatible_node_status <dt-root> <extended-regex>
+# Prints "<node-dir>|<status>" for every device-tree node below <dt-root>
+# with a compatible entry that matches <extended-regex>, whether or not the
+# node is enabled. <status> is okay when the node and all its ancestors are
+# available, otherwise the first other status value found walking up, such
+# as disabled or fail. Returns 0 when a node matches, 1 when none does and 3
+# for missing arguments.
+###############################################################################
+dt_compatible_node_status() {
+    [ -d "${1:-}" ] && [ -n "${2:-}" ] || return 3
+    dcns_root=$(readlink -f "$1") || return 3
+    dcns_found=1
+    dcns_files=$(find "$dcns_root" -type f -name compatible 2>/dev/null | sort)
+    while IFS= read -r dcns_file; do
+        [ -n "$dcns_file" ] || continue
+        dcns_node=${dcns_file%/compatible}
+        tr '\000' '\n' <"$dcns_file" 2>/dev/null | grep -Eq -- "$2" || continue
+        dcns_status=okay
+        dcns_dir=$dcns_node
+        while :; do
+            dcns_value=$(dt_property_text "$dcns_dir" status 2>/dev/null || true)
+            case "$dcns_value" in
+                ''|okay|ok)
+                    ;;
+                *)
+                    dcns_status=$dcns_value
+                    break
+                    ;;
+            esac
+            [ "$dcns_dir" = "$dcns_root" ] && break
+            dcns_dir=${dcns_dir%/*}
+            case "$dcns_dir" in
+                "$dcns_root"|"$dcns_root"/*)
+                    ;;
+                *)
+                    break
+                    ;;
+            esac
+        done
+        printf '%s|%s\n' "$dcns_node" "$dcns_status"
+        dcns_found=0
+    done <<DCNS_FILES
+$dcns_files
+DCNS_FILES
+    return "$dcns_found"
 }
 
 ###############################################################################
@@ -4888,6 +5650,34 @@ find_platform_device_for_dt_node() {
     return 1
 }
 
+# find_device_for_dt_node <dt-node-dir>
+# Prints the device directories, on any bus, whose of_node link resolves to
+# the DT node, bound devices first. A node can back more than one device, such
+# as a platform device and its genpd or child device. Returns 1 when no device
+# was created for the node and 3 when the node is omitted.
+find_device_for_dt_node() {
+    [ -n "${1:-}" ] || return 3
+    fdfd_target=$(readlink -f "$1" 2>/dev/null || true)
+    [ -n "$fdfd_target" ] || fdfd_target="$1"
+    fdfd_bound=""
+    fdfd_unbound=""
+    for fdfd_link in /sys/bus/*/devices/*/of_node; do
+        [ -e "$fdfd_link" ] || continue
+        [ "$(readlink -f "$fdfd_link" 2>/dev/null)" = "$fdfd_target" ] || continue
+        fdfd_dev=$(dirname "$fdfd_link")
+        if [ -e "$fdfd_dev/driver" ]; then
+            fdfd_bound="$fdfd_bound$fdfd_dev
+"
+        else
+            fdfd_unbound="$fdfd_unbound$fdfd_dev
+"
+        fi
+    done
+    fdfd_all=$(printf '%s%s' "$fdfd_bound" "$fdfd_unbound" | awk 'NF && !seen[$0]++')
+    [ -n "$fdfd_all" ] || return 1
+    printf '%s\n' "$fdfd_all"
+}
+
 # platform_device_driver_name <platform-device-dir>
 # Prints the bound platform-driver name. Returns 0 when bound, 1 when unbound,
 # and 3 when the device directory is omitted.
@@ -4900,6 +5690,128 @@ platform_device_driver_name() {
     [ -n "$pddn_driver_path" ] || return 1
     [ -d "$pddn_driver_path" ] || return 1
     basename "$pddn_driver_path"
+}
+
+# device_sync_state_blockers <device-dir>
+# Print one "<consumer> link=<status> driver=<driver|none>[ sync_state_only]
+# dev=<consumer-dir>" line for every device link of the supplier
+# <device-dir> (its consumer:* entries) that is not active. The driver core
+# calls a supplier's sync_state() only when all its managed consumer links
+# are active, that is when every consumer has bound
+# (fw_devlink_dev_sync_state), so these consumers keep state_synced at 0. A
+# sync_state_only link is marked "sync_state_only"; <consumer-dir> is the
+# consumer's sysfs device directory, "-" when unresolved. Returns 1 when
+# every consumer link is active or the device has none.
+device_sync_state_blockers() {
+    dssb_found=1
+    for dssb_link in "$1"/consumer:*; do
+        [ -e "$dssb_link" ] || continue
+        dssb_status=$(cat "$dssb_link/status" 2>/dev/null || printf 'unknown')
+        [ "$dssb_status" != active ] || continue
+        dssb_cons=$(readlink -f "$dssb_link/consumer" 2>/dev/null || true)
+        dssb_name=${dssb_link##*/consumer:}
+        dssb_name=${dssb_name#*:}
+        dssb_drv=none
+        if [ -n "$dssb_cons" ] && [ -L "$dssb_cons/driver" ]; then
+            dssb_drv=$(readlink -f "$dssb_cons/driver" 2>/dev/null)
+            dssb_drv=${dssb_drv##*/}
+        fi
+        dssb_only=""
+        [ "$(cat "$dssb_link/sync_state_only" 2>/dev/null)" != 1 ] || dssb_only=" sync_state_only"
+        printf '%s link=%s driver=%s%s dev=%s\n' "$dssb_name" "$dssb_status" "$dssb_drv" "$dssb_only" "${dssb_cons:--}"
+        dssb_found=0
+    done
+    return "$dssb_found"
+}
+
+# device_driver_availability <device-dir> <control-device-dir> [modules-dir]
+# Tell whether the running image has a driver for the device <device-dir>,
+# from its modalias resolved through the image's module alias database with
+# kernel_modules_for_modalias (modprobe -R). That also resolves built-in
+# drivers only when the kernel lists their aliases in modules.builtin.modinfo
+# and depmod has indexed it (modules.builtin.alias.bin), so a missing match
+# counts only when both hold: the bound device <control-device-dir> must
+# resolve, and either its own driver is built-in (no loadable module behind
+# it) or [modules-dir] (default /lib/modules/<uname -r>) holds alias entries
+# in modules.builtin.modinfo and the depmod index of them. Prints the module
+# candidates for 0 and the device's modalias for 1. Returns 0 when a driver
+# matches, 1 when none matches although built-in and module aliases are
+# proven to resolve, 2 when it cannot be told (no modalias, no modprobe -R,
+# the control did not resolve or the built-in aliases are not proven), 3 for
+# invalid input.
+device_driver_availability() {
+    [ -d "${1:-}" ] && [ -d "${2:-}" ] || return 3
+    dda_moddir=${3:-/lib/modules/$(uname -r 2>/dev/null)}
+    dda_alias=$(cat "$1/modalias" 2>/dev/null) || return 2
+    [ -n "$dda_alias" ] || return 2
+    dda_mods=$(kernel_modules_for_modalias "$dda_alias")
+    case $? in
+        0)
+            printf '%s\n' "$dda_mods"
+            return 0
+            ;;
+        1) ;;
+        *) return 2 ;;
+    esac
+    dda_ctl=$(cat "$2/modalias" 2>/dev/null) || return 2
+    kernel_modules_for_modalias "$dda_ctl" >/dev/null || return 2
+    # A loadable module has an initstate; a built-in driver has none, or no
+    # module link at all.
+    if [ -L "$2/driver" ] && [ ! -e "$2/driver/module/initstate" ]; then
+        :
+    elif [ -r "$dda_moddir/modules.builtin.modinfo" ] &&
+         [ -e "$dda_moddir/modules.builtin.alias.bin" ] &&
+         tr '\0' '\n' <"$dda_moddir/modules.builtin.modinfo" | grep -q '^[^=]*\.alias='; then
+        :
+    else
+        return 2
+    fi
+    printf '%s\n' "$dda_alias"
+    return 1
+}
+
+# device_unbound_reason <device-dir> <kernel-log> <control-device-dir> [devices-deferred-file] [modules-dir]
+# Tell why the device <device-dir> has no driver bound. Prints one
+# "<class> <detail>" line:
+#   bound <driver>            it is bound after all;
+#   deferred <entry>          its devices_deferred entry ([devices-deferred-file],
+#                             default /sys/kernel/debug/devices_deferred);
+#   probe-failed <lines>      the last two probe failure lines of <kernel-log>
+#                             that name it, ";"-joined;
+#   driver-not-bound <mods>   no probe failure was logged although the image
+#                             has a driver for it (device_driver_availability);
+#   no-driver <modalias>      the image has no built-in or module driver for it;
+#   unknown <why>             the image's driver for it cannot be resolved.
+# <control-device-dir> is a bound device whose modalias resolves, see
+# device_driver_availability. Returns 0, or 3 for invalid input.
+device_unbound_reason() {
+    [ -d "${1:-}" ] || return 3
+    dur_name=${1%/}
+    dur_name=${dur_name##*/}
+    if [ -L "$1/driver" ]; then
+        dur_drv=$(readlink -f "$1/driver" 2>/dev/null)
+        printf 'bound %s\n' "${dur_drv##*/}"
+        return 0
+    fi
+    dur_def=$(grep -F "$dur_name" "${4:-/sys/kernel/debug/devices_deferred}" 2>/dev/null | head -n 1 | tr '\t' ' ')
+    if [ -n "$dur_def" ]; then
+        printf 'deferred %s\n' "$dur_def"
+        return 0
+    fi
+    dur_why=$(grep -F "$dur_name" "${2:-/dev/null}" 2>/dev/null |
+        grep -E 'probe.*fail|failed with error|error -[A-Z0-9]+|deferred|timed.out' |
+        tail -n 2 | sed 's/^\[[^]]*\] *//' | tr '\n' ';')
+    if [ -n "$dur_why" ]; then
+        printf 'probe-failed %s\n' "$dur_why"
+        return 0
+    fi
+    dur_found=$(device_driver_availability "$1" "${3:-}" ${5:+"$5"})
+    case $? in
+        0) printf 'driver-not-bound %s\n' "$(printf '%s\n' "$dur_found" | tr '\n' ' ' | sed 's/ $//')" ;;
+        1) printf 'no-driver %s\n' "$dur_found" ;;
+        *) printf 'unknown %s\n' "no modalias, no modprobe -R alias database, or built-in driver aliases not proven to resolve" ;;
+    esac
+    return 0
 }
 
 # iommu_validate_runtime_devices <result-directory> [all|registered]
@@ -5019,6 +5931,527 @@ iommu_validate_runtime_devices() (
     [ "$ivrd_count" -gt 0 ] || exit 2
 )
 
+# iommu_device_group <device-dir>
+# Print "<group-id> <domain-type>" for the IOMMU group of a sysfs device. The
+# type comes from /sys/kernel/iommu_groups/<id>/type (DMA, DMA-FQ, identity,
+# blocked, unmanaged), or is "unknown" when the kernel does not report it.
+# Returns 0 with a group, 1 when the device has no IOMMU group, 3 for bad input.
+iommu_device_group() {
+    [ -d "${1:-}" ] || return 3
+    [ -e "$1/iommu_group" ] || return 1
+    idg_group=$(readlink -f "$1/iommu_group") || return 1
+    [ -d "$idg_group" ] || return 1
+    idg_type=$(cat "$idg_group/type" 2>/dev/null || true)
+    printf '%s %s\n' "${idg_group##*/}" "${idg_type:-unknown}"
+}
+
+# iommu_dt_provider_nodes
+# Print the enabled runtime DT nodes that declare #iommu-cells, which every
+# IOMMU provider binding (arm,smmu-v2/v3, qcom,*-smmu-500, qcom,msm-iommu and
+# others) requires. Disabled nodes and nodes below disabled parents are left
+# out. Returns 0 when a node is printed, 1 when none is declared or the target
+# has no device tree, and 2 for a discovery error.
+iommu_dt_provider_nodes() {
+    idpn_root=$(dt_runtime_root) || return 1
+    DT_PROPERTY_INDEX="" dt_list_enabled_property_nodes "$idpn_root" '#iommu-cells'
+    idpn_rc=$?
+    [ "$idpn_rc" -eq 3 ] && return 2
+    return "$idpn_rc"
+}
+
+# iommu_class_units
+# Print "<unit>|<driver>|<device>" for every IOMMU unit registered under
+# /sys/class/iommu: the unit name (arm-smmu registers smmu.<address>), the
+# driver bound to the IOMMU device that registered it, or "unbound", and that
+# device's resolved sysfs path. iommu_device_sysfs_add() makes the IOMMU
+# device the parent of the unit. Returns 0 when a unit is printed, 1 when none
+# is registered.
+iommu_class_units() {
+    icu_found=1
+    for icu_unit in /sys/class/iommu/*; do
+        [ -e "$icu_unit" ] || continue
+        icu_device=""
+        [ -L "$icu_unit/device" ] && icu_device=$(readlink -f "$icu_unit/device" 2>/dev/null)
+        icu_driver="unbound"
+        if [ -n "$icu_device" ]; then
+            icu_driver=$(platform_device_driver_name "$icu_device") || icu_driver="unbound"
+        fi
+        printf '%s|%s|%s\n' "${icu_unit##*/}" "$icu_driver" "${icu_device:-missing}"
+        icu_found=0
+    done
+    return "$icu_found"
+}
+
+# iommu_device_unit <device-dir>
+# Check the link pair iommu_device_link() creates for a device that an IOMMU
+# driver manages: <device>/iommu points at its unit under /sys/class/iommu,
+# and the unit's devices/<device name> points back at the device. Print the
+# unit name when the iommu link resolves. Returns 0 for a complete pair, 1
+# when the device has no iommu link, 2 when the link does not resolve to a
+# registered unit or the unit does not link back, and 3 for bad input.
+iommu_device_unit() {
+    [ -d "${1:-}" ] || return 3
+    [ -L "$1/iommu" ] || return 1
+    idu_device=$(readlink -f "$1" 2>/dev/null) || return 3
+    idu_unit_dir=$(readlink -f "$1/iommu" 2>/dev/null) || return 2
+    [ -d "$idu_unit_dir" ] || return 2
+    idu_unit=${idu_unit_dir##*/}
+    printf '%s\n' "$idu_unit"
+    [ -e "/sys/class/iommu/$idu_unit" ] || return 2
+    [ "$(readlink -f "/sys/class/iommu/$idu_unit" 2>/dev/null)" = "$idu_unit_dir" ] || return 2
+    [ -L "$idu_unit_dir/devices/${idu_device##*/}" ] || return 2
+    [ "$(readlink -f "$idu_unit_dir/devices/${idu_device##*/}" 2>/dev/null)" = "$idu_device" ] || return 2
+    return 0
+}
+
+# iommu_group_lists_device <group-dir> <device-dir>
+# Returns 0 when a member link under <group-dir>/devices resolves to the
+# device, 1 when none does, and 3 for bad input.
+iommu_group_lists_device() {
+    [ -d "${1:-}" ] && [ -d "${2:-}" ] || return 3
+    igld_device=$(readlink -f "$2" 2>/dev/null) || return 3
+    for igld_member in "$1"/devices/*; do
+        [ -e "$igld_member" ] || continue
+        [ "$(readlink -f "$igld_member" 2>/dev/null)" = "$igld_device" ] && return 0
+    done
+    return 1
+}
+
+# iommu_group_resv_regions_check <group-dir> [msi-required 0|1]
+# Validate <group-dir>/reserved_regions against the kernel format
+# "0x%016llx 0x%016llx <type>\n" (iommu_group_show_resv_regions): two
+# 18-character lower-case hex fields with an inclusive end not below the
+# start, a type of direct, direct-relaxable, reserved or msi, entries in
+# ascending start order and no overlap between entries of the same type,
+# which iommu_insert_resv_region() merges. With msi-required 1 an msi entry
+# must cover the software MSI window 0x8000000-0x80fffff that arm-smmu and
+# arm-smmu-v3 reserve for every master. Prints one line per problem.
+# Returns 0 when valid, 1 when a problem is printed, 3 for bad input.
+iommu_group_resv_regions_check() {
+    [ -d "${1:-}" ] || return 3
+    case "${2:-0}" in
+        0|1) ;;
+        *) return 3 ;;
+    esac
+    if [ ! -r "$1/reserved_regions" ]; then
+        printf 'reserved_regions is missing or unreadable\n'
+        return 1
+    fi
+    awk -v msi="${2:-0}" '
+        {
+            n++
+            if ($0 !~ /^0x[0-9a-f]+ 0x[0-9a-f]+ [a-z-]+$/ || length($1) != 18 || length($2) != 18) {
+                printf "line %d malformed: \047%s\047\n", NR, $0
+                bad = 1
+                next
+            }
+            s = "x" substr($1, 3)
+            e = "x" substr($2, 3)
+            t = $3
+            if (t != "direct" && t != "direct-relaxable" && t != "reserved" && t != "msi") {
+                printf "line %d has unknown type \047%s\047\n", NR, t
+                bad = 1
+            }
+            if (s > e) {
+                printf "line %d start %s is above end %s\n", NR, $1, $2
+                bad = 1
+            }
+            if (prev != "" && s < prev) {
+                printf "line %d start %s is below the previous start, entries are not sorted\n", NR, $1
+                bad = 1
+            }
+            prev = s
+            if ((t in last_end) && s <= last_end[t]) {
+                printf "line %d overlaps the previous %s entry ending at 0x%s\n", NR, t, substr(last_end[t], 2)
+                bad = 1
+            }
+            if (!(t in last_end) || e > last_end[t]) last_end[t] = e
+            if (t == "msi" && s <= "x0000000008000000" && e >= "x00000000080fffff") msi_ok = 1
+        }
+        END {
+            if (msi == 1 && n == 0) {
+                print "no entries, the IOMMU driver software MSI window is missing"
+                bad = 1
+            } else if (msi == 1 && !msi_ok) {
+                print "no msi entry covers the software MSI window 0x0000000008000000-0x00000000080fffff"
+                bad = 1
+            }
+            exit bad
+        }
+    ' "$1/reserved_regions"
+}
+
+# iommu_group_state_snapshot
+# Print one tab-separated line per IOMMU group member with the state that the
+# /sys/kernel/iommu_groups ABI exposes: group id, member name, group type,
+# the member's iommu_group backlink, its iommu unit and the group's
+# reserved_regions joined with ";". Unreadable values print as <unreadable>
+# and missing links as <none>. Read-only, and the output is stable while the
+# IOMMU configuration does not change, so two snapshots can be compared
+# directly.
+iommu_group_state_snapshot() {
+    for igss_group in /sys/kernel/iommu_groups/*; do
+        [ -d "$igss_group" ] || continue
+        igss_type=""
+        IFS= read -r igss_type 2>/dev/null <"$igss_group/type" || igss_type="<unreadable>"
+        igss_resv="<unreadable>"
+        if [ -r "$igss_group/reserved_regions" ]; then
+            igss_resv=""
+            while IFS= read -r igss_line; do
+                igss_resv="$igss_resv${igss_resv:+;}$igss_line"
+            done <"$igss_group/reserved_regions"
+        fi
+        for igss_member in "$igss_group"/devices/*; do
+            [ -e "$igss_member" ] || continue
+            igss_back="<none>"
+            [ -L "$igss_member/iommu_group" ] && igss_back=$(readlink -f "$igss_member/iommu_group" 2>/dev/null)
+            igss_unit="<none>"
+            if [ -L "$igss_member/iommu" ]; then
+                igss_unit=$(readlink -f "$igss_member/iommu" 2>/dev/null)
+                igss_unit=${igss_unit##*/}
+            fi
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${igss_group##*/}" "${igss_member##*/}" \
+                "${igss_type:-<empty>}" "${igss_back:-<unresolved>}" "${igss_unit:-<unresolved>}" "$igss_resv"
+        done
+    done
+}
+
+# iommu_group_member_devices
+# Print "<group-id>\t<member>\t<device-path>" for every IOMMU group member,
+# with the member link resolved to its sysfs device path, or <unresolved>.
+# A caller keeps it next to an iommu_group_state_snapshot reference to name
+# the device and its owner, for example with device_remoteproc_owner, after
+# the member has gone. Read-only.
+iommu_group_member_devices() {
+    for igmd_member in /sys/kernel/iommu_groups/*/devices/*; do
+        [ -e "$igmd_member" ] || continue
+        igmd_group=${igmd_member%/devices/*}
+        igmd_path=$(readlink -f "$igmd_member" 2>/dev/null)
+        printf '%s\t%s\t%s\n' "${igmd_group##*/}" "${igmd_member##*/}" "${igmd_path:-<unresolved>}"
+    done
+}
+
+# iommu_group_state_compare <reference-snapshot> <current-snapshot>
+# Classify the differences between two iommu_group_state_snapshot files,
+# keyed by group id and member, one tab-separated line each:
+#   added    <group> <member> new-group|reference-group
+#   removed  <group> <member>
+#   changed  <group> <member> <attribute> <reference value> <current value>
+# where <attribute> is type, iommu_group, iommu or reserved_regions, and an
+# empty value prints as <empty> so that every field stays non-empty. A
+# member of a group id absent from the reference is in a new group, one of a
+# group id already present joined that group. removed and changed lines
+# follow the reference order, added lines the current order.
+# Returns 0 for identical state, 1 when members were only added, 2 when a
+# reference member was removed or changed, and 3 for an unreadable file.
+iommu_group_state_compare() {
+    [ -r "${1:-}" ] && [ -r "${2:-}" ] || return 3
+    awk -F '\t' '
+        BEGIN { name[3] = "type"; name[4] = "iommu_group"; name[5] = "iommu"; name[6] = "reserved_regions" }
+        NR == FNR && FILENAME == ARGV[1] {
+            if ($0 == "") next
+            k = $1 "\t" $2
+            ref[k] = $0
+            order[++nref] = k
+            rgroup[$1] = 1
+            next
+        }
+        $0 != "" {
+            k = $1 "\t" $2
+            cur[k] = $0
+            if (!(k in ref)) {
+                added[++nadd] = $1 "\t" $2 "\t" (($1 in rgroup) ? "reference-group" : "new-group")
+            }
+        }
+        END {
+            bad = 0
+            for (i = 1; i <= nref; i++) {
+                k = order[i]
+                if (!(k in cur)) {
+                    printf "removed\t%s\n", k
+                    bad = 1
+                } else if (cur[k] != ref[k]) {
+                    split(ref[k], o, "\t")
+                    split(cur[k], c, "\t")
+                    for (f = 3; f <= 6; f++) {
+                        # An empty value prints as <empty>: adjacent tabs
+                        # would merge when a caller reads the line with IFS.
+                        if (o[f] != c[f]) printf "changed\t%s\t%s\t%s\t%s\n", k, name[f], (o[f] == "" ? "<empty>" : o[f]), (c[f] == "" ? "<empty>" : c[f])
+                    }
+                    bad = 1
+                }
+            }
+            for (i = 1; i <= nadd; i++) printf "added\t%s\n", added[i]
+            if (bad) exit 2
+            exit (nadd > 0)
+        }
+    ' "$1" "$2"
+}
+
+# iommu_group_change_describe <member-devices-file>
+# Read iommu_group_state_compare lines on stdin and print one sentence per
+# line that names the member, its group and the change. The device path
+# comes from <member-devices-file>, iommu_group_member_devices output that
+# covers the reference and any added members, and a device below a remote
+# processor also names that processor and its current state through
+# device_remoteproc_owner, so a member removed by a crash or restart shows
+# the processor state. Read-only.
+iommu_group_change_describe() {
+    igcd_tab=$(printf '\t')
+    while IFS="$igcd_tab" read -r igcd_kind igcd_group igcd_member igcd_a igcd_b igcd_c; do
+        [ -n "$igcd_kind" ] || continue
+        igcd_dev=""
+        [ -r "${1:-}" ] && igcd_dev=$(awk -F '\t' -v g="$igcd_group" -v m="$igcd_member" \
+            '$1 == g && $2 == m { print $3; exit }' "$1")
+        igcd_where="device ${igcd_dev:-<unknown>}"
+        if igcd_owner=$(device_remoteproc_owner "$igcd_dev"); then
+            # "<remoteprocN> <name> <state>"
+            igcd_rest=${igcd_owner#* }
+            igcd_where="$igcd_where, below ${igcd_owner%% *} ${igcd_rest% *} in state ${igcd_rest##* }"
+        fi
+        case "$igcd_kind" in
+            added)
+                if [ "$igcd_a" = new-group ]; then
+                    printf '%s appeared in new IOMMU group %s (%s)\n' "$igcd_member" "$igcd_group" "$igcd_where"
+                else
+                    printf '%s joined IOMMU group %s (%s)\n' "$igcd_member" "$igcd_group" "$igcd_where"
+                fi
+                ;;
+            removed)
+                printf '%s left IOMMU group %s (%s)\n' "$igcd_member" "$igcd_group" "$igcd_where"
+                ;;
+            changed)
+                printf 'IOMMU group %s member %s: %s changed from %s to %s\n' "$igcd_group" "$igcd_member" "$igcd_a" "'$igcd_b'" "'$igcd_c'"
+                ;;
+            *)
+                printf '%s\n' "$igcd_kind $igcd_group $igcd_member"
+                ;;
+        esac
+    done
+}
+
+# iommu_group_state_settle <output-file> <timeout-s> <window-s>
+# Wait until the IOMMU group state has settled before a caller takes it as
+# a reference: two iommu_group_state_snapshot results <window-s> apart are
+# identical and remoteproc_transitional_instances prints nothing, so no
+# remote processor is crashed (or deleted, on kernels that report it). This
+# avoids taking a reference while groups are still being created or
+# removed. It cannot wait for devices that a remote processor creates
+# later, such as FastRPC context banks probed when the DSP opens its
+# channel, so a caller comparing snapshots over time must still handle
+# members added after the reference. Polls every <window-s>
+# for at most <timeout-s>, 1 to 3600 and 1 to 60. Writes the last snapshot to
+# <output-file>, the one before it to <output-file>.prev, every member seen
+# during the wait as iommu_group_member_devices lines to
+# <output-file>.devices, so a member removed during the wait can still be
+# named, and one line per poll that was not settled to <output-file>.log,
+# with the elapsed seconds and the iommu_group_state_compare lines or the
+# transitional instances.
+# Sets IOMMU_SETTLE_WAITED_S, IOMMU_SETTLE_CHANGES (polls in which the state
+# changed) and IOMMU_SETTLE_RPROC (the last transitional instances, empty
+# when none). Read-only. Returns 0 when settled, 1 when <timeout-s> passed
+# first, and 3 for bad input or an unwritable output file.
+# shellcheck disable=SC2034
+iommu_group_state_settle() {
+    igst_out=${1:-}
+    igst_timeout=${2:-}
+    igst_window=${3:-}
+    [ -n "$igst_out" ] || return 3
+    is_unsigned_number "$igst_timeout" && [ "$igst_timeout" -ge 1 ] && [ "$igst_timeout" -le 3600 ] || return 3
+    is_unsigned_number "$igst_window" && [ "$igst_window" -ge 1 ] && [ "$igst_window" -le 60 ] || return 3
+    : >"$igst_out.log" 2>/dev/null || return 3
+    : >"$igst_out.devices" 2>/dev/null || return 3
+    IOMMU_SETTLE_WAITED_S=0
+    IOMMU_SETTLE_CHANGES=0
+    IOMMU_SETTLE_RPROC=""
+    igst_t0=$(get_monotonic_seconds)
+    iommu_group_state_snapshot >"$igst_out" 2>/dev/null || return 3
+    iommu_group_member_devices >>"$igst_out.devices"
+    igst_rc=1
+    while :; do
+        sleep "$igst_window"
+        mv -f "$igst_out" "$igst_out.prev" 2>/dev/null || return 3
+        iommu_group_state_snapshot >"$igst_out" 2>/dev/null || return 3
+        iommu_group_member_devices >>"$igst_out.devices"
+        IOMMU_SETTLE_WAITED_S=$(($(get_monotonic_seconds) - igst_t0))
+        igst_settled=1
+        if ! iommu_group_state_compare "$igst_out.prev" "$igst_out" >"$igst_out.cmp"; then
+            igst_settled=0
+            IOMMU_SETTLE_CHANGES=$((IOMMU_SETTLE_CHANGES + 1))
+            sed "s/^/${IOMMU_SETTLE_WAITED_S}s: /" "$igst_out.cmp" >>"$igst_out.log"
+        fi
+        rm -f "$igst_out.cmp"
+        IOMMU_SETTLE_RPROC=$(remoteproc_transitional_instances | tr '\n' ' ')
+        IOMMU_SETTLE_RPROC=${IOMMU_SETTLE_RPROC% }
+        if [ -n "$IOMMU_SETTLE_RPROC" ]; then
+            igst_settled=0
+            printf '%ss: remoteproc transitional: %s\n' "$IOMMU_SETTLE_WAITED_S" "$IOMMU_SETTLE_RPROC" >>"$igst_out.log"
+        fi
+        if [ "$igst_settled" -eq 1 ]; then
+            igst_rc=0
+            break
+        fi
+        [ "$IOMMU_SETTLE_WAITED_S" -ge "$igst_timeout" ] && break
+    done
+    sort -u "$igst_out.devices" >"$igst_out.devices.tmp" 2>/dev/null &&
+        mv -f "$igst_out.devices.tmp" "$igst_out.devices"
+    return "$igst_rc"
+}
+
+# iommu_block_device_candidates
+# Print "<device-node>|<sysfs-block-dir>|<dma-device-dir>|<group-id>|<driver>"
+# for every whole, non-virtual block device of at least 64 MiB whose DMA
+# controller (the nearest sysfs ancestor with an iommu_group link, such as a
+# UFS, SDHCI or NVMe controller) is in an IOMMU group, so reads from it are
+# device DMA through that group. <driver> is the controller's bound driver
+# or "unbound". Readability is left to the caller's probe read, for example
+# block_read_load_start, so a caller can fall back to the next candidate.
+# Read-only. Returns 0 when a candidate is printed, 1 when none is.
+iommu_block_device_candidates() {
+    ibdc_found=1
+    for ibdc_block in /sys/class/block/*; do
+        [ -e "$ibdc_block/partition" ] && continue
+        ibdc_sys=$(readlink -f "$ibdc_block" 2>/dev/null) || continue
+        case "$ibdc_sys" in
+            */virtual/*) continue ;;
+        esac
+        ibdc_node="/dev/${ibdc_block##*/}"
+        [ -b "$ibdc_node" ] || continue
+        ibdc_size=$(cat "$ibdc_sys/size" 2>/dev/null)
+        is_unsigned_number "$ibdc_size" || continue
+        [ "$ibdc_size" -ge 131072 ] || continue
+        ibdc_dir=${ibdc_sys%/*}
+        while [ -n "$ibdc_dir" ] && [ "$ibdc_dir" != /sys ]; do
+            if [ -L "$ibdc_dir/iommu_group" ]; then
+                ibdc_group=$(readlink -f "$ibdc_dir/iommu_group" 2>/dev/null) || break
+                ibdc_driver=$(platform_device_driver_name "$ibdc_dir") || ibdc_driver="unbound"
+                printf '%s|%s|%s|%s|%s\n' "$ibdc_node" "$ibdc_sys" "$ibdc_dir" "${ibdc_group##*/}" "$ibdc_driver"
+                ibdc_found=0
+                break
+            fi
+            ibdc_dir=${ibdc_dir%/*}
+        done
+    done
+    return "$ibdc_found"
+}
+
+# iommu_dt_stream_ids <dt-node>
+# Print "<stream-id> <mask>" as 0x-prefixed 32-bit hex for each iommus entry
+# of a runtime DT node. Each entry's length comes from the provider's
+# #iommu-cells, found through its phandle; a one-cell specifier prints mask
+# 0x00000000. Returns 0 when at least one entry is printed, 1 when the node has
+# no iommus or an entry's provider or length cannot be resolved, 3 for bad input.
+iommu_dt_stream_ids() {
+    [ -d "${1:-}" ] || return 3
+    idsi_hex=$(dt_property_hex "$1" iommus) || return 1
+    [ -n "$idsi_hex" ] || return 1
+    idsi_root=$(dt_runtime_root) || return 1
+    # IOMMU providers sit near the DT root, a bounded depth keeps this cheap.
+    idsi_providers=$(find "$idsi_root" -maxdepth 3 -name '#iommu-cells' 2>/dev/null |
+        while IFS= read -r idsi_file; do
+            idsi_node=${idsi_file%/*}
+            idsi_phandle=$(dt_property_hex "$idsi_node" phandle) || continue
+            idsi_cells=$(dt_property_hex "$idsi_node" '#iommu-cells') || continue
+            printf '%s %d\n' "$idsi_phandle" "0x$idsi_cells"
+        done)
+    [ -n "$idsi_providers" ] || return 1
+    printf '%s\n' "$idsi_hex" | awk -v providers="$idsi_providers" '
+        BEGIN {
+            n = split(providers, line, "\n")
+            for (i = 1; i <= n; i++) {
+                split(line[i], f, " ")
+                cells[f[1]] = f[2] + 0
+            }
+        }
+        {
+            len = length($0)
+            if (len == 0 || len % 8) exit 1
+            pos = 1
+            found = 0
+            while (pos <= len) {
+                ph = substr($0, pos, 8)
+                pos += 8
+                if (!(ph in cells)) exit 1
+                c = cells[ph]
+                if (c < 1 || pos + 8 * c - 1 > len) exit 1
+                mask = (c >= 2) ? substr($0, pos + 8, 8) : "00000000"
+                printf "0x%s 0x%s\n", substr($0, pos, 8), mask
+                pos += 8 * c
+                found = 1
+            }
+            exit !found
+        }
+    '
+}
+
+# smmu_context_fault_lines <kernel-log-file> [<stream-id> <mask>]
+# Print the arm-smmu context fault lines ("Unhandled context fault" and the
+# matching "FSR = ..., SID=" line) in a saved kernel log. With a stream ID,
+# print only faults whose reported cbfrsynra/SID (bits 15:0) matches it under
+# the mask. Returns 0 when a line is printed, 1 when none, 3 for bad input.
+smmu_context_fault_lines() {
+    [ -r "${1:-}" ] || return 3
+    scfl_found=1
+    scfl_lines=$(grep -E 'Unhandled context fault|FSR *= .*SID=0x' "$1" 2>/dev/null) || return 1
+    scfl_tmp=$(printf '%s\n' "$scfl_lines" | awk '
+        {
+            v = ""
+            if (match($0, /cbfrsynra=0x[0-9a-fA-F]+/)) {
+                v = substr($0, RSTART + 10, RLENGTH - 10)
+            } else if (match($0, /SID=0x[0-9a-fA-F]+/)) {
+                v = substr($0, RSTART + 4, RLENGTH - 4)
+            }
+            print (v == "" ? "-" : v) "|" $0
+        }')
+    while IFS= read -r scfl_entry; do
+        [ -n "$scfl_entry" ] || continue
+        scfl_value=${scfl_entry%%|*}
+        if [ -n "${2:-}" ]; then
+            [ "$scfl_value" != "-" ] || continue
+            [ $(( (scfl_value ^ $2) & ~${3:-0} & 0xffff )) -eq 0 ] || continue
+        fi
+        printf '%s\n' "${scfl_entry#*|}"
+        scfl_found=0
+    done <<EOF
+$scfl_tmp
+EOF
+    return "$scfl_found"
+}
+
+# smmu_kernel_fault_lines <kernel-log-file> [<exclude-file>...]
+# Print the IOMMU fault and hang reports in a saved kernel log that the
+# generic scan_dmesg_errors wording misses, from lines logged by an smmu or
+# iommu device: arm-smmu context faults ("Unhandled context fault", the
+# "FSR = ..., SID=" line), global faults ("Blocked unknown Stream ID",
+# "Unexpected global fault" and the "GFSR" line), TLB sync and ATOS
+# timeouts, arm-smmu-v3 events, global errors, Service Failure Mode and
+# queue overflows, and qcom_iommu TLB sync timeouts. Lines present verbatim
+# in an exclude file, such as a baseline capture taken before the operation
+# or errors already reported, are left out, and each line prints once.
+# Returns 0 when a line is printed, 1 when none is, and 3 for an unreadable
+# log or exclude file.
+smmu_kernel_fault_lines() {
+    [ -r "${1:-}" ] || return 3
+    skfl_log=$1
+    shift
+    for skfl_file in "$@"; do
+        [ -r "$skfl_file" ] || return 3
+    done
+    grep -E -- '(smmu|iommu)[^:]*:.*(Unhandled context fault|FSR *= .*SID=0x|Blocked unknown Stream ID|Unexpected global fault|GFSR 0x|TLB sync timed out|timeout waiting for TLB SYNC|iova to phys timed out|translation fault!|event 0x[0-9a-f]+ received|unexpected global error reported|Service Failure Mode|CMDQ timeout|EVTQ overflow|(EVTQ|PRIQ) write aborted)' "$skfl_log" |
+        SKFL_EXCLUDE_FILES=$(printf '%s\n' "$@") awk '
+            BEGIN {
+                n = split(ENVIRON["SKFL_EXCLUDE_FILES"], file, "\n")
+                for (i = 1; i <= n; i++) {
+                    if (file[i] == "") continue
+                    while ((getline line < file[i]) > 0) skip[line] = 1
+                    close(file[i])
+                }
+            }
+            !($0 in skip) && !seen[$0]++ { print; found = 1 }
+            END { exit !found }
+        '
+}
+
 # kernel_modules_for_modalias <modalias>
 # Prints kernel module candidates resolved from the running image's alias
 # database. Returns 0 when candidates are found, 1 when no alias matches, 2
@@ -5085,6 +6518,97 @@ interconnect_debugfs_dir() {
     return 1
 }
 
+# interconnect_summary_consumer_rows <summary-file> <consumer-ere>
+# Print "<consumer> <node> <avg-kBps> <peak-kBps>" for every interconnect
+# request whose consumer device name fully matches the extended regular
+# expression <consumer-ere>, from one interconnect_summary snapshot. The core
+# prints node lines from column 0 as "<node> <avg> <peak>" and the requests on
+# that node indented as "<device> <tag> <avg> <peak>", so a path request is
+# listed once per node of its path. Escape dots in device names ("90b6400\.pmu").
+# Returns 0 when a request matches, 1 when none does, 3 for an unreadable
+# summary or an empty expression.
+interconnect_summary_consumer_rows() {
+    [ -r "${1:-}" ] && [ -n "${2:-}" ] || return 3
+    # ENVIRON keeps the expression as written, -v would expand its escapes.
+    ISCR_WANT="^(${2})\$" awk '
+        BEGIN {
+            want = ENVIRON["ISCR_WANT"]
+        }
+        /^[^[:space:]]/ {
+            node = (NF == 3) ? $1 : ""
+            next
+        }
+        node != "" && NF == 4 && $1 ~ want &&
+        $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ {
+            print $1, node, $3, $4
+            found = 1
+        }
+        END {
+            exit !found
+        }
+    ' "$1"
+}
+
+# interconnect_summary_consumer_peaks <summary-file> <consumer-ere>
+# Print "<consumer> <peak-kBps>" once per matching consumer, the highest peak
+# among its interconnect_summary_consumer_rows. One path request carries the
+# same vote on every node of that path, so for a single-path consumer such as
+# a BWMON device this is its current vote. Returns as
+# interconnect_summary_consumer_rows.
+interconnect_summary_consumer_peaks() {
+    iscp_rows=$(interconnect_summary_consumer_rows "$@") || return $?
+    printf '%s\n' "$iscp_rows" | awk '
+        !($1 in peak) {
+            order[++n] = $1
+            peak[$1] = $4
+        }
+        $4 + 0 > peak[$1] + 0 {
+            peak[$1] = $4
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                print order[i], peak[order[i]]
+            }
+        }
+    '
+}
+
+# devfreq_devices_by_governor <governor>
+# Print each /sys/class/devfreq device directory whose governor reads
+# <governor>, one per line. The class root is DEVFREQ_CLASS_ROOT when set
+# (e.g. for a test fixture). Returns 0 when one is found, 1 when none is,
+# 3 for an empty governor name.
+devfreq_devices_by_governor() {
+    [ -n "${1:-}" ] || return 3
+    ddbg_found=1
+    for ddbg_dev in "${DEVFREQ_CLASS_ROOT:-/sys/class/devfreq}"/*; do
+        [ -r "$ddbg_dev/governor" ] || continue
+        [ "$(read_first_line "$ddbg_dev/governor")" = "$1" ] || continue
+        printf '%s\n' "$ddbg_dev"
+        ddbg_found=0
+    done
+    return "$ddbg_found"
+}
+
+# devfreq_max_available_freq <devfreq-dir>
+# Print the highest frequency in the device's available_frequencies, the top
+# operating point it can report. Returns 1 when the list is unreadable or empty.
+devfreq_max_available_freq() {
+    [ -r "${1:-}/available_frequencies" ] || return 1
+    tr ' ' '\n' <"$1/available_frequencies" 2>/dev/null | awk '
+        $1 ~ /^[0-9]+$/ && (!found || $1 + 0 > max + 0) {
+            max = $1
+            found = 1
+        }
+        END {
+            if (!found) {
+                exit 1
+            }
+            print max
+        }
+    '
+}
+
 # ---------------------------------------------------------------------------
 # SoC Infra helpers
 # ---------------------------------------------------------------------------
@@ -5101,6 +6625,548 @@ socinfra_debugfs_root() {
         fi
     done
     return 1
+}
+
+# socinfo_require_driver
+# Establish that the Qualcomm socinfo driver applies and is bound. The smem
+# driver registers the "qcom-socinfo" platform device (drivers/soc/qcom/smem.c),
+# and drivers/soc/qcom/socinfo.c binds to it and registers the soc device.
+# A modular driver is loaded when needed; SOCINFO_MODULE_LOADED=1 then records
+# that this call loaded it. Sets SOCINFO_REASON and SOCINFO_PLATFORM_DEVICE.
+# Returns: 0 bound, 2 not applicable (no enabled qcom,smem DT node), 1 failure.
+# shellcheck disable=SC2034 # SOCINFO_* results are read by the socinfo runners.
+socinfo_require_driver() {
+    SOCINFO_REASON=""
+    SOCINFO_PLATFORM_DEVICE="/sys/bus/platform/devices/qcom-socinfo"
+    SOCINFO_MODULE_LOADED=${SOCINFO_MODULE_LOADED:-0}
+    if ! srd_smem=$(dt_list_compatible_nodes 'qcom,smem' fixed 2>/dev/null | head -n 1) ||
+       [ -z "$srd_smem" ]; then
+        SOCINFO_REASON="No enabled qcom,smem node in the runtime device tree, the Qualcomm socinfo interface does not apply"
+        return 2
+    fi
+    log_info "[socinfo] smem DT node: $srd_smem"
+    srd_cfg=$(kernel_config_state CONFIG_QCOM_SOCINFO 2>/dev/null || printf '%s\n' unknown)
+    log_info "[socinfo] CONFIG_QCOM_SOCINFO=$srd_cfg"
+    if [ ! -e "$SOCINFO_PLATFORM_DEVICE" ]; then
+        SOCINFO_REASON="The qcom-socinfo platform device is missing although qcom,smem is enabled, the smem driver did not probe or did not register socinfo (check CONFIG_QCOM_SMEM and smem probe errors)"
+        return 1
+    fi
+    if ! srd_drv=$(platform_device_driver_name "$SOCINFO_PLATFORM_DEVICE"); then
+        case "$srd_cfg" in
+            m|unknown)
+                if command -v modprobe >/dev/null 2>&1 && modprobe socinfo >/dev/null 2>&1; then
+                    SOCINFO_MODULE_LOADED=1
+                    log_info "[socinfo] Loaded the socinfo module"
+                fi
+                ;;
+        esac
+        if ! srd_drv=$(platform_device_driver_name "$SOCINFO_PLATFORM_DEVICE"); then
+            case "$srd_cfg" in
+                y) SOCINFO_REASON="CONFIG_QCOM_SOCINFO=y but qcom-socinfo is not bound to a driver, check the kernel log for socinfo probe errors" ;;
+                m) SOCINFO_REASON="CONFIG_QCOM_SOCINFO=m but the socinfo module could not be loaded or did not bind, install the matching kernel modules" ;;
+                unknown) SOCINFO_REASON="qcom-socinfo is not bound and modprobe socinfo failed, the kernel config is unreadable" ;;
+                *) SOCINFO_REASON="Qualcomm smem is present but CONFIG_QCOM_SOCINFO=$srd_cfg, enable CONFIG_QCOM_SOCINFO to expose the SoC identity" ;;
+            esac
+            return 1
+        fi
+    fi
+    if [ "$srd_drv" != "qcom-socinfo" ]; then
+        SOCINFO_REASON="qcom-socinfo is bound to an unexpected driver: $srd_drv"
+        return 1
+    fi
+    return 0
+}
+
+# socinfo_driver_rebind [driver-dir] [qcom_socinfo-debugfs-dir]
+# Unbind the qcom-socinfo platform device from its driver and bind it again,
+# which runs qcom_socinfo_remove() and qcom_socinfo_probe(): probe reads the
+# SMEM socinfo item again and registers a new soc device. The Snapdragon soc
+# device must disappear after the unbind, with [qcom_socinfo-debugfs-dir]
+# when given, and both must be registered again after the bind. <driver-dir>
+# defaults to /sys/bus/platform/drivers/qcom-socinfo. Sets SOCINFO_SOC_DIR to
+# the new soc device, SOCINFO_REBIND_PENDING to 1 while this call left the
+# device unbound and SOCINFO_REASON on failure. Returns 0 on success, 1 on
+# failure.
+# shellcheck disable=SC2034 # SOCINFO_* results are read by the socinfo runners.
+socinfo_driver_rebind() {
+    sdr_drv=${1:-/sys/bus/platform/drivers/qcom-socinfo}
+    sdr_dbg=${2:-}
+    SOCINFO_REASON=""
+    SOCINFO_SOC_DIR=""
+    if ! printf 'qcom-socinfo\n' >"$sdr_drv/unbind" 2>/dev/null; then
+        SOCINFO_REASON="unbinding qcom-socinfo through $sdr_drv/unbind failed"
+        return 1
+    fi
+    SOCINFO_REBIND_PENDING=1
+    if socinfo_find_soc_device /sys/bus/soc/devices >/dev/null; then
+        SOCINFO_REASON="the Snapdragon soc device remained after unbinding qcom-socinfo"
+        return 1
+    fi
+    if [ -n "$sdr_dbg" ] && [ -e "$sdr_dbg" ]; then
+        SOCINFO_REASON="$sdr_dbg remained after unbinding qcom-socinfo"
+        return 1
+    fi
+    if ! printf 'qcom-socinfo\n' >"$sdr_drv/bind" 2>/dev/null; then
+        SOCINFO_REASON="rebinding qcom-socinfo through $sdr_drv/bind failed"
+        return 1
+    fi
+    SOCINFO_REBIND_PENDING=0
+    if ! SOCINFO_SOC_DIR=$(socinfo_find_soc_device /sys/bus/soc/devices); then
+        SOCINFO_REASON="no Snapdragon soc device was registered after rebinding qcom-socinfo"
+        return 1
+    fi
+    if [ -n "$sdr_dbg" ] && [ ! -d "$sdr_dbg" ]; then
+        SOCINFO_REASON="$sdr_dbg was not created again after rebinding qcom-socinfo"
+        return 1
+    fi
+    return 0
+}
+
+# socinfo_driver_restore [driver-dir]
+# Cleanup for tests that rebind qcom-socinfo: bind the platform device again
+# when socinfo_driver_rebind left it unbound (SOCINFO_REBIND_PENDING=1), and
+# unload the socinfo module only when socinfo_require_driver loaded it
+# (SOCINFO_MODULE_LOADED=1) and the device is bound again. Returns 1 when
+# the device could not be bound again.
+socinfo_driver_restore() {
+    sdre_drv=${1:-/sys/bus/platform/drivers/qcom-socinfo}
+    if [ "${SOCINFO_REBIND_PENDING:-0}" -eq 1 ]; then
+        if printf 'qcom-socinfo\n' >"$sdre_drv/bind" 2>/dev/null ||
+           [ -L "${SOCINFO_PLATFORM_DEVICE:-/sys/bus/platform/devices/qcom-socinfo}/driver" ]; then
+            SOCINFO_REBIND_PENDING=0
+        else
+            log_fail "Could not bind qcom-socinfo to its driver again"
+            return 1
+        fi
+    fi
+    if [ "${SOCINFO_MODULE_LOADED:-0}" -eq 1 ]; then
+        SOCINFO_MODULE_LOADED=0
+        modprobe -r socinfo >/dev/null 2>&1 || log_warn "The socinfo module loaded by this test could not be unloaded"
+    fi
+    return 0
+}
+
+# socinfo_find_soc_device <soc-bus-devices-dir>
+# Print the soc device directory registered by the Qualcomm socinfo driver,
+# identified by the family string that socinfo.c sets ("Snapdragon"). Other
+# soc devices, such as the Arm SMCCC SOC_ID one ("jep106:..."), are ignored.
+# Returns 1 when no such device exists.
+socinfo_find_soc_device() {
+    for sfsd_dev in "$1"/soc*; do
+        [ -r "$sfsd_dev/family" ] || continue
+        sfsd_family=$(cat "$sfsd_dev/family" 2>/dev/null || true)
+        if [ "$sfsd_family" = "Snapdragon" ]; then
+            readlink -f "$sfsd_dev" 2>/dev/null || printf '%s\n' "$sfsd_dev"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# socinfo_read_value <file>
+# Print the single-line value of a sysfs or debugfs attribute.
+# Returns 1 when the file is unreadable, empty or has more than one line.
+socinfo_read_value() {
+    [ -r "$1" ] || return 1
+    srv_val=$(cat "$1" 2>/dev/null) || return 1
+    [ -n "$srv_val" ] || return 1
+    case "$srv_val" in
+        *"
+"*) return 1 ;;
+    esac
+    printf '%s\n' "$srv_val"
+}
+
+# socinfo_format_version <qcom_socinfo-debugfs-dir>
+# Print the socinfo format as "MAJOR MINOR" from info_fmt, which socinfo.c
+# exposes with debugfs_create_x32 as 0x%08x (major in the upper 16 bits).
+# Returns 1 when info_fmt is unreadable or malformed.
+socinfo_format_version() {
+    sfv_raw=$(socinfo_read_value "$1/info_fmt") || return 1
+    case "$sfv_raw" in
+        0x[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) ;;
+        *) return 1 ;;
+    esac
+    sfv_hex=${sfv_raw#0x}
+    sfv_major=$(printf '%s\n' "$sfv_hex" | cut -c1-4)
+    sfv_minor=$(printf '%s\n' "$sfv_hex" | cut -c5-8)
+    printf '%d %d\n' "0x$sfv_major" "0x$sfv_minor"
+}
+
+# socinfo_expected_debugfs_files <major> <minor>
+# Print the debugfs entries socinfo_debugfs_init() creates for a format,
+# following its version switch in drivers/soc/qcom/socinfo.c (formats 0.1 to
+# 0.23). pmic_model_array is omitted because its creation also depends on the
+# SMEM item size. Returns 2 for a format that switch does not handle, in which
+# case the driver creates only info_fmt and the image version directories.
+socinfo_expected_debugfs_files() {
+    [ "$1" -eq 0 ] || return 2
+    [ "$2" -ge 1 ] && [ "$2" -le 23 ] || return 2
+    sedf_min=$2
+    [ "$sedf_min" -ge 20 ] && printf '%s\n' raw_package_type
+    [ "$sedf_min" -ge 19 ] && printf '%s\n' num_func_clusters boot_cluster boot_core
+    [ "$sedf_min" -ge 17 ] && printf '%s\n' oem_variant
+    [ "$sedf_min" -ge 16 ] && printf '%s\n' feature_code pcode
+    [ "$sedf_min" -ge 15 ] && printf '%s\n' nmodem_supported
+    [ "$sedf_min" -ge 14 ] && printf '%s\n' num_clusters ncluster_array_offset num_subset_parts nsubset_parts_array_offset
+    [ "$sedf_min" -ge 13 ] && printf '%s\n' nproduct_id chip_id
+    [ "$sedf_min" -ge 12 ] && printf '%s\n' chip_family raw_device_family raw_device_number
+    [ "$sedf_min" -ge 9 ] && printf '%s\n' foundry_id
+    [ "$sedf_min" -ge 7 ] && printf '%s\n' pmic_model pmic_die_rev
+    [ "$sedf_min" -ge 6 ] && printf '%s\n' hardware_platform_subtype
+    [ "$sedf_min" -ge 5 ] && printf '%s\n' accessory_chip
+    [ "$sedf_min" -ge 4 ] && printf '%s\n' platform_version
+    [ "$sedf_min" -ge 3 ] && printf '%s\n' hardware_platform
+    [ "$sedf_min" -ge 2 ] && printf '%s\n' raw_version
+    printf '%s\n' build_id
+    return 0
+}
+
+# socinfo_debugfs_value_kind <entry>
+# Print how socinfo.c formats a debugfs entry: hex for debugfs_create_x32
+# entries, u32 for debugfs_create_u32 entries and text for seq_file entries.
+socinfo_debugfs_value_kind() {
+    case "$1" in
+        info_fmt|chip_family|raw_device_family|raw_device_number) printf '%s\n' hex ;;
+        build_id|chip_id|pmic_model|pmic_die_rev|pmic_model_array) printf '%s\n' text ;;
+        *) printf '%s\n' u32 ;;
+    esac
+}
+
+# socinfo_live_smem_entries <path-list-file> <qcom_socinfo-debugfs-dir>
+# Print on one line, space separated, the top-level debugfs entries of a path list that
+# socinfo.c reads from SMEM on every read: the seq_file entries (build_id,
+# chip_id, pmic_model, pmic_die_rev, pmic_model_array) show the SMEM item
+# itself. The soc device attributes and the u32/x32 entries are copies taken
+# at probe. Prints nothing without a debugfs directory.
+socinfo_live_smem_entries() {
+    [ -n "${2:-}" ] && [ -r "${1:-}" ] || return 0
+    slse_out=""
+    while IFS= read -r slse_file; do
+        case "$slse_file" in
+            "$2"/*) slse_name=${slse_file#"$2"/} ;;
+            *) continue ;;
+        esac
+        case "$slse_name" in
+            */*) continue ;;
+        esac
+        [ "$(socinfo_debugfs_value_kind "$slse_name")" = text ] && slse_out="$slse_out $slse_name"
+    done <"$1"
+    [ -z "$slse_out" ] || printf '%s\n' "${slse_out# }"
+    return 0
+}
+
+# socinfo_value_well_formed <hex|u32|text> <value>
+# Return 0 when a value matches its socinfo.c output format: 0x%08x for hex,
+# a decimal not above 4294967295 for u32, printable characters for text.
+socinfo_value_well_formed() {
+    case "$1" in
+        hex)
+            case "$2" in
+                0x[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) return 0 ;;
+            esac
+            return 1
+            ;;
+        u32)
+            is_unsigned_number "$2" || return 1
+            [ "${#2}" -le 10 ] || return 1
+            awk -v v="$2" 'BEGIN { exit !(v + 0 <= 4294967295) }'
+            ;;
+        text)
+            [ -n "$2" ] || return 1
+            ! printf '%s' "$2" | LC_ALL=C grep -q '[^[:print:]]'
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# socinfo_dt_msm_ids <dt-root>
+# Print every 32-bit cell of the root qcom,msm-id property, one decimal value
+# per line. Bootloaders use it to pick a DTB for the SoC id. Returns 1 when
+# the property is absent or not a whole number of cells.
+socinfo_dt_msm_ids() {
+    [ -r "$1/qcom,msm-id" ] || return 1
+    od -An -v -tu1 "$1/qcom,msm-id" 2>/dev/null | awk '
+        { for (i = 1; i <= NF; i++) b[n++] = $i }
+        END {
+            if (n == 0 || n % 4) exit 1
+            for (i = 0; i < n; i += 4) printf "%d\n", ((b[i] * 256 + b[i + 1]) * 256 + b[i + 2]) * 256 + b[i + 3]
+        }
+    '
+}
+
+# socinfo_attribute_files <soc-device-dir> [qcom_socinfo-debugfs-dir]
+# Print every readable regular file of the socinfo soc device (family,
+# machine, soc_id, revision, serial_number, uevent) and, when a debugfs
+# directory is given, of qcom_socinfo and its image version directories,
+# one path per line. Directories and symlinks such as subsystem are skipped.
+socinfo_attribute_files() {
+    for saf_file in "$1"/*; do
+        [ -f "$saf_file" ] && [ ! -L "$saf_file" ] && [ -r "$saf_file" ] && printf '%s\n' "$saf_file"
+    done
+    [ -n "${2:-}" ] && [ -d "$2" ] || return 0
+    for saf_file in "$2"/* "$2"/*/*; do
+        [ -f "$saf_file" ] && [ -r "$saf_file" ] && printf '%s\n' "$saf_file"
+    done
+    return 0
+}
+
+# socinfo_attribute_snapshot <path-list-file> [soc-device-dir]
+# Read every file listed in <path-list-file> once, each with its own open,
+# and print "<path><TAB><value>". Paths below [soc-device-dir] are printed as
+# "soc/<name>", so snapshots compare equal when a rebind registers the soc
+# device under another socN index. Newlines inside a value
+# (pmic_model_array) are printed as '|', and an unreadable file prints
+# "<read-error>".
+socinfo_attribute_snapshot() {
+    sas_soc=${2:-}
+    while IFS= read -r sas_file; do
+        [ -n "$sas_file" ] || continue
+        sas_key=$sas_file
+        if [ -n "$sas_soc" ]; then
+            case "$sas_file" in
+                "$sas_soc"/*) sas_key="soc/${sas_file#"$sas_soc"/}" ;;
+            esac
+        fi
+        if sas_val=$(cat "$sas_file" 2>/dev/null); then
+            case "$sas_val" in
+                *"
+"*)
+                    sas_val=$(printf '%s' "$sas_val" | tr '\n' '|')
+                    ;;
+            esac
+        else
+            sas_val="<read-error>"
+        fi
+        printf '%s\t%s\n' "$sas_key" "$sas_val"
+    done <"$1"
+}
+
+# socinfo_snapshot_mismatches <reference-snapshot> <samples-file> [debugfs-dir]
+# Compare snapshots written by socinfo_attribute_snapshot against a reference.
+# <samples-file> holds one or more snapshots, each starting with a line
+# "#sample <id>". Prints one line per difference:
+#   "<kind><TAB><sample-id><TAB><path><TAB><value>"
+# where kind is "image" for files below an image version directory of
+# <debugfs-dir> (SMEM_IMAGE_VERSION_TABLE, written by the remote images
+# themselves), "fixed" for every other attribute, and "missing" when a sample
+# lacks reference paths (the value field then holds the count). Also prints
+# "samples<TAB><count>" as the last line. Returns 1 when a file is unreadable.
+socinfo_snapshot_mismatches() {
+    [ -r "$1" ] && [ -r "$2" ] || return 1
+    awk -F '\t' -v ref="$1" -v dbg="${3:-}" '
+        function kind(p,    rest) {
+            if (dbg != "" && substr(p, 1, length(dbg) + 1) == dbg "/") {
+                rest = substr(p, length(dbg) + 2)
+                if (rest ~ /\//) {
+                    return "image"
+                }
+            }
+            return "fixed"
+        }
+        function close_sample() {
+            if (sample != "" && seen < nref) {
+                printf "missing\t%s\t-\t%d\n", sample, nref - seen
+            }
+        }
+        BEGIN {
+            while ((getline line < ref) > 0) {
+                t = index(line, "\t")
+                if (t == 0) {
+                    continue
+                }
+                rv[substr(line, 1, t - 1)] = substr(line, t + 1)
+                nref++
+            }
+        }
+        /^#sample / {
+            close_sample()
+            sample = substr($0, 9)
+            seen = 0
+            count++
+            next
+        }
+        {
+            t = index($0, "\t")
+            if (t == 0) {
+                next
+            }
+            p = substr($0, 1, t - 1)
+            v = substr($0, t + 1)
+            if (p in rv) {
+                seen++
+                if (rv[p] != v) {
+                    printf "%s\t%s\t%s\t%s\n", kind(p), sample, p, v
+                }
+            } else {
+                printf "%s\t%s\t%s\t%s\n", kind(p), sample, p, v
+            }
+        }
+        END {
+            close_sample()
+            printf "samples\t%d\n", count
+        }
+    ' "$2"
+}
+
+# debugfs_root_mount_owned
+# Print a mounted debugfs root. When none is mounted, mount debugfs on
+# /sys/kernel/debug and set DEBUGFS_MOUNTED_BY_TEST=1 so the caller's cleanup
+# can call debugfs_release_owned_mount. Returns 1 when debugfs is unavailable.
+# Call without command substitution to keep the ownership flag, the root is
+# returned in DEBUGFS_ROOT.
+# shellcheck disable=SC2317
+debugfs_root_mount_owned() {
+    DEBUGFS_ROOT=""
+    if DEBUGFS_ROOT=$(socinfra_debugfs_root); then
+        return 0
+    fi
+    [ -d /sys/kernel/debug ] || return 1
+    command -v mount >/dev/null 2>&1 || return 1
+    mount -t debugfs debugfs /sys/kernel/debug >/dev/null 2>&1 || return 1
+    # shellcheck disable=SC2034 # Read by debugfs_release_owned_mount.
+    DEBUGFS_MOUNTED_BY_TEST=1
+    # shellcheck disable=SC2034 # Read by the caller.
+    DEBUGFS_ROOT=/sys/kernel/debug
+    return 0
+}
+
+# debugfs_release_owned_mount
+# Unmount debugfs only when debugfs_root_mount_owned mounted it.
+# Returns 1 when the owned mount could not be removed.
+# shellcheck disable=SC2317
+debugfs_release_owned_mount() {
+    [ "${DEBUGFS_MOUNTED_BY_TEST:-0}" -eq 1 ] || return 0
+    umount /sys/kernel/debug 2>/dev/null || return 1
+    DEBUGFS_MOUNTED_BY_TEST=0
+    return 0
+}
+
+# arch_timer_rate_hz
+# Print the Arm generic timer frequency in Hz. Uses the clock-frequency of the
+# arm,armv8-timer (or arm,armv7-timer) DT node when firmware sets one, else the
+# rate of the kernel boot line in any form arch_timer_banner parses. Returns 1
+# when neither is available.
+# shellcheck disable=SC2317
+arch_timer_rate_hz() {
+    arch_timer_dt_rate_hz || arch_timer_banner_rate_hz ""
+}
+
+# arch_timer_dt_rate_hz
+# Print the clock-frequency property of the enabled arm,armv8-timer (or
+# arm,armv7-timer) DT node in Hz. drivers/clocksource/arm_arch_timer.c uses it
+# instead of CNTFRQ_EL0 when it is present. Returns 1 when no timer node has a
+# nonzero 32-bit clock-frequency.
+# shellcheck disable=SC2317
+arch_timer_dt_rate_hz() {
+    for atdr_compat in arm,armv8-timer arm,armv7-timer; do
+        atdr_node=$(dt_list_compatible_nodes "$atdr_compat" 2>/dev/null | head -n 1)
+        [ -n "$atdr_node" ] || continue
+        atdr_hex=$(dt_property_hex "$atdr_node" clock-frequency 2>/dev/null) || return 1
+        [ "${#atdr_hex}" -eq 8 ] && [ "$((0x$atdr_hex))" -gt 0 ] || return 1
+        printf '%s\n' "$((0x$atdr_hex))"
+        return 0
+    done
+    return 1
+}
+
+# arch_timer_banner [kernel-log]
+# Print "<rate-Hz> <interrupt>" from the boot line arch_timer_banner() logs.
+# Kernels print one of these forms:
+#   arch_timer: cp15 timer running at 19.20MHz (virt).
+#   arch_timer: cp15 timer(s) running at 19.20MHz (virt).
+#   arch_timer: cp15 and mmio timer(s) running at 19.20MHz (virt/virt).
+# The rate is the arch_timer_rate the kernel registered for the clocksource
+# and clockevents, with the 10 kHz resolution of the line; the interrupt is
+# the cp15 timer PPI it chose (virt, phys, hyp-phys, hyp-virt or sec-phys,
+# the part before "/" in the combined form). Reads [kernel-log]; without it,
+# the boot's kernel log from get_kernel_log (journalctl -k -b first, which
+# keeps the boot line after it has rotated out of the dmesg ring buffer),
+# then dmesg, and the first match wins. Returns 1 when the line is not in
+# the log.
+# shellcheck disable=SC2317
+arch_timer_banner() {
+    if [ -n "${1:-}" ]; then
+        cat "$1" 2>/dev/null
+    else
+        get_kernel_log 2>/dev/null
+        if command -v dmesg >/dev/null 2>&1; then
+            dmesg 2>/dev/null
+        fi
+    fi | sed -n 's/.*arch_timer: cp15\( and mmio\)\{0,1\} timer\((s)\)\{0,1\} running at \([0-9][0-9]*\.[0-9]*\)MHz *(\([a-z-]*\)[a-z/-]*).*/\3 \4/p' |
+        awk 'NR == 1 { printf "%.0f %s\n", $1 * 1000000, $2; found = 1 } END { exit !found }'
+}
+
+# arch_timer_banner_rate_hz [kernel-log]
+# Print only the rate of arch_timer_banner, in Hz. Returns 1 without the line.
+# shellcheck disable=SC2317
+arch_timer_banner_rate_hz() {
+    atbr_line=$(arch_timer_banner "${1:-}") || return 1
+    printf '%s\n' "${atbr_line%% *}"
+}
+
+# timer_list_tick_device <cpu> [timer-list-file]
+# Print "device=<name> set_next_event=<fn> event_handler=<fn> tick_mode=<n>"
+# for the per-CPU tick device of <cpu> in /proc/timer_list (or the given
+# file), as kernel/time/timer_list.c print_tickdevice() writes it. A CPU
+# without a device prints device=<NULL>. Returns 1 when the file is
+# unreadable or lists no tick device for <cpu>, for example an offline CPU.
+# shellcheck disable=SC2317
+timer_list_tick_device() {
+    awk -v cpu="$1" '
+        /^Tick Device: mode:/ { mode = $NF; next }
+        /^Per CPU device: / { inside = ($NF == cpu); if (inside) { found = 1; tmode = mode }; next }
+        /^Broadcast device/ { inside = 0; next }
+        !inside { next }
+        /^Clock Event Device: / { dev = $0; sub(/^Clock Event Device: /, "", dev); next }
+        $1 == "set_next_event:" { sne = $2; next }
+        $1 == "event_handler:" { eh = $2; next }
+        END {
+            if (!found) exit 1
+            printf "device=%s set_next_event=%s event_handler=%s tick_mode=%s\n",
+                (dev == "" ? "<NULL>" : dev), (sne == "" ? "-" : sne), (eh == "" ? "-" : eh), tmode
+        }' "${2:-/proc/timer_list}" 2>/dev/null
+}
+
+# cyclictest_histogram_summary <cyclictest-output>
+# Summarize the single-thread histogram cyclictest -h <max-us> prints and
+# print "samples=N min_us=N avg_us=N p50_us=N p90_us=N p99_us=N p999_us=N
+# max_us=N overflows=N early=0|1 p99_over=0|1 p999_over=0|1". "# Total:"
+# counts only the in-range buckets, so the samples and the percentile ranks
+# include the overflows. A percentile that falls among them reads as the
+# histogram size (the first bucket past the last one) and sets its _over
+# flag, since its real value is only known to be at least that. cyclictest
+# prints the latencies
+# unsigned, so a minimum above 2^62 is a wakeup before the expiry (early=1).
+# Returns 1 when the output has no histogram total.
+# shellcheck disable=SC2317
+cyclictest_histogram_summary() {
+    awk '
+        /^[0-9]+[ \t]+[0-9]+[ \t]*$/ { b[$1 + 0] = $2 + 0; if ($1 + 0 > top) top = $1 + 0; next }
+        /^# Total:/ { total = $3 + 0; seen = 1 }
+        /^# Min Latencies:/ { min = $4 }
+        /^# Avg Latencies:/ { avg = $4 + 0 }
+        /^# Max Latencies:/ { max = $4 + 0 }
+        /^# Histogram Overflows:/ { over = $4 + 0 }
+        function pct(f,   need, acc, i) {
+            need = f * (total + over)
+            acc = 0
+            for (i = 0; i <= top; i++) {
+                acc += b[i]
+                if (acc >= need) return i
+            }
+            return -1
+        }
+        function show(v) { return v < 0 ? top + 1 : v }
+        END {
+            if (!seen || total <= 0) exit 1
+            early = (length(min) > 18 || min + 0 > 4611686018427387904) ? 1 : 0
+            p50 = pct(0.5); p90 = pct(0.9); p99 = pct(0.99); p999 = pct(0.999)
+            printf "samples=%d min_us=%s avg_us=%d p50_us=%d p90_us=%d p99_us=%d p999_us=%d max_us=%d overflows=%d early=%d p99_over=%d p999_over=%d\n",
+                total + over, (early ? "-1" : min + 0), avg, show(p50), show(p90), show(p99), show(p999), max, over, early, (p99 < 0), (p999 < 0)
+        }' "$1"
 }
 
 # socinfra_check_clk_rates <debugfs_root> <clock_name_prefix> <report_file>
@@ -5176,6 +7242,246 @@ dt_property_text() {
     [ -n "$node_dir" ] && [ -n "$property" ] || return 3
     [ -r "$node_dir/$property" ] || return 1
     tr '\000' ' ' <"$node_dir/$property" | tr -cd '\040-\176\n' | sed 's/[[:space:]]*$//'
+}
+
+###############################################################################
+# dt_property_u32_cells <node-dir> <property>
+# Prints the big-endian 32-bit cells of a device-tree property as decimal
+# values on one space-separated line; an empty property prints an empty line.
+# Returns 0 when readable, 1 when absent or unreadable, 2 when the length is
+# not a whole number of cells and 3 when an argument is omitted.
+###############################################################################
+dt_property_u32_cells() {
+    [ -n "$1" ] && [ -n "$2" ] || return 3
+    dtpuc_hex=$(dt_property_hex "$1" "$2") || return 1
+    printf '%s\n' "$dtpuc_hex" | awk '
+        function hexval(h,   i, v) {
+            v = 0
+            for (i = 1; i <= length(h); i++)
+                v = v * 16 + index("0123456789abcdef", substr(h, i, 1)) - 1
+            return v
+        }
+        {
+            if (length($0) % 8) exit 2
+            out = ""
+            sep = ""
+            for (i = 1; i <= length($0); i += 8) {
+                out = out sep sprintf("%.0f", hexval(substr($0, i, 8)))
+                sep = " "
+            }
+            print out
+        }
+    '
+}
+
+###############################################################################
+# dt_property_number <node-dir> <property>
+# Prints a property of one or more big-endian cells (such as a reserved-memory
+# size or alignment) as one decimal number, exact below 2^53. Returns as
+# dt_property_u32_cells, and 2 for an empty property.
+###############################################################################
+dt_property_number() {
+    dtpn_cells=$(dt_property_u32_cells "$1" "$2") || return $?
+    [ -n "$dtpn_cells" ] || return 2
+    printf '%s\n' "$dtpn_cells" | awk '{ v = 0; for (i = 1; i <= NF; i++) v = v * 4294967296 + $i; printf "%.0f\n", v }'
+}
+
+###############################################################################
+# dt_phandle_node <phandle-hex> [search-dir...]
+# Print the runtime device-tree node whose phandle property equals
+# <phandle-hex>, as dt_property_hex prints it (for example 000000a5). Each
+# search directory and then the runtime root are scanned three levels deep
+# first, so a table beside its consumer or at the top level is found without
+# walking the whole tree; the deeper levels of the root are scanned last.
+# Returns 0 when found, 1 when not found or the tree is unavailable, 3 for
+# empty input.
+###############################################################################
+dt_phandle_node() {
+    [ -n "${1:-}" ] || return 3
+    dtphn_want=$1
+    shift
+    dtphn_root=$(dt_runtime_root) || return 1
+    # Shallow passes first, then the rest of the tree as the last pass.
+    for dtphn_dir in "$@" "$dtphn_root" deep; do
+        if [ "$dtphn_dir" = deep ]; then
+            dtphn_files=$(find "$dtphn_root" -mindepth 4 -name phandle -type f 2>/dev/null)
+        else
+            [ -d "$dtphn_dir" ] || continue
+            dtphn_files=$(find "$dtphn_dir" -maxdepth 3 -name phandle -type f 2>/dev/null)
+        fi
+        for dtphn_file in $dtphn_files; do
+            if [ "$(dt_property_hex "${dtphn_file%/*}" phandle 2>/dev/null)" = "$dtphn_want" ]; then
+                printf '%s\n' "${dtphn_file%/*}"
+                return 0
+            fi
+        done
+    done
+    return 1
+}
+
+###############################################################################
+# dt_opp_table_peaks <consumer-node>
+# Resolve the operating-points-v2 table of a device-tree node and print one
+# line per OPP that has opp-peak-kBps: "<opp-hz or 0> <peak-kBps cell>...",
+# one peak cell per interconnect path, sorted by frequency and then by the
+# first peak. A bandwidth-only table (such as a BWMON one) prints 0 for the
+# frequency. Returns 0 when an OPP is printed, 1 when the node has no table,
+# the phandle does not resolve or no OPP carries opp-peak-kBps, 3 for a
+# missing node.
+###############################################################################
+dt_opp_table_peaks() {
+    [ -d "${1:-}" ] || return 3
+    dtop_phandle=$(dt_property_hex "$1" operating-points-v2) || return 1
+    [ "${#dtop_phandle}" -eq 8 ] || return 1
+    dtop_table=$(dt_phandle_node "$dtop_phandle" "$1" "${1%/*}") || return 1
+    dtop_out=$(
+        for dtop_opp in "$dtop_table"/*; do
+            [ -r "$dtop_opp/opp-peak-kBps" ] || continue
+            dtop_cells=$(dt_property_u32_cells "$dtop_opp" opp-peak-kBps) || continue
+            [ -n "$dtop_cells" ] || continue
+            dtop_hz=$(dt_property_number "$dtop_opp" opp-hz 2>/dev/null) || dtop_hz=0
+            printf '%s %s\n' "$dtop_hz" "$dtop_cells"
+        done | sort -n -k1,1 -k2,2
+    )
+    [ -n "$dtop_out" ] || return 1
+    printf '%s\n' "$dtop_out"
+}
+
+###############################################################################
+# dt_reg_cells <node-dir>
+# Prints "<address-cells> <size-cells>" used to decode the node's reg, the
+# way of_n_addr_cells() and of_n_size_cells() resolve them: the nearest
+# ancestor that defines the property, else 1. Returns 3 for a missing node.
+###############################################################################
+dt_reg_cells() {
+    [ -d "$1" ] || return 3
+    drc_root=$(dt_runtime_root) || return 1
+    drc_dir=$(readlink -f "$1" 2>/dev/null || printf '%s\n' "$1")
+    drc_na=""
+    drc_ns=""
+    while [ "$drc_dir" != "$drc_root" ] && [ "${#drc_dir}" -gt "${#drc_root}" ]; do
+        drc_dir=${drc_dir%/*}
+        if [ -z "$drc_na" ] && [ -r "$drc_dir/#address-cells" ]; then
+            drc_na=$(dt_property_u32_cells "$drc_dir" '#address-cells' | awk '{ print $1 }')
+        fi
+        if [ -z "$drc_ns" ] && [ -r "$drc_dir/#size-cells" ]; then
+            drc_ns=$(dt_property_u32_cells "$drc_dir" '#size-cells' | awk '{ print $1 }')
+        fi
+        [ -n "$drc_na" ] && [ -n "$drc_ns" ] && break
+    done
+    printf '%s %s\n' "${drc_na:-1}" "${drc_ns:-1}"
+}
+
+###############################################################################
+# dt_reg_ranges <node-dir> [property]
+# Decodes an address/size list property (default reg; alloc-ranges and
+# similar use the same layout) with the node's dt_reg_cells and prints one
+# "<start> <size>" line per entry in decimal. Values are exact below 2^53,
+# which covers the physical address space of current arm64 SoCs. Returns 1
+# when the property is absent, 2 when its length does not match the cell
+# counts and 3 for a missing node.
+###############################################################################
+dt_reg_ranges() {
+    drr_cells=$(dt_reg_cells "$1") || return $?
+    drr_vals=$(dt_property_u32_cells "$1" "${2:-reg}") || return $?
+    printf '%s\n' "$drr_vals" | awk -v na="${drr_cells% *}" -v ns="${drr_cells#* }" '
+        {
+            n = split($0, c, " ")
+            t = na + ns
+            if (t < 1 || n % t) exit 2
+            for (i = 1; i <= n; i += t) {
+                a = 0
+                for (j = 0; j < na; j++) a = a * 4294967296 + c[i + j]
+                z = 0
+                for (j = 0; j < ns; j++) z = z * 4294967296 + c[i + na + j]
+                printf "%.0f %.0f\n", a, z
+            }
+        }
+    '
+}
+
+###############################################################################
+# dt_translate_reg_ranges <node-dir>
+# Prints each reg entry of a node translated to a CPU physical address as
+# "<start> <size>" in decimal, walking the parent ranges like the kernel's
+# default bus translator. Returns 1 when a level cannot be translated (no
+# ranges, no matching range, or a PCI or ISA bus that needs its own
+# translator), 2 for malformed properties and 3 for a missing node.
+###############################################################################
+dt_translate_reg_ranges() {
+    [ -d "$1" ] || return 3
+    dtrr_root=$(dt_runtime_root) || return 1
+    dtrr_child=$(readlink -f "$1" 2>/dev/null || printf '%s\n' "$1")
+    dtrr_cur=$(dt_reg_ranges "$dtrr_child") || return $?
+    while :; do
+        dtrr_bus=${dtrr_child%/*}
+        [ "$dtrr_bus" = "$dtrr_root" ] && break
+        [ "${#dtrr_bus}" -gt "${#dtrr_root}" ] || return 1
+        case " $(dt_property_text "$dtrr_bus" device_type 2>/dev/null) " in
+            *" pci "*|*" pciex "*|*" isa "*) return 1 ;;
+        esac
+        [ -e "$dtrr_bus/ranges" ] || return 1
+        dtrr_ranges=$(dt_property_u32_cells "$dtrr_bus" ranges) || return 2
+        if [ -n "$dtrr_ranges" ]; then
+            dtrr_cna=$(dt_reg_cells "$dtrr_child")
+            dtrr_pna=$(dt_reg_cells "$dtrr_bus")
+            dtrr_cur=$(printf '%s\n' "$dtrr_cur" | awk -v r="$dtrr_ranges" \
+                -v na="${dtrr_cna% *}" -v ns="${dtrr_cna#* }" -v pna="${dtrr_pna% *}" '
+                BEGIN {
+                    n = split(r, c, " ")
+                    t = na + pna + ns
+                    if (t < 1 || n % t) exit 2
+                    k = 0
+                    for (i = 1; i <= n; i += t) {
+                        cp = 0; pp = 0; sz = 0
+                        for (j = 0; j < na; j++) cp = cp * 4294967296 + c[i + j]
+                        for (j = 0; j < pna; j++) pp = pp * 4294967296 + c[i + na + j]
+                        for (j = 0; j < ns; j++) sz = sz * 4294967296 + c[i + na + pna + j]
+                        k++; rc[k] = cp; rp[k] = pp; rs[k] = sz
+                    }
+                }
+                {
+                    hit = 0
+                    for (i = 1; i <= k; i++) {
+                        if ($1 >= rc[i] && $1 < rc[i] + rs[i]) {
+                            printf "%.0f %s\n", $1 - rc[i] + rp[i], $2
+                            hit = 1
+                            break
+                        }
+                    }
+                    if (!hit) exit 1
+                }
+            ') || return $?
+        fi
+        dtrr_child=$dtrr_bus
+    done
+    printf '%s\n' "$dtrr_cur"
+}
+
+###############################################################################
+# dt_child_named_reg_ranges <node-dir> <reg-name>
+# Prints, one "address size" pair per line, the CPU-translated reg entry named
+# <reg-name> in each enabled direct child of <node-dir>. Some drivers map
+# their child nodes' registers under the parent device, for example the
+# multi-bus SPMI PMIC arbiter, which maps every bus's "cnfg" and "intr" reg.
+# Returns 0 when at least one entry was printed, 1 when none was found and 3
+# when an argument is omitted or the node is missing.
+###############################################################################
+dt_child_named_reg_ranges() {
+    [ -d "$1" ] && [ -n "$2" ] || return 3
+    dcnr_found=1
+    for dcnr_child in "$1"/*; do
+        [ -r "$dcnr_child/reg-names" ] || continue
+        dt_node_enabled "$dcnr_child" || continue
+        dcnr_idx=$(dt_property_text "$dcnr_child" reg-names 2>/dev/null |
+            awk -v n="$2" '{ for (i = 1; i <= NF; i++) if ($i == n) { print i; exit } }')
+        [ -n "$dcnr_idx" ] || continue
+        dcnr_range=$(dt_translate_reg_ranges "$dcnr_child" 2>/dev/null | awk -v i="$dcnr_idx" 'NR == i') || continue
+        [ -n "$dcnr_range" ] || continue
+        printf '%s\n' "$dcnr_range"
+        dcnr_found=0
+    done
+    return "$dcnr_found"
 }
 
 ###############################################################################
@@ -5446,6 +7752,22 @@ dt_validate_network_runtime() {
     done
 
     test_result_record "SKIP" "$dtvnr_label runtime evidence is not exposed"
+}
+
+# usb_role_switch_host [evidence-file]
+# Return 0 when a USB role switch under /sys/class/usb_role reports host.
+# Appends "<role-file>=<role>" for every switch to the optional evidence file.
+usb_role_switch_host() {
+    ursh_host=1
+    for ursh_file in /sys/class/usb_role/*/role; do
+        [ -r "$ursh_file" ] || continue
+        ursh_role=$(sysfs_attr_read "$ursh_file" || true)
+        if [ -n "${1:-}" ]; then
+            printf '%s=%s\n' "$ursh_file" "$ursh_role" >>"$1"
+        fi
+        [ "$ursh_role" = host ] && ursh_host=0
+    done
+    return "$ursh_host"
 }
 
 ###############################################################################
@@ -7644,6 +9966,39 @@ list_remoteproc_instances() {
     [ "$found" -eq 1 ]
 }
 
+# remoteproc_running_count <list-file>
+# Print how many list_remoteproc_instances rows are in the running or
+# attached state.
+remoteproc_running_count() {
+    awk -F '|' '$4 == "running" || $4 == "attached" { n++ } END { print n + 0 }' "$1"
+}
+
+# remoteproc_state_changes <list-before> <list-after>
+# Compare two list_remoteproc_instances files, keyed by sysfs path, and
+# print on one line, space separated, "<name>=<before>-><after>" for every
+# instance whose state changed, "<name>=<none>-><state>" for one that was
+# registered and "<name>=<state>-><gone>" for one that was removed, for
+# example "cdsp=offline->running". Prints "none" and returns 1 when nothing
+# changed. Read-only.
+remoteproc_state_changes() {
+    awk -F '|' '
+        function rname(path, name) {
+            if (name == "") { name = path; sub(".*/", "", name) }
+            return name
+        }
+        FILENAME == ARGV[1] { st[$1] = $4; nm[$1] = $2; next }
+        {
+            seen[$1] = 1
+            if (!($1 in st)) { o = o sep rname($1, $2) "=<none>->" $4; sep = " " }
+            else if (st[$1] != $4) { o = o sep rname($1, $2) "=" st[$1] "->" $4; sep = " " }
+        }
+        END {
+            for (p in st) if (!(p in seen)) { o = o sep rname(p, nm[p]) "=" st[p] "-><gone>"; sep = " " }
+            print (o == "" ? "none" : o)
+            exit (o == "" ? 1 : 0)
+        }' "$1" "$2"
+}
+
 ###############################################################################
 # find_image_firmware <firmware-name>
 # Prints the first matching image-provided firmware path under custom, update,
@@ -7692,6 +10047,146 @@ find_image_firmware() {
 }
 
 ###############################################################################
+# firmware_read_head <firmware-path> <bytes> <output-file>
+# Copies the first <bytes> bytes of an image firmware file to <output-file>,
+# decompressing .xz and .zst files as the firmware loader does, and prints the
+# full uncompressed size in bytes. Returns 0 on success, 1 when the file
+# cannot be read, 2 when the needed decompressor is missing and 3 for invalid
+# arguments.
+###############################################################################
+firmware_read_head() {
+    [ -n "$1" ] && [ -n "$3" ] || return 3
+    case "$2" in
+        ''|*[!0-9]*|0) return 3 ;;
+    esac
+    [ -r "$1" ] || return 1
+    case "$1" in
+        *.xz) frh_tool=xz ;;
+        *.zst) frh_tool=zstd ;;
+        *) frh_tool="" ;;
+    esac
+    if [ -z "$frh_tool" ]; then
+        head -c "$2" "$1" >"$3" 2>/dev/null || return 1
+        frh_size=$(wc -c <"$1" | tr -d ' ')
+    else
+        command -v "$frh_tool" >/dev/null 2>&1 || return 2
+        "$frh_tool" -dc "$1" 2>/dev/null | head -c "$2" >"$3"
+        frh_size=$("$frh_tool" -dc "$1" 2>/dev/null | wc -c | tr -d ' ')
+    fi
+    [ -s "$3" ] && [ -n "$frh_size" ] || return 1
+    printf '%s\n' "$frh_size"
+}
+
+###############################################################################
+# elf32_program_headers <file-head> <full-size> <output-file>
+# Validates an ELF32 header the way the Qualcomm MDT loader does
+# (mdt_header_valid(): ELF magic, 32-byte program headers, and program and
+# section header tables inside the full file) and writes one line per program
+# header: "<index> <type> <offset> <vaddr> <paddr> <filesz> <memsz> <flags>",
+# decimal, little-endian as the loader reads them. <file-head> holds the first
+# bytes of the file and <full-size> is its whole length. Returns 0 on success,
+# 1 when <file-head> is too short to hold the program header table, 2 for a
+# header the loader rejects and 3 for invalid arguments.
+###############################################################################
+elf32_program_headers() {
+    [ -r "$1" ] && [ -n "$3" ] || return 3
+    case "$2" in
+        ''|*[!0-9]*) return 3 ;;
+    esac
+    eph_have=$(wc -c <"$1" | tr -d ' ')
+    [ "$2" -ge 52 ] && [ "$eph_have" -ge 52 ] || return 2
+    od -An -v -tu1 "$1" | awk -v full="$2" -v have="$eph_have" '
+        function u(o, n,   i, v) {
+            v = 0
+            for (i = n - 1; i >= 0; i--) v = v * 256 + b[o + i + 1]
+            return v
+        }
+        { for (i = 1; i <= NF; i++) b[++k] = $i }
+        END {
+            if (b[1] != 127 || b[2] != 69 || b[3] != 76 || b[4] != 70) exit 2
+            phoff = u(28, 4); shoff = u(32, 4)
+            phentsize = u(42, 2); phnum = u(44, 2)
+            shentsize = u(46, 2); shnum = u(48, 2)
+            if (phentsize != 32 || phoff + phnum * 32 > full) exit 2
+            if ((shentsize || shnum) && (shentsize != 40 || shoff + shnum * 40 > full)) exit 2
+            if (phoff + phnum * 32 > have) exit 1
+            for (p = 0; p < phnum; p++) {
+                o = phoff + p * 32
+                printf "%d %.0f %.0f %.0f %.0f %.0f %.0f %.0f\n", p, u(o, 4), u(o + 4, 4),
+                    u(o + 8, 4), u(o + 12, 4), u(o + 16, 4), u(o + 20, 4), u(o + 24, 4)
+            }
+        }
+    ' >"$3"
+}
+
+###############################################################################
+# qcom_mdt_layout <program-headers> <file-size> <carveout-start> <carveout-size>
+# Applies the placement rules of qcom_mdt_load_no_init() to program headers
+# written by elf32_program_headers and prints the result:
+#   relocatable 0|1        any loadable segment has QCOM_MDT_RELOCATABLE
+#   min <addr>             lowest loadable p_paddr
+#   max <addr>             end of the highest loadable segment, 4 KiB aligned
+#   reloc_base <addr>      min for relocatable images, else the carveout start
+#   hash_segment <index>   first segment after the ELF header with the hash
+#                          type, or "none"
+#   first_type <type>      p_type of program header 0
+#   split 0|1              segment data lies beyond the file, so the loader
+#                          reads .bNN files
+#   segment <index> <paddr> <memsz> <filesz> <load-address> ok|outside|filesz
+# A segment is loadable when it is PT_LOAD, not the hash segment and has a
+# nonzero p_memsz. Its load address is the carveout start plus the offset of
+# p_paddr from reloc_base. "outside" means the segment does not fit in the
+# carveout and "filesz" that p_filesz exceeds p_memsz; the kernel refuses to
+# load both. All values are decimal. Returns 0 when every loadable segment can
+# be loaded, 1 when one cannot, 2 when there is no loadable segment and 3 for
+# invalid arguments.
+###############################################################################
+qcom_mdt_layout() {
+    [ -r "$1" ] || return 3
+    case "$2$3$4" in
+        ''|*[!0-9]*) return 3 ;;
+    esac
+    awk -v fsize="$2" -v cstart="$3" -v csize="$4" '
+        function mdt_type(f) { return int(f / 16777216) % 8 }
+        {
+            n++
+            idx[n] = $1; type[n] = $2; off[n] = $3; paddr[n] = $5
+            filesz[n] = $6; memsz[n] = $7; flags[n] = $8
+        }
+        END {
+            reloc = 0; min = -1; max = 0; hash = "none"; is_split = 0; loadable = 0
+            for (i = 1; i <= n; i++) {
+                if (idx[i] > 0 && hash == "none" && mdt_type(flags[i]) == 2) hash = idx[i]
+                if (filesz[i] > 0 && (off[i] > fsize || off[i] + filesz[i] > fsize)) is_split = 1
+                load[i] = type[i] == 1 && mdt_type(flags[i]) != 2 && memsz[i] > 0
+                if (!load[i]) continue
+                loadable++
+                if (int(flags[i] / 134217728) % 2) reloc = 1
+                if (min < 0 || paddr[i] < min) min = paddr[i]
+                top = paddr[i] + memsz[i]
+                top = int((top + 4095) / 4096) * 4096
+                if (top > max) max = top
+            }
+            if (!loadable) exit 2
+            base = reloc ? min : cstart
+            printf "relocatable %d\nmin %.0f\nmax %.0f\nreloc_base %.0f\n", reloc, min, max, base
+            printf "hash_segment %s\nfirst_type %.0f\nsplit %d\n", hash, n ? type[1] : -1, is_split
+            bad = 0
+            for (i = 1; i <= n; i++) {
+                if (!load[i]) continue
+                o = paddr[i] - base
+                verdict = "ok"
+                if (o < 0 || o + memsz[i] > csize) verdict = "outside"
+                else if (filesz[i] > memsz[i]) verdict = "filesz"
+                if (verdict != "ok") bad = 1
+                printf "segment %d %.0f %.0f %.0f %.0f %s\n", idx[i], paddr[i], memsz[i], filesz[i], cstart + o, verdict
+            }
+            exit bad
+        }
+    ' "$1"
+}
+
+###############################################################################
 # smp2p_runtime_devices
 # Prints bound platform-device names owned by the qcom_smp2p driver. Returns 0
 # if at least one device is bound, otherwise 1.
@@ -7737,6 +10232,461 @@ smp2p_tracepoints_available() {
         fi
     done
     [ "$found" -eq 1 ]
+}
+
+###############################################################################
+# tracefs_root
+# Prints the tracefs mount point that has an events directory, preferring
+# /sys/kernel/tracing over the debugfs alias. When /sys/kernel/tracing exists
+# but tracefs is not mounted there, mounts it. Returns 1 when tracefs is
+# unavailable.
+###############################################################################
+tracefs_root() {
+    for tfr_candidate in /sys/kernel/tracing /sys/kernel/debug/tracing; do
+        if [ -d "$tfr_candidate/events" ]; then
+            printf '%s\n' "$tfr_candidate"
+            return 0
+        fi
+    done
+    [ -d /sys/kernel/tracing ] || return 1
+    mount -t tracefs nodev /sys/kernel/tracing 2>/dev/null || return 1
+    [ -d /sys/kernel/tracing/events ] || return 1
+    printf '%s\n' /sys/kernel/tracing
+}
+
+###############################################################################
+# tracefs_instance_create <name>
+# Creates a private trace instance with its own ring buffer and event
+# switches, so a test records events without touching the global trace buffer
+# or another tool's instance. Prints the instance directory. Returns 1 when
+# tracefs has no instances directory, the name is taken or mkdir fails, and 3
+# when the name is omitted.
+###############################################################################
+tracefs_instance_create() {
+    [ -n "${1:-}" ] || return 3
+    tic_root=$(tracefs_root) || return 1
+    [ -d "$tic_root/instances" ] || return 1
+    [ ! -e "$tic_root/instances/$1" ] || return 1
+    mkdir "$tic_root/instances/$1" 2>/dev/null || return 1
+    printf '%s\n' "$tic_root/instances/$1"
+}
+
+###############################################################################
+# tracefs_instance_enable_events <instance-dir> <system/event>...
+# Enables each event in the instance. On failure prints the first event that
+# is missing or cannot be enabled and returns 1.
+###############################################################################
+tracefs_instance_enable_events() {
+    ties_dir=$1
+    shift
+    for ties_event in "$@"; do
+        if [ ! -w "$ties_dir/events/$ties_event/enable" ] ||
+            ! printf '1\n' >"$ties_dir/events/$ties_event/enable" 2>/dev/null; then
+            printf '%s\n' "$ties_event"
+            return 1
+        fi
+    done
+    return 0
+}
+
+###############################################################################
+# tracefs_instance_remove <instance-dir>
+# Stops tracing, disables every event of the instance and removes it. Returns
+# 0 when the instance is gone, 1 when it remains.
+###############################################################################
+tracefs_instance_remove() {
+    [ -d "${1:-}" ] || return 0
+    printf '0\n' >"$1/tracing_on" 2>/dev/null || true
+    printf '0\n' >"$1/events/enable" 2>/dev/null || true
+    rmdir "$1" 2>/dev/null || [ ! -d "$1" ]
+}
+
+###############################################################################
+# tracefs_instance_overruns <instance-dir>
+# Prints the number of events the instance's per-CPU ring buffers dropped.
+# Returns 1 when no per-CPU stats are readable.
+###############################################################################
+tracefs_instance_overruns() {
+    tio_found=1
+    tio_total=0
+    for tio_stats in "$1"/per_cpu/cpu*/stats; do
+        [ -r "$tio_stats" ] || continue
+        tio_found=0
+        tio_n=$(awk '$1 == "overrun:" { print $2; exit }' "$tio_stats")
+        tio_total=$((tio_total + ${tio_n:-0}))
+    done
+    [ "$tio_found" -eq 0 ] || return 1
+    printf '%s\n' "$tio_total"
+}
+
+###############################################################################
+# qcom_scm_device
+# Prints the device directory bound to the qcom_scm platform driver. Returns 1
+# when no device is bound.
+###############################################################################
+qcom_scm_device() {
+    for qsd_link in /sys/bus/platform/drivers/qcom_scm/*; do
+        [ -L "$qsd_link" ] || continue
+        [ -e "$qsd_link/of_node" ] || continue
+        readlink -f "$qsd_link"
+        return 0
+    done
+    return 1
+}
+
+###############################################################################
+# qcom_scm_trace_calls <trace-file>
+# Summarizes the qcom_scm tracepoints in a text trace, one record per line:
+#   CALL <cpu> <smc_id> <owner> <svc>:<cmd> <ret> <status> <fast|std>
+#     a completed call (scm_smc_done): ret is the kernel's call result and
+#     status the firmware's result register (res_to_callee), 0 or its hex
+#     value; fast is an atomic call, which does not take qcom_scm_lock
+#   PENDING <smc_id> <owner> <svc>:<cmd>
+#     a request (scm_smc_request) whose task logged no later scm_smc_done for
+#     that smc_id
+#   UNRESUMED <smc_call_ctx>
+#     a scm_waitq_sleep with no later scm_waitq_resume for its call context
+#   WAITQ <sleeps> <resumes> <resume-requests> <get-wq-ctx-requests>
+#   OVERLAP <max-in-flight> <overlapped> <first-seconds|->
+#           <owner/svc:cmd,...|-> <std-overlapped> <std-max-in-flight>
+#     concurrency with an atomic call among the calls in flight: the most
+#     calls in flight at once, the number of calls that started while another
+#     was in flight, and when the first one started with the calls then in
+#     flight (owner in decimal: 2 SIP, 48 QSEECOM, 50 QTEE); every caller
+#     counts, so a QTEE invocation (qcom_scm_qtee_invoke_smc(), owner 50,
+#     svc 0x06) overlaps an atomic call like a QSEECOM call (owner 48) does;
+#     then the standard calls that started while only standard calls
+#     were in flight, and the most of them at once. qcom_scm_lock serializes
+#     standard calls, but scm_smc_done is traced after the unlock, so the next
+#     caller's request can come first: standard-only overlap is the lock
+#     handoff, not concurrent calls
+#   OPPORTUNITY <atomic-requests> <span-seconds> <busy-seconds>
+#     the atomic requests made between the first standard request and the
+#     last standard done, the length of that span and the time in it with a
+#     standard call in flight; atomic calls landing at random in the span
+#     would overlap atomic-requests * busy / span times
+# The smc_id is the SMCCC function ID: bit 31 set for a fast call, owner in
+# bits 29:24, the Qualcomm service in bits 15:8 and the command in bits 7:0;
+# svc and cmd are printed as two hex digits. A call is in flight from its
+# first scm_smc_request to the scm_smc_done that the same task logs for the
+# same smc_id (qcom_scm-smc.c traces both in __scm_smc_call() context), so a
+# request repeated for EBUSY is the same call. A request whose smc_id is 1
+# (QCOM_SCM_INTERRUPTED) resumes an interrupted call, and two waitqueue
+# service 0x24 requests are continuations without a done record of their own:
+# WAITQ_RESUME (cmd 0x02) resumes a call that slept, and WAITQ_GET_WQ_CTX
+# (cmd 0x03) is sent from the "qcom-scm" interrupt thread. None of them is a
+# new call. WAITQ_GET_INFO (cmd 0x04), which qcom_scm makes at probe, is an
+# ordinary atomic call and is counted like any other. Returns 1 when the file
+# is unreadable.
+###############################################################################
+qcom_scm_trace_calls() {
+    [ -r "${1:-}" ] || return 1
+    awk '
+        function hex(s,    i, d, v) {
+            s = tolower(s)
+            sub(/^0x/, "", s)
+            v = 0
+            for (i = 1; i <= length(s); i++) {
+                d = index("0123456789abcdef", substr(s, i, 1)) - 1
+                if (d < 0)
+                    return -1
+                v = v * 16 + d
+            }
+            return v
+        }
+        function field(name,    m) {
+            if (!match($0, name "[-0-9a-fA-Fx]+"))
+                return ""
+            m = substr($0, RSTART + length(name), RLENGTH - length(name))
+            return m
+        }
+        function fn(id,    v) {
+            v = hex(id)
+            return sprintf("%d %02x:%02x", int(v / 16777216) % 64, int(v / 256) % 256, v % 256)
+        }
+        function ownsvccmd(id,    v) {
+            v = hex(id)
+            return sprintf("%d/%02x:%02x", int(v / 16777216) % 64, int(v / 256) % 256, v % 256)
+        }
+        {
+            # ftrace pads the CPU to three digits; strip the zeros as text,
+            # busybox awk reads "010" + 0 as octal.
+            cpu = ""
+            if (match($0, /\[[0-9]+\]/)) {
+                cpu = substr($0, RSTART + 1, RLENGTH - 2)
+                sub(/^0+/, "", cpu)
+                if (cpu == "")
+                    cpu = "0"
+            }
+            # "<comm>-<pid> [cpu]": the task that issued the call.
+            task = "-"
+            if (match($0, /-[0-9]+ +\[[0-9]+\]/)) {
+                task = substr($0, RSTART + 1, RLENGTH - 1)
+                sub(/ .*/, "", task)
+            }
+            ts = "-"
+            if (match($0, / [0-9]+\.[0-9]+: /))
+                ts = substr($0, RSTART + 1, RLENGTH - 3)
+        }
+        / scm_smc_request: / {
+            id = field("smc_id:")
+            if (id == "")
+                next
+            v = hex(id)
+            if (v == 1)
+                next
+            # WAITQ_RESUME and WAITQ_GET_WQ_CTX continue a parked call;
+            # WAITQ_GET_INFO (cmd 0x04) is a call of its own.
+            if (int(v / 256) % 256 == 36 && v % 256 == 2) {
+                wq_resume_req++
+                next
+            }
+            if (int(v / 256) % 256 == 36 && v % 256 == 3) {
+                wq_ctx_req++
+                next
+            }
+            k = task SUBSEP id
+            if (k in open)
+                next
+            open[k] = id
+            inflight++
+            if (v >= 2147483648) {
+                fast_open++
+                fast_req[++fast_reqs] = ts + 0
+            } else {
+                if (std_open == 0)
+                    std_from = ts + 0
+                if (std_first == "")
+                    std_first = ts + 0
+                std_open++
+            }
+            if (fast_open == 0) {
+                if (inflight >= 2) {
+                    std_overlapped++
+                    if (inflight > std_max)
+                        std_max = inflight
+                }
+                next
+            }
+            if (inflight > max_inflight)
+                max_inflight = inflight
+            if (inflight >= 2) {
+                overlapped++
+                if (first_ts == "") {
+                    first_ts = ts
+                    first_set = ""
+                    for (o in open) {
+                        sep = (first_set == "") ? "" : ","
+                        first_set = first_set sep ownsvccmd(open[o])
+                    }
+                }
+            }
+            next
+        }
+        / scm_smc_done: / {
+            id = field("smc_id:")
+            if (id == "")
+                next
+            k = task SUBSEP id
+            if (k in open) {
+                delete open[k]
+                inflight--
+                if (hex(id) >= 2147483648)
+                    fast_open--
+                else {
+                    std_open--
+                    if (std_open == 0) {
+                        std_busy += ts - std_from
+                        std_last = ts + 0
+                    }
+                }
+            }
+            st = tolower(field("res_to_callee:"))
+            rest = st
+            sub(/^0x0*/, "", rest)
+            if (rest == "")
+                st = "0"
+            printf "CALL %s %s %s %d %s %s\n", cpu, id, fn(id), field("ret:"), st, (hex(id) >= 2147483648 ? "fast" : "std")
+            next
+        }
+        / scm_waitq_sleep: / {
+            sleeps++
+            sleep_at[field("smc_call_ctx:")] = NR
+            next
+        }
+        / scm_waitq_resume: / {
+            resumes++
+            resume_at[field("smc_call_ctx:")] = NR
+            next
+        }
+        END {
+            for (k in open)
+                printf "PENDING %s %s\n", open[k], fn(open[k])
+            for (c in sleep_at)
+                if (!(c in resume_at) || resume_at[c] < sleep_at[c])
+                    printf "UNRESUMED %s\n", c
+            printf "WAITQ %d %d %d %d\n", sleeps, resumes, wq_resume_req, wq_ctx_req
+            printf "OVERLAP %d %d %s %s %d %d\n", max_inflight, overlapped, (first_ts == "" ? "-" : first_ts), (first_set == "" ? "-" : first_set), std_overlapped, std_max
+            in_span = 0
+            if (std_last != "")
+                for (i = 1; i <= fast_reqs; i++)
+                    if (fast_req[i] >= std_first && fast_req[i] <= std_last)
+                        in_span++
+            printf "OPPORTUNITY %d %.6f %.6f\n", in_span, (std_last == "" ? 0 : std_last - std_first), std_busy
+        }
+    ' "$1"
+}
+
+###############################################################################
+# qcom_scm_download_mode_rewrite
+# Writes the current qcom_scm download_mode back unchanged. The driver then
+# reprograms the boot firmware's download mode through SCM calls, so this is a
+# userspace trigger for SCM calls that leaves the crash dump policy as it was.
+# Prints the mode. Returns 1 when the parameter is missing, unreadable or
+# rejects the write, and 2 when it reads back changed.
+###############################################################################
+qcom_scm_download_mode_rewrite() {
+    qsdr_param="${QCOM_SCM_PARAM_DIR:-/sys/module/qcom_scm/parameters}/download_mode"
+    qsdr_mode=$(cat "$qsdr_param" 2>/dev/null) || return 1
+    case "$qsdr_mode" in
+        ''|unknown*) return 1 ;;
+    esac
+    printf '%s\n' "$qsdr_mode" >"$qsdr_param" 2>/dev/null || return 1
+    [ "$(cat "$qsdr_param" 2>/dev/null)" = "$qsdr_mode" ] || return 2
+    printf '%s\n' "$qsdr_mode"
+}
+
+###############################################################################
+# qcom_scm_download_mode_calls <scm-dt-node>
+# Prints, one "svc:cmd" per line in two-digit hex, the SCM calls every
+# download_mode write makes in qcom_scm_set_download_mode(): an IO read and an
+# IO write of the TCSR register that qcom,dload-mode names, otherwise the
+# availability query for the boot service's set-download-mode call.
+###############################################################################
+qcom_scm_download_mode_calls() {
+    if [ -e "${1:-}/qcom,dload-mode" ]; then
+        printf '05:01\n05:02\n'
+    else
+        printf '06:01\n'
+    fi
+}
+
+###############################################################################
+# qcom_scm_log_errors <kernel-log> <output-file>
+# Saves the qcom_scm, QSEECOM and uefisecapp error lines of <kernel-log>, such
+# as probe failures, failed or unavailable download mode setting and call
+# timeouts, to <output-file>. A uefisecapp client whose probe fails with -16
+# lost the efivars registration to another provider (EFI runtime services or
+# the other TrustZone uefisecapp), which still serves EFI variables; those
+# lines go to <output-file>.efivars-busy instead. Returns 0 when it found an
+# error and 1 otherwise.
+###############################################################################
+qcom_scm_log_errors() {
+    grep -iE 'qcom_scm|qcom-scm|qseecom|qcuefi|uefisecapp' "$1" 2>/dev/null |
+        grep -iE 'fail|error|err:|unable|invalid|timeout|no available mechanism' >"$2.all" || true
+    grep -iE 'uefisecapp.*failed with error -16' "$2.all" >"$2.efivars-busy" || true
+    grep -viE 'uefisecapp.*failed with error -16' "$2.all" >"$2" || true
+    rm -f "$2.all"
+    [ -s "$2" ]
+}
+
+###############################################################################
+# qcom_uefisecapp_efivar [qtee]
+# Prints an EFI variable file whose reads go to the TrustZone uefisecapp, for
+# SCM calls on the uefisecapp path. Without an argument only the QSEECOM
+# client counts; with "qtee" the QTEE client qcom-tee-uefisecapp counts too,
+# whose reads are QTEE object invocations (qcom_scm_qtee_invoke_smc(), owner
+# TRUSTED_OS 50, svc 0x06). The variable is not read here, so a failing read
+# stays visible to the caller. Returns:
+#   0  qcom_qseecom_uefisecapp is bound, the variable path is printed
+#   1  no uefisecapp client serves efivarfs and none is waiting for it (no
+#      client device or no driver); without "qtee" also when the QTEE client
+#      qcom-tee-uefisecapp serves efivarfs
+#   2  a uefisecapp client is bound but efivarfs lists no variable
+#   3  a TrustZone uefisecapp client device exists, qcom_qseecom.uefisecapp.N
+#      on the auxiliary bus or the QTEE service qtee-svc-<UEFISECAPP_UUID> on
+#      the tee bus, and its driver is registered but bound neither: the probe
+#      failed, normally efivars_register() -EBUSY (-16) because the EFI runtime
+#      services registered efivars first, so efivarfs is served by them
+#   4  with "qtee": qcom-tee-uefisecapp is bound, the variable path is printed
+###############################################################################
+qcom_uefisecapp_efivar() {
+    qve_found=1
+    # Bound devices are links with a subsystem; the module link has none.
+    for qve_link in /sys/bus/auxiliary/drivers/qcom_qseecom_uefisecapp/*; do
+        if [ -L "$qve_link" ] && [ -e "$qve_link/subsystem" ]; then
+            qve_found=0
+            break
+        fi
+    done
+    if [ "$qve_found" -ne 0 ]; then
+        # qcom_qseecom names its client KBUILD_MODNAME.uefisecapp.<id>;
+        # qcomtee names its service qtee-svc-%pUb of the uefisecapp UUID.
+        qve_rc=1
+        for qve_dev in /sys/bus/auxiliary/devices/qcom_qseecom.uefisecapp.* \
+            /sys/bus/tee/devices/qtee-svc-01f95dcd-2d7e-58be-a143-8132a172db7d; do
+            [ -e "$qve_dev" ] || continue
+            if [ -e "$qve_dev/driver" ]; then
+                # Only the QTEE client can be bound here; it owns efivarfs,
+                # not the EFI runtime services.
+                [ "${1:-}" = qtee ] || return 1
+                qve_found=4
+                break
+            fi
+            case "$qve_dev" in
+                /sys/bus/auxiliary/*) qve_drv=/sys/bus/auxiliary/drivers/qcom_qseecom_uefisecapp ;;
+                *) qve_drv=/sys/bus/tee/drivers/qcom-tee-uefisecapp ;;
+            esac
+            [ ! -d "$qve_drv" ] || qve_rc=3
+        done
+        [ "$qve_found" -eq 4 ] || return "$qve_rc"
+    fi
+    for qve_var in /sys/firmware/efi/efivars/*; do
+        [ -f "$qve_var" ] || continue
+        printf '%s\n' "$qve_var"
+        return "$qve_found"
+    done
+    return 2
+}
+
+###############################################################################
+# qcom_qtee_bound
+# Returns 0 when the qcomtee driver is bound to the "qcomtee" platform device
+# that qcom_scm registers once QTEE answers its smcinvoke probe call
+# (qcom_scm_qtee_init()), so QTEE object invocations from the tee device are
+# SCM calls made through qcom_scm_qtee_invoke_smc() and
+# qcom_scm_qtee_callback_response() (owner TRUSTED_OS 50, svc 0x06).
+###############################################################################
+qcom_qtee_bound() {
+    [ -e /sys/bus/platform/drivers/qcomtee/qcomtee ]
+}
+
+# remoteproc_for_dt_node <dt-node-dir>
+# Prints the /sys/class/remoteproc entry registered by the device that was
+# probed from <dt-node-dir>. Returns 1 when no remote processor belongs to
+# the node and 3 when the argument is omitted.
+remoteproc_for_dt_node() {
+    [ -n "${1:-}" ] || return 3
+    rfdn_want=$(readlink -f "$1" 2>/dev/null) || return 1
+    for rfdn_path in /sys/class/remoteproc/remoteproc*; do
+        [ -e "$rfdn_path/device/of_node" ] || continue
+        rfdn_node=$(readlink -f "$rfdn_path/device/of_node" 2>/dev/null) || continue
+        [ "$rfdn_node" = "$rfdn_want" ] || continue
+        printf '%s\n' "$rfdn_path"
+        return 0
+    done
+    return 1
+}
+
+# remoteproc_boot_attempted <kernel-log> <remoteprocN>
+# Succeeds when the kernel log shows the remoteproc core starting the given
+# processor ("powering up" or "Booting fw image"), either at registration for
+# auto-booted processors or when started later. A processor whose driver does
+# not auto-boot it and that nothing has started has no such line. Returns 1
+# without a boot attempt and 3 for an unreadable log or missing argument.
+remoteproc_boot_attempted() {
+    [ -r "${1:-}" ] && [ -n "${2:-}" ] || return 3
+    grep -Eq -- "remoteproc $2: (powering up |Booting fw image )" "$1"
 }
 
 # Find the remoteproc path for a given firmware substring (e.g., "adsp", "cdsp", "gdsp").
@@ -8003,7 +10953,7 @@ DSP_ERROR_FILES
     fi
     log_file_with_label DSP-BOOT "$br_out/readiness.log"
     if [ -s "$br_out/fatal_errors.log" ]; then
-        log_file_with_label DSP-FATAL "$br_out/fatal_errors.log"
+        log_file_with_label_escaped DSP-FATAL "$br_out/fatal_errors.log"
     fi
     if [ "$br_access" != "available" ] && [ "$br_access" != "available/available" ]; then
         log_warn "$br_id: kernel crash history is incomplete, provide readable boot kernel logs"
@@ -8020,7 +10970,83 @@ remoteproc_restore_running() (
     start_remoteproc "$rrr_path" "$2" "$3"
 )
 
-# Stop remoteproc
+# remoteproc_state_summary
+# Print one line of name=state pairs for every remoteproc instance, for
+# example "adsp=running cdsp=running", or "none" without an instance.
+remoteproc_state_summary() {
+    rss_line=""
+    for rss_path in /sys/class/remoteproc/remoteproc*; do
+        [ -d "$rss_path" ] || continue
+        rss_name=""
+        [ -r "$rss_path/name" ] && IFS= read -r rss_name <"$rss_path/name"
+        rss_line="$rss_line ${rss_name:-${rss_path##*/}}=$(get_remoteproc_state "$rss_path")"
+    done
+    rss_line=${rss_line# }
+    printf '%s\n' "${rss_line:-none}"
+}
+
+# remoteproc_transitional_instances
+# Print "<name>=<state>" for every remoteproc instance whose state is
+# transitional: crashed (recovery is pending or running), deleted (the
+# instance is being unregistered, on kernels that report it), or an empty,
+# unreadable or unknown state. offline, running, suspended, attached and
+# detached are settled. The kernel also reports offline while the firmware
+# of an auto-booted processor loads, which sysfs cannot tell apart from a
+# stopped processor, and creates some devices only after running, so a
+# caller that needs the devices a processor creates must handle them
+# appearing later. Built on list_remoteproc_instances, run in a pipeline so
+# its globals stay in a subshell. Read-only. Returns 0 when an instance is
+# printed, 1 when none is.
+remoteproc_transitional_instances() {
+    list_remoteproc_instances "" | awk -F '|' '
+        $4 !~ /^(offline|running|suspended|attached|detached)$/ {
+            n = $2
+            if (n == "") { n = $1; sub(".*/", "", n) }
+            print n "=" ($4 == "" ? "<unreadable>" : $4)
+            found = 1
+        }
+        END { exit !found }
+    '
+}
+
+# device_remoteproc_owner <device-sysfs-path>
+# For a device created below a remote processor, such as a glink edge,
+# FastRPC context bank or GPR service, print "<remoteprocN> <name> <state>"
+# of the nearest remoteproc instance in the path. The path is only parsed,
+# so it may belong to a device that no longer exists. <name> and <state>
+# print as <gone> when the instance is no longer registered. Read-only.
+# Returns 0 when printed, 1 when the path is not below a remoteproc instance.
+device_remoteproc_owner() {
+    dro_rest=${1:-}
+    dro_id=""
+    while :; do
+        case "$dro_rest" in
+            */remoteproc/remoteproc[0-9]*) ;;
+            *) break ;;
+        esac
+        dro_rest=${dro_rest#*/remoteproc/}
+        dro_id=${dro_rest%%/*}
+    done
+    case "$dro_id" in
+        remoteproc[0-9]*) ;;
+        *) return 1 ;;
+    esac
+    dro_name="<gone>"
+    dro_state="<gone>"
+    if [ -d "/sys/class/remoteproc/$dro_id" ]; then
+        dro_name=""
+        dro_state=""
+        [ -r "/sys/class/remoteproc/$dro_id/name" ] && IFS= read -r dro_name <"/sys/class/remoteproc/$dro_id/name"
+        [ -r "/sys/class/remoteproc/$dro_id/state" ] && IFS= read -r dro_state <"/sys/class/remoteproc/$dro_id/state"
+    fi
+    printf '%s %s %s\n' "$dro_id" "${dro_name:-<unreadable>}" "${dro_state:-<unreadable>}"
+}
+
+# stop_remoteproc PATH [TIMEOUT] [POLL]
+# Stop a remote processor and wait until it is offline.
+# Returns: 0 once offline, 1 otherwise, with a warning when it is still running,
+# as the kernel only stops a remote processor on the release of its last
+# reference.
 stop_remoteproc() {
     rproc_path="$1"
     rproc_timeout="${2:-6}"
@@ -8041,9 +11067,19 @@ stop_remoteproc() {
  
     rproc_evidence=$(mktemp "$PWD/remoteproc-stop.XXXXXX") || return 1
     # shellcheck disable=SC2016 # Positional arguments belong to the child shell.
-    run_with_bounded_timeout_capture "$rproc_timeout" "$rproc_evidence" \
-        sh -c 'printf "%s\n" "$2" >"$1"' sh "$statef" stop || return 1
-    wait_remoteproc_state "$path" offline "$rproc_timeout" "$rproc_poll"
+    if ! run_with_bounded_timeout_capture "$rproc_timeout" "$rproc_evidence" \
+        sh -c 'printf "%s\n" "$2" >"$1"' sh "$statef" stop; then
+        bounded_timeout_log_wait_state REMOTEPROC-STOP "$rproc_evidence"
+        return 1
+    fi
+    if wait_remoteproc_state "$path" offline "$rproc_timeout" "$rproc_poll"; then
+        return 0
+    fi
+    if [ "$(get_remoteproc_state "$path")" = running ]; then
+        log_warn "stop_remoteproc: $path is still running: another user holds it," \
+            "e.g. after a \"start\" was written to it while it was already running"
+    fi
+    return 1
 }
  
 # Start remoteproc
@@ -8066,10 +11102,108 @@ start_remoteproc() {
  
     rproc_evidence=$(mktemp "$PWD/remoteproc-start.XXXXXX") || return 1
     # shellcheck disable=SC2016 # Positional arguments belong to the child shell.
-    run_with_bounded_timeout_capture "$rproc_timeout" "$rproc_evidence" \
-        sh -c 'printf "%s\n" "$2" >"$1"' sh "$statef" start || return 1
+    if ! run_with_bounded_timeout_capture "$rproc_timeout" "$rproc_evidence" \
+        sh -c 'printf "%s\n" "$2" >"$1"' sh "$statef" start; then
+        bounded_timeout_log_wait_state REMOTEPROC-START "$rproc_evidence"
+        return 1
+    fi
     wait_remoteproc_state "$path" running "$rproc_timeout" "$rproc_poll"
 }
+
+# remoteproc_debugfs_path <remoteproc-sysfs-path>
+# Print <debugfs>/remoteproc/<instance> for a remoteproc when debugfs is
+# mounted and the kernel created that directory. Does not mount debugfs.
+# Returns 0 when found, 1 otherwise.
+remoteproc_debugfs_path() {
+    rdp_root=$(socinfra_debugfs_root) || return 1
+    rdp_dir="$rdp_root/remoteproc/${1##*/}"
+    [ -d "$rdp_dir" ] || return 1
+    printf '%s\n' "$rdp_dir"
+}
+
+# remoteproc_parent_device <remoteproc-sysfs-path>
+# Print the name of the platform device that owns a remoteproc, which is the
+# device the remoteproc drivers and qcom_sysmon log against. Returns 1 when
+# the device link is missing.
+remoteproc_parent_device() {
+    [ -e "$1/device" ] || return 1
+    rpd_target=$(readlink -f "$1/device" 2>/dev/null) || return 1
+    [ -n "$rpd_target" ] || return 1
+    printf '%s\n' "${rpd_target##*/}"
+}
+
+# remoteproc_smp2p_device <remoteproc-sysfs-path>
+# Print the name of the qcom_smp2p device that carries the remote processor's
+# q6v5 interrupts, found through the device link that fw_devlink creates from
+# the processor's interrupts-extended. /proc/interrupts shows this name in
+# the chip column of each SMP2P interrupt. Returns 1 when no single SMP2P
+# supplier is linked, for example with fw_devlink=off.
+remoteproc_smp2p_device() {
+    rsd_parent=$(readlink -f "$1/device" 2>/dev/null) || return 1
+    [ -d "$rsd_parent" ] || return 1
+    rsd_found=""
+    for rsd_link in "$rsd_parent"/supplier:*; do
+        [ -e "$rsd_link" ] || continue
+        rsd_name=${rsd_link##*/supplier:}
+        rsd_name=${rsd_name#*:}
+        rsd_driver=$(readlink -f "/sys/bus/platform/devices/$rsd_name/driver" 2>/dev/null) || continue
+        [ "${rsd_driver##*/}" = qcom_smp2p ] || continue
+        [ -z "$rsd_found" ] || return 1
+        rsd_found=$rsd_name
+    done
+    [ -n "$rsd_found" ] || return 1
+    printf '%s\n' "$rsd_found"
+}
+
+# remoteproc_policy <remoteproc-sysfs-path> <recovery|coredump>
+# Print the recovery policy (enabled or disabled) or the coredump policy
+# (disabled, enabled or inline) from sysfs, falling back to debugfs on kernels
+# without the sysfs attribute. Returns 1 when neither is readable and 3 for
+# an unknown policy name.
+remoteproc_policy() {
+    case "$2" in
+        recovery|coredump) ;;
+        *) return 3 ;;
+    esac
+    rpol_file="$1/$2"
+    if [ ! -r "$rpol_file" ]; then
+        rpol_dir=$(remoteproc_debugfs_path "$1") || return 1
+        rpol_file="$rpol_dir/$2"
+        [ -r "$rpol_file" ] || return 1
+    fi
+    rpol_value=$(sed -n '1{s/[[:space:]]//g;p;}' "$rpol_file" 2>/dev/null)
+    [ -n "$rpol_value" ] || return 1
+    printf '%s\n' "$rpol_value"
+}
+
+# remoteproc_inject_crash <remoteproc-sysfs-path> [type]
+# Report a synthetic crash through the debugfs crash control, which calls
+# rproc_report_crash() and so runs the kernel crash handler and automatic
+# recovery. type is the enum rproc_crash_type value: 0 MMU fault, 1 watchdog
+# (default) or 2 fatal error. It does not raise a firmware interrupt.
+# Returns 0 when written, 1 when the write failed and 2 when the control is
+# unavailable.
+remoteproc_inject_crash() {
+    ric_dir=$(remoteproc_debugfs_path "$1") || return 2
+    [ -e "$ric_dir/crash" ] || return 2
+    ( printf '%s\n' "${2:-1}" >"$ric_dir/crash" ) 2>/dev/null
+}
+
+# remoteproc_name_selected <comma-list> <name>
+# Return 0 when <name> is in the comma-separated <comma-list>, or, with an
+# empty list, for every processor except modem, whose restart takes down the
+# cellular stack and so must be named explicitly. Returns 1 otherwise.
+remoteproc_name_selected() {
+    if [ -z "$1" ]; then
+        [ "$2" != modem ]
+        return
+    fi
+    case ",$1," in
+        *",$2,"*) return 0 ;;
+    esac
+    return 1
+}
+
 # Validate remoteproc running state with retries and logging
 validate_remoteproc_running() {
     fw_name="$1"
@@ -8197,6 +11331,75 @@ find_rpmsg_ctrl_for_rproc() (
     done
     return 1
 )
+
+# remoteproc_ipc_edge_channels <remoteproc-sysfs-path> <outfile>
+# Finds the GLINK or SMD edge that the Qualcomm remoteproc drivers register
+# below the remote processor's device while it runs, named
+# "<platform-device>:glink-edge" or "remoteprocN:smd-edge", and prints the
+# edge name. Writes "<edge> <channel>" to <outfile> for each rpmsg channel on
+# that edge. The transports only create a channel device once the remote side
+# opens the channel, so the list shows which channels the remote firmware
+# brought up. The per-edge control devices rpmsg_chrdev, rpmsg_ctrl and
+# rpmsg_ns are left out. Returns 0 with at least one channel, 1 when no edge
+# is registered, 2 when the edge has no channel and 3 for bad arguments.
+remoteproc_ipc_edge_channels() {
+    [ -n "${1:-}" ] && [ -n "${2:-}" ] || return 3
+    : >"$2" || return 3
+    riec_dir=$(readlink -f "$1" 2>/dev/null) || return 1
+    riec_edge=""
+    for riec_candidate in "$riec_dir"/*:glink-edge "$riec_dir"/*:smd-edge; do
+        [ -d "$riec_candidate" ] || continue
+        riec_edge=$riec_candidate
+        break
+    done
+    [ -n "$riec_edge" ] || return 1
+    riec_name=${riec_edge##*/}
+    for riec_channel in "$riec_edge/$riec_name".*; do
+        [ -d "$riec_channel" ] || continue
+        # Device names are <edge>.<channel>.<src>.<dst>.
+        riec_id=${riec_channel##*/}
+        riec_id=${riec_id#"$riec_name".}
+        riec_id=${riec_id%.*.*}
+        case "$riec_id" in
+            ''|rpmsg_chrdev|rpmsg_ctrl|rpmsg_ns)
+                continue
+                ;;
+        esac
+        printf '%s %s\n' "$riec_name" "$riec_id" >>"$2" || return 3
+    done
+    printf '%s\n' "$riec_name"
+    [ -s "$2" ] || return 2
+}
+
+###############################################################################
+# remoteproc_log_failure_evidence <remoteproc-path> <out-dir> [kernel-log]
+# Records and replays to stdout the evidence behind a remote processor
+# failure: its state, recovery setting and the devices registered under it,
+# and the lines of <kernel-log> that name its platform device or the
+# remoteproc instance. Always returns 0, so it never changes the verdict.
+###############################################################################
+remoteproc_log_failure_evidence() {
+    [ -d "$1" ] && [ -n "$2" ] || return 0
+    mkdir -p "$2" 2>/dev/null || return 0
+    rlfe_children=""
+    for rlfe_child in "$1"/*; do
+        [ -d "$rlfe_child" ] || continue
+        rlfe_children="${rlfe_children:+$rlfe_children }${rlfe_child##*/}"
+    done
+    {
+        printf 'state=%s\n' "$(cat "$1/state" 2>/dev/null || printf unreadable)"
+        printf 'recovery=%s\n' "$(cat "$1/recovery" 2>/dev/null || printf unreadable)"
+        printf 'children=%s\n' "${rlfe_children:-none}"
+    } >"$2/remoteproc-sysfs.txt"
+    log_file_with_label REMOTEPROC-SYSFS "$2/remoteproc-sysfs.txt"
+    [ -n "${3:-}" ] && [ -r "$3" ] || return 0
+    rlfe_dev=$(readlink -f "$1/device" 2>/dev/null) || rlfe_dev=""
+    grep -F -e "${1##*/}:" ${rlfe_dev:+-e "${rlfe_dev##*/}"} "$3" >"$2/remoteproc-kernel.log" 2>/dev/null || true
+    if [ -s "$2/remoteproc-kernel.log" ]; then
+        log_file_with_label REMOTEPROC-KLOG "$2/remoteproc-kernel.log" 20
+    fi
+    return 0
+}
 
 # rpmsg_validate_echo <remoteproc-path> <output-directory>
 # Run an explicitly configured image client against an existing named echo
@@ -9509,15 +12712,90 @@ scan_dmesg_errors() {
         else
             log_info "Kernel-log scan found non-benign module errors in $DMESG_ERRORS (history: $DMESG_HISTORY)"
         fi
-        while IFS= read -r line; do
-            log_info "[dmesg] $line"
-        done < "$DMESG_ERRORS"
+        log_file_with_label_escaped dmesg "$DMESG_ERRORS"
         return 0
     fi
     if [ "$DMESG_ACCESS_PROVIDER" = "dmesg" ]; then
         log_info "No relevant, non-benign errors for modules [$module_regex] in recent dmesg."
     else
         log_info "No relevant, non-benign errors for modules [$module_regex] in the captured kernel log."
+    fi
+    return 1
+}
+
+# kernel_fault_scan BASELINE_SNAPSHOT SNAPSHOT OUTPUT
+# Report kernel-wide fault signatures logged after a baseline kernel-log capture.
+# Inputs: two dmesg_snapshot.log files written by scan_dmesg_errors, BASELINE
+# taken before the operation under test and SNAPSHOT after it, and an output
+# path. SNAPSHOT lines newer than the last timestamped BASELINE line are matched
+# against faults that drivers do not tag with their own name: oopses, BUG and
+# WARNING splats, panics, lockups, RCU stalls, lockdep and refcount reports,
+# KASAN reports, SErrors, SMMU context faults and remote processor NoC errors.
+# Outputs: matching lines in OUTPUT.
+# Returns: 0 when faults are found, 1 when none are, and 2 when no fault is
+# found but the evidence is unavailable: a snapshot is unreadable or carries no
+# printk timestamps, or SNAPSHOT does not overlap BASELINE, so lines logged in
+# between may be missing.
+kernel_fault_scan() {
+    kfs_base="$1"
+    kfs_snap="$2"
+    kfs_out="$3"
+
+    if [ ! -r "$kfs_base" ] || [ ! -r "$kfs_snap" ]; then
+        return 2
+    fi
+    if ! : >"$kfs_out"; then
+        return 2
+    fi
+    if ! awk -v base="$kfs_base" '
+        function stamp(line) {
+            if (match(line, /^\[[[:space:]]*[0-9]+\.[0-9]+\]/)) {
+                return substr(line, 2, RLENGTH - 2) + 0
+            }
+            return -1
+        }
+        BEGIN {
+            last = -1
+            while ((getline line < base) > 0) {
+                t = stamp(line)
+                if (t >= 0) {
+                    last = t
+                }
+            }
+            if (last < 0) {
+                exit 2
+            }
+            first = -1
+            newest = -1
+        }
+        {
+            t = stamp($0)
+            if (t >= 0) {
+                if (first < 0) {
+                    first = t
+                }
+                newest = t
+            }
+            if (t <= last) {
+                next
+            }
+            if ($0 ~ /Internal error: |Unable to handle kernel |Kernel panic - |BUG: |WARNING: CPU: [0-9]+ PID: |soft lockup - |hard LOCKUP|rcu: .*(stall|self-detected)|possible (circular|recursive) locking|refcount_t: |KASAN: |SError Interrupt|Unhandled context fault|NOC ERROR/) {
+                print
+                found = 1
+            }
+        }
+        END {
+            # Without a fault, SNAPSHOT must still hold the last BASELINE
+            # line, or the kernel log was cleared or wrapped in between
+            if (!found && (last < 0 || first < 0 || first > last || newest < last)) {
+                exit 2
+            }
+        }
+    ' "$kfs_snap" >"$kfs_out"; then
+        return 2
+    fi
+    if [ -s "$kfs_out" ]; then
+        return 0
     fi
     return 1
 }
@@ -9737,6 +13015,39 @@ minkipc_prepare_test_packages() {
 
     log_pass "MinkIPC package set is ready on os=$mptp_os_id"
     return 0
+}
+
+###############################################################################
+# minkipc_smcinvoke_client_path [path]
+# Prints the MinkIPC smcinvoke_client to run. A non-empty path must itself be
+# executable, it is not replaced by another copy. Otherwise PATH is searched,
+# then the directories the MinkIPC packages install it in. Returns 1 when no
+# executable smcinvoke_client is found.
+###############################################################################
+minkipc_smcinvoke_client_path() {
+    if [ -n "${1:-}" ]; then
+        [ -f "$1" ] && [ -x "$1" ] || return 1
+        printf '%s\n' "$1"
+        return 0
+    fi
+    mscp_path=$(command -v smcinvoke_client 2>/dev/null) || mscp_path=""
+    case "$mscp_path" in
+        /*)
+            if [ -x "$mscp_path" ]; then
+                printf '%s\n' "$mscp_path"
+                return 0
+            fi
+            ;;
+    esac
+    for mscp_path in /usr/bin/smcinvoke_client /usr/sbin/smcinvoke_client \
+        /usr/local/bin/smcinvoke_client /usr/lib/minkipc/smcinvoke_client \
+        /usr/libexec/minkipc/smcinvoke_client; do
+        if [ -f "$mscp_path" ] && [ -x "$mscp_path" ]; then
+            printf '%s\n' "$mscp_path"
+            return 0
+        fi
+    done
+    return 1
 }
 
 # qrtr_runtime_present
@@ -10418,8 +13729,8 @@ rmtfs_runtime_cleanup() {
 # Detects and returns the first available media node (e.g., /dev/media0).
 # Returns failure if no media nodes are present.
 detect_media_node() {
-    for node in /dev/media*; do
-        if [ -e "$node" ]; then
+    for node in /dev/media[0-9]*; do
+        if [ -c "$node" ]; then
             printf '%s\n' "$node"
             return 0
         fi
@@ -10951,6 +14262,23 @@ platform_identity_matches() {
 isroot() { uid="$(id -u 2>/dev/null || echo 1)"; [ "$uid" -eq 0 ]; }
 
 iswritabledir() { d="$1"; [ -d "$d" ] && [ -w "$d" ]; }
+
+# file_create_error <file>
+# Create or truncate <file> the way a shell redirect does, which also fails on
+# a filesystem the kernel remounted read-only after an I/O error, where
+# "test -w" on the directory can still pass. A redirect that fails runs
+# nothing, so call this before a command whose stderr or result goes to
+# <file>, to tell an evidence directory that cannot be written from a failed
+# command. Prints nothing and returns 0 when <file> could be created, else
+# prints the shell's error text (e.g. "Read-only file system") and returns 1.
+# shellcheck disable=SC2317
+file_create_error() {
+    if fce_err=$( { : >"$1"; } 2>&1 ); then
+        return 0
+    fi
+    printf '%s\n' "${fce_err##*: }"
+    return 1
+}
 
 mountpointfor() {
   p="$1"
@@ -12348,6 +15676,50 @@ is_unsigned_number() {
     esac
 }
 
+# is_decimal_in_range <value> <min> <max>
+# Return 0 when <value> is a decimal integer without leading zeros from <min>
+# to <max>, otherwise 1. Values longer than nine digits are rejected before
+# any arithmetic, so long input cannot overflow the shell comparison.
+is_decimal_in_range() {
+    case "$1" in
+        ''|*[!0-9]*|0?*) return 1 ;;
+    esac
+    [ "${#1}" -le 9 ] && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
+}
+
+# sysfs_attr_read <file>
+# Print a sysfs attribute value with all whitespace removed. Returns 1 when
+# the attribute is missing or unreadable.
+sysfs_attr_read() {
+    sar_value=$(cat "$1" 2>/dev/null) || return 1
+    printf '%s\n' "$sar_value" | tr -d '[:space:]'
+}
+
+# sysfs_attr_write <file> <value> <error-file>
+# Write one value to a sysfs attribute. Returns the write status. On failure
+# <error-file> holds the kernel's errno string (such as "Invalid argument")
+# without the shell's script, line and printf prefix; it is empty on success.
+sysfs_attr_write() {
+    if saw_err=$( (printf '%s\n' "$2" >"$1") 2>&1); then
+        : >"$3"
+        return 0
+    fi
+    printf '%s\n' "$saw_err" | sed '$!d; s/.*: //' >"$3"
+    return 1
+}
+
+# sysfs_attr_write_verify <file> <value> <error-file> [settle-seconds]
+# Write a value, wait <settle-seconds> (default 1) and print the value read
+# back. Returns 0 when it reads back <value>, 1 when the write fails and 2
+# when the write succeeds but reads back something else.
+sysfs_attr_write_verify() {
+    sysfs_attr_write "$1" "$2" "$3" || return 1
+    sleep "${4:-1}"
+    sawv_value=$(sysfs_attr_read "$1" || printf 'unreadable\n')
+    printf '%s\n' "$sawv_value"
+    [ "$sawv_value" = "$2" ] || return 2
+}
+
 # Read the first line from a sysfs/procfs file.
 # shellcheck disable=SC2317
 read_first_line() {
@@ -12356,6 +15728,30 @@ read_first_line() {
     if [ -r "$file" ]; then
         sed -n '1p' "$file" 2>/dev/null
     fi
+}
+
+# read_last_line <file>
+# Print the last non-blank line of <file>, for example the final error a
+# tool wrote to its captured stderr. Prints nothing for an unreadable or
+# blank file.
+# shellcheck disable=SC2317
+read_last_line() {
+    [ -r "$1" ] || return 0
+    awk 'NF { last = $0 } END { if (last != "") print last }' "$1" 2>/dev/null
+}
+
+# online_cpu_count
+# Print the number of online CPUs listed by get_online_cpus, else of
+# /proc/cpuinfo processors, and 1 when neither is readable.
+online_cpu_count() {
+    occ_n=$(get_online_cpus 2>/dev/null | wc -l | tr -d ' ')
+    case "$occ_n" in
+        ''|0) occ_n=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || true) ;;
+    esac
+    case "$occ_n" in
+        ''|*[!0-9]*|0) occ_n=1 ;;
+    esac
+    printf '%s\n' "$occ_n"
 }
 
 # Expand Linux CPU list format.
@@ -12409,6 +15805,174 @@ cpu_in_list() {
     expand_cpu_list "$list" | grep -qx "$cpu"
 }
 
+# cpu_list_missing <cpu-list> <reference-cpu-list>
+# Print, one per line, the CPUs of a Linux CPU list (comma or newline
+# separated) that the reference list does not contain. Returns 0 when every
+# CPU is contained, 1 otherwise.
+# shellcheck disable=SC2317
+cpu_list_missing() {
+    clm_ref=$(expand_cpu_list "$2")
+    clm_missing=$(expand_cpu_list "$1" | while IFS= read -r clm_cpu; do
+        printf '%s\n' "$clm_ref" | grep -qx "$clm_cpu" || printf '%s\n' "$clm_cpu"
+    done)
+    [ -n "$clm_missing" ] || return 0
+    printf '%s\n' "$clm_missing"
+    return 1
+}
+
+# cpu_list_common <cpu-list> <cpu-list>
+# Print, one per line, the CPUs present in both Linux CPU lists.
+# shellcheck disable=SC2317
+cpu_list_common() {
+    clc_b=$(expand_cpu_list "$2")
+    expand_cpu_list "$1" | while IFS= read -r clc_cpu; do
+        if printf '%s\n' "$clc_b" | grep -qx "$clc_cpu"; then
+            printf '%s\n' "$clc_cpu"
+        fi
+    done
+}
+
+# kernel_isolation_expected_cpus <cpu-list> [boot-cpu]
+# Print, one per line, the CPUs that isolcpus= or nohz_full= with <cpu-list>
+# takes out of housekeeping on arm64: the list without the boot CPU (default
+# 0, the logical boot CPU). housekeeping_setup() (kernel/sched/isolation.c)
+# runs as a __setup handler from start_kernel(), before smp_prepare_cpus()
+# marks the secondary CPUs present, so a list that holds the boot CPU leaves
+# no present housekeeping CPU and the kernel keeps the boot CPU, warning
+# "using boot CPU". For nohz_full, tick_nohz_init() also clears the boot CPU
+# with CONFIG_PM_SLEEP_SMP ("NO_HZ: Clearing <cpu> from nohz_full range").
+# shellcheck disable=SC2317
+kernel_isolation_expected_cpus() {
+    expand_cpu_list "$1" | grep -vx "${2:-0}" || true
+}
+
+# cpu_mask_to_list <hex-mask>
+# Print, one per line in ascending order, the CPUs set in a kernel hexadecimal
+# CPU mask such as /proc/irq/default_smp_affinity ("7f", "1,00000000").
+# Returns 1 for an empty mask or one with a non-hexadecimal character.
+# shellcheck disable=SC2317
+cpu_mask_to_list() {
+    printf '%s\n' "$1" | tr -d ',[:space:]' | awk '
+        { hex = hex tolower($0) }
+        END {
+            if (hex == "" || hex ~ /[^0-9a-f]/) exit 1
+            n = length(hex)
+            for (i = n; i >= 1; i--) {
+                v = index("0123456789abcdef", substr(hex, i, 1)) - 1
+                for (b = 0; b < 4; b++) {
+                    if (v % 2) print (n - i) * 4 + b
+                    v = int(v / 2)
+                }
+            }
+        }'
+}
+
+# percpu_kthread_missing <name-regex> <cpu-list> <comm-file>
+# Print, one per line, the CPUs of <cpu-list> that have no per-CPU kernel
+# thread named "<name-regex>/<cpu>" in <comm-file>, a list of task command
+# names such as /proc/[0-9]*/comm. Returns 0 when every CPU has its thread.
+# shellcheck disable=SC2317
+percpu_kthread_missing() {
+    pkm_missing=$(expand_cpu_list "$2" | while IFS= read -r pkm_cpu; do
+        grep -Eqx "($1)/$pkm_cpu" "$3" 2>/dev/null || printf '%s\n' "$pkm_cpu"
+    done)
+    [ -n "$pkm_missing" ] || return 0
+    printf '%s\n' "$pkm_missing"
+    return 1
+}
+
+# irq_thread_inventory <comm-file> <interrupts-file>
+# For every numbered row of <interrupts-file>, a copy of /proc/interrupts,
+# print "<irq><TAB>threaded|unthreaded<TAB><actions>", threaded when
+# <comm-file> (task command names such as /proc/[0-9]*/comm) has an
+# "irq/<irq>-<name>" handler thread. <actions> is the full action name
+# column, such as "q6v5 fatal" or "ufshcd, foo", or "-" for a row without
+# one: show_interrupts() prints the per-CPU counts (one per CPUn header
+# column), the chip, the hwirq, Level or Edge and an optional "-<flow>"
+# name before it. Forced threading gives every handler a thread except
+# IRQF_NO_THREAD, IRQF_PERCPU and IRQF_ONESHOT ones
+# (irq_setup_forced_threading), and a handler nested in its parent
+# interrupt's thread (SMP2P, PMIC and GPIO expander children) never gets
+# one (__setup_irq), while any kernel threads handlers requested with
+# request_threaded_irq(). This is an inventory, not proof of forced
+# threading. Returns 1 when <interrupts-file> has no numbered row.
+# shellcheck disable=SC2317
+irq_thread_inventory() {
+    awk -v comm="$1" '
+        FILENAME == comm {
+            if ($0 ~ /^irq\/[0-9]+-/) {
+                n = $0
+                sub(/^irq\//, "", n)
+                sub(/-.*/, "", n)
+                threaded[n] = 1
+            }
+            next
+        }
+        !header_seen {
+            header_seen = 1
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^CPU[0-9]+$/) ncpu++
+            }
+            if (ncpu) next
+        }
+        $1 ~ /^[0-9]+:$/ {
+            irq = $1
+            sub(/:$/, "", irq)
+            # Skip the per-CPU counts, then the chip, hwirq, trigger and
+            # flow-handler columns that precede the action names.
+            i = 2
+            if (ncpu) {
+                i += ncpu
+            } else {
+                while (i <= NF && $i ~ /^[0-9]+$/) i++
+            }
+            i++
+            if (i <= NF && $i ~ /^[0-9]+$/) i++
+            if (i <= NF && ($i == "Level" || $i == "Edge")) i++
+            if (i <= NF && $i ~ /^-/) i++
+            actions = ""
+            gap = ""
+            for (; i <= NF; i++) {
+                actions = actions gap $i
+                gap = " "
+            }
+            printf "%s\t%s\t%s\n", irq, ((irq in threaded) ? "threaded" : "unthreaded"),
+                (actions == "" ? "-" : actions)
+            rows++
+        }
+        END {
+            exit !rows
+        }
+    ' "$1" "$2"
+}
+
+# irq_thread_inventory_summary <inventory-file> [max-listed]
+# Summarise irq_thread_inventory output on one line: "<threaded> of <rows>
+# numbered interrupts have an irq/<n>-<name> thread; without one:
+# <irq>(<actions>) ...", listing at most [max-listed] (default 20)
+# unthreaded rows followed by "and N more". Returns 1 when the file has no
+# row.
+# shellcheck disable=SC2317
+irq_thread_inventory_summary() {
+    awk -F '\t' -v max="${2:-20}" '
+        NF >= 2 {
+            rows++
+            if ($2 == "threaded") {
+                threaded++
+            } else if (++n <= max) {
+                list = list sep $1 "(" $3 ")"
+                sep = " "
+            }
+        }
+        END {
+            if (!rows) exit 1
+            printf "%d of %d numbered interrupts have an irq/<n>-<name> thread", threaded, rows
+            if (n) printf "; without one: %s%s", list, (n > max) ? " and " (n - max) " more" : ""
+            printf "\n"
+        }
+    ' "$1"
+}
+
 # Return online CPUs, one CPU index per line.
 # shellcheck disable=SC2317
 get_online_cpus() {
@@ -12454,6 +16018,103 @@ cpu_is_schedulable() {
     return 1
 }
 
+# cpuidle_hold_shallow <cpu> <restore-file>
+# Disable every cpuidle state of <cpu> deeper than state0 (WFI), so the CPU
+# and its cluster stay powered, for example while tracing it. Each previous
+# disable value is recorded in <restore-file> before it is changed, for
+# cpuidle_restore. Return 0 when deeper states are now disabled, 2 when the
+# CPU exposes no deeper state, 1 when a state could not be read or disabled.
+cpuidle_hold_shallow() {
+    ch_cpu=$1
+    ch_file=$2
+    : >"$ch_file" || return 1
+    ch_rc=2
+    for ch_state in /sys/devices/system/cpu/cpu"$ch_cpu"/cpuidle/state*; do
+        [ -e "$ch_state/disable" ] || continue
+        [ "${ch_state##*/}" = state0 ] && continue
+        ch_old=$(cat "$ch_state/disable" 2>/dev/null) || return 1
+        printf '%s %s\n' "$ch_state/disable" "$ch_old" >>"$ch_file" || return 1
+        if [ "$ch_old" != 1 ]; then
+            printf '1\n' 2>/dev/null >"$ch_state/disable" || return 1
+        fi
+        ch_rc=0
+    done
+    return "$ch_rc"
+}
+
+# cpuidle_restore <restore-file>
+# Write back the disable values recorded by cpuidle_hold_shallow. A missing
+# or empty file restores nothing. Return 1 when a value could not be written.
+cpuidle_restore() {
+    cr_rc=0
+    [ -s "$1" ] || return 0
+    while read -r cr_attr cr_value; do
+        [ -n "$cr_attr" ] || continue
+        printf '%s\n' "$cr_value" 2>/dev/null >"$cr_attr" || cr_rc=1
+    done <"$1"
+    return "$cr_rc"
+}
+
+# cpuidle_hold_shallow_online <restore-file>
+# Hold every online CPU out of its cpuidle states deeper than WFI, as
+# cpuidle_hold_shallow does for one CPU, so no CPU PM notifier runs while
+# trace flows through shared links and sinks. Every previous disable value is
+# recorded in <restore-file> for cpuidle_release. Return 0 when at least one
+# CPU was held, 2 when no online CPU exposes a deeper state, 1 when a state
+# could not be read or disabled (the states already changed stay recorded).
+cpuidle_hold_shallow_online() {
+    cho_file=$1
+    : >"$cho_file" || return 1
+    cho_rc=2
+    for cho_cpu in $(get_online_cpus); do
+        cpuidle_hold_shallow "$cho_cpu" "$cho_file.cpu"
+        cho_one=$?
+        cat "$cho_file.cpu" >>"$cho_file" 2>/dev/null || cho_one=1
+        case "$cho_one" in
+            0) [ "$cho_rc" -eq 1 ] || cho_rc=0 ;;
+            2) ;;
+            *) cho_rc=1 ;;
+        esac
+    done
+    rm -f "$cho_file.cpu"
+    return "$cho_rc"
+}
+
+# cpuidle_state_report <restore-file>
+# Print one line per CPU recorded by cpuidle_hold_shallow or
+# cpuidle_hold_shallow_online: "cpu<N>: <state>:<name> disable=<now>
+# before=<recorded>, ..." with the current and the recorded disable value of
+# every state.
+cpuidle_state_report() {
+    [ -s "$1" ] || return 0
+    while read -r csr_attr csr_old; do
+        [ -n "$csr_attr" ] || continue
+        csr_state=${csr_attr%/disable}
+        csr_cpu=${csr_attr#*/cpu/cpu}
+        csr_cpu=${csr_cpu%%/*}
+        csr_name=$(cat "$csr_state/name" 2>/dev/null) || csr_name=unknown
+        csr_now=$(cat "$csr_attr" 2>/dev/null) || csr_now=unreadable
+        printf 'cpu%s %s:%s disable=%s before=%s\n' "$csr_cpu" "${csr_state##*/}" "$csr_name" "$csr_now" "$csr_old"
+    done <"$1" | awk '
+        !($1 in row) { order[++n] = $1; row[$1] = "" }
+        { key = $1; $1 = ""; row[key] = row[key] (row[key] == "" ? "" : ", ") substr($0, 2) }
+        END { for (i = 1; i <= n; i++) print order[i] ": " row[order[i]] }
+    '
+}
+
+# cpuidle_release <restore-file> [report-file]
+# Restore the states recorded in <restore-file> and empty it, so a second
+# call, for example from an EXIT trap after the normal path, does nothing.
+# With [report-file], the restored states are written there in the
+# cpuidle_state_report format. Return 1 when a value could not be written;
+# the file is then kept for another attempt.
+cpuidle_release() {
+    [ -s "$1" ] || return 0
+    cpuidle_restore "$1" || return 1
+    [ -z "${2:-}" ] || cpuidle_state_report "$1" >"$2"
+    : >"$1"
+}
+
 # Return CPU online control path.
 # shellcheck disable=SC2317
 cpu_hotplug_control_file() {
@@ -12487,6 +16148,9 @@ cpu_hotplug_read_state() {
 # $2 - state: 0 or 1
 # $3 - action tag
 # $4 - output directory
+# Returns 0 for an accepted write, 1 for a rejected or timed-out write (its
+# error text on stdout), 2 when the error file cannot be created in out_dir
+# and the write was not made (the reason on stdout).
 # shellcheck disable=SC2317
 cpu_hotplug_write_state() {
     cpu_index="$1"
@@ -12497,6 +16161,12 @@ cpu_hotplug_write_state() {
     err_file="$out_dir/hotplug_cpu${cpu_index}_${action_tag}.err"
 
     rm -f "$err_file" 2>/dev/null
+    # The redirect below would fail before the write is made, which would
+    # read as a rejected request.
+    if ! cpu_evid_err=$(file_create_error "$err_file"); then
+        printf 'the evidence directory %s is not writable (%s)\n' "$out_dir" "${cpu_evid_err:-unknown error}"
+        return 2
+    fi
 
     cpu_write_timeout=6
     if [ "$cpu_state" = 0 ] && [ -n "${CPU_HOTPLUG_DEADLINE:-}" ]; then
@@ -12598,7 +16268,9 @@ cpu_hotplug_cleanup_registered() {
 #
 # Return:
 # 0 - offline request accepted
-# 1 - offline failed with non-EBUSY error
+# 1 - offline failed with a non-EBUSY error, the run deadline was reached, or
+#     the request was not made because the evidence directory is not
+#     writable (logged with log_fail)
 # 2 - offline returned EBUSY after retries; caller may defer and retry later
 # shellcheck disable=SC2317
 cpu_hotplug_try_offline_with_retry() {
@@ -12622,6 +16294,10 @@ cpu_hotplug_try_offline_with_retry() {
         if [ "$offline_rc" -eq 0 ]; then
             log_info "CPU$cpu_index offline request accepted on attempt $attempt"
             return 0
+        fi
+        if [ "$offline_rc" -eq 2 ]; then
+            log_fail "CPU$cpu_index offline request not made: $offline_output"
+            return 1
         fi
  
         log_warn "CPU$cpu_index offline attempt $attempt failed: ${offline_output:-<no stderr>}"
@@ -12889,6 +16565,554 @@ cpu_hotplug_log_topology() {
     fi
 }
 
+# cpu_hotplug_capable_cpus
+# Print, one per line, the online CPUs whose cpuN/online control exists and is
+# writable, i.e. the kernel marked them hot-pluggable (arm64 hides the control
+# when the enable method cannot disable the CPU, for example a CPU hosting a
+# resident Trusted OS). Returns 1 when no online CPU is hot-pluggable.
+# shellcheck disable=SC2317
+cpu_hotplug_capable_cpus() {
+    chcc_found=1
+    for chcc_cpu in $(get_online_cpus); do
+        if [ -w "$(cpu_hotplug_control_file "$chcc_cpu")" ]; then
+            printf '%s\n' "$chcc_cpu"
+            chcc_found=0
+        fi
+    done
+    return "$chcc_found"
+}
+
+# cpu_hotplug_boot_cpu_last <cpu>...
+# Print the CPUs space separated in the given order, with the boot CPU moved
+# to the end. Logical CPU 0 is the boot CPU (arm64 smp_setup_processor_id()
+# maps the booting core to it). Cycling it last keeps a boot CPU that fails
+# to come back from ending a pass before the other CPUs were cycled.
+# Returns 0.
+# shellcheck disable=SC2317
+cpu_hotplug_boot_cpu_last() {
+    chbl_rest=""
+    chbl_boot=""
+    for chbl_cpu in "$@"; do
+        if [ "$chbl_cpu" = 0 ]; then
+            chbl_boot=0
+        else
+            chbl_rest="${chbl_rest:+$chbl_rest }$chbl_cpu"
+        fi
+    done
+    printf '%s\n' "$chbl_rest${chbl_boot:+${chbl_rest:+ }$chbl_boot}"
+}
+
+# cpu_hotplug_without_boot_cpu <cpu>...
+# Print the CPUs space separated in the given order without the boot CPU
+# (logical CPU 0), for a suite that leaves it out unless selected. Returns 0
+# when the boot CPU was in the list, 1 when it was not.
+# shellcheck disable=SC2317
+cpu_hotplug_without_boot_cpu() {
+    chwb_rest=""
+    chwb_found=1
+    for chwb_cpu in "$@"; do
+        if [ "$chwb_cpu" = 0 ]; then
+            chwb_found=0
+        else
+            chwb_rest="${chwb_rest:+$chwb_rest }$chwb_cpu"
+        fi
+    done
+    printf '%s\n' "$chwb_rest"
+    return "$chwb_found"
+}
+
+# cpu_hotplug_boot_cpu_lost [cpu]...
+# Print why the run left the system degraded and return 0 when the boot CPU
+# (logical CPU 0) has an online control that reads 0. Call it after restoring
+# the CPUs, with the CPUs the run cycled: a boot CPU the run did not cycle
+# was not lost by it. Returns 1 when the boot CPU is online, not
+# hot-pluggable, or not among the given CPUs.
+# shellcheck disable=SC2317
+cpu_hotplug_boot_cpu_lost() {
+    if [ "$#" -gt 0 ]; then
+        case " $* " in
+            *" 0 "*) ;;
+            *) return 1 ;;
+        esac
+    fi
+    [ -e "$(cpu_hotplug_control_file 0)" ] || return 1
+    [ "$(cpu_hotplug_read_state 0)" = 0 ] || return 1
+    printf 'the boot CPU0 is still offline, it stays offline until reboot and later tests in this boot run without it\n'
+}
+
+# cpu_hotplug_boot_cpu_offline_note <online-cpu-list>
+# Print a note and return 0 when the boot CPU (logical CPU 0) has an online
+# control but is not in <online-cpu-list>, the online mask at the start of a
+# run: an earlier test of this boot left it offline, and this run cannot
+# cycle it. Returns 1 otherwise.
+# shellcheck disable=SC2317
+cpu_hotplug_boot_cpu_offline_note() {
+    [ -e "$(cpu_hotplug_control_file 0)" ] || return 1
+    ! expand_cpu_list "$1" | grep -qx 0 || return 1
+    printf 'the boot CPU0 is offline before the run (online CPUs %s): it was taken offline earlier in this boot, and this run does not cycle it\n' "$1"
+}
+
+# cpu_hotplug_timed_write <cpu> <0|1> <result-file> <timeout-seconds> [control-file]
+# Write the CPU online control in a bounded child shell that reads the clock
+# right before and after the write, so the 1 s polling of the timeout helper
+# does not enter the measurement. [control-file] replaces cpuN/online, used to
+# calibrate the clock and shell overhead against a regular file.
+# Stdout: elapsed nanoseconds. Stderr: the write error text.
+# Returns: 0 for an accepted write, 1 for a rejected write or a missing
+# nanosecond clock, 2 when <result-file>.err cannot be created (the
+# evidence directory is not writable) and the write was not made, 124 when
+# the write did not return within the timeout.
+# Side effects: replaces <result-file> and <result-file>.err/.process.
+# shellcheck disable=SC2317
+cpu_hotplug_timed_write() {
+    chtw_file="${5:-$(cpu_hotplug_control_file "$1")}"
+    chtw_result="$3"
+    rm -f "$chtw_result" "$chtw_result.err"
+    if ! chtw_evid=$(file_create_error "$chtw_result.err"); then
+        printf 'the evidence directory %s is not writable (%s), the write of %s to %s was not made\n' "$(dirname "$chtw_result")" "${chtw_evid:-unknown error}" "$2" "$chtw_file" >&2
+        return 2
+    fi
+    # shellcheck disable=SC2016 # Positional arguments belong to the child shell.
+    run_with_bounded_timeout_capture "$4" "$chtw_result.process" sh -c '
+        t0=$(date +%s%N)
+        printf "%s\n" "$2" >"$1"
+        rc=$?
+        t1=$(date +%s%N)
+        printf "%s %s %s\n" "$rc" "$t0" "$t1" >"$3"
+    ' sh "$chtw_file" "$2" "$chtw_result" 2>"$chtw_result.err"
+    chtw_status=$?
+    if [ "$chtw_status" -eq 124 ]; then
+        {
+            printf 'the write of %s to %s did not return within %s s\n' "$2" "$chtw_file" "$4"
+            bounded_timeout_log_wait_state "CPU$1-online-write" "$chtw_result.process"
+        } >&2
+        return 124
+    fi
+    chtw_line=$(cat "$chtw_result" 2>/dev/null)
+    # shellcheck disable=SC2086 # Split "rc t0 t1".
+    set -- $chtw_line
+    case "${1:-}:${2:-}:${3:-}" in
+        0:*[!0-9:]*|0::*|0:*:)
+            printf 'no nanosecond clock (date +%%s%%N gave "%s")\n' "$chtw_line" >&2
+            return 1
+            ;;
+        0:*)
+            awk -v s="$2" -v e="$3" 'BEGIN { printf "%.0f\n", e - s }'
+            return 0
+            ;;
+    esac
+    cat "$chtw_result.err" >&2
+    return 1
+}
+
+# cpu_run_pinned_probe <cpu>
+# Run a short task with its affinity restricted to <cpu> and print the CPU the
+# task was running on, from field 39 of its own /proc/self/stat. Returns 0 when
+# the task ran on <cpu>, 1 when it ran elsewhere or could not be started, and
+# 2 when taskset is missing.
+# shellcheck disable=SC2317
+cpu_run_pinned_probe() {
+    command -v taskset >/dev/null 2>&1 || return 2
+    # shellcheck disable=SC2016 # $39 is an awk field of the pinned task's stat.
+    crpp_ran=$(taskset -c "$1" awk '{ print $39 }' /proc/self/stat 2>/dev/null) || return 1
+    printf '%s\n' "${crpp_ran:-none}"
+    [ "$crpp_ran" = "$1" ]
+}
+
+# cpu_hotplug_cycle_once <cpu> <write-dir>
+# Take a CPU offline and back online and check both states: cpuN/online, the
+# online mask, that a pinned task cannot run on the offline CPU and runs on it
+# again once online, and that its CPUFreq policy drops it from affected_cpus
+# while offline, and that MIDR_EL1 reads the same once the CPU is back (the
+# identification the kernel's errata and feature checks rely on). Offline
+# retries EBUSY 3 times, 1 s apart. The caller records
+# the CPU with cpu_hotplug_record_offlined_cpu first, so its cleanup restores
+# it, because this helper is usually run in a command substitution.
+# Stdout: the failure reason. Returns 0 when every check passed, 1 otherwise.
+# Side effects: request logs under <write-dir>, CPU left online on success.
+# shellcheck disable=SC2317
+cpu_hotplug_cycle_once() {
+    chco_cpu="$1"
+    chco_dir="$2"
+    chco_log="$chco_dir/cpu$chco_cpu-offline.log"
+    chco_pol=$(readlink -f "/sys/devices/system/cpu/cpu$chco_cpu/cpufreq" 2>/dev/null || true)
+    chco_midr=$(cpu_midr_el1 "$chco_cpu" || true)
+    if ! chco_evid=$(file_create_error "$chco_log"); then
+        printf 'offline request not made: the evidence directory %s is not writable (%s)\n' "$chco_dir" "${chco_evid:-unknown error}"
+        return 1
+    fi
+    if ! cpu_hotplug_try_offline_with_retry "$chco_cpu" 3 1 "$chco_dir" >"$chco_log" 2>&1; then
+        printf 'offline request failed: %s\n' "$(grep -E 'FAIL|WARN' "$chco_log" | tail -n 1 | sed 's/^.*\] *//')"
+        return 1
+    fi
+    chco_state=$(cpu_hotplug_read_state "$chco_cpu")
+    if [ "$chco_state" != 0 ]; then
+        printf 'cpu%s/online reads "%s" after offline\n' "$chco_cpu" "$chco_state"
+        return 1
+    fi
+    if cpu_hotplug_in_online_mask "$chco_cpu"; then
+        printf 'still in the online mask after offline\n'
+        return 1
+    fi
+    if cpu_run_pinned_probe "$chco_cpu" >/dev/null; then
+        printf 'a task pinned to the offline CPU still ran on it\n'
+        return 1
+    fi
+    if [ -n "$chco_pol" ] && [ -r "$chco_pol/affected_cpus" ]; then
+        chco_aff=$(read_first_line "$chco_pol/affected_cpus")
+        case " $chco_aff " in
+            *" $chco_cpu "*)
+                printf 'CPUFreq %s still lists the offline CPU in affected_cpus (%s)\n' "${chco_pol##*/}" "$chco_aff"
+                return 1
+                ;;
+        esac
+    fi
+    chco_out=$(cpu_hotplug_write_state "$chco_cpu" 1 online "$chco_dir" 2>&1)
+    case $? in
+        0) ;;
+        2)
+            printf 'online request not made: %s\n' "$chco_out"
+            return 1
+            ;;
+        *)
+            printf 'online request failed: %s\n' "${chco_out:-no error text}"
+            return 1
+            ;;
+    esac
+    chco_state=$(cpu_hotplug_read_state "$chco_cpu")
+    if [ "$chco_state" != 1 ]; then
+        printf 'cpu%s/online reads "%s" after online\n' "$chco_cpu" "$chco_state"
+        return 1
+    fi
+    if ! cpu_hotplug_in_online_mask "$chco_cpu"; then
+        printf 'missing from the online mask after online\n'
+        return 1
+    fi
+    if ! chco_ran=$(cpu_run_pinned_probe "$chco_cpu"); then
+        printf 'a task pinned to the restored CPU ran on CPU%s, scheduling did not resume on it\n' "${chco_ran:-none}"
+        return 1
+    fi
+    if [ -n "$chco_midr" ]; then
+        chco_midr_now=$(cpu_midr_el1 "$chco_cpu" || printf 'unreadable\n')
+        if [ "$chco_midr_now" != "$chco_midr" ]; then
+            printf 'MIDR_EL1 reads %s after online but %s before offline, the CPU came back with different identification\n' "$chco_midr_now" "$chco_midr"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+# cpufreq_cpu_policy_state <cpu>
+# Print one line describing the CPUFreq policy of <cpu>:
+# "policy=<name> governor=<g> min=<kHz> max=<kHz> hw_min=<kHz> hw_max=<kHz> affected=<cpus>"
+# with affected CPUs joined by commas. Returns 2 when the CPU has no policy.
+# shellcheck disable=SC2317
+cpufreq_cpu_policy_state() {
+    ccps_dir="/sys/devices/system/cpu/cpu$1/cpufreq"
+    [ -d "$ccps_dir" ] || return 2
+    ccps_policy=$(readlink -f "$ccps_dir" 2>/dev/null || printf '%s\n' "$ccps_dir")
+    printf 'policy=%s governor=%s min=%s max=%s hw_min=%s hw_max=%s affected=%s\n' \
+        "${ccps_policy##*/}" \
+        "$(read_first_line "$ccps_dir/scaling_governor")" \
+        "$(read_first_line "$ccps_dir/scaling_min_freq")" \
+        "$(read_first_line "$ccps_dir/scaling_max_freq")" \
+        "$(read_first_line "$ccps_dir/cpuinfo_min_freq")" \
+        "$(read_first_line "$ccps_dir/cpuinfo_max_freq")" \
+        "$(read_first_line "$ccps_dir/affected_cpus" | tr ' ' ',')"
+}
+
+# cpufreq_policies_cap_min <state-file>
+# Cap scaling_max_freq of every CPUFreq policy at its cpuinfo_min_freq, so the
+# CPUs and any bandwidth vote tied to their OPPs drop to the lowest level. The
+# original limits are recorded in <state-file> ("<policy-dir> <kHz>" lines)
+# the first time; later calls keep them. Undo with
+# cpufreq_policies_restore_max. The CPU sysfs root is CPUFREQ_SYS_CPU_ROOT
+# when set (e.g. for a test fixture). Return 2 when there is no policy, 1 when
+# a limit cannot be read or written.
+cpufreq_policies_cap_min() {
+    cpcm_found=0
+    [ -s "$1" ] || : >"$1" || return 1
+    for cpcm_p in "${CPUFREQ_SYS_CPU_ROOT:-/sys/devices/system/cpu}"/cpufreq/policy[0-9]*; do
+        [ -r "$cpcm_p/scaling_max_freq" ] || continue
+        cpcm_found=1
+        cpcm_min=$(read_first_line "$cpcm_p/cpuinfo_min_freq")
+        is_unsigned_number "$cpcm_min" || return 1
+        if ! grep -q "^$cpcm_p " "$1" 2>/dev/null; then
+            cpcm_max=$(read_first_line "$cpcm_p/scaling_max_freq")
+            is_unsigned_number "$cpcm_max" || return 1
+            printf '%s %s\n' "$cpcm_p" "$cpcm_max" >>"$1" || return 1
+        fi
+        printf '%s\n' "$cpcm_min" >"$cpcm_p/scaling_max_freq" 2>/dev/null || return 1
+        [ "$(read_first_line "$cpcm_p/scaling_max_freq")" -le "$cpcm_min" ] 2>/dev/null || return 1
+    done
+    [ "$cpcm_found" -eq 1 ] || return 2
+    return 0
+}
+
+# cpufreq_policies_restore_max <state-file>
+# Write back the scaling_max_freq values cpufreq_policies_cap_min recorded.
+# The state file is kept, so caps can be applied again. scaling_max_freq reads
+# back the effective limit, which a thermal cap may hold lower, so only the
+# write is checked. Return 1 when a value cannot be written, 0 when there is
+# nothing to restore.
+cpufreq_policies_restore_max() {
+    [ -s "$1" ] || return 0
+    cprm_rc=0
+    while read -r cprm_p cprm_max; do
+        [ -n "$cprm_p" ] || continue
+        printf '%s\n' "$cprm_max" >"$cprm_p/scaling_max_freq" 2>/dev/null || cprm_rc=1
+    done <"$1"
+    return "$cprm_rc"
+}
+
+# cpufreq_policy_set_range <policy-dir> <min-kHz> <max-kHz>
+# Set scaling_min_freq and scaling_max_freq of one CPUFreq policy in an order
+# the kernel accepts from any current range: the minimum first drops to
+# cpuinfo_min_freq, then the maximum and the minimum are written. Equal
+# values pin the policy at one frequency. Returns 1 when a write fails.
+cpufreq_policy_set_range() {
+    [ -w "${1:-}/scaling_min_freq" ] && [ -w "$1/scaling_max_freq" ] || return 1
+    cpsr_floor=$(read_first_line "$1/cpuinfo_min_freq")
+    if [ -n "$cpsr_floor" ]; then
+        printf '%s\n' "$cpsr_floor" >"$1/scaling_min_freq" 2>/dev/null || return 1
+    fi
+    printf '%s\n' "$3" >"$1/scaling_max_freq" 2>/dev/null || return 1
+    printf '%s\n' "$2" >"$1/scaling_min_freq" 2>/dev/null || return 1
+}
+
+# cpufreq_policy_spread_freqs <policy-dir> <count>
+# Print up to <count> frequencies (kHz) of the policy's
+# scaling_available_frequencies, ascending, spread evenly and always including
+# the lowest and the highest. scaling_boost_frequencies count only while boost
+# is enabled (the policy's or the global cpufreq boost file reads 1): with
+# boost off the kernel leaves them out of cpuinfo_max_freq and clamps a
+# scaling_max_freq write to the highest non-boost frequency. Returns 1 when
+# the policy lists no frequency.
+cpufreq_policy_spread_freqs() {
+    cpsf_boost=""
+    if [ "$(read_first_line "${1:-}/boost" 2>/dev/null)" = 1 ] ||
+       [ "$(read_first_line /sys/devices/system/cpu/cpufreq/boost 2>/dev/null)" = 1 ]; then
+        cpsf_boost="$1/scaling_boost_frequencies"
+    fi
+    cat "${1:-}/scaling_available_frequencies" ${cpsf_boost:+"$cpsf_boost"} 2>/dev/null |
+        tr ' ' '\n' | awk '$1 ~ /^[0-9]+$/' | sort -n -u | awk -v want="${2:-8}" '
+            {
+                f[++n] = $1
+            }
+            END {
+                if (n == 0) {
+                    exit 1
+                }
+                if (want < 2 || n <= want) {
+                    for (i = 1; i <= n; i++) {
+                        print f[i]
+                    }
+                    exit 0
+                }
+                last = 0
+                for (k = 0; k < want; k++) {
+                    i = 1 + int(k * (n - 1) / (want - 1) + 0.5)
+                    if (i != last) {
+                        print f[i]
+                    }
+                    last = i
+                }
+            }
+        '
+}
+
+# cpufreq_limit_churn_start <state-file> <period-ms> <seconds> <log-file>
+# Start one background process that alternates cpufreq_policies_cap_min and
+# cpufreq_policies_restore_max on every CPUFreq policy each <period-ms> until a
+# monotonic deadline <seconds> away, so CPU DVFS, and the interconnect votes
+# that qcom-cpufreq-hw ties to the CPU OPPs, keep changing while a test runs.
+# The limits end restored, also when the process is stopped with TERM. Writes
+# "toggles=<n> failures=<n>" to <log-file> when it exits, and exits 1 when a
+# limit could not be written. Sets CPUFREQ_CHURN_PID. Call it directly, not in
+# a command substitution. Returns 2 when there is no CPUFreq policy, 3 for
+# invalid input.
+# shellcheck disable=SC2034 # CPUFREQ_CHURN_PID is read by the calling suite.
+cpufreq_limit_churn_start() {
+    CPUFREQ_CHURN_PID=""
+    is_unsigned_number "${2:-}" && is_unsigned_number "${3:-}" && [ -n "${4:-}" ] || return 3
+    [ "$2" -gt 0 ] || return 3
+    set -- "$1" "$(awk -v ms="$2" 'BEGIN { printf "%.3f", ms / 1000 }')" "$3" "$4"
+    for clcs_p in "${CPUFREQ_SYS_CPU_ROOT:-/sys/devices/system/cpu}"/cpufreq/policy[0-9]*; do
+        [ -w "$clcs_p/scaling_max_freq" ] && break
+        clcs_p=""
+    done
+    [ -n "$clcs_p" ] || return 2
+    (
+        clcc_toggles=0
+        clcc_fail=0
+        trap 'cpufreq_policies_restore_max "$1" || clcc_fail=$((clcc_fail + 1)); printf "toggles=%s failures=%s\n" "$clcc_toggles" "$clcc_fail" >"$4"; exit $((clcc_fail > 0))' TERM
+        clcc_end=$(($(get_monotonic_seconds) + $3))
+        while [ "$(get_monotonic_seconds)" -lt "$clcc_end" ]; do
+            cpufreq_policies_cap_min "$1" >/dev/null 2>&1 || clcc_fail=$((clcc_fail + 1))
+            sleep "$2" 2>/dev/null || sleep 1
+            cpufreq_policies_restore_max "$1" >/dev/null 2>&1 || clcc_fail=$((clcc_fail + 1))
+            sleep "$2" 2>/dev/null || sleep 1
+            clcc_toggles=$((clcc_toggles + 1))
+        done
+        printf 'toggles=%s failures=%s\n' "$clcc_toggles" "$clcc_fail" >"$4"
+        [ "$clcc_fail" -eq 0 ]
+    ) >/dev/null 2>&1 &
+    CPUFREQ_CHURN_PID=$!
+    return 0
+}
+
+# cpuidle_cpu_state_signature <cpu>
+# Print the cpuidle states of <cpu> as "<name>:<disable>" words in state order
+# on one line. Returns 2 when the CPU has no cpuidle states.
+# shellcheck disable=SC2317
+cpuidle_cpu_state_signature() {
+    ccss_out=""
+    for ccss_dir in /sys/devices/system/cpu/cpu"$1"/cpuidle/state[0-9]*; do
+        [ -d "$ccss_dir" ] || continue
+        ccss_out="$ccss_out $(read_first_line "$ccss_dir/name"):$(read_first_line "$ccss_dir/disable")"
+    done
+    [ -n "$ccss_out" ] || return 2
+    printf '%s\n' "${ccss_out# }"
+}
+
+# cpuidle_cpu_usage_total <cpu>
+# Print the sum of the usage counters of every cpuidle state of <cpu>.
+# Returns 2 when the CPU has no cpuidle states.
+# shellcheck disable=SC2317
+cpuidle_cpu_usage_total() {
+    set -- /sys/devices/system/cpu/cpu"$1"/cpuidle/state[0-9]*/usage
+    [ -r "$1" ] || return 2
+    cat "$@" 2>/dev/null | awk '{ s += $1 } END { printf "%.0f\n", s }'
+}
+
+# cpu_cluster_key <cpu>
+# Print the cluster a CPU belongs to: "cluster<id>" from a set
+# topology/cluster_id, else the CPUFreq policy name, else "package<id>", else "unknown".
+# shellcheck disable=SC2317
+cpu_cluster_key() {
+    cck_dir="/sys/devices/system/cpu/cpu$1"
+    cck_id=$(read_first_line "$cck_dir/topology/cluster_id")
+    # An unset cluster_id reads -1, or 65535 on kernels printing it unsigned.
+    if is_unsigned_number "$cck_id" && [ "$cck_id" != 65535 ]; then
+        printf 'cluster%s\n' "$cck_id"
+        return 0
+    fi
+    if [ -d "$cck_dir/cpufreq" ]; then
+        cck_policy=$(readlink -f "$cck_dir/cpufreq" 2>/dev/null || true)
+        if [ -n "$cck_policy" ]; then
+            printf '%s\n' "${cck_policy##*/}"
+            return 0
+        fi
+    fi
+    cck_id=$(read_first_line "$cck_dir/topology/physical_package_id")
+    if is_unsigned_number "$cck_id"; then
+        printf 'package%s\n' "$cck_id"
+        return 0
+    fi
+    printf 'unknown\n'
+}
+
+# cpu_hotplug_scan_kernel_faults <kernel-log> <output-file> [other-faults-file]
+# Save to <output-file> the CPU hotplug, PSCI and cpuidle failure messages of
+# arm64 smp.c and psci.c, kernel/cpu.c and cpuidle-psci.c, lockup, stall and
+# hung task reports, and the BUG/WARNING/Oops blocks whose header or stack
+# names the hotplug, idle or CPU bring-up path (kernel_log_filter_faults).
+# Fault headers in <kernel-log> without such attribution, for example a
+# driver warning raised from its own worker, go to [other-faults-file] so
+# the caller can report them without blaming hotplug.
+# Returns 0 when <output-file> is not empty, 1 when the log is clean.
+# shellcheck disable=SC2317
+cpu_hotplug_scan_kernel_faults() {
+    chskf_stack='cpuhp|_cpu_(up|down)|cpu_(up|down|die)|cpu_startup_entry|takedown_cpu|secondary_start_kernel|__secondary_switched|do_idle|cpuidle|psci|smpboot|sched_cpu_|migration_cpu|multi_cpu_stop|stop_machine|tick_nohz|tick_cpu_dying|hrtimers_(prepare|dead|cpu)|timers_(prepare|dead)_cpu|rcutree_|rcu_report_dead|workqueue_(online|offline)_cpu|irq_migrate|irq_affinity_online|ct_(idle|kernel)_'
+    grep -E 'CPU[0-9]+: failed to (boot|come online)|failed to boot CPU[0-9]+|CPU[0-9]+: failed in unknown state|CPU[0-9]+: died during early boot|may not have shut down cleanly|CPU[0-9]+: is stuck in kernel|CPU[0-9]+: will not boot|CPU[0-9]+ failed to report (dead|alive) state|Failed to offline CPU|CPU [0-9]+ (UP|DOWN) state .* failed|failed to PSCI idle|CPUidle PSCI: .*[Ff]ailed|Error taking CPU[0-9]+ (up|down)|blocked for more than|soft lockup|hard LOCKUP|rcu: INFO: .*stall|detected stalls? on CPUs|self-detected stall|workqueue lockup' \
+        "$1" >"$2" 2>/dev/null
+    kernel_log_filter_faults "$1" "$chskf_stack" >>"$2" 2>/dev/null || true
+    if [ -n "${3:-}" ]; then
+        grep -E 'BUG:|WARNING:|Oops|Internal error:|Unable to handle kernel|Kernel panic|kernel BUG at' "$1" 2>/dev/null |
+            grep -vxF -f "$2" >"$3" 2>/dev/null || true
+    fi
+    [ -s "$2" ]
+}
+
+# numeric_min_median_max <file>
+# Print "<count> <min> <median> <max>" for the numbers in <file>, one per line,
+# with three decimals. Returns 1 when the file has no number.
+# shellcheck disable=SC2317
+numeric_min_median_max() {
+    grep -E '^[0-9]+(\.[0-9]+)?$' "$1" 2>/dev/null | sort -n | awk '
+        { v[NR] = $1 }
+        END {
+            if (NR == 0) exit 1
+            if (NR % 2) med = v[(NR + 1) / 2]
+            else med = (v[NR / 2] + v[NR / 2 + 1]) / 2
+            printf "%d %.3f %.3f %.3f\n", NR, v[1], med, v[NR]
+        }'
+}
+
+# numeric_min_median_max_censored <file>
+# Like numeric_min_median_max for lines that are a number or a right-censored
+# ">number" (the true value is above it, e.g. an event that did not happen
+# within a window). Censored values rank above every plain value, ordered by
+# their bound. Prints "<count> <min> <median> <max>"; a value that is, or
+# that averages, a censored one is printed with a ">" prefix and is a lower
+# bound. Returns 1 when the file holds no value.
+numeric_min_median_max_censored() {
+    grep -E '^>?[0-9]+(\.[0-9]+)?$' "$1" 2>/dev/null | awk '
+        { c = (substr($1, 1, 1) == ">"); v = c ? substr($1, 2) + 0 : $1 + 0; printf "%d %s\n", c, v }
+    ' | sort -k1,1n -k2,2n | awk '
+        { c[NR] = $1; v[NR] = $2 }
+        function show(x, cen) { return sprintf("%s%.3f", cen ? ">" : "", x) }
+        END {
+            if (NR == 0) exit 1
+            if (NR % 2) {
+                m = (NR + 1) / 2
+                med = show(v[m], c[m])
+            } else {
+                m = NR / 2
+                med = show((v[m] + v[m + 1]) / 2, c[m] || c[m + 1])
+            }
+            printf "%d %s %s %s\n", NR, show(v[1], c[1]), med, show(v[NR], c[NR])
+        }'
+}
+
+# tsv_group_summary <tsv-file> <value-column> <key-column>...
+# For a tab-separated file with a header row, print one line per distinct
+# combination of the key columns: "<keys> rows=N <value-name> min=X avg=Y
+# max=Z" over the rows whose value column is numeric. Columns are 1-based.
+# Used to put a per-iteration table on the console in a few lines.
+tsv_group_summary() {
+    tgs_file=$1
+    tgs_val=$2
+    shift 2
+    awk -F '\t' -v v="$tgs_val" -v keys="$*" '
+        BEGIN { nk = split(keys, kc, " ") }
+        NR == 1 { vname = $v; next }
+        $v ~ /^[0-9]+(\.[0-9]+)?$/ {
+            k = ""
+            for (i = 1; i <= nk; i++) k = k (i > 1 ? " " : "") $kc[i]
+            n[k]++
+            s[k] += $v
+            if (!(k in mn) || $v + 0 < mn[k]) mn[k] = $v + 0
+            if ($v + 0 > mx[k]) mx[k] = $v + 0
+        }
+        END { for (k in n) printf "%s rows=%d %s min=%s avg=%.1f max=%s\n", k, n[k], vname, mn[k], s[k] / n[k], mx[k] }
+    ' "$tgs_file" | sort
+}
+
+# ns_delta_ms <nanoseconds> [subtract-nanoseconds]
+# Print <nanoseconds> minus the optional offset, in milliseconds with three
+# decimals, clamped at 0. Returns 1 for a non-numeric input.
+# shellcheck disable=SC2317
+ns_delta_ms() {
+    awk -v n="$1" -v o="${2:-0}" 'BEGIN {
+        if (n !~ /^[0-9]+$/ || o !~ /^[0-9]+$/) exit 1
+        d = n - o
+        if (d < 0) d = 0
+        printf "%.3f\n", d / 1000000
+    }'
+}
+
+
 # rng_validate_entropy <source> <blocks> <maximum-failures> <out-dir> <read-seconds> <statistics-seconds>
 # Require complete entropy and statistics from the selected source. No fallback.
 rng_validate_entropy() (
@@ -13010,6 +17234,28 @@ kernel_config_state() {
     printf '%s\n' "${kcs_line#*=}"
 }
 
+# kernel_isolcpus_split <isolcpus-value>
+# Split an isolcpus= value such as "nohz,domain,2-3" into its housekeeping
+# flags and CPU list. Prints "<flags>|<cpu-list>", with flags comma separated
+# and empty when none were given (the kernel then isolates the domain).
+# shellcheck disable=SC2317
+kernel_isolcpus_split() {
+    kis_list="$1"
+    kis_flags=""
+    while :; do
+        case "$kis_list" in
+            [a-z_]*,*)
+                kis_flags="$kis_flags${kis_flags:+,}${kis_list%%,*}"
+                kis_list=${kis_list#*,}
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+    printf '%s|%s\n' "$kis_flags" "$kis_list"
+}
+
 # kernel_config_is_enabled <CONFIG_NAME>
 # Return 0 for y or m. Return 1 when the option is disabled or its state
 # cannot be read. Callers that must distinguish those cases use
@@ -13025,6 +17271,608 @@ kernel_config_is_enabled() {
             return 1
             ;;
     esac
+}
+
+# memdump_spr_config_entries <spr_config-file>
+# Print one "<cpu> <spr>" line per SPR the Memory Dump V2 driver collects, in
+# list order, from a saved msm_mem_dump spr_config. The driver prints a
+# "spr data for CPU[<n>] below:" header for each CPU with an SPR dump region,
+# followed by one decimal SPR value per line. Returns 1 when the file is
+# unreadable or has no CPU header.
+# shellcheck disable=SC2317
+memdump_spr_config_entries() {
+    [ -r "$1" ] || return 1
+    awk '
+        /^spr data for CPU\[[0-9]+\] below:/ {
+            cpu = $0
+            sub(/^spr data for CPU\[/, "", cpu)
+            sub(/\].*/, "", cpu)
+            headers++
+            next
+        }
+        cpu != "" && /^-?[0-9]+$/ { print cpu, $0 }
+        END { exit headers ? 0 : 1 }
+    ' "$1"
+}
+
+# memdump_spr_format_versions <sprs_format_version-file>
+# Print one "<cpu> <version>" line per CPU with an SPR dump region from a
+# saved msm_mem_dump sprs_format_version. Returns 1 when no CPU is listed.
+# shellcheck disable=SC2317
+memdump_spr_format_versions() {
+    [ -r "$1" ] || return 1
+    awk '
+        /^SPR data format version for cpu[0-9]+ is -?[0-9]+$/ {
+            cpu = $6
+            sub(/^cpu/, "", cpu)
+            print cpu, $8
+            n++
+        }
+        END { exit n ? 0 : 1 }
+    ' "$1"
+}
+
+# kernel_page_size
+# Print the kernel base page size in bytes, from getconf or, when getconf is
+# absent as on BusyBox images, from the KernelPageSize of this shell's mappings.
+# Returns 1 when neither source gives a positive value.
+# shellcheck disable=SC2317
+kernel_page_size() {
+    kps=$(getconf PAGESIZE 2>/dev/null || true)
+    case "$kps" in
+        ''|*[!0-9]*|0)
+            kps=$(awk '$1 == "KernelPageSize:" && $2 > 0 { print $2 * 1024; exit }' /proc/self/smaps 2>/dev/null || true)
+            ;;
+    esac
+    case "$kps" in
+        ''|*[!0-9]*|0)
+            return 1
+            ;;
+    esac
+    printf '%s\n' "$kps"
+}
+
+# proc_stat_field <stat-file> <field-number>
+# Print field N (1-based, as numbered in proc(5)) of a saved /proc/<pid>/stat
+# line. The command name is skipped at its last ')' so names with spaces or
+# parentheses cannot shift the fields. Returns 1 when the field is absent.
+# shellcheck disable=SC2317
+proc_stat_field() {
+    awk -v n="$2" '
+        NR == 1 {
+            p = 0
+            for (i = length($0); i > 0; i--) {
+                if (substr($0, i, 1) == ")") {
+                    p = i
+                    break
+                }
+            }
+            if (p == 0 || n < 3) {
+                exit 1
+            }
+            c = split(substr($0, p + 2), f, " ")
+            if (n - 2 > c) {
+                exit 1
+            }
+            print f[n - 2]
+            found = 1
+        }
+        END {
+            exit !found
+        }
+    ' "$1"
+}
+
+# path_executable_file <name>
+# Print the first executable regular file named <name> in a PATH directory,
+# bypassing shell builtins and applets that command -v would report. Returns
+# 1 when PATH has none.
+path_executable_file() {
+    pef_path=$(printf '%s\n' "$PATH" | tr ':' '\n' | while IFS= read -r pef_dir; do
+        if [ -n "$pef_dir" ] && [ -f "$pef_dir/$1" ] && [ -x "$pef_dir/$1" ]; then
+            printf '%s\n' "$pef_dir/$1"
+            break
+        fi
+    done)
+    [ -n "$pef_path" ] || return 1
+    printf '%s\n' "$pef_path"
+}
+
+# elf_file_type <path>
+# Print the ELF object type of a file: exec (ET_EXEC), dyn (ET_DYN, PIE or
+# shared object) or other. Only little-endian files are decoded. Returns 1
+# when the file is not a readable little-endian ELF file.
+# shellcheck disable=SC2317
+elf_file_type() {
+    eft_magic=$(od -An -tx1 -N6 "$1" 2>/dev/null | tr -d ' \n')
+    case "$eft_magic" in
+        7f454c46??01) ;;
+        *) return 1 ;;
+    esac
+    eft_type=$(od -An -tx1 -j16 -N2 "$1" 2>/dev/null | tr -d ' \n')
+    case "$eft_type" in
+        0200) printf 'exec\n' ;;
+        0300) printf 'dyn\n' ;;
+        *) printf 'other\n' ;;
+    esac
+}
+
+# values_varying_bits
+# Read unsigned decimal values below 2^53 from stdin, one per line, and print
+# "<distinct-values> <varying-bit-positions> <lowest-varying-bit>": the number
+# of distinct values, the number of bit positions that are not identical in
+# all values, and the lowest such position (0-based, -1 when none varies).
+# shellcheck disable=SC2317
+values_varying_bits() {
+    awk '
+        $1 ~ /^[0-9]+$/ {
+            n++
+            v[n] = $1 + 0
+            if (!($1 in seen)) {
+                seen[$1] = 1
+                d++
+            }
+        }
+        END {
+            bits = 0
+            low = -1
+            pw = 1
+            for (k = 0; k < 53; k++) {
+                first = -1
+                for (i = 1; i <= n; i++) {
+                    b = int(v[i] / pw) % 2
+                    if (first < 0) {
+                        first = b
+                    } else if (b != first) {
+                        bits++
+                        if (low < 0) {
+                            low = k
+                        }
+                        break
+                    }
+                }
+                pw *= 2
+            }
+            printf "%d %d %d\n", d, bits, low
+        }
+    '
+}
+
+# hex_to_decimal
+# Convert hexadecimal values below 2^53 from stdin to decimal, one per line.
+# shellcheck disable=SC2317
+hex_to_decimal() {
+    awk '
+        {
+            h = tolower($1)
+            sub(/^0x/, "", h)
+            if (h !~ /^[0-9a-f]+$/) {
+                next
+            }
+            v = 0
+            for (i = 1; i <= length(h); i++) {
+                v = v * 16 + index("0123456789abcdef", substr(h, i, 1)) - 1
+            }
+            printf "%.0f\n", v
+        }
+    '
+}
+
+# values_entropy_estimate
+# Read unsigned decimal values below 2^53 from stdin, one per line, and print
+# "<n> <distinct> <varying-bits> <lowest-varying-bit> <bit-entropy> <pairs> <collision-entropy> <bound>":
+#   bit-entropy        sum over bit positions of the binary entropy of the
+#                      observed ones fraction, in bits (an estimate of the
+#                      randomized width that also drops for biased bits);
+#   pairs              number of sample pairs with equal values;
+#   collision-entropy  log2(n*(n-1)/2 / pairs), the Renyi order-2 estimate;
+#   bound              1 when no pair collided, the collision entropy is then
+#                      only the lower bound log2(n*(n-1)/2) the sample count
+#                      can show.
+# Returns 1 when fewer than two values were read.
+# shellcheck disable=SC2317
+values_entropy_estimate() {
+    awk '
+        $1 ~ /^[0-9]+$/ {
+            n++
+            v[n] = $1 + 0
+            c[$1]++
+        }
+        END {
+            if (n < 2) {
+                exit 1
+            }
+            d = 0
+            pairs = 0
+            for (k in c) {
+                d++
+                pairs += c[k] * (c[k] - 1) / 2
+            }
+            bits = 0
+            low = -1
+            h = 0
+            pw = 1
+            for (k = 0; k < 53; k++) {
+                ones = 0
+                for (i = 1; i <= n; i++) {
+                    ones += int(v[i] / pw) % 2
+                }
+                if (ones > 0 && ones < n) {
+                    p = ones / n
+                    h += -(p * log(p) + (1 - p) * log(1 - p)) / log(2)
+                    bits++
+                    if (low < 0) {
+                        low = k
+                    }
+                }
+                pw *= 2
+            }
+            all = n * (n - 1) / 2
+            bound = 0
+            if (pairs > 0) {
+                h2 = log(all / pairs) / log(2)
+            } else {
+                h2 = log(all) / log(2)
+                bound = 1
+            }
+            printf "%d %d %d %d %.2f %d %.2f %d\n", n, d, bits, low, h, pairs, h2, bound
+        }
+    '
+}
+
+# values_uniform_bounds <samples> <bits>
+# Print "<expected-pairs> <allowed-pairs> <min-bit-entropy>" for <samples>
+# values drawn uniformly from 2^<bits> values:
+#   expected-pairs   n*(n-1)/2 / 2^bits, the expected number of equal pairs;
+#   allowed-pairs    the smallest k with P(pairs > k) below 1e-6 under the
+#                    Poisson approximation (normal approximation above 50);
+#   min-bit-entropy  the lowest values_entropy_estimate bit-entropy a uniform
+#                    source gives: <bits> less three times the expected
+#                    small-sample deficit bits/(2n ln 2), less one bit.
+# shellcheck disable=SC2317
+values_uniform_bounds() {
+    awk -v n="$1" -v b="$2" 'BEGIN {
+        lam = n * (n - 1) / 2 / (2 ^ b)
+        if (lam > 50) {
+            k = int(lam + 5 * sqrt(lam) + 1)
+        } else {
+            p = exp(-lam)
+            cdf = p
+            k = 0
+            while (1 - cdf > 1e-6 && k < 10000) {
+                k++
+                p = p * lam / k
+                cdf += p
+            }
+        }
+        floor = b - 3 * b / (2 * n * log(2)) - 1
+        if (floor < 0) {
+            floor = 0
+        }
+        printf "%.6f %d %.2f\n", lam, k, floor
+    }'
+}
+
+# lines_equal_pairs
+# Print the number of pairs of equal lines read from stdin.
+# shellcheck disable=SC2317
+lines_equal_pairs() {
+    awk '{ c[$0]++ } END { p = 0; for (k in c) p += c[k] * (c[k] - 1) / 2; printf "%d\n", p }'
+}
+
+# elf_max_load_align <path>
+# Print the largest power-of-two p_align of the PT_LOAD program headers of a
+# little-endian ELF file, in bytes, as maximum_alignment() in fs/binfmt_elf.c
+# computes it before page alignment. Prints 0 when no PT_LOAD header has a
+# power-of-two alignment. Returns 1 when the file is not a readable
+# little-endian ELF file or its program headers are beyond the first 64 KiB.
+# shellcheck disable=SC2317
+elf_max_load_align() {
+    od -An -v -tu1 -N 65536 "$1" 2>/dev/null | awk '
+        function num(off, len,    r, i) {
+            r = 0
+            for (i = len - 1; i >= 0; i--) {
+                r = r * 256 + b[off + i]
+            }
+            return r
+        }
+        { for (i = 1; i <= NF; i++) b[n++] = $i }
+        END {
+            if (n < 52 || b[0] != 127 || b[1] != 69 || b[2] != 76 || b[3] != 70 || b[5] != 1) {
+                exit 1
+            }
+            if (b[4] == 2) {
+                phoff = num(32, 8); entsz = num(54, 2); phnum = num(56, 2); aoff = 48; alen = 8
+            } else if (b[4] == 1) {
+                phoff = num(28, 4); entsz = num(42, 2); phnum = num(44, 2); aoff = 28; alen = 4
+            } else {
+                exit 1
+            }
+            if (entsz < aoff + alen || phoff + phnum * entsz > n) {
+                exit 1
+            }
+            best = 0
+            for (i = 0; i < phnum; i++) {
+                base = phoff + i * entsz
+                if (num(base, 4) != 1) {
+                    continue
+                }
+                a = num(base + aoff, alen)
+                p = 1
+                while (p < a) {
+                    p *= 2
+                }
+                if (a > 0 && p == a && a > best) {
+                    best = a
+                }
+            }
+            printf "%.0f\n", best
+        }
+    '
+}
+
+# aslr_sample_layouts <program> <prefix> <count> [wrapper...]
+# Execute <program> /proc/self/stat /proc/self/maps <count> times, optionally
+# through a wrapper command such as "setarch aarch64 -R" or "taskset -c 2",
+# and save each process's own stat line and maps in <prefix>-<i>.txt.
+# <program> must be a real executable started with execve, not a builtin.
+# Returns 1 on the first execution that fails, its stderr is <prefix>-<i>.err.
+# shellcheck disable=SC2317
+aslr_sample_layouts() {
+    asl_prog=$1
+    asl_prefix=$2
+    asl_count=$3
+    shift 3
+    asl_i=1
+    while [ "$asl_i" -le "$asl_count" ]; do
+        ( exec "$@" "$asl_prog" /proc/self/stat /proc/self/maps ) >"$asl_prefix-$asl_i.txt" 2>"$asl_prefix-$asl_i.err" || return 1
+        asl_i=$((asl_i + 1))
+    done
+    return 0
+}
+
+# aslr_layout_table <prefix> <count>
+# Parse the files written by aslr_sample_layouts in one pass and print one
+# line per sample: "<i> <pid> <cpu> <stack> <code> <brk-offset> <vdso> <lib> <lib-path>"
+# with decimal addresses: stack is startstack (stat field 28), code is
+# start_code (26), brk-offset is start_brk (47) less end_data (46), which
+# isolates the arch_randomize_brk() offset from the PIE load bias, vdso is
+# the [vdso] start and lib the lowest shared object mapping (the mmap base
+# region). An absent value is "-". cpu is the CPU the process last ran on
+# (field 39).
+# shellcheck disable=SC2317
+aslr_layout_table() {
+    alt_i=1
+    while [ "$alt_i" -le "$2" ]; do
+        [ -r "$1-$alt_i.txt" ] || return 1
+        alt_i=$((alt_i + 1))
+    done
+    alt_i=1
+    while [ "$alt_i" -le "$2" ]; do
+        cat "$1-$alt_i.txt"
+        printf '#end\n'
+        alt_i=$((alt_i + 1))
+    done | awk '
+        function hex(h,    i, r) {
+            h = tolower(h)
+            r = 0
+            for (i = 1; i <= length(h); i++) {
+                r = r * 16 + index("0123456789abcdef", substr(h, i, 1)) - 1
+            }
+            return r
+        }
+        function flush() {
+            printf "%d %s %s %s %s %s %s %s %s\n", s, pid, cpu, stk, code, brk, vdso, lib, lpath
+        }
+        BEGIN { s = 1; first = 1 }
+        /^#end$/ {
+            flush()
+            s++
+            first = 1
+            next
+        }
+        first {
+            first = 0
+            pid = "-"; cpu = "-"; stk = "-"; code = "-"; brk = "-"; vdso = "-"; lib = "-"; lpath = "-"
+            p = 0
+            for (i = length($0); i > 0; i--) {
+                if (substr($0, i, 1) == ")") {
+                    p = i
+                    break
+                }
+            }
+            if (p == 0) {
+                next
+            }
+            pid = $1
+            c = split(substr($0, p + 2), f, " ")
+            if (c >= 45) {
+                code = f[24]
+                stk = f[26]
+                cpu = f[37]
+                if (f[45] >= f[44]) {
+                    brk = sprintf("%.0f", f[45] - f[44])
+                }
+            }
+            next
+        }
+        $6 == "[vdso]" && vdso == "-" {
+            split($1, a, "-")
+            vdso = sprintf("%.0f", hex(a[1]))
+            next
+        }
+        lib == "-" && $6 ~ /\/(ld-|ld\.so|lib)[^\/]*\.so/ {
+            split($1, a, "-")
+            lib = sprintf("%.0f", hex(a[1]))
+            lpath = $6
+        }
+    '
+}
+
+# aslr_expected_region_bits <stack|brk|vdso|code|lib> <compat 0|1> <page-shift> <mmap-rnd-bits> [alignment-bytes]
+# Print the randomization width in bits that the arm64 kernel applies to a
+# region of a freshly executed process:
+#   stack  STACK_RND_MASK pages (randomize_stack_top() in mm/util.c) plus the
+#          sub-page offset of arch_align_stack() in 16-byte steps: 26 bits for
+#          64-bit tasks and 19 for compat tasks with any page size;
+#   brk    randomize_page(brk, SZ_1G), or SZ_32M for compat (arch_randomize_brk()):
+#          30 or 25 bits less the page shift;
+#   vdso   placed through get_unmapped_area() below the mmap base, so the
+#          mmap_rnd_bits of arch_mmap_rnd() (64-bit tasks only);
+#   code   ELF_ET_DYN_BASE + arch_mmap_rnd() masked to the largest PT_LOAD
+#          p_align (load_elf_binary()), and lib, mapped below the mmap base by
+#          the loader with the object alignment: mmap_rnd_bits less the bits
+#          between the page shift and the alignment.
+# <mmap-rnd-bits> may be empty for stack and brk. Returns 1 for other
+# architectures, compat vDSO, unknown regions and a missing mmap-rnd-bits.
+# shellcheck disable=SC2317
+aslr_expected_region_bits() {
+    case "$(uname -m 2>/dev/null)" in
+        aarch64|arm64) ;;
+        *) return 1 ;;
+    esac
+    aerb_align=${5:-0}
+    aerb_abits=0
+    aerb_p=1
+    while [ "$aerb_p" -lt "$aerb_align" ] && [ "$aerb_abits" -lt 40 ]; do
+        aerb_p=$((aerb_p * 2))
+        aerb_abits=$((aerb_abits + 1))
+    done
+    aerb_abits=$((aerb_abits - $3))
+    [ "$aerb_abits" -lt 0 ] && aerb_abits=0
+    case "$1" in
+        stack)
+            if [ "$2" -eq 1 ]; then printf '19\n'; else printf '26\n'; fi
+            ;;
+        brk)
+            if [ "$2" -eq 1 ]; then printf '%d\n' $((25 - $3)); else printf '%d\n' $((30 - $3)); fi
+            ;;
+        vdso)
+            [ "$2" -eq 0 ] && is_unsigned_number "$4" || return 1
+            printf '%d\n' "$4"
+            ;;
+        code|lib)
+            is_unsigned_number "$4" || return 1
+            printf '%d\n' $(($4 - aerb_abits))
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# aslr_sampling_context
+# Establish what userspace ASLR sampling needs and set:
+#   ASLR_LEVEL         kernel.randomize_va_space (0, 1 or 2);
+#   ASLR_PROGRAM       the cat executable in PATH, run once per sample;
+#   ASLR_PROGRAM_REAL  its resolved path, ASLR_PROGRAM_TYPE its ELF type
+#                      (exec, dyn, other or unknown);
+#   ASLR_COMPAT        1 for a 32-bit program, which uses compat bits;
+#   ASLR_RND_FILE and ASLR_RND_BITS  the vm.mmap_rnd_bits (or compat) sysctl
+#                      file and value, ASLR_RND_BITS empty when unreadable;
+#   ASLR_PAGE_SHIFT    from KernelPageSize in /proc/self/smaps, or empty;
+#   ASLR_CODE_ALIGN    largest PT_LOAD p_align of the program, 0 if unknown.
+# Returns 1 with ASLR_REASON set when randomize_va_space is unreadable, 2
+# when no cat executable is in PATH.
+# shellcheck disable=SC2317,SC2034
+aslr_sampling_context() {
+    ASLR_REASON=""
+    ASLR_LEVEL=$(cat /proc/sys/kernel/randomize_va_space 2>/dev/null || true)
+    case "$ASLR_LEVEL" in
+        0|1|2) ;;
+        *)
+            ASLR_REASON="Cannot read kernel.randomize_va_space (got '$ASLR_LEVEL')"
+            return 1
+            ;;
+    esac
+    if ! ASLR_PROGRAM=$(path_executable_file cat); then
+        ASLR_REASON="No cat executable is in PATH to sample fresh process layouts"
+        return 2
+    fi
+    ASLR_PROGRAM_REAL=$(readlink -f "$ASLR_PROGRAM" 2>/dev/null || printf '%s\n' "$ASLR_PROGRAM")
+    ASLR_PROGRAM_TYPE=$(elf_file_type "$ASLR_PROGRAM_REAL" || printf 'unknown\n')
+    ASLR_COMPAT=0
+    ASLR_RND_FILE=/proc/sys/vm/mmap_rnd_bits
+    if [ "$(od -An -tx1 -j4 -N1 "$ASLR_PROGRAM_REAL" 2>/dev/null | tr -d ' \n')" = 01 ]; then
+        ASLR_COMPAT=1
+        [ -e /proc/sys/vm/mmap_rnd_compat_bits ] && ASLR_RND_FILE=/proc/sys/vm/mmap_rnd_compat_bits
+    fi
+    ASLR_RND_BITS=$(cat "$ASLR_RND_FILE" 2>/dev/null || true)
+    is_unsigned_number "$ASLR_RND_BITS" || ASLR_RND_BITS=""
+    case "$(awk '/^KernelPageSize:/ { print $2; exit }' /proc/self/smaps 2>/dev/null)" in
+        4) ASLR_PAGE_SHIFT=12 ;;
+        16) ASLR_PAGE_SHIFT=14 ;;
+        64) ASLR_PAGE_SHIFT=16 ;;
+        *) ASLR_PAGE_SHIFT="" ;;
+    esac
+    ASLR_CODE_ALIGN=$(elf_max_load_align "$ASLR_PROGRAM_REAL" 2>/dev/null || printf '0\n')
+    return 0
+}
+
+# aslr_table_regions <layout-table>
+# Print the regions an aslr_layout_table output can be judged on, from its
+# first row: stack, vdso and lib when present, code only for an ET_DYN (PIE)
+# program and brk only at randomize_va_space 2. Uses aslr_sampling_context.
+# shellcheck disable=SC2317
+aslr_table_regions() {
+    awk -v pie="$([ "${ASLR_PROGRAM_TYPE:-}" = dyn ] && echo 1)" -v lvl="${ASLR_LEVEL:-0}" '
+        NR == 1 {
+            if ($4 != "-") printf "stack "
+            if ($7 != "-") printf "vdso "
+            if (pie == 1 && $5 != "-") printf "code "
+            if ($8 != "-") printf "lib "
+            if (lvl == 2 && $6 != "-") printf "brk "
+            printf "\n"
+            exit
+        }
+    ' "$1"
+}
+
+# aslr_region_column <stack|code|brk|vdso|lib>
+# Print the aslr_layout_table column that holds a region's value.
+# shellcheck disable=SC2317
+aslr_region_column() {
+    case "$1" in
+        stack) printf '4\n' ;;
+        code) printf '5\n' ;;
+        brk) printf '6\n' ;;
+        vdso) printf '7\n' ;;
+        lib) printf '8\n' ;;
+        *) return 1 ;;
+    esac
+}
+
+# aslr_region_stats <layout-table> <region>
+# Print the statistics of one region over every row of an aslr_layout_table
+# output (one or more concatenated tables), as
+#   "<n> <distinct> <varying-bits> <lowest-bit> <bit-entropy> <pairs> <collision-entropy> <bound> <expected-bits> <expected-pairs> <allowed-pairs> <min-bit-entropy>"
+# The first eight fields come from values_entropy_estimate. expected-bits is
+# aslr_expected_region_bits for this kernel and program, with the code
+# alignment from ASLR_CODE_ALIGN and the lib alignment from the mapped
+# object's PT_LOAD headers; the last three fields are "-" when it is unknown,
+# otherwise values_uniform_bounds for n samples of that width.
+# Returns 1 when a row lacks the region or fewer than two rows exist.
+# shellcheck disable=SC2317
+aslr_region_stats() {
+    ars_col=$(aslr_region_column "$2") || return 1
+    ars_vals=$(awk -v c="$ars_col" '{ print $c }' "$1")
+    printf '%s\n' "$ars_vals" | grep -q '^-$' && return 1
+    ars_est=$(printf '%s\n' "$ars_vals" | values_entropy_estimate) || return 1
+    ars_n=${ars_est%% *}
+    ars_align=0
+    case "$2" in
+        code) ars_align=${ASLR_CODE_ALIGN:-0} ;;
+        lib)
+            ars_path=$(awk 'NR == 1 { print $9 }' "$1")
+            ars_align=$(elf_max_load_align "$ars_path" 2>/dev/null || printf '0\n')
+            ;;
+    esac
+    if [ -n "${ASLR_PAGE_SHIFT:-}" ] &&
+       ars_exp=$(aslr_expected_region_bits "$2" "${ASLR_COMPAT:-0}" "$ASLR_PAGE_SHIFT" "${ASLR_RND_BITS:-}" "$ars_align"); then
+        printf '%s %s %s\n' "$ars_est" "$ars_exp" "$(values_uniform_bounds "$ars_n" "$ars_exp")"
+    else
+        printf '%s - - - -\n' "$ars_est"
+    fi
 }
 
 # kernel_count_lines
@@ -13076,6 +17924,410 @@ kernel_cpu_list_valid() {
         done
 }
 
+# kernel_idle_classify_log <capture-directory>
+# Classify an existing scan_dmesg_errors capture for residency observation.
+# Preserve raw evidence, separating the unused boot PC-mode rejection from
+# blocking errors only with a later successful OSI setup and active PSCI driver.
+# Return 0 for no blocking errors, 1 for errors, 2 for unavailable evidence.
+kernel_idle_classify_log() (
+    kicl_dir="$1"
+    [ "${DMESG_ACCESS_STATUS:-unavailable}" = available ] || exit 2
+    [ -s "$kicl_dir/dmesg_snapshot.log" ] || exit 2
+    [ -r "$kicl_dir/dmesg_errors.log" ] || exit 2
+    kicl_driver=$(kernel_attribute_value /sys/devices/system/cpu/cpuidle/current_driver) || kicl_driver=unknown
+    printf '%s\n' "$kicl_driver" >"$kicl_dir/idle_driver.log" || exit 2
+    : >"$kicl_dir/idle_warnings.log" || exit 2
+    : >"$kicl_dir/idle_errors.log" || exit 2
+
+    # psci_1_0_init() attempts PC mode without aborting initialization on error.
+    # psci_cpuidle_domain_probe() announces OSI only after SET_SUSPEND_MODE
+    # succeeds. Do not excuse an OSI rejection, a later PC rejection, repeated
+    # mode failures, or a fault block just because OSI once initialized.
+    if ! awk -v driver="$kicl_driver" \
+        -v warnings="$kicl_dir/idle_warnings.log" \
+        -v errors="$kicl_dir/idle_errors.log" '
+        function message(line) {
+            sub(/^([[][^]]+[]][[:space:]]*)+/, "", line)
+            return line
+        }
+        FILENAME==ARGV[1] {
+            text=message($0)
+            if (text=="psci: OSI mode supported.") supported=FNR
+            if (text=="psci: [Firmware Bug]: failed to set PC mode: -3") {
+                denied=FNR
+                denied_line=$0
+                denied_count++
+                supported_before=(supported>0 && supported<denied)
+            }
+            if (text ~ /^psci: .*failed to set .* mode:/) failures++
+            if (text ~ /^CPUidle PSCI: Initialized CPU PM domain topology using .* mode$/) {
+                initialized=FNR
+                osi=(text=="CPUidle PSCI: Initialized CPU PM domain topology using OSI mode")
+            }
+            next
+        }
+        {
+            if (driver=="psci_idle" && supported_before && denied_count==1 &&
+                failures==1 && initialized>denied && osi && $0==denied_line) {
+                print >warnings
+            } else {
+                print >errors
+            }
+        }
+    ' "$kicl_dir/dmesg_snapshot.log" "$kicl_dir/dmesg_errors.log"; then
+        exit 2
+    fi
+    log_info "CPU idle driver=$kicl_driver, retained kernel evidence=$kicl_dir"
+    if [ -s "$kicl_dir/idle_warnings.log" ]; then
+        log_file_with_label CPU-idle-firmware-warning "$kicl_dir/idle_warnings.log"
+        log_warn "Boot PC-mode request was denied, later OSI initialization succeeded with the PSCI driver active. Residency is validated separately, this does not certify PC-mode firmware support"
+    fi
+    if [ -s "$kicl_dir/idle_errors.log" ]; then
+        log_file_with_label CPU-idle-errors "$kicl_dir/idle_errors.log"
+        exit 1
+    fi
+    exit 0
+)
+
+# kernel_cpu_power_domains <pm-genpd-root> <output-file>
+# Retain CPU-attached domains and all parents discovered through sub_domains.
+# Return 0 for a nonempty inventory, 2 for none, 1 for an I/O error. No stdout.
+kernel_cpu_power_domains() (
+    kpd_root="$1"
+    kpd_output="$2"
+    : >"$kpd_output" || exit 1
+    for kpd_domain in "$kpd_root"/*; do
+        [ -d "$kpd_domain" ] || continue
+        if [ -r "$kpd_domain/devices" ] && grep -Eq '(^|[/:])cpu[0-9]+$' "$kpd_domain/devices"; then
+            printf '%s\n' "${kpd_domain##*/}" >>"$kpd_output" || exit 1
+        fi
+    done
+    kpd_added=1
+    while [ "$kpd_added" -eq 1 ]; do
+        kpd_added=0
+        for kpd_domain in "$kpd_root"/*; do
+            [ -r "$kpd_domain/sub_domains" ] || continue
+            if grep -Fxq "${kpd_domain##*/}" "$kpd_output"; then
+                continue
+            fi
+            while IFS= read -r kpd_child; do
+                if grep -Fxq "$kpd_child" "$kpd_output"; then
+                    printf '%s\n' "${kpd_domain##*/}" >>"$kpd_output" || exit 1
+                    kpd_added=1
+                    break
+                fi
+            done <"$kpd_domain/sub_domains"
+        done
+    done
+    [ -s "$kpd_output" ] || exit 2
+)
+
+# kernel_genpd_state_deltas <before-idle-states> <after-idle-states>
+# Compare validated debugfs tables, printing per-state entry/rejection deltas.
+# Return 1 on changed inventory/schema or any regressed accounting counter.
+kernel_genpd_state_deltas() {
+    awk '
+        FNR==1 {next}
+        FILENAME==ARGV[1] {
+            columns[$1]=NF
+            for (field=2; field<=NF; field++) baseline[$1,field]=$field
+            next
+        }
+        {
+            if (!($1 in columns) || NF!=columns[$1]) bad=1
+            for (field=2; field<=NF; field++)
+                if ($field<baseline[$1,field]) bad=1
+            seen[$1]=1
+            printf "state=%s usage_delta=%.0f rejected_delta=%.0f\n",$1,$3-baseline[$1,3],$4-baseline[$1,4]
+        }
+        END {for (state in columns) if (!(state in seen)) bad=1; exit bad}
+    ' "$1" "$2"
+}
+
+# kernel_genpd_residency_verdict <id> <before-totals> <after-totals> [minimum]
+# Read validated rows: id total_idle_ms read_start_seconds read_end_seconds.
+# Print one PASS/FAIL/SKIP and reason, including read/rounding uncertainty.
+# Without a minimum, FAIL denotes invalid accounting, not absent residency.
+# Return awk I/O status, the caller owns result publication and retry policy.
+kernel_genpd_residency_verdict() {
+    awk -v id="$1" -v minimum="${4:-}" '
+        $1!=id {next}
+        FILENAME==ARGV[1] {start=$2; read_start=$3; read_end=$4; starts++; next}
+        {
+            ends++
+            shortest=($3-read_end)*1000-10
+            longest=($4-read_start)*1000+10
+            delta=$2-start
+        }
+        END {
+            if (starts!=1 || ends!=1 || shortest<=0 || longest<shortest) {
+                print "FAIL Invalid per-domain observation interval, inspect retained read timestamps"
+                exit
+            }
+            if (delta<0) {
+                print "FAIL total_idle_time regressed, inspect retained counters"
+                exit
+            }
+            if (delta-1>longest+0.000001) {
+                printf "FAIL idle_delta_ms=%.0f exceeds maximum_elapsed_ms=%.3f, inspect counter accounting",delta,longest
+                exit
+            }
+            low=100*(delta>0 ? delta-1 : 0)/longest
+            high=100*(delta+1)/shortest
+            reason="residency advanced"
+            if (minimum!="" && (delta==0 || high<minimum)) {
+                state="FAIL"
+                reason="residency below requested minimum"
+            } else if (minimum!="" && low<minimum) {
+                state="SKIP"
+                reason="minimum overlaps timing uncertainty, use a longer observation budget"
+            } else if (delta>0) state="PASS"
+            else {
+                state="SKIP"
+                reason="no residency observed, inspect idle policy and attached-device activity"
+            }
+            printf "%s measured_idle_percent=%.3f (lower bound) upper_bound_percent=%.3f idle_delta_ms=%.0f elapsed_ms=[%.3f,%.3f], %s",state,low,high,delta,shortest,longest,reason
+        }
+    ' "$2" "$3"
+}
+
+# kernel_cpu_activity_deltas <before-proc-stat> <after-proc-stat>
+# Print CPU-id, status, scheduler-idle-percent, idle-ticks, total-ticks, reason.
+# Compare the first eight accounting fields, excluding duplicated guest time.
+# I/O wait may decrease on Linux, report an unusable window rather than clamp it.
+# Per-CPU FAIL denotes malformed/regressed evidence, SKIP denotes no valid window.
+# Return awk I/O status, no policy changes or result publication.
+kernel_cpu_activity_deltas() {
+    awk '
+        $1 !~ /^cpu[0-9]+$/ {next}
+        {
+            phase=(FILENAME==ARGV[1] ? 1 : 2)
+            id=substr($1,4)
+            cpus[id]=1
+            if (seen[phase,id]++ || NF<9) bad[id]=1
+            for (field=2; field<=9; field++) {
+                if ($field !~ /^[0-9]+$/) bad[id]=1
+                value[phase,id,field]=$field
+            }
+        }
+        END {
+            for (id in cpus) {
+                state="PASS"; reason="scheduler-accounting"; total=0; idle=0
+                if (!seen[1,id] || !seen[2,id]) {
+                    state="SKIP"; reason="CPU-inventory-changed"
+                } else {
+                    for (field=2; field<=9; field++) {
+                        delta=value[2,id,field]-value[1,id,field]
+                        if (delta<0) {
+                            if (field==6) {state="SKIP"; reason="iowait-decreased"}
+                            else bad[id]=1
+                        }
+                        total+=delta
+                        if (field==5) idle=delta
+                    }
+                    if (total<=0) {state="SKIP"; reason="accounting-did-not-advance"}
+                }
+                if (bad[id]) {state="FAIL"; reason="malformed-or-regressed-CPU-accounting"}
+                percent=(state=="PASS" ? sprintf("%.6f",100*idle/total) : "unavailable")
+                printf "%s %s %s %.0f %.0f %s\n",id,state,percent,idle,total,reason
+            }
+        }
+    ' "$1" "$2"
+}
+
+# kernel_irq_activity_deltas <before-interrupts> <after-interrupts>
+# Print changed IRQ/softirq counters with CPU identities and raw counter pairs.
+# Optional diagnostic only, inventory/read/format changes are reported as unknown.
+# No result publication or runtime mutation, return awk I/O status.
+kernel_irq_activity_deltas() {
+    awk '
+        FNR==1 {
+            phase=(FILENAME==ARGV[1] ? 1 : 2)
+            columns[phase]=NF
+            for (field=1; field<=NF; field++) {
+                if ($field !~ /^CPU[0-9]+$/) bad=1
+                if (seen_cpu[phase,$field]++) bad=1
+                cpu[phase,field]=$field
+            }
+            next
+        }
+        {
+            # Architecture footers need not have one counter per CPU.
+            # Retain these raw, do not assign a global counter to a CPU or
+            # discard useful per-CPU IRQ evidence because of an unknown row.
+            if ($1 !~ /:$/ || NF<columns[phase]+1 || $1 ~ /^(Err|ERR|MIS):$/) {
+                printf "Unparsed interrupt row phase=%d: %s\n",phase,$0
+                unparsed=1
+                next
+            }
+            label=$1
+            if (rows[phase,label]++) bad=1
+            for (field=1; field<=columns[phase]; field++) {
+                if ($(field+1) !~ /^[0-9]+$/) {bad=1; continue}
+                key=label SUBSEP cpu[phase,field]
+                values[phase,key]=$(field+1)
+                keys[key]=1
+                present[phase,key]=1
+            }
+            if (phase==2) {
+                description[label]=""
+                for (field=columns[phase]+2; field<=NF; field++)
+                    description[label]=description[label] " " $field
+            }
+        }
+        END {
+            if (bad || !columns[1] || !columns[2]) {
+                print "Interrupt activity unavailable, missing or malformed snapshots"
+                exit
+            }
+            changes=0
+            for (key in keys) {
+                split(key,parts,SUBSEP)
+                if (!present[1,key] || !present[2,key]) {
+                    printf "IRQ=%s CPU=%s inventory changed, delta unavailable\n",parts[1],parts[2]
+                    changes++
+                } else {
+                    delta=values[2,key]-values[1,key]
+                    if (delta!=0) {
+                        printf "IRQ=%s %s before=%.0f after=%.0f delta=%.0f%s%s\n", \
+                            parts[1],parts[2],values[1,key],values[2,key],delta, \
+                            (delta<0 ? " counter-regressed" : ""),description[parts[1]]
+                        changes++
+                    }
+                }
+            }
+            if (!changes) print "No changed parsed per-CPU interrupt counters in the captured context window"
+            if (unparsed) print "Unparsed rows are retained above, no per-CPU delta is asserted for them"
+        }
+    ' "$1" "$2"
+}
+
+# kernel_genpd_activity_snapshot <output-directory> <pm-genpd-root> <domains-file>
+# Retain read-only activity and runtime-PM context outside the quiet measurement.
+# Resolve attachment names through sysfs buses, or legacy /devices paths.
+# Optional unavailable data is explicit in context.log and never implies health.
+# No stdout, returns 1 only when the retained context cannot be written.
+kernel_genpd_activity_snapshot() (
+    kgas_output="$1"
+    kgas_root="$2"
+    kgas_domains="$3"
+    mkdir -p "$kgas_output" || exit 1
+    exec >"$kgas_output/context.log" || exit 1
+    printf 'Diagnostic snapshot, not synchronized with residency reads\n'
+    uname -a
+    printf 'Kernel command line: '
+    cat /proc/cmdline 2>/dev/null || printf 'unavailable\n'
+    for kgas_file in /proc/uptime /proc/stat /proc/interrupts /proc/softirqs /proc/loadavg; do
+        kgas_name=${kgas_file##*/}
+        if cat "$kgas_file" >"$kgas_output/$kgas_name.log" 2>/dev/null; then
+            printf 'Captured %s in %s\n' "$kgas_file" "$kgas_output/$kgas_name.log"
+        else
+            printf 'Unavailable %s\n' "$kgas_file"
+        fi
+    done
+    if command -v ps >/dev/null 2>&1; then
+        if ! ps -e -o pid,comm,time >"$kgas_output/processes.log" 2>"$kgas_output/processes-error.log"; then
+            ps >"$kgas_output/processes.log" 2>>"$kgas_output/processes-error.log" || printf 'Process snapshot unavailable\n'
+        fi
+    else
+        printf 'Process snapshot unavailable, ps not installed\n'
+    fi
+    for kgas_file in /sys/devices/system/cpu/cpuidle/current_driver \
+        /sys/devices/system/cpu/cpuidle/current_governor_ro \
+        /sys/devices/system/cpu/cpu[0-9]*/power/pm_qos_resume_latency_us \
+        /sys/devices/system/cpu/cpu[0-9]*/cpuidle/state[0-9]*/disable; do
+        [ -e "$kgas_file" ] || continue
+        kgas_value=$(kernel_attribute_value "$kgas_file") || kgas_value=unavailable
+        [ -n "$kgas_value" ] || kgas_value=unavailable
+        printf '%s=%s\n' "$kgas_file" "$kgas_value"
+    done
+    while IFS= read -r kgas_domain; do
+        printf '\nDomain=%s\n' "$kgas_domain"
+        for kgas_attribute in status idle_states_desc; do
+            printf '%s:\n' "$kgas_attribute"
+            cat "$kgas_root/$kgas_domain/$kgas_attribute" 2>/dev/null || printf 'unavailable\n'
+        done
+        if [ ! -r "$kgas_root/$kgas_domain/devices" ]; then
+            printf 'Attached-device inventory unavailable\n'
+            continue
+        fi
+        while IFS= read -r kgas_device; do
+            kgas_found=0
+            case "$kgas_device" in
+                /devices/*)
+                    kgas_pattern="/sys$kgas_device"
+                    ;;
+                ''|*/*)
+                    printf 'Unresolved attachment=%s\n' "$kgas_device"
+                    continue
+                    ;;
+                *)
+                    kgas_pattern=""
+                    ;;
+            esac
+            for kgas_candidate in ${kgas_pattern:+"$kgas_pattern"} /sys/bus/*/devices/"$kgas_device"; do
+                [ -d "$kgas_candidate" ] || continue
+                kgas_path=$(cd "$kgas_candidate" && pwd -P) || continue
+                kgas_found=1
+                printf 'Attachment=%s path=%s\n' "$kgas_device" "$kgas_path"
+                for kgas_link in driver of_node; do
+                    kgas_value=$(cd "$kgas_path/$kgas_link" 2>/dev/null && pwd -P) || kgas_value=unavailable
+                    printf '%s=%s\n' "$kgas_link" "$kgas_value"
+                done
+                for kgas_attribute in control runtime_status runtime_usage autosuspend_delay_ms \
+                    runtime_active_time runtime_suspended_time \
+                    pm_qos_resume_latency_us pm_qos_latency_tolerance_us pm_qos_no_power_off; do
+                    kgas_value=$(kernel_attribute_value "$kgas_path/power/$kgas_attribute") || kgas_value=unavailable
+                    [ -n "$kgas_value" ] || kgas_value=unavailable
+                    printf '%s=%s\n' "$kgas_attribute" "$kgas_value"
+                done
+            done
+            if [ "$kgas_found" -eq 0 ]; then
+                printf 'Unresolved attachment=%s, runtime-PM state unknown\n' "$kgas_device"
+            fi
+        done <"$kgas_root/$kgas_domain/devices"
+    done <"$kgas_domains"
+)
+
+# kernel_cpuidle_snapshot <output-file>
+# Capture enabled and disabled state counters for the online CPU mask.
+# Columns: CPU, state, disabled, usage, time_us, rejected (- if unavailable).
+# Return 0 for a complete snapshot, 2 for no states, 1 for invalid/read errors.
+# No policy changes or kernel-log reads are performed.
+kernel_cpuidle_snapshot() (
+    kcs_output="$1"
+    kcs_online=$(cat /sys/devices/system/cpu/online 2>/dev/null) || exit 1
+    kernel_cpu_list_valid "$kcs_online" || exit 1
+    : >"$kcs_output" || exit 1
+    for kcs_cpu in $(expand_cpu_list "$kcs_online"); do
+        for kcs_state in /sys/devices/system/cpu/cpu"$kcs_cpu"/cpuidle/state[0-9]*; do
+            [ -d "$kcs_state" ] || continue
+            kcs_disabled=0
+            if [ -e "$kcs_state/disable" ]; then
+                kcs_disabled=$(kernel_attribute_value "$kcs_state/disable") || exit 1
+            fi
+            case "$kcs_disabled" in
+                0|1)
+                    ;;
+                *)
+                    exit 1
+                    ;;
+            esac
+            kcs_usage=$(kernel_attribute_value "$kcs_state/usage") || exit 1
+            kcs_time=$(kernel_attribute_value "$kcs_state/time") || exit 1
+            is_unsigned_number "$kcs_usage" && is_unsigned_number "$kcs_time" || exit 1
+            kcs_rejected=-
+            if [ -e "$kcs_state/rejected" ]; then
+                kcs_rejected=$(kernel_attribute_value "$kcs_state/rejected") || exit 1
+                is_unsigned_number "$kcs_rejected" || exit 1
+            fi
+            printf '%s %s %s %s %s %s\n' "$kcs_cpu" "${kcs_state##*/}" \
+                "$kcs_disabled" "$kcs_usage" "$kcs_time" "$kcs_rejected" >>"$kcs_output" || exit 1
+        done
+    done
+    [ -s "$kcs_output" ] || exit 2
+)
+
 # kernel_list_all_cpus
 # Print cpuN for every CPU directory, including CPUs that are offline.
 # shellcheck disable=SC2317
@@ -13090,6 +18342,237 @@ kernel_list_all_cpus() {
         esac
         printf '%s\n' "$klc_base"
     done
+}
+
+# kernel_cmdline_param <name>
+# Print the value of the last <name>=<value> on the kernel command line, or an
+# empty line for a bare <name> flag. Returns 0 when the parameter is present,
+# 1 when it is absent and 2 when /proc/cmdline is unreadable.
+# shellcheck disable=SC2317
+kernel_cmdline_param() {
+    [ -r /proc/cmdline ] || return 2
+    awk -v name="$1" '
+        {
+            for (i = 1; i <= NF; i++) {
+                if ($i == name) {
+                    value = ""
+                    found = 1
+                } else if (index($i, name "=") == 1) {
+                    value = substr($i, length(name) + 2)
+                    found = 1
+                }
+            }
+        }
+        END {
+            if (!found) {
+                exit 1
+            }
+            print value
+        }
+    ' /proc/cmdline
+}
+
+# kernel_boot_log_capture <output-file> [printk]
+# Save the kernel log of the current boot with "[seconds.fraction]" leading
+# timestamps and set KERNEL_BOOT_LOG_SOURCE to the source used.
+# Default mode: prefers journalctl -k -b -o short-monotonic, which keeps early
+# boot after the dmesg ring buffer wraps, then dmesg. short-monotonic prints
+# when journald received each message, not its printk time, so use this mode
+# only for message content.
+# "printk" mode: the timestamps are the kernel printk times. Prefers dmesg
+# when its boot banner is timestamped, then the journal's
+# _SOURCE_BOOTTIME_TIMESTAMP (or the older _SOURCE_MONOTONIC_TIMESTAMP) of
+# each kernel record, which journald copies from /dev/kmsg. Use this mode to
+# measure intervals between boot messages.
+# Returns 0 when the saved log reaches the boot banner, 2 when it is
+# unavailable or no longer covers early boot.
+# shellcheck disable=SC2317,SC2034 # KERNEL_BOOT_LOG_SOURCE is read by the caller.
+kernel_boot_log_capture() {
+    KERNEL_BOOT_LOG_SOURCE=none
+    : >"$1" 2>/dev/null || return 2
+    kblc_banner='Booting Linux on physical CPU|Linux version '
+    if [ "${2:-}" = "printk" ]; then
+        kblc_stamped="^\\[ *[0-9]+\\.[0-9]+\\] .*($kblc_banner)"
+        if command -v dmesg >/dev/null 2>&1; then
+            dmesg >"$1" 2>/dev/null || : >"$1"
+            if grep -Eq "$kblc_stamped" "$1" 2>/dev/null; then
+                KERNEL_BOOT_LOG_SOURCE=dmesg
+                return 0
+            fi
+        fi
+        command -v journalctl >/dev/null 2>&1 || return 2
+        for kblc_fields in \
+            --output-fields=_SOURCE_BOOTTIME_TIMESTAMP,_SOURCE_MONOTONIC_TIMESTAMP,MESSAGE ""; do
+            # shellcheck disable=SC2086 # empty kblc_fields drops the option
+            journalctl -k -b -o export --no-pager $kblc_fields 2>/dev/null |
+                awk '
+                    function flush(t, n) {
+                        if (have_msg) {
+                            t = (boot != "") ? boot : mono
+                            if (t ~ /^[0-9]+$/) {
+                                n = length(t)
+                                if (n < 7) {
+                                    t = substr("0000000", 1, 7 - n) t
+                                    n = 7
+                                }
+                                printf "[%5s.%s] %s\n", substr(t, 1, n - 6), substr(t, n - 5), msg
+                            } else {
+                                print msg
+                            }
+                        }
+                        boot = ""
+                        mono = ""
+                        msg = ""
+                        have_msg = 0
+                    }
+                    $0 == "" { flush(); next }
+                    index($0, "_SOURCE_BOOTTIME_TIMESTAMP=") == 1 { boot = substr($0, 28); next }
+                    index($0, "_SOURCE_MONOTONIC_TIMESTAMP=") == 1 { mono = substr($0, 29); next }
+                    index($0, "MESSAGE=") == 1 { msg = substr($0, 9); have_msg = 1; next }
+                    END { flush() }
+                ' >"$1" 2>/dev/null || : >"$1"
+            if grep -Eq "$kblc_stamped" "$1" 2>/dev/null; then
+                KERNEL_BOOT_LOG_SOURCE=journal-printk
+                return 0
+            fi
+        done
+        return 2
+    fi
+    if command -v journalctl >/dev/null 2>&1; then
+        journalctl -k -b -o short-monotonic --no-pager >"$1" 2>/dev/null || : >"$1"
+        KERNEL_BOOT_LOG_SOURCE=journal-receive
+    fi
+    if ! grep -Eq "$kblc_banner" "$1" 2>/dev/null && command -v dmesg >/dev/null 2>&1; then
+        dmesg >"$1" 2>/dev/null || : >"$1"
+        KERNEL_BOOT_LOG_SOURCE=dmesg
+    fi
+    grep -Eq "$kblc_banner" "$1" 2>/dev/null || return 2
+    return 0
+}
+
+# kernel_log_first_seconds <log-file> <extended-regex>
+# Print the leading "[seconds.fraction]" timestamp of the first line matching
+# the regex. Returns 1 when no line matches or that line has no timestamp.
+# shellcheck disable=SC2317
+kernel_log_first_seconds() {
+    awk -v re="$2" '
+        $0 ~ re {
+            if (match($0, /^\[ *[0-9]+\.[0-9]+\]/)) {
+                t = substr($0, RSTART + 1, RLENGTH - 2)
+                gsub(/ /, "", t)
+                print t
+                found = 1
+            }
+            exit
+        }
+        END { exit !found }
+    ' "$1" 2>/dev/null
+}
+
+# kernel_seconds_delta_ms <start-seconds> <end-seconds>
+# Print end minus start in milliseconds with three decimals. Returns 1 for a
+# non-numeric value or a negative interval.
+# shellcheck disable=SC2317
+kernel_seconds_delta_ms() {
+    awk -v s="$1" -v e="$2" 'BEGIN {
+        if (s !~ /^[0-9]+(\.[0-9]+)?$/ || e !~ /^[0-9]+(\.[0-9]+)?$/ || e < s) {
+            exit 1
+        }
+        printf "%.3f\n", (e - s) * 1000
+    }'
+}
+
+# decimal_greater_than <a> <b>
+# Return 0 when the decimal number a is greater than b, 1 otherwise or when
+# either value is not a non-negative decimal number.
+# shellcheck disable=SC2317
+decimal_greater_than() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        if (a !~ /^[0-9]+(\.[0-9]+)?$/ || b !~ /^[0-9]+(\.[0-9]+)?$/) {
+            exit 1
+        }
+        exit !(a + 0 > b + 0)
+    }'
+}
+
+# arm64_boot_log_cpus <boot-log>
+# Print "<cpu> <mpidr> <midr> <seconds>" for the boot CPU ("Booting Linux on
+# physical CPU", logical CPU 0) and every "CPU<n>: Booted secondary processor"
+# line from arch/arm64, in log order. MPIDR has no leading zeros, MIDR is
+# 0x%08x, both lowercase. <seconds> is "-" for a line without a timestamp.
+# Returns 1 when the log has none of these lines.
+# shellcheck disable=SC2317
+arm64_boot_log_cpus() {
+    awk '
+        function stamp(t) {
+            if (match($0, /^\[ *[0-9]+\.[0-9]+\]/)) {
+                t = substr($0, RSTART + 1, RLENGTH - 2)
+                gsub(/ /, "", t)
+                return t
+            }
+            return "-"
+        }
+        function hexnorm(v, pad) {
+            v = tolower(v)
+            sub(/^0x/, "", v)
+            sub(/^0+/, "", v)
+            if (v == "") {
+                v = "0"
+            }
+            while (length(v) < pad) {
+                v = "0" v
+            }
+            return "0x" v
+        }
+        function emit(cpu, rest, f, n) {
+            gsub(/[][]/, " ", rest)
+            n = split(rest, f, " ")
+            if (n < 2) {
+                return
+            }
+            print cpu, hexnorm(f[1], 0), hexnorm(f[2], 8), stamp()
+            found = 1
+        }
+        /Booting Linux on physical CPU 0x[0-9a-fA-F]+ \[0x[0-9a-fA-F]+\]/ {
+            emit(0, substr($0, index($0, "physical CPU ") + 13))
+            next
+        }
+        match($0, /CPU[0-9]+: Booted secondary processor 0x[0-9a-fA-F]+ \[0x[0-9a-fA-F]+\]/) {
+            line = substr($0, RSTART, RLENGTH)
+            cpu = substr(line, 4, index(line, ":") - 4)
+            emit(cpu, substr(line, index(line, "processor ") + 10))
+        }
+        END { exit !found }
+    ' "$1" 2>/dev/null
+}
+
+# dt_cpu_node_hwid <cpu-node-dir>
+# Print the CPU node reg (the MPIDR hardware ID) as lowercase hex without
+# leading zeros, the form arm64_boot_log_cpus uses. Returns 1 without reg.
+# shellcheck disable=SC2317
+dt_cpu_node_hwid() {
+    dcnh_hex=$(dt_property_hex "$1" reg) || return 1
+    [ -n "$dcnh_hex" ] || return 1
+    dcnh_hex=$(printf '%s\n' "$dcnh_hex" | tr 'A-F' 'a-f' | sed 's/^0*//')
+    printf '0x%s\n' "${dcnh_hex:-0}"
+}
+
+# cpu_midr_el1 <cpu-number>
+# Print the low 32 bits of /sys/devices/system/cpu/cpu<N>/regs/identification/
+# midr_el1 as 0x%08x, the MIDR form of the arm64 boot messages. Returns 1 when
+# the register file is unavailable (it exists only for online CPUs).
+# shellcheck disable=SC2317
+cpu_midr_el1() {
+    cme_value=$(cat "/sys/devices/system/cpu/cpu$1/regs/identification/midr_el1" 2>/dev/null) || return 1
+    cme_value=$(printf '%s\n' "$cme_value" | tr -d '[:space:]' | tr 'A-F' 'a-f')
+    cme_value=${cme_value#0x}
+    case "$cme_value" in
+        ''|*[!0-9a-f]*) return 1 ;;
+    esac
+    while [ "${#cme_value}" -lt 8 ]; do
+        cme_value="0$cme_value"
+    done
+    printf '0x%s\n' "$(printf '%s\n' "$cme_value" | sed 's/.*\(........\)$/\1/')"
 }
 
 # watchdog_provider_node <sysfs-dir>
@@ -13149,6 +18632,92 @@ kernel_capture_evidence() {
     return 0
 }
 
+# kernel_log_mark
+# Start a kernel log window for kernel_log_since. Writes a unique marker line
+# to /dev/kmsg and prints its token, so the window stays exact after the ring
+# buffer fills. Without a writable /dev/kmsg, prints the current kernel log
+# line count instead. Returns 1 when dmesg is unavailable or unreadable.
+# shellcheck disable=SC2317
+kernel_log_mark() {
+    command -v dmesg >/dev/null 2>&1 || return 1
+    klm_up=$(awk '{ print $1 }' /proc/uptime 2>/dev/null || true)
+    klm_token="testkit-log-mark-$$-$(date +%s 2>/dev/null || true)-${klm_up:-0}"
+    # The group keeps a failed /dev/kmsg open quiet in BusyBox ash too, which
+    # reports a redirection error before applying a later 2>/dev/null.
+    if [ -w /dev/kmsg ] && { printf '%s\n' "$klm_token" >/dev/kmsg; } 2>/dev/null &&
+       dmesg 2>/dev/null | grep -qF "$klm_token"; then
+        printf '%s\n' "$klm_token"
+        return 0
+    fi
+    klm_out=$(dmesg 2>/dev/null) || return 1
+    printf '%s\n' "$klm_out" | awk 'END { print NR }'
+}
+
+# kernel_log_since <mark> <output-file>
+# Save kernel log lines logged after kernel_log_mark printed <mark>. For a
+# marker token, saves the lines after it, or the whole log when the marker has
+# already left the ring buffer, because every retained line is then newer.
+# For a numeric mark, saves the lines after that count, which is approximate
+# once the ring buffer has wrapped. Returns 1 when dmesg is unavailable or the
+# output cannot be written.
+# shellcheck disable=SC2317
+kernel_log_since() {
+    command -v dmesg >/dev/null 2>&1 || return 1
+    kls_out=$(dmesg 2>/dev/null) || return 1
+    printf '%s\n' "$kls_out" | awk -v m="${1:-0}" '
+        BEGIN { numeric = (m ~ /^[0-9]+$/) }
+        { line[NR] = $0 }
+        !numeric && index($0, m) { start = NR + 1 }
+        END {
+            if (numeric) {
+                start = (NR >= m) ? m + 1 : 1
+            } else if (!start) {
+                start = 1
+            }
+            for (i = start; i <= NR; i++) {
+                print line[i]
+            }
+        }
+    ' >"$2"
+}
+
+# kernel_log_probe_error <mark> <extended-regex> <output-dir>
+# Print the kernel message explaining why a driver did not bind: the first
+# line matching <extended-regex> logged after kernel_log_mark printed <mark>,
+# else, for a driver that probed at boot, the last matching error or failure
+# line of the whole retained log. Saves the logs it read as kernel-probe.log
+# and kernel-boot.log in <output-dir>. Returns 1 when no message is found.
+kernel_log_probe_error() {
+    klpe_msg=""
+    if kernel_log_since "$1" "$3/kernel-probe.log" 2>/dev/null; then
+        klpe_msg=$(grep -E "$2" "$3/kernel-probe.log" | head -n 1)
+    fi
+    if [ -z "$klpe_msg" ] && kernel_log_since 0 "$3/kernel-boot.log" 2>/dev/null; then
+        klpe_msg=$(grep -E "$2" "$3/kernel-boot.log" | grep -iE 'error|fail' | tail -n 1)
+    fi
+    [ -n "$klpe_msg" ] || return 1
+    printf '%s\n' "$klpe_msg"
+}
+
+# kernel_log_device_pattern <device-name> <message-ere>
+# Print an extended regex, for kernel_log_probe_error or grep -E, that
+# matches a kernel message of the device named <device-name> whose text
+# matches <message-ere>. dev_printk prefixes every message with
+# "<driver-or-bus> <device-name>: ", so the name is matched whole after that
+# word with its ERE metacharacters escaped: "2-0008" does not match
+# "12-0008" and "c440000.spmi" does not match "c440000xspmi". The older
+# driver core form "<driver>: probe of <device-name> failed" also matches.
+# Both are anchored at the start of the message, after the line prefix of
+# dmesg ("<6>", "[    1.234567]", "[    T1]") or of the journal ("Dec 23
+# 10:00:00 host kernel: "), so a message of another device that mentions
+# the name in its text does not match.
+kernel_log_device_pattern() {
+    kldp_name=$(printf '%s\n' "$1" | sed 's/[][\\.*^$+?(){}|]/\\&/g')
+    kldp_pre='^(<[0-9]+>)?(\[[^]]*\] *)*(([^ ]+ +){2,4}kernel: (\[[^]]*\] *)*)?'
+    printf '%s[^ ]* %s: .*(%s)|%s[^ ]+: probe of %s failed\n' \
+        "$kldp_pre" "$kldp_name" "$2" "$kldp_pre" "$kldp_name"
+}
+
 # kernel_log_has_pattern <extended-regex>
 # Return 0 on a match, 1 when the available log has no match, and 2 when
 # the kernel log was not captured.
@@ -13157,4 +18726,1556 @@ kernel_log_has_pattern() {
     [ "${DMESG_ACCESS_STATUS:-unavailable}" = available ] || return 2
     [ -r "${KERNEL_DMESG_SNAPSHOT:-}" ] || return 2
     grep -Eiq "$1" "$KERNEL_DMESG_SNAPSHOT"
+}
+
+# kmemleak_clear [debugfs-root]
+# Mark every object kmemleak currently reports as already seen, so a later
+# kmemleak_report lists only leaks from the operation in between. Returns 1
+# when /sys/kernel/debug/kmemleak (or <debugfs-root>/kmemleak) is not
+# writable, for example without CONFIG_DEBUG_KMEMLEAK or with kmemleak off.
+# shellcheck disable=SC2317
+kmemleak_clear() {
+    kmc_file=${1:-/sys/kernel/debug}/kmemleak
+    [ -w "$kmc_file" ] || return 1
+    printf 'clear\n' >>"$kmc_file" 2>/dev/null
+}
+
+# kmemleak_report <output> <extended-regex> [debugfs-root]
+# Run a synchronous kmemleak scan and write to <output> every reported
+# unreferenced object whose record (header, hex dump and backtrace) matches
+# <extended-regex>, records separated by a blank line. Objects younger than
+# the kmemleak minimum age (5 s) are not reported yet. Returns 0 when a
+# matching object was written, 1 when none was, 2 when kmemleak is
+# unavailable or the scan could not run. Commands are written in append
+# mode, which the kmemleak file accepts like any write.
+# shellcheck disable=SC2317
+kmemleak_report() {
+    kmr_file=${3:-/sys/kernel/debug}/kmemleak
+    [ -w "$kmr_file" ] && [ -r "$kmr_file" ] || return 2
+    printf 'scan\n' >>"$kmr_file" 2>/dev/null || return 2
+    : >"$1" || return 2
+    awk -v re="$2" -v out="$1" '
+        function flush() {
+            if (rec != "" && rec ~ re) {
+                printf "%s\n\n", rec >> out
+                found = 1
+            }
+            rec = ""
+        }
+        /^unreferenced object/ { flush() }
+        { rec = (rec == "" ? $0 : rec "\n" $0) }
+        END {
+            flush()
+            exit !found
+        }
+    ' "$kmr_file"
+}
+
+# system_resource_snapshot
+# Print one line of system-wide resource counters for stability tests:
+# "mem_available_kb=N slab_kb=N sunreclaim_kb=N file_handles=N tasks=N
+# kernel_kb=N pcp_kb=N".
+# file_handles is the allocated file count of /proc/sys/fs/file-nr, which
+# grows with every leaked kernel file object such as an unreleased anonymous
+# inode, and tasks the scheduling entity count of /proc/loadavg.
+# kernel_kb is the memory the kernel holds for itself: MemTotal less MemFree,
+# Buffers, Cached (page cache and Shmem), AnonPages, reclaimable kernel
+# memory (KReclaimable, or SReclaimable on kernels without it) and the free
+# pages parked on the per-CPU page lists (the pageset "count" values of
+# /proc/zoneinfo, which MemFree leaves out and which grow and shrink by tens
+# of MB with fork and exit churn). It covers unreclaimable slab, kernel
+# stacks, page tables, vmalloc and pages drivers allocate directly, and unlike
+# mem_available_kb it does not move with page cache or process memory.
+# pcp_kb is the per-CPU list total that was subtracted. An unreadable counter
+# prints -1.
+# shellcheck disable=SC2317
+system_resource_snapshot() {
+    srs_page_kb=$(($(getconf PAGESIZE 2>/dev/null || echo 4096) / 1024))
+    srs_pcp=$(awk -v pk="$srs_page_kb" '$1 == "count:" { n += $2 } END { print n * pk }' /proc/zoneinfo 2>/dev/null)
+    srs_mem=$(awk -v pcp="${srs_pcp:-0}" '
+        $1 == "MemAvailable:" { a = $2 }
+        $1 == "Slab:" { s = $2 }
+        $1 == "SUnreclaim:" { u = $2 }
+        { m = $1; sub(/:$/, "", m); v[m] = $2 }
+        END {
+            r = ("KReclaimable" in v) ? v["KReclaimable"] : v["SReclaimable"]
+            k = -1
+            if (("MemTotal" in v) && ("MemFree" in v) && ("Cached" in v) && ("AnonPages" in v) && r != "")
+                k = v["MemTotal"] - v["MemFree"] - v["Buffers"] - v["Cached"] - v["AnonPages"] - r - pcp
+            printf "%s %s %s %s\n", (a == "" ? -1 : a), (s == "" ? -1 : s), (u == "" ? -1 : u), k
+        }' /proc/meminfo 2>/dev/null)
+    [ -n "$srs_mem" ] || srs_mem="-1 -1 -1 -1"
+    srs_files=$(awk '{ print $1; exit }' /proc/sys/fs/file-nr 2>/dev/null)
+    srs_tasks=$(awk '{ n = $4; sub(/.*\//, "", n); print n; exit }' /proc/loadavg 2>/dev/null)
+    # shellcheck disable=SC2086 # Four numeric words.
+    set -- $srs_mem
+    printf 'mem_available_kb=%s slab_kb=%s sunreclaim_kb=%s file_handles=%s tasks=%s kernel_kb=%s pcp_kb=%s\n' \
+        "$1" "$2" "$3" "${srs_files:--1}" "${srs_tasks:--1}" "$4" "${srs_pcp:--1}"
+}
+
+# sockets_in_use_median [samples] [interval-seconds]
+# Print the median of [samples] (default 3) readings of "sockets: used" from
+# /proc/net/sockstat, taken [interval-seconds] (default 1) apart. The counter
+# holds the live user sockets of the network namespace, so it stays raised
+# when a closed socket is leaked. Returns 1 when it cannot be read.
+# shellcheck disable=SC2317
+sockets_in_use_median() {
+    siu_n="${1:-3}"
+    siu_gap="${2:-1}"
+    siu_i=0
+    siu_vals=""
+    while [ "$siu_i" -lt "$siu_n" ]; do
+        [ "$siu_i" -eq 0 ] || sleep "$siu_gap"
+        siu_v=$(awk '$1 == "sockets:" && $2 == "used" { print $3; exit }' /proc/net/sockstat 2>/dev/null)
+        is_unsigned_number "$siu_v" || return 1
+        siu_vals="$siu_vals$siu_v
+"
+        siu_i=$((siu_i + 1))
+    done
+    printf '%s' "$siu_vals" | sort -n | awk '{ v[NR] = $1 } END { if (NR) print v[int((NR + 1) / 2)] }'
+}
+
+# system_resource_field <snapshot> <field>
+# Print one counter of a system_resource_snapshot line.
+# shellcheck disable=SC2317
+system_resource_field() {
+    printf '%s\n' "$1" | tr ' ' '\n' | sed -n "s/^$2=//p"
+}
+
+# wait_pids_bounded <timeout-seconds> <status-file> <pid>...
+# Wait for background children of this shell to exit, at most
+# <timeout-seconds> of monotonic time in total, then stop the remaining
+# ones with TERM and KILL. Writes "<pid> <exit status>" per pid to <status-file>, 124 for a pid
+# stopped at the deadline. Call it directly, not in a command substitution,
+# so that the children are reaped by their own shell. Returns 1 when a pid
+# had to be stopped.
+# shellcheck disable=SC2317
+wait_pids_bounded() {
+    wpb_deadline=$(($(get_monotonic_seconds) + $1))
+    wpb_status=$2
+    shift 2
+    : >"$wpb_status"
+    wpb_late=""
+    while :; do
+        wpb_running=""
+        for wpb_pid in "$@"; do
+            kill -0 "$wpb_pid" 2>/dev/null && wpb_running="$wpb_running $wpb_pid"
+        done
+        [ -n "$wpb_running" ] || break
+        if [ "$(get_monotonic_seconds)" -ge "$wpb_deadline" ]; then
+            wpb_late=$wpb_running
+            for wpb_pid in $wpb_running; do
+                kill -TERM "$wpb_pid" 2>/dev/null || true
+            done
+            sleep 1
+            for wpb_pid in $wpb_running; do
+                kill -KILL "$wpb_pid" 2>/dev/null || true
+            done
+            break
+        fi
+        sleep 0.1 2>/dev/null || sleep 1
+    done
+    for wpb_pid in "$@"; do
+        wait "$wpb_pid" 2>/dev/null
+        wpb_rc=$?
+        case " $wpb_late " in
+            *" $wpb_pid "*) wpb_rc=124 ;;
+        esac
+        printf '%s %s\n' "$wpb_pid" "$wpb_rc" >>"$wpb_status"
+    done
+    [ -z "$wpb_late" ]
+}
+
+# values_summary_stats
+# Read numbers from stdin, one per line, and print "<count> <min> <median> <max>"
+# with two decimals for the statistics. The median of an even count is the
+# mean of the two middle values. Returns 1 when no number was read.
+# shellcheck disable=SC2317
+values_summary_stats() {
+    vss_sorted=$(awk '$1 ~ /^-?[0-9]+(\.[0-9]+)?$/ { print $1 }' | sort -n)
+    [ -n "$vss_sorted" ] || return 1
+    printf '%s\n' "$vss_sorted" | awk '
+        { v[NR] = $1 }
+        END {
+            if (NR % 2) {
+                m = v[(NR + 1) / 2]
+            } else {
+                m = (v[NR / 2] + v[NR / 2 + 1]) / 2
+            }
+            printf "%d %.2f %.2f %.2f\n", NR, v[1], m, v[NR]
+        }
+    '
+}
+
+# counter_rate_per_second <delta> <start-seconds> <end-seconds>
+# Print <delta> divided by the elapsed time with two decimals, for counter
+# deltas sampled between two /proc/uptime readings. Prints 0.00 for a
+# non-positive interval. Returns 3 for a non-numeric argument.
+# shellcheck disable=SC2317
+counter_rate_per_second() {
+    awk -v d="$1" -v t0="$2" -v t1="$3" 'BEGIN {
+        if (d !~ /^-?[0-9]+(\.[0-9]+)?$/ || t0 !~ /^[0-9]+(\.[0-9]+)?$/ || t1 !~ /^[0-9]+(\.[0-9]+)?$/) exit 3
+        printf "%.2f\n", (t1 > t0) ? d / (t1 - t0) : 0
+    }'
+}
+
+# values_longest_gap [end]
+# Read increasing timestamps in seconds from stdin, one per line, such as
+# /proc/uptime readings, and print the longest interval between consecutive
+# ones with two decimals, counting the interval from the last one to [end]
+# when given. Returns 1 when fewer than two points are available.
+# shellcheck disable=SC2317
+values_longest_gap() {
+    awk -v end="${1:-}" '
+        $1 ~ /^[0-9]+(\.[0-9]+)?$/ {
+            if (n++ && $1 - last > g) g = $1 - last
+            last = $1
+        }
+        END {
+            if (n && end ~ /^[0-9]+(\.[0-9]+)?$/) {
+                if (end - last > g) g = end - last
+                n++
+            }
+            if (n < 2) exit 1
+            printf "%.2f\n", g
+        }'
+}
+
+# keyed_samples_rise <file> <idle-phase> <load-phase> <key> [top]
+# Decide whether the value of <key> rose from <idle-phase> to <load-phase>,
+# reading "<phase> <key> <value> [...]" sample lines (fields after the value,
+# such as a timestamp, are ignored). Prints
+#   "<verdict> <idle-count> <idle-median> <idle-p90> <idle-max>
+#    <load-count> <load-median> <load-max>"
+# where the medians are the lower middle sample, so always a sampled level, and
+# idle-p90 is the nearest-rank 90th percentile (sample ceil(0.9 * n) of n):
+# the maximum for fewer than ten idle samples, the second highest for 10 to 19,
+# so callers should take at least 10 idle samples. The verdict is:
+#   at-top  [top] is given and the idle median is at or above it: the signal
+#           already sat at its ceiling while idle, so it could not rise.
+#   raised  the load median is above the idle p90, or [top] is given and the
+#           load median is at or above it while the idle median is below it.
+#   flat    otherwise.
+# Rule, for votes and frequencies that follow a measured load:
+# - A load statistic (median) is compared with an idle upper percentile
+#   (p90), never with the idle minimum: half the load samples must sit above
+#   almost every idle sample. From 10 idle samples p90 ignores the single
+#   highest one, so one idle transient does not hide a real rise below [top].
+# - A signal that ignores the load and repeats its idle noise rarely passes.
+#   For 9 load samples drawn from the idle distribution, simulated: 1.5% for
+#   15 idle samples (p90 is the 14th), 1.6% for 20 (the 18th), 1.5% for 9
+#   (the maximum) and 16% for 3. 15 idle samples keep the 9-sample noise rate
+#   and ignore one transient.
+# - Dense idle sampling catches transient peaks at the top level, which a
+#   saturated load cannot exceed. A load median at [top] with an idle median
+#   below it is therefore a rise, and only an idle median at [top] is at-top.
+# Without [top] (empty or "-") only the strict comparison applies. Returns 1
+# when either phase has no numeric sample for <key>, 3 for invalid input.
+keyed_samples_rise() {
+    [ -r "${1:-}" ] && [ -n "${2:-}" ] && [ -n "${3:-}" ] && [ -n "${4:-}" ] || return 3
+    ksr_top=${5:-}
+    [ "$ksr_top" != "-" ] || ksr_top=""
+    [ -z "$ksr_top" ] || is_unsigned_number "$ksr_top" || return 3
+    awk -v iph="$2" -v lph="$3" -v key="$4" -v top="$ksr_top" '
+        # sorted_at(a, c, r): sort a[1..c] in place, return the r-th smallest.
+        function sorted_at(a, c, r,    i, j, x) {
+            for (i = 2; i <= c; i++) {
+                x = a[i]
+                for (j = i - 1; j >= 1 && a[j] > x; j--) a[j + 1] = a[j]
+                a[j + 1] = x
+            }
+            return a[r]
+        }
+        $2 == key && NF >= 3 && $3 ~ /^[0-9]+$/ {
+            if ($1 == iph) iv[++ic] = $3 + 0
+            else if ($1 == lph) lv[++lc] = $3 + 0
+        }
+        END {
+            if (!ic || !lc) exit 1
+            imed = sorted_at(iv, ic, int((ic + 1) / 2))
+            imax = iv[ic]
+            ip90 = iv[int((ic * 9 + 9) / 10)]
+            lmed = sorted_at(lv, lc, int((lc + 1) / 2))
+            lmax = lv[lc]
+            if (top != "" && imed >= top + 0) verdict = "at-top"
+            else if (lmed > ip90) verdict = "raised"
+            else if (top != "" && lmed >= top + 0) verdict = "raised"
+            else verdict = "flat"
+            printf "%s %d %.0f %.0f %.0f %d %.0f %.0f\n", verdict, ic, imed, ip90, imax, lc, lmed, lmax
+        }
+    ' "$1"
+}
+
+# keyed_samples_series <file> <phase> <key>
+# Print the numeric values of <key> in <phase> from "<phase> <key> <value>
+# [...]" sample lines on one line, in sampling order, with a run of N equal
+# consecutive values written as "<value>xN", so a log shows how a vote moved
+# over the window (a load that comes and goes shows as alternating runs).
+# Returns 1 when <phase> has no numeric sample for <key>, 3 for invalid input.
+keyed_samples_series() {
+    [ -r "${1:-}" ] && [ -n "${2:-}" ] && [ -n "${3:-}" ] || return 3
+    awk -v ph="$2" -v key="$3" '
+        function put_run() {
+            if (!n) return
+            # busybox awk reads "name (" as a call, so no ( ) concatenation.
+            out = out sep prev
+            if (n > 1) out = out "x" n
+            sep = " "
+        }
+        $1 == ph && $2 == key && NF >= 3 && $3 ~ /^[0-9]+$/ {
+            v = $3 + 0
+            if (n && v == prev) { n++; next }
+            put_run()
+            prev = v
+            n = 1
+            c++
+        }
+        END {
+            if (!c) exit 1
+            put_run()
+            print out
+        }
+    ' "$1"
+}
+
+# meminfo_kb <field>
+# Print one /proc/meminfo value in kB, for example meminfo_kb MemAvailable.
+# Returns 1 when the field is missing or not a number.
+# shellcheck disable=SC2317
+meminfo_kb() {
+    mik_v=$(awk -v f="$1:" '$1 == f { print $2; exit }' /proc/meminfo 2>/dev/null)
+    is_unsigned_number "$mik_v" || return 1
+    printf '%s\n' "$mik_v"
+}
+
+# dir_free_kb <dir>
+# Print the free space in kB of the file system that holds <dir>, as df
+# reports it to unprivileged users. Returns 1 when df fails or prints no
+# number.
+# shellcheck disable=SC2317
+dir_free_kb() {
+    dfk_v=$(df -Pk "$1" 2>/dev/null | awk 'NR == 2 { print $4 }')
+    is_unsigned_number "$dfk_v" || return 1
+    printf '%s\n' "$dfk_v"
+}
+
+# keyed_samples_stats <file> <phase> [from-ms] [to-ms]
+# Read "<phase> <key> <value> <ms>" sample lines and print
+# "<key> <count> <min> <median> <max>" for every key sampled in <phase>, in
+# first-seen order, using only samples whose timestamp lies in
+# [from-ms, to-ms] when those bounds are given. The median of an even count is
+# the lower middle value, so it is always a sampled level. Returns 1 when no
+# sample matches, 3 for an unreadable file.
+keyed_samples_stats() {
+    [ -r "${1:-}" ] && [ -n "${2:-}" ] || return 3
+    awk -v phase="$2" -v from="${3:-}" -v to="${4:-}" '
+        $1 == phase && NF >= 4 && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ {
+            if (from != "" && $4 + 0 < from + 0) next
+            if (to != "" && $4 + 0 > to + 0) next
+            if (!($2 in cnt)) order[++n] = $2
+            cnt[$2]++
+            val[$2, cnt[$2]] = $3
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                k = order[i]
+                c = cnt[k]
+                for (a = 1; a <= c; a++) v[a] = val[k, a] + 0
+                for (a = 2; a <= c; a++) {
+                    x = v[a]
+                    for (b = a - 1; b >= 1 && v[b] > x; b--) v[b + 1] = v[b]
+                    v[b + 1] = x
+                }
+                printf "%s %d %.0f %.0f %.0f\n", k, c, v[1], v[int((c + 1) / 2)], v[c]
+            }
+            exit !n
+        }
+    ' "$1"
+}
+
+# keyed_samples_first_crossing <file> <phase> <key> <ge|le> <threshold> [from-ms]
+# Print the timestamp of the first "<phase> <key> <value> <ms>" sample, at or
+# after [from-ms], whose value is greater than or equal to (ge) or less than or
+# equal to (le) <threshold>. Returns 1 when no sample crosses, 3 for invalid
+# input.
+keyed_samples_first_crossing() {
+    [ -r "${1:-}" ] && [ -n "${2:-}" ] && [ -n "${3:-}" ] || return 3
+    case "${4:-}" in
+        ge|le) ;;
+        *) return 3 ;;
+    esac
+    is_unsigned_number "${5:-}" || return 3
+    awk -v phase="$2" -v key="$3" -v op="$4" -v thr="$5" -v from="${6:-}" '
+        $1 == phase && $2 == key && NF >= 4 && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ {
+            if (from != "" && $4 + 0 < from + 0) next
+            if ((op == "ge" && $3 + 0 >= thr + 0) || (op == "le" && $3 + 0 <= thr + 0)) {
+                print $4
+                found = 1
+                exit
+            }
+        }
+        END {
+            exit !found
+        }
+    ' "$1"
+}
+
+# keyed_samples_changes <file> <phase> <key> [max]
+# Print the value changes of <key> in <phase> of a "<phase> <key> <value> <ms>"
+# sample file as one line of "<ms>:<old>-><new>" words, the first value as
+# "<ms>:<value>", so a log shows when a signal rose and fell. At most [max]
+# changes (default 12) are listed, then "+<n> more". Returns 1 when the key has
+# no sample in <phase>, 3 for an unreadable file.
+keyed_samples_changes() {
+    [ -r "${1:-}" ] && [ -n "${2:-}" ] && [ -n "${3:-}" ] || return 3
+    awk -v phase="$2" -v key="$3" -v max="${4:-12}" '
+        $1 == phase && $2 == key && NF >= 4 && $3 ~ /^[0-9]+$/ {
+            if (!n++) {
+                out = $4 ":" $3
+            } else if ($3 != last) {
+                if (++c <= max) out = out " " $4 ":" last "->" $3
+            }
+            last = $3
+        }
+        END {
+            if (!n) exit 1
+            if (c > max) out = out " +" (c - max) " more"
+            print out
+        }
+    ' "$1"
+}
+
+# keyed_samples_longest_run <file> <phase> <key>
+# Print "<samples> <span-ms> <value> <start-ms>" for the longest run of
+# unchanged values of <key> in <phase> of a "<phase> <key> <value> <ms>"
+# sample file, by span and then by sample count, so a caller can tell a
+# value that was held for a while from one that kept changing. Returns 1
+# when the key has no sample in <phase>, 3 for an unreadable file.
+keyed_samples_longest_run() {
+    [ -r "${1:-}" ] && [ -n "${2:-}" ] && [ -n "${3:-}" ] || return 3
+    awk -v phase="$2" -v key="$3" '
+        function close_run() {
+            if (rn && (t1 - t0 > bs || (t1 - t0 == bs && rn > bn))) {
+                bn = rn
+                bs = t1 - t0
+                bv = rv
+                bt = t0
+            }
+        }
+        $1 == phase && $2 == key && NF >= 4 && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ {
+            if (!rn || $3 != rv) {
+                close_run()
+                rn = 0
+                rv = $3
+                t0 = $4 + 0
+            }
+            rn++
+            t1 = $4 + 0
+            n++
+        }
+        END {
+            if (!n) exit 1
+            close_run()
+            printf "%d %.0f %s %.0f\n", bn, bs, bv, bt
+        }
+    ' "$1"
+}
+
+# cpu_cache_largest_kib
+# Print "<KiB> L<level>" for the largest cache any CPU lists in
+# /sys/devices/system/cpu/cpu*/cache/index*, normally the last-level CPU cache
+# (shared L2 or L3). A memory-side system cache (Qualcomm LLCC) is not listed
+# there. Returns 1 when no cache size is readable.
+cpu_cache_largest_kib() {
+    for cclk_dir in /sys/devices/system/cpu/cpu[0-9]*/cache/index[0-9]*; do
+        [ -r "$cclk_dir/size" ] || continue
+        printf '%s %s\n' "$(cat "$cclk_dir/size" 2>/dev/null)" "$(cat "$cclk_dir/level" 2>/dev/null)"
+    done | awk '
+        {
+            v = $1
+            mult = 1
+            if (v ~ /[Mm]$/) mult = 1024
+            else if (v ~ /[Gg]$/) mult = 1048576
+            sub(/[KkMmGg]$/, "", v)
+            if (v !~ /^[0-9]+$/) next
+            kib = v * mult
+            if (kib > best) {
+                best = kib
+                lvl = $2
+            }
+        }
+        END {
+            if (!best) exit 1
+            printf "%d L%s\n", best, lvl
+        }
+    '
+}
+
+# memory_load_size_mib <workers> <max-MiB>
+# Print a per-worker buffer size in MiB for <workers> memory load workers: at
+# most <max-MiB>, so that all buffers together stay within a quarter of
+# MemAvailable, and at least 4. A size below twice the largest CPU cache
+# (cpu_cache_largest_kib) would let the loop run from the cache instead of
+# memory, so it is raised to that floor, also above <max-MiB>, while all
+# buffers still fit in half of MemAvailable. Prints <max-MiB> when MemAvailable is not readable. Returns 3
+# for non-numeric input.
+memory_load_size_mib() {
+    is_unsigned_number "${1:-}" && is_unsigned_number "${2:-}" || return 3
+    [ "$1" -gt 0 ] || return 3
+    mlsm_kb=$(awk '/^MemAvailable:/ { print $2; exit }' /proc/meminfo 2>/dev/null)
+    if ! is_unsigned_number "$mlsm_kb"; then
+        printf '%s\n' "$2"
+        return 0
+    fi
+    mlsm_size=$((mlsm_kb / 1024 / 4 / $1))
+    [ "$mlsm_size" -le "$2" ] || mlsm_size=$2
+    [ "$mlsm_size" -ge 4 ] || mlsm_size=4
+    mlsm_cache=$(cpu_cache_largest_kib 2>/dev/null | awk '{ print $1 }')
+    if is_unsigned_number "$mlsm_cache"; then
+        mlsm_floor=$(((mlsm_cache * 2 + 1023) / 1024))
+        if [ "$mlsm_size" -lt "$mlsm_floor" ] && [ $((mlsm_floor * $1 * 1024)) -le $((mlsm_kb / 2)) ]; then
+            mlsm_size=$mlsm_floor
+        fi
+    fi
+    printf '%s\n' "$mlsm_size"
+}
+
+# process_descendants <pid> [pid...]
+# Print "<pid> <starttime>" for every descendant of the given PIDs (children,
+# grandchildren and so on) from one /proc/<pid>/stat scan, the start time in
+# clock ticks since boot so a caller can tell a reused PID apart. The command
+# name may contain spaces, so the fields are read after its closing ")".
+# Returns 1 when no given PID has a descendant.
+process_descendants() {
+    [ "$#" -gt 0 ] || return 1
+    for pd_root in "$@"; do
+        is_unsigned_number "$pd_root" || return 1
+    done
+    for pd_stat in /proc/[0-9]*/stat; do
+        { read -r pd_line <"$pd_stat"; } 2>/dev/null || continue
+        pd_pid=${pd_line%% *}
+        pd_rest=${pd_line##*) }
+        printf '%s %s\n' "$pd_pid" "$pd_rest"
+    done | awk -v roots="$*" '
+        {
+            parent[$1] = $3
+            start[$1] = $21
+        }
+        END {
+            changed = 1
+            nr = split(roots, r, " ")
+            for (i = 1; i <= nr; i++) {
+                want[r[i]] = 1
+                root[r[i]] = 1
+            }
+            while (changed) {
+                changed = 0
+                for (p in parent) {
+                    if (!(p in want) && (parent[p] in want)) {
+                        want[p] = 1
+                        changed = 1
+                    }
+                }
+            }
+            for (p in want) {
+                if (!(p in root)) {
+                    print p, start[p]
+                    found = 1
+                }
+            }
+            exit !found
+        }
+    '
+}
+
+# process_kill_saved <signal> <saved-list>
+# Send <signal> to every "<pid> <starttime>" line of <saved-list> (from
+# process_descendants) whose process still has that start time, so processes
+# that outlived their parent are stopped without hitting a reused PID.
+process_kill_saved() {
+    pks_signal=$1
+    printf '%s\n' "$2" | while read -r pks_pid pks_start; do
+        [ -n "$pks_pid" ] || continue
+        { read -r pks_line <"/proc/$pks_pid/stat"; } 2>/dev/null || continue
+        # shellcheck disable=SC2086 # The stat fields after the command name.
+        set -- ${pks_line##*) }
+        [ "${20:-}" = "$pks_start" ] || continue
+        kill "-$pks_signal" "$pks_pid" 2>/dev/null || true
+    done
+}
+
+# process_saved_alive <saved-list>
+# Print the number of "<pid> <starttime>" lines of <saved-list> (from
+# process_descendants) whose process still runs with that start time.
+process_saved_alive() {
+    psa_n=0
+    psa_list=$(printf '%s\n' "$1" | while read -r psa_pid psa_start; do
+        [ -n "$psa_pid" ] || continue
+        { read -r psa_line <"/proc/$psa_pid/stat"; } 2>/dev/null || continue
+        # shellcheck disable=SC2086 # The stat fields after the command name.
+        set -- ${psa_line##*) }
+        [ "${20:-}" = "$psa_start" ] && printf '%s\n' "$psa_pid"
+    done)
+    [ -z "$psa_list" ] || psa_n=$(printf '%s\n' "$psa_list" | awk 'END { print NR }')
+    printf '%s\n' "$psa_n"
+}
+
+# memory_load_workers_start <bandwidth|latency> <seconds> <workers> <size-MiB> <dir> [cpu-list]
+# Start <workers> background memory load workers. Each repeats one run of an
+# image-provided tool on a <size-MiB> buffer until a monotonic deadline
+# <seconds> away, so the load lasts the whole window however fast one run is.
+# Worker i is pinned with taskset, when it is available, to the i-th CPU of
+# [cpu-list] (CPU numbers separated by spaces or commas), or without a list
+# to the i-th online CPU, modulo the count, so every CPU cluster carries load.
+#   bandwidth: lmbench "bw_mem <size>m rd", else dd copying <size> MiB blocks
+#              from /dev/zero to /dev/null.
+#   latency:   lmbench "lat_mem_rd -t <size>M 16", a dependent-load pointer
+#              chase, else the bandwidth tools.
+# Every lmbench start calibrates its timer with CPU-only loops (about half a
+# second, longer than the memory phase of one run) unless ENOUGH, TIMING_O
+# and LOOP_O are set, which leaves a gap in the traffic on every run that a
+# bandwidth monitor sees as idle. The workers export ENOUGH (default
+# MEMORY_LOAD_LMBENCH_ENOUGH, 100000 us per timed interval), TIMING_O=0 and
+# LOOP_O=0 when the caller did not set them, so the memory stays loaded.
+# Sets MEMORY_LOAD_PIDS, MEMORY_LOAD_DIR and MEMORY_LOAD_TOOL (the tool, with
+# "pinned" or "unpinned", and the lmbench interval). Worker i writes the tool output to
+# <dir>/memory-load-<i>.log and "<i> <cpu>" (the CPU "-" when unpinned) to
+# <dir>/memory-load-workers.txt. Call it directly, not in a command substitution,
+# and reap with memory_load_workers_stop. Returns 0 when the workers started,
+# 1 when no tool is available, 3 for invalid input.
+# shellcheck disable=SC2034 # MEMORY_LOAD_TOOL is read by the calling suite.
+memory_load_workers_start() {
+    MEMORY_LOAD_PIDS=""
+    MEMORY_LOAD_TOOL=""
+    MEMORY_LOAD_DIR=$5
+    case "${1:-}" in
+        bandwidth|latency)
+            ;;
+        *)
+            return 3
+            ;;
+    esac
+    is_unsigned_number "${2:-}" && is_unsigned_number "${3:-}" && is_unsigned_number "${4:-}" || return 3
+    [ "$2" -gt 0 ] && [ "$3" -gt 0 ] && [ "$4" -gt 0 ] && [ -d "${5:-}" ] || return 3
+
+    mlws_tool=""
+    if [ "$1" = latency ] && command -v lat_mem_rd >/dev/null 2>&1; then
+        mlws_tool=lat_mem_rd
+    elif command -v bw_mem >/dev/null 2>&1; then
+        mlws_tool=bw_mem
+    elif command -v dd >/dev/null 2>&1; then
+        mlws_tool="dd"
+    else
+        return 1
+    fi
+
+    mlws_seconds=$2
+    mlws_size=$4
+    if [ -n "${6:-}" ]; then
+        mlws_cpus=$(printf '%s\n' "$6" | tr ',' ' ')
+    else
+        mlws_cpus=$(get_online_cpus 2>/dev/null | tr '\n' ' ')
+    fi
+    mlws_pin=unpinned
+    if [ -n "$mlws_cpus" ] && command -v taskset >/dev/null 2>&1; then
+        mlws_pin=pinned
+    fi
+    MEMORY_LOAD_TOOL="$mlws_tool $mlws_pin"
+    mlws_enough=""
+    case "$mlws_tool" in
+        bw_mem|lat_mem_rd)
+            mlws_enough=${ENOUGH:-${MEMORY_LOAD_LMBENCH_ENOUGH:-100000}}
+            MEMORY_LOAD_TOOL="$MEMORY_LOAD_TOOL ENOUGH=${mlws_enough}us"
+            ;;
+    esac
+
+    # memory_load_workers_stop creates the stop file before it signals.
+    mlws_stop="$MEMORY_LOAD_DIR/memory-load.stop"
+    rm -f "$mlws_stop"
+    : >"$MEMORY_LOAD_DIR/memory-load-workers.txt"
+    mlws_i=0
+    while [ "$mlws_i" -lt "$3" ]; do
+        mlws_cpu=""
+        if [ "$mlws_pin" = pinned ]; then
+            # shellcheck disable=SC2086 # One word per online CPU.
+            mlws_cpu=$(printf '%s\n' $mlws_cpus | awk -v i="$mlws_i" '{ c[NR - 1] = $1 } END { print c[i % NR] }')
+        fi
+        printf '%s %s\n' "$mlws_i" "${mlws_cpu:--}" >>"$MEMORY_LOAD_DIR/memory-load-workers.txt"
+        (
+            mlww_child=""
+            mlww_tree=""
+            if [ -n "${mlws_enough:-}" ]; then
+                ENOUGH=$mlws_enough
+                TIMING_O=${TIMING_O:-0}
+                LOOP_O=${LOOP_O:-0}
+                export ENOUGH TIMING_O LOOP_O
+            fi
+            # lmbench forks its benchmark processes, so stop the whole tree;
+            # memory_load_workers_stop already signalled it when the stop
+            # file exists.
+            trap 'if [ -n "$mlww_child" ]; then [ -e "$mlws_stop" ] || mlww_tree=$(process_descendants "$mlww_child" || true); kill "$mlww_child" 2>/dev/null; process_kill_saved TERM "$mlww_tree"; fi; exit 0' TERM
+            mlww_end=$(($(get_monotonic_seconds) + mlws_seconds))
+            while [ ! -e "$mlws_stop" ] && [ "$(get_monotonic_seconds)" -lt "$mlww_end" ]; do
+                case "$mlws_tool" in
+                    lat_mem_rd)
+                        set -- lat_mem_rd -t "${mlws_size}M" 16
+                        ;;
+                    bw_mem)
+                        set -- bw_mem "${mlws_size}m" rd
+                        ;;
+                    *)
+                        set -- dd if=/dev/zero of=/dev/null bs="${mlws_size}M" count=16
+                        ;;
+                esac
+                [ -z "$mlws_cpu" ] || set -- taskset -c "$mlws_cpu" "$@"
+                "$@" &
+                mlww_child=$!
+                wait "$mlww_child"
+                mlww_rc=$?
+                mlww_child=""
+                # A status above 128 is the TERM sent by memory_load_workers_stop.
+                [ "$mlww_rc" -eq 0 ] || [ "$mlww_rc" -gt 128 ] || exit 1
+            done
+            exit 0
+        ) >"$MEMORY_LOAD_DIR/memory-load-$mlws_i.log" 2>&1 &
+        MEMORY_LOAD_PIDS="$MEMORY_LOAD_PIDS $!"
+        mlws_i=$((mlws_i + 1))
+    done
+    return 0
+}
+
+# memory_load_workers_stop [status-file]
+# Stop the workers memory_load_workers_start left running, with their current
+# tool run and every process it forked (lmbench benchmp children that would
+# otherwise keep loading memory after their parent is gone), and reap them
+# through wait_pids_bounded. One /proc scan saves the whole tree after the
+# stop file tells the workers not to start another run, so the load ends
+# within one signal round trip. The forked processes get TERM, up to 2 s to exit
+# and then KILL; MEMORY_LOAD_LEFTOVER is set to the number still running after
+# the TERM wait. Writes "<pid> <status>" lines to [status-file] (default
+# <dir>/memory-load-status.txt): 0 for a worker that reached its deadline or
+# was stopped, 1 for one whose tool run failed, 124 for one that had to be
+# killed. Sets MEMORY_LOAD_FAILED to the number of workers with status 1.
+# Returns 1 when a tool run failed.
+memory_load_workers_stop() {
+    MEMORY_LOAD_FAILED=0
+    MEMORY_LOAD_LEFTOVER=0
+    [ -n "${MEMORY_LOAD_PIDS:-}" ] || return 0
+    mlwt_status=${1:-$MEMORY_LOAD_DIR/memory-load-status.txt}
+    : >"$MEMORY_LOAD_DIR/memory-load.stop"
+    # shellcheck disable=SC2086 # One word per PID.
+    mlwt_tree=$(process_descendants $MEMORY_LOAD_PIDS || true)
+    process_kill_saved TERM "$mlwt_tree"
+    for mlwt_pid in $MEMORY_LOAD_PIDS; do
+        kill -TERM "$mlwt_pid" 2>/dev/null || true
+    done
+    # shellcheck disable=SC2086 # One word per PID.
+    wait_pids_bounded 10 "$mlwt_status" $MEMORY_LOAD_PIDS || true
+    mlwt_i=0
+    while [ "$mlwt_i" -lt 40 ]; do
+        MEMORY_LOAD_LEFTOVER=$(process_saved_alive "$mlwt_tree")
+        [ "$MEMORY_LOAD_LEFTOVER" -gt 0 ] || break
+        sleep 0.05 2>/dev/null || sleep 1
+        mlwt_i=$((mlwt_i + 1))
+    done
+    [ "$MEMORY_LOAD_LEFTOVER" -eq 0 ] || process_kill_saved KILL "$mlwt_tree"
+    MEMORY_LOAD_PIDS=""
+    MEMORY_LOAD_FAILED=$(awk '$2 == 1 { n++ } END { print n + 0 }' "$mlwt_status" 2>/dev/null)
+    [ "${MEMORY_LOAD_FAILED:-0}" -eq 0 ]
+}
+
+# memory_load_throughput [dir]
+# Print "runs=<n> MBps=<min>/<median>/<max> aggregate_MBps=<sum> idle=<n>"
+# for the lmbench bw_mem runs the last memory_load_workers_start workers
+# logged in [dir] (default MEMORY_LOAD_DIR), from the "<size-MB> <MB/s>" lines
+# bw_mem reports: the per-run rates, the sum of every worker's median rate
+# (the bandwidth the workers drew together) and the number of workers that
+# finished no run, so a suite can show the load was really applied when a
+# monitor did not react. Returns 1 when no run reported a rate (another tool,
+# or no run finished).
+memory_load_throughput() {
+    mlth_dir=${1:-${MEMORY_LOAD_DIR:-}}
+    [ -r "$mlth_dir/memory-load-workers.txt" ] || return 1
+    # Only the logs of the last start: a smaller run leaves older logs behind.
+    while read -r mlth_w _; do
+        mlth_log="$mlth_dir/memory-load-$mlth_w.log"
+        [ -r "$mlth_log" ] || continue
+        awk -v w="$mlth_w" '
+            NF == 2 && $1 ~ /^[0-9]+(\.[0-9]+)?$/ && $2 ~ /^[0-9]+(\.[0-9]+)?$/ { print w, $2; n++ }
+            END { if (!n) print w, "-" }
+        ' "$mlth_log"
+    done <"$mlth_dir/memory-load-workers.txt" | awk '
+        function med(arr, c,    a, b, x) {
+            for (a = 2; a <= c; a++) {
+                x = arr[a]
+                for (b = a - 1; b >= 1 && arr[b] > x; b--) arr[b + 1] = arr[b]
+                arr[b + 1] = x
+            }
+            return (c % 2) ? arr[(c + 1) / 2] : (arr[c / 2] + arr[c / 2 + 1]) / 2
+        }
+        $2 == "-" { idle++; next }
+        {
+            all[++n] = $2 + 0
+            if (!($1 in cnt)) wl[++nw] = $1
+            cnt[$1]++
+            v[$1, cnt[$1]] = $2 + 0
+        }
+        END {
+            if (!n) exit 1
+            for (i = 1; i <= nw; i++) {
+                k = wl[i]
+                split("", tmp)
+                for (j = 1; j <= cnt[k]; j++) tmp[j] = v[k, j]
+                sum += med(tmp, cnt[k])
+            }
+            m = med(all, n)
+            printf "runs=%d MBps=%.0f/%.0f/%.0f aggregate_MBps=%.0f idle=%d\n", n, all[1], m, all[n], sum, idle + 0
+        }'
+}
+
+# memory_load_worker_rates [dir]
+# Print one "<i>@cpu<cpu>:<runs>x<median-MBps>" word per worker of the last
+# memory_load_workers_start, from <dir>/memory-load-workers.txt and the bw_mem
+# rates in its logs, "<i>@cpu<cpu>:0" for a worker that finished no run, so a
+# log shows which CPU did not load memory. Returns 1 without a worker list.
+memory_load_worker_rates() {
+    mlwr_dir=${1:-${MEMORY_LOAD_DIR:-}}
+    [ -r "$mlwr_dir/memory-load-workers.txt" ] || return 1
+    while read -r mlwr_i mlwr_cpu; do
+        [ -n "$mlwr_i" ] || continue
+        awk -v w="$mlwr_i" -v c="$mlwr_cpu" '
+            NF == 2 && $1 ~ /^[0-9]+(\.[0-9]+)?$/ && $2 ~ /^[0-9]+(\.[0-9]+)?$/ { v[++n] = $2 + 0 }
+            END {
+                if (!n) {
+                    printf "%s@cpu%s:0\n", w, c
+                    exit
+                }
+                for (a = 2; a <= n; a++) {
+                    x = v[a]
+                    for (b = a - 1; b >= 1 && v[b] > x; b--) v[b + 1] = v[b]
+                    v[b + 1] = x
+                }
+                printf "%s@cpu%s:%dx%.0f\n", w, c, n, (n % 2) ? v[(n + 1) / 2] : (v[n / 2] + v[n / 2 + 1]) / 2
+            }
+        ' "$mlwr_dir/memory-load-$mlwr_i.log" 2>/dev/null || printf '%s@cpu%s:?\n' "$mlwr_i" "$mlwr_cpu"
+    done <"$mlwr_dir/memory-load-workers.txt" | tr '\n' ' ' | sed 's/ $//'
+    printf '\n'
+}
+
+# memory_load_plan <workers> <size-MiB> [cpu-list]
+# Print one line describing a memory load before it starts: the worker count,
+# the CPUs they are pinned to ([cpu-list] or all online CPUs), the buffer size
+# against the largest CPU cache, and MemAvailable, for the console log.
+memory_load_plan() {
+    mlp_cpus=${3:-$(get_online_cpus 2>/dev/null | tr '\n' ' ')}
+    mlp_cache=$(cpu_cache_largest_kib 2>/dev/null || printf 'unknown')
+    mlp_avail=$(awk '/^MemAvailable:/ { printf "%d", $2 / 1024; exit }' /proc/meminfo 2>/dev/null)
+    printf '%s worker(s) on CPUs %s, %s MiB buffer each (largest CPU cache %s KiB), MemAvailable %s MiB\n' \
+        "$1" "$(printf '%s\n' "$mlp_cpus" | tr ',' ' ' | awk '{ $1 = $1; print }')" "$2" "$mlp_cache" "${mlp_avail:-?}"
+}
+
+# memory_pressure_stall_us
+# Print the cumulative "some" and "full" memory stall times in microseconds
+# from /proc/pressure/memory (PSI) as "<some> <full>", so a suite can show how
+# long tasks waited on memory reclaim during a window. Returns 1 when PSI is
+# unavailable (CONFIG_PSI, psi=0).
+memory_pressure_stall_us() {
+    awk '
+        $1 == "some" || $1 == "full" {
+            for (i = 2; i <= NF; i++) if ($i ~ /^total=/) t[$1] = substr($i, 7)
+        }
+        END {
+            if (t["some"] == "") exit 1
+            printf "%s %s\n", t["some"], (t["full"] == "" ? 0 : t["full"])
+        }
+    ' /proc/pressure/memory 2>/dev/null
+}
+
+# file_read_batch_ns <file> <count> [<expected-first-line>]
+# Read <file> <count> times in one awk process. Each read opens the file,
+# reads it to the end through buffered getline (one read() of the contents
+# and one at end of file, as any reader does) and closes it, so the batch
+# times the kernel open, read and release path rather than the one-byte
+# read() calls of the shell read builtin. Sets FILE_READ_BATCH_NS to the
+# elapsed nanoseconds from get_clock_ns around the awk process and
+# FILE_READ_LAST_VALUE to the first line of the last read, empty when that
+# read failed. With <expected-first-line>, FILE_READ_MISMATCHES counts the
+# reads whose first line differs from it as a string, failed reads
+# included, otherwise it is empty. A count of 0 measures the clock and awk
+# start-up overhead alone, for subtraction. Call it directly, not in a
+# command substitution, so the variables reach the caller. Returns 1 when
+# the clock is unavailable.
+# shellcheck disable=SC2317,SC2034
+file_read_batch_ns() {
+    FILE_READ_BATCH_NS=""
+    FILE_READ_LAST_VALUE=""
+    FILE_READ_MISMATCHES=""
+    frb_check=0
+    [ "$#" -ge 3 ] && frb_check=1
+    frb_out=$(
+        get_clock_ns || exit 1
+        FRB_WANT=${3:-} awk -v f="$1" -v n="$2" -v chk="$frb_check" '
+            BEGIN {
+                want = ENVIRON["FRB_WANT"] ""
+                v = ""
+                bad = 0
+                for (i = 0; i < n; i++) {
+                    first = 1
+                    v = ""
+                    while ((getline line < f) > 0) {
+                        if (first) {
+                            v = line
+                            first = 0
+                        }
+                    }
+                    close(f)
+                    if (chk && (v "") != want) bad++
+                }
+                print v
+                print bad
+            }
+        ' </dev/null
+        get_clock_ns || exit 1
+    ) || return 1
+    frb_t0=$(printf '%s\n' "$frb_out" | sed -n 1p)
+    frb_t1=$(printf '%s\n' "$frb_out" | sed -n '$p')
+    is_unsigned_number "$frb_t0" && is_unsigned_number "$frb_t1" || return 1
+    FILE_READ_LAST_VALUE=$(printf '%s\n' "$frb_out" | sed -n 2p)
+    [ "$frb_check" -eq 1 ] && FILE_READ_MISMATCHES=$(printf '%s\n' "$frb_out" | sed -n 3p)
+    FILE_READ_BATCH_NS=$((frb_t1 - frb_t0))
+}
+
+# clock_ns_resolution
+# Print "ns" when date +%s%N gives nanoseconds, so get_clock_ns is precise,
+# or "cs" when get_clock_ns falls back to /proc/uptime (10 ms resolution).
+# shellcheck disable=SC2317
+clock_ns_resolution() {
+    cnr_value=$(date +%s%N 2>/dev/null || true)
+    case "$cnr_value" in
+        ''|*[!0-9]*) printf 'cs\n' ;;
+        *) printf 'ns\n' ;;
+    esac
+}
+
+# system_resource_growth <before> <after> <max-file-handles> <max-tasks> <max-slab-kB> <max-kernel-kB> [<max-sunreclaim-kB>]
+# Compare two system_resource_snapshot lines and print one line per counter
+# whose growth exceeds its limit, as "<counter> <before> -> <after> (limit +<n>)".
+# File handles, tasks, slab_kb and kernel_kb are judged against their
+# limits. An empty or "-" limit leaves that counter unjudged, for a caller
+# that only reports it. sunreclaim_kb is judged only when the optional
+# seventh limit is given. MemAvailable is not judged: it also falls when
+# page cache or unrelated processes grow. A judged counter unreadable in
+# either snapshot is reported as "<counter> unreadable".
+# Returns 1 when anything was printed.
+# shellcheck disable=SC2317
+system_resource_growth() {
+    printf '%s\n%s\n' "$1" "$2" | awk -v lfh="$3" -v lth="$4" -v lsl="$5" -v lkm="$6" -v lsu="${7:-}" '
+        {
+            for (f = 1; f <= NF; f++) {
+                if (split($f, kv, "=") == 2) v[NR, kv[1]] = kv[2]
+            }
+        }
+        END {
+            split("file_handles tasks slab_kb kernel_kb sunreclaim_kb", name, " ")
+            lim[1] = lfh; lim[2] = lth; lim[3] = lsl; lim[4] = lkm; lim[5] = lsu
+            bad = 0
+            for (i = 1; i <= 5; i++) {
+                # An empty or "-" limit reports the counter without judging it.
+                if (lim[i] == "" || lim[i] == "-") continue
+                b = v[1, name[i]]; a = v[2, name[i]]
+                if (b !~ /^[0-9]+$/ || a !~ /^[0-9]+$/) {
+                    printf "%s unreadable\n", name[i]
+                    bad = 1
+                    continue
+                }
+                if (a - b > lim[i] + 0) {
+                    printf "%s %s -> %s (limit +%s)\n", name[i], b, a, lim[i]
+                    bad = 1
+                }
+            }
+            exit bad
+        }
+    '
+}
+
+# system_resource_summary <before> <after>
+# Print "file_handles A -> B, tasks A -> B, slab_kb A -> B, kernel_kb A -> B"
+# from two system_resource_snapshot lines, the counters system_resource_growth
+# judges.
+# shellcheck disable=SC2317
+system_resource_summary() {
+    srsu_out=""
+    for srsu_f in file_handles tasks slab_kb kernel_kb; do
+        srsu_out="$srsu_out${srsu_out:+, }$srsu_f $(system_resource_field "$1" "$srsu_f") -> $(system_resource_field "$2" "$srsu_f")"
+    done
+    printf '%s\n' "$srsu_out"
+}
+
+# system_resource_slope <counter> <series-file>
+# Fit a kB counter of system_resource_snapshot lines, such as sunreclaim_kb,
+# against a work count by least squares and print "<bytes per count>
+# <samples> <count span>". <series-file> holds one "<count> <snapshot>" line
+# per sample, for example the line cycles done when the snapshot was taken.
+# A slope judges steady growth over many samples, which a comparison of two
+# snapshots cannot separate from the noise of other kernel users. Samples
+# whose counter is unreadable are skipped. Returns 1 when fewer than 3
+# samples remain or their counts do not differ.
+# shellcheck disable=SC2317
+system_resource_slope() {
+    awk -v c="$1" '
+        $1 ~ /^[0-9]+$/ {
+            for (f = 2; f <= NF; f++) {
+                if (split($f, kv, "=") == 2 && kv[1] == c && kv[2] ~ /^[0-9]+$/) {
+                    n++
+                    x[n] = $1
+                    y[n] = kv[2] * 1024
+                    sx += x[n]
+                    sy += y[n]
+                    break
+                }
+            }
+        }
+        END {
+            if (n < 3) exit 1
+            mx = sx / n
+            my = sy / n
+            for (i = 1; i <= n; i++) {
+                sxx += (x[i] - mx) * (x[i] - mx)
+                sxy += (x[i] - mx) * (y[i] - my)
+            }
+            if (sxx <= 0) exit 1
+            lo = x[1]; hi = x[1]
+            for (i = 2; i <= n; i++) {
+                if (x[i] < lo) lo = x[i]
+                if (x[i] > hi) hi = x[i]
+            }
+            printf "%.1f %d %d\n", sxy / sxx, n, hi - lo
+        }' "$2"
+}
+
+# system_resource_series_from <series-file> <from-count> <out-file>
+# Select the part of a series of "<count> <system_resource_snapshot>" lines,
+# in increasing count, that starts at the last sample taken at or before
+# <from-count>, for example the second half of a stability run. Writes that
+# sample and every later one to <out-file> and prints the start sample.
+# Lines whose count is not a number, such as "end", are ignored. Returns 1
+# when no sample is at or before <from-count>.
+# shellcheck disable=SC2317
+system_resource_series_from() {
+    awk -v from="$2" -v out="$3" '
+        $1 ~ /^[0-9]+$/ { n++; c[n] = $1; line[n] = $0 }
+        END {
+            s = 0
+            for (i = 1; i <= n; i++) if (c[i] + 0 <= from + 0) s = i
+            printf "" > out
+            if (!s) exit 1
+            for (i = s; i <= n; i++) print line[i] > out
+            print line[s]
+        }' "$1"
+}
+
+# system_resource_step_rate <counter> <series-file>
+# Print "<median> <trimmed mean> <intervals> <count span>" for a kB counter
+# of a "<count> <system_resource_snapshot>" series, such as sunreclaim_kb,
+# in bytes per count. The median is taken over consecutive samples of the
+# counter increment divided by the count increment. The trimmed mean is the
+# growth per count of all intervals but the one with the largest rate. A
+# single step of another kernel user changes one interval and neither
+# statistic, while a leak raises the median when it shows in most
+# intervals and the trimmed mean when it shows in more than one. A second
+# step of another kernel user does enter the trimmed mean. Samples with an
+# unreadable counter (not an unsigned number, such as -1) are skipped and
+# do not count as intervals. Returns 1 when fewer than 2 intervals remain.
+# shellcheck disable=SC2317
+system_resource_step_rate() {
+    awk -v c="$1" '
+        $1 ~ /^[0-9]+$/ {
+            for (f = 2; f <= NF; f++) {
+                if (split($f, kv, "=") == 2 && kv[1] == c) {
+                    if (kv[2] !~ /^[0-9]+$/) break
+                    if (have && $1 > px) {
+                        n++
+                        dy[n] = (kv[2] - py) * 1024
+                        dx[n] = $1 - px
+                        r[n] = dy[n] / dx[n]
+                        sy += dy[n]
+                        span += dx[n]
+                    }
+                    if (!have || $1 > px) {
+                        px = $1
+                        py = kv[2]
+                    }
+                    have = 1
+                    break
+                }
+            }
+        }
+        END {
+            if (n < 2) exit 1
+            top = 1
+            for (i = 2; i <= n; i++) if (r[i] > r[top]) top = i
+            trim = (sy - dy[top]) / (span - dx[top])
+            for (i = 1; i <= n; i++) s[i] = r[i]
+            for (i = 2; i <= n; i++) {
+                v = s[i]
+                for (j = i - 1; j >= 1 && s[j] > v; j--) s[j + 1] = s[j]
+                s[j + 1] = v
+            }
+            m = (n % 2) ? s[(n + 1) / 2] : (s[n / 2] + s[n / 2 + 1]) / 2
+            printf "%.1f %.1f %d %d\n", m, trim, n, span
+        }' "$2"
+}
+
+# system_resource_trend_growth <counter> <series-file> <limit-kB> [unit]
+# Judge the trend of a kB counter of a "<count> <system_resource_snapshot>"
+# series, such as kernel_kb or sunreclaim_kb sampled after every cycle of a
+# stability test. The median and the trimmed mean of its increments per
+# count (system_resource_step_rate) are scaled over the count span of the
+# series, and the growth is steady when both exceed <limit-kB>. A single
+# low or high sample changes at most two increments, one up and one down,
+# and raises neither statistic, while a leak in every count raises both.
+# Prints "median <m> and trimmed mean <t> kB per <unit>, <M> and <T> kB over
+# <span> <unit>s (<n> increments)", [unit] defaulting to "count", such as
+# "cycle" or "iteration". Returns 0 within the limit, 1 for steady
+# growth, 2 when fewer than 2 increments are readable and 3 for an invalid
+# limit.
+# shellcheck disable=SC2317
+system_resource_trend_growth() {
+    is_unsigned_number "${3:-}" || return 3
+    srtg_rate=$(system_resource_step_rate "$1" "$2") || return 2
+    printf '%s\n' "$srtg_rate" | awk -v l="$3" -v u="${4:-count}" '
+        {
+            m = $1 * $4 / 1024
+            t = $2 * $4 / 1024
+            printf "median %.0f and trimmed mean %.0f kB per %s, %.0f and %.0f kB over %d %ss (%d increments)\n", $1 / 1024, $2 / 1024, u, m, t, $4, u, $3
+            exit (m > l + 0 && t > l + 0) ? 1 : 0
+        }'
+}
+
+# system_resource_series_field <series-file> <counter>
+# Print one counter of a "<count> <system_resource_snapshot>" series on one
+# line, as "<count>:<value>" pairs, for the console log of a stability run.
+# shellcheck disable=SC2317
+system_resource_series_field() {
+    awk -v c="$2" '
+        $1 ~ /^[0-9]+$/ {
+            for (f = 2; f <= NF; f++) {
+                if (split($f, kv, "=") == 2 && kv[1] == c) {
+                    out = out sep $1 ":" kv[2]
+                    sep = " "
+                    break
+                }
+            }
+        }
+        END { print out }' "$1"
+}
+
+# cpu_load_start <cpu>...
+# Start one busy-loop process per listed CPU, pinned with taskset when it is
+# available, and append the PIDs to CPU_LOAD_PIDS. Stop them with
+# cpu_load_stop. Returns 1 when a loop could not be started.
+# shellcheck disable=SC2317
+cpu_load_start() {
+    for cls_cpu in "$@"; do
+        if command -v taskset >/dev/null 2>&1; then
+            taskset -c "$cls_cpu" sh -c 'while :; do :; done' >/dev/null 2>&1 &
+        else
+            sh -c 'while :; do :; done' >/dev/null 2>&1 &
+        fi
+        CPU_LOAD_PIDS="${CPU_LOAD_PIDS:-} $!"
+    done
+    for cls_pid in $CPU_LOAD_PIDS; do
+        kill -0 "$cls_pid" 2>/dev/null || return 1
+    done
+    return 0
+}
+
+# cpu_load_stop
+# Stop and reap every process started by cpu_load_start. Safe to call twice.
+# shellcheck disable=SC2317
+cpu_load_stop() {
+    for cls_pid in ${CPU_LOAD_PIDS:-}; do
+        kill "$cls_pid" 2>/dev/null || true
+        wait "$cls_pid" 2>/dev/null || true
+    done
+    CPU_LOAD_PIDS=""
+}
+
+# block_read_load_start <device-node> <sysfs-block-dir>
+# Start one background reader that keeps the device's DMA path busy until
+# block_read_load_stop: after a 1 MiB probe read, dd reads 4 MiB at offsets
+# stepping through the whole device, with iflag=direct when dd supports it so
+# that every read is a device transfer rather than a page cache hit. The
+# reader exits when a read fails, so block_read_load_verify sees it stopped.
+# Read-only. Sets
+# BLOCK_READ_LOAD_MODE to direct or buffered and appends the PID to
+# BLOCK_READ_LOAD_PIDS. Returns 1 when the device cannot be read or is
+# smaller than 64 MiB, and 3 for bad input.
+# shellcheck disable=SC2317,SC2034
+block_read_load_start() {
+    [ -b "${1:-}" ] && [ -d "${2:-}" ] || return 3
+    brls_sectors=$(cat "$2/size" 2>/dev/null)
+    is_unsigned_number "$brls_sectors" || return 1
+    brls_span=$((brls_sectors / 2048 - 4))
+    [ "$brls_span" -ge 60 ] || return 1
+    if dd if="$1" of=/dev/null bs=1M count=1 iflag=direct >/dev/null 2>&1; then
+        BLOCK_READ_LOAD_MODE=direct
+        brls_flag=iflag=direct
+    elif dd if="$1" of=/dev/null bs=1M count=1 >/dev/null 2>&1; then
+        BLOCK_READ_LOAD_MODE=buffered
+        brls_flag=""
+    else
+        return 1
+    fi
+    (
+        brls_offset=0
+        while :; do
+            # shellcheck disable=SC2086 # Empty or one dd operand.
+            dd if="$1" of=/dev/null bs=1M count=4 skip="$brls_offset" $brls_flag >/dev/null 2>&1 || exit 1
+            brls_offset=$(( (brls_offset + 4) % brls_span ))
+        done
+    ) &
+    BLOCK_READ_LOAD_PIDS="${BLOCK_READ_LOAD_PIDS:-} $!"
+    return 0
+}
+
+# block_read_load_stop
+# Stop and reap every reader started by block_read_load_start. Safe to call
+# twice.
+# shellcheck disable=SC2317
+block_read_load_stop() {
+    for brlp_pid in ${BLOCK_READ_LOAD_PIDS:-}; do
+        kill "$brlp_pid" 2>/dev/null || true
+        wait "$brlp_pid" 2>/dev/null || true
+    done
+    BLOCK_READ_LOAD_PIDS=""
+}
+
+# block_device_read_sectors <sysfs-block-dir>
+# Print the sectors read counter (third field of <sysfs-block-dir>/stat).
+# Returns 1 when it is unreadable.
+# shellcheck disable=SC2317
+block_device_read_sectors() {
+    bdrs_value=$(awk '{ print $3; exit }' "${1:-}/stat" 2>/dev/null)
+    is_unsigned_number "$bdrs_value" || return 1
+    printf '%s\n' "$bdrs_value"
+}
+
+# block_read_load_verify <sysfs-block-dir> <sectors-before> [min-MiB]
+# Check, while the load still runs, that the readers started by
+# block_read_load_start are alive and that the device read counter grew by
+# at least <min-MiB> (default 8, two loop reads) since <sectors-before>, a
+# block_device_read_sectors value taken after block_read_load_start
+# returned, so the probe read is not counted. Sets BLOCK_READ_LOAD_READ_MIB.
+# Returns 0 when both hold, 1 when no reader is running, 2 when the counter
+# grew less, and 3 when the counter is unreadable or the input is invalid.
+# shellcheck disable=SC2317,SC2034
+block_read_load_verify() {
+    BLOCK_READ_LOAD_READ_MIB=""
+    is_unsigned_number "${2:-}" || return 3
+    brlv_min=${3:-8}
+    is_unsigned_number "$brlv_min" || return 3
+    brlv_after=$(block_device_read_sectors "${1:-}") || return 3
+    BLOCK_READ_LOAD_READ_MIB=$(( (brlv_after - $2) / 2048 ))
+    [ -n "${BLOCK_READ_LOAD_PIDS:-}" ] || return 1
+    for brlv_pid in $BLOCK_READ_LOAD_PIDS; do
+        kill -0 "$brlv_pid" 2>/dev/null || return 1
+    done
+    [ $((brlv_after - $2)) -ge $((brlv_min * 2048)) ] || return 2
+    return 0
+}
+
+# text_file_diff <old-file> <new-file>
+# Print the differences between two text files with diff when the image has
+# it, otherwise the lines only in <old-file> prefixed "< " and the lines only
+# in <new-file> prefixed "> ", so a caller always has evidence to log.
+# shellcheck disable=SC2317
+text_file_diff() {
+    if command -v diff >/dev/null 2>&1; then
+        diff "$1" "$2"
+        return 0
+    fi
+    awk 'FNR == NR { old[$0]++; next } { new[$0]++; if (!(($0) in old)) print "> " $0 }
+        END { for (l in old) if (!(l in new)) print "< " l }' "$1" "$2"
+    return 0
+}
+
+# worker_barrier_create <fifo-path>
+# Create a start barrier for background workers: a FIFO that this shell keeps
+# open read-write on file descriptor 9, so workers never block opening it.
+# Workers call worker_barrier_wait and stay blocked until
+# worker_barrier_release writes one line per worker, which starts them
+# together. Returns 1 when the FIFO cannot be created or opened.
+# shellcheck disable=SC2317
+worker_barrier_create() {
+    rm -f "$1" 2>/dev/null
+    mkfifo "$1" 2>/dev/null || return 1
+    exec 9<>"$1" || return 1
+    WORKER_BARRIER_FIFO=$1
+}
+
+# worker_barrier_wait
+# Block a worker until worker_barrier_release starts it.
+# shellcheck disable=SC2317,SC2034
+worker_barrier_wait() {
+    IFS= read -r wbw_go <"$WORKER_BARRIER_FIFO"
+}
+
+# worker_barrier_release <count>
+# Start <count> workers waiting in worker_barrier_wait.
+# shellcheck disable=SC2317
+worker_barrier_release() {
+    wbr_i=0
+    wbr_lines=""
+    while [ "$wbr_i" -lt "$1" ]; do
+        wbr_lines="$wbr_lines
+"
+        wbr_i=$((wbr_i + 1))
+    done
+    printf '%s' "$wbr_lines" >&9
+}
+
+# worker_barrier_close
+# Close and remove the barrier FIFO. Safe to call twice.
+# shellcheck disable=SC2317
+worker_barrier_close() {
+    [ -n "${WORKER_BARRIER_FIFO:-}" ] || return 0
+    exec 9>&-
+    rm -f "$WORKER_BARRIER_FIFO" 2>/dev/null
+    WORKER_BARRIER_FIFO=""
+}
+
+# worker_time_window <time-file>...
+# Read "<start> <end>" in seconds (for example /proc/uptime values) from the
+# first line of every worker time file and print
+#   "<workers> <last-start> <first-end> <common-window> <min-runtime> <max-runtime> <start-spread>"
+# with two decimals. common-window is first-end less last-start, the time
+# during which every worker was running (0 or less when some workers never
+# ran together), and start-spread is the latest less the earliest start.
+# Returns 1 when no file is given or a file is unreadable or has no numeric
+# start and end.
+# shellcheck disable=SC2317
+worker_time_window() {
+    [ "$#" -gt 0 ] || return 1
+    for wtw_file in "$@"; do
+        [ -r "$wtw_file" ] || return 1
+    done
+    awk -v want="$#" '
+        FNR == 1 {
+            files++
+            if ($1 !~ /^[0-9]+(\.[0-9]+)?$/ || $2 !~ /^[0-9]+(\.[0-9]+)?$/) {
+                bad = 1
+                next
+            }
+            s = $1 + 0
+            e = $2 + 0
+            if (files == 1 || s > ls) ls = s
+            if (files == 1 || s < fs) fs = s
+            if (files == 1 || e < fe) fe = e
+            if (files == 1 || e - s < mind) mind = e - s
+            if (files == 1 || e - s > maxd) maxd = e - s
+        }
+        END {
+            if (bad || files != want) exit 1
+            printf "%d %.2f %.2f %.2f %.2f %.2f %.2f\n", files, ls, fe, fe - ls, mind, maxd, ls - fs
+        }
+    ' "$@"
+}
+
+# kernel_log_new_errors <before-dir> <after-dir> <module-regex> <output> [fault-regex]
+# Report kernel errors logged since a baseline. <before-dir> holds a
+# scan_dmesg_errors capture taken before the operation with the same module
+# and fault regexes. This captures <after-dir> and writes to <output> the
+# module error lines and the fault splats attributed to <fault-regex> (default
+# <module-regex>) through their header or stack symbols that are not in the
+# baseline. Splats from unrelated subsystems are not reported.
+# Returns: 0 new errors found, 1 clean, 2 the kernel log is unavailable, so a
+# clean result cannot be claimed.
+# shellcheck disable=SC2317
+kernel_log_new_errors() {
+    scan_dmesg_errors "$2" "$3" "" "${5:-$3}" >/dev/null 2>&1 || true
+    [ "${DMESG_ACCESS_STATUS:-unavailable}" = available ] || return 2
+    : >"$4" || return 2
+    if [ -s "$1/dmesg_errors.log" ]; then
+        grep -vxFf "$1/dmesg_errors.log" "$2/dmesg_errors.log" >>"$4" 2>/dev/null || true
+    else
+        cat "$2/dmesg_errors.log" >>"$4" 2>/dev/null || true
+    fi
+    [ -s "$4" ] && return 0
+    return 1
+}
+
+# kernel_log_device_message_counts <log-file> <message>
+# Print "<device> <count>" for every device that logged <message> exactly,
+# as dev_printk() writes it: "<driver> <device>: <message>", after optional
+# "[...]" timestamp or caller prefixes. A device without a driver, bus or
+# class, such as a qcom_glink edge, has an empty driver string, which leaves
+# one more blank before "<device>: <message>". Prints nothing when none did.
+# Returns 1 when the log is unreadable.
+kernel_log_device_message_counts() {
+    [ -r "$1" ] || return 1
+    awk -v want="$2" '
+        {
+            text = $0
+            match(text, /^[[:space:]]*/)
+            gap = RLENGTH
+            text = substr(text, RLENGTH + 1)
+            prefixed = 0
+            while (text ~ /^\[[^]]*\]/) {
+                sub(/^\[[^]]*\]/, "", text)
+                match(text, /^[[:space:]]*/)
+                gap = RLENGTH
+                text = substr(text, RLENGTH + 1)
+                prefixed = 1
+            }
+            split(text, word, " ")
+            # printk separates a prefix from the message with one blank.
+            if (gap > prefixed && word[1] ~ /.:$/) {
+                device = substr(word[1], 1, length(word[1]) - 1)
+                message = substr(text, length(word[1]) + 2)
+            } else if (word[2] ~ /:$/) {
+                device = substr(word[2], 1, length(word[2]) - 1)
+                message = substr(text, length(word[1]) + length(word[2]) + 3)
+            } else {
+                next
+            }
+            sub(/[[:space:]]+$/, "", message)
+            if (message == want) count[device]++
+        }
+        END { for (device in count) print device, count[device] }
+    ' "$1" | sort
+}
+
+# kernel_log_select_lines <log-file> <extended-regex> [exclude-file]
+# Print the lines of <log-file> that match <extended-regex>, leaving out the
+# lines that <exclude-file> holds verbatim, for example the fault blocks a
+# caller already replayed. Returns 0 when a line was printed, otherwise 1.
+kernel_log_select_lines() {
+    [ -r "$1" ] || return 1
+    if [ -n "${3:-}" ] && [ -s "$3" ]; then
+        grep -E -- "$2" "$1" | grep -vxF -f "$3"
+    else
+        grep -E -- "$2" "$1"
+    fi
+}
+
+# kernel_dynamic_debug_control
+# Print the writable dynamic debug control file: /proc/dynamic_debug/control
+# or <debugfs>/dynamic_debug/control. Returns 1 when neither is usable.
+kernel_dynamic_debug_control() {
+    for kddc_file in /proc/dynamic_debug/control \
+        "$(socinfra_debugfs_root 2>/dev/null || true)/dynamic_debug/control"; do
+        case "$kddc_file" in
+            /dynamic_debug/control) continue ;;
+        esac
+        if [ -r "$kddc_file" ] && [ -w "$kddc_file" ]; then
+            printf '%s\n' "$kddc_file"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# kernel_dynamic_debug_enable <source-file> <saved-state-file>
+# Turn on printing (+p) for every dynamic debug site in <source-file>, a base
+# name such as qcom_sysmon.c, saving each site's line and whether it already
+# printed, for kernel_dynamic_debug_restore. Returns 0 when the sites were
+# enabled, 1 when the write failed and 2 when dynamic debug or the file's
+# sites are unavailable, for example when its module is not loaded.
+kernel_dynamic_debug_enable() {
+    kdde_control=$(kernel_dynamic_debug_control) || return 2
+    awk -v want="$1" '
+        {
+            split($1, loc, ":")
+            n = split(loc[1], parts, "/")
+            if (parts[n] != want || loc[2] !~ /^[0-9]+$/) next
+            flags = ""
+            for (i = 2; i <= NF; i++) {
+                if (substr($i, 1, 1) == "=") { flags = substr($i, 2); break }
+            }
+            print loc[2], (index(flags, "p") ? "p" : "_")
+        }
+    ' "$kdde_control" >"$2" 2>/dev/null || return 1
+    [ -s "$2" ] || return 2
+    ( printf 'file %s +p\n' "$1" >"$kdde_control" ) 2>/dev/null || return 1
+    return 0
+}
+
+# kernel_dynamic_debug_restore <source-file> <saved-state-file>
+# Remove +p again from the sites of <source-file> that did not print before
+# kernel_dynamic_debug_enable. Returns 0 when restored or nothing was saved,
+# 1 when a write failed.
+kernel_dynamic_debug_restore() {
+    [ -s "$2" ] || return 0
+    kddr_control=$(kernel_dynamic_debug_control) || return 1
+    kddr_rc=0
+    while read -r kddr_line kddr_flag; do
+        [ "$kddr_flag" = "_" ] || continue
+        ( printf 'file %s line %s -p\n' "$1" "$kddr_line" >"$kddr_control" ) 2>/dev/null || kddr_rc=1
+    done <"$2"
+    return "$kddr_rc"
+}
+
+# cpu_stat_snapshot <out-file>
+# Save the per-CPU time counters of /proc/stat (cpuN user nice system idle
+# iowait irq softirq steal ...) for a later cpu_busy_percent comparison.
+# Returns 1 when /proc/stat has no per-CPU line or the file cannot be written.
+# shellcheck disable=SC2317
+cpu_stat_snapshot() {
+    grep '^cpu[0-9]' /proc/stat >"$1" 2>/dev/null && [ -s "$1" ]
+}
+
+# cpu_busy_percent <before-snapshot> <after-snapshot>
+# Print "cpuN busy-percent" for every CPU present in both snapshots: the share
+# of the interval not spent in idle or iowait. A CPU without elapsed ticks
+# (offline in between) prints -1. Returns 1 when no CPU matched.
+# shellcheck disable=SC2317
+cpu_busy_percent() {
+    awk '
+        NR == FNR {
+            t = 0
+            for (i = 2; i <= NF; i++) t += $i
+            total[$1] = t
+            idle[$1] = $5 + $6
+            next
+        }
+        ($1 in total) {
+            t = 0
+            for (i = 2; i <= NF; i++) t += $i
+            dt = t - total[$1]
+            di = ($5 + $6) - idle[$1]
+            if (dt <= 0) {
+                printf "%s -1\n", $1
+            } else {
+                printf "%s %.1f\n", $1, 100 * (dt - di) / dt
+            }
+            found = 1
+        }
+        END { exit !found }
+    ' "$1" "$2"
+}
+
+# thread_count_outside_sessions [session-id...]
+# Print the number of threads whose process does not belong to one of the
+# given sessions, so a leak check can ignore a workload that keeps spawning
+# and reaping workers. Processes that exit during the scan are skipped.
+# Returns 1 when /proc could not be read.
+# shellcheck disable=SC2317
+thread_count_outside_sessions() {
+    tcos_sids=" $* "
+    cat /proc/[0-9]*/stat 2>/dev/null | awk -v sids="$tcos_sids" '
+        {
+            line = $0
+            sub(/^.*\) /, "", line)
+            n = split(line, f, " ")
+            if (n < 18) next
+            seen = 1
+            if (index(sids, " " f[4] " ")) next
+            total += f[18]
+        }
+        END {
+            if (!seen) exit 1
+            print total + 0
+        }
+    '
 }

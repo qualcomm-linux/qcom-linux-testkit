@@ -1,0 +1,22 @@
+metadata:
+  name: GPIO_Line_Config_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate GPIO character-device line configuration: input level, active-low inversion, requested bias, output drive, release and edge events on a test-owned gpio-sim chip or an explicitly selected unused line; without gpio-sim, an unused line the board leaves unconnected is checked at its resting level (input read against pin-controller debugfs, bias, active-low, edge interrupt request and release), with output drive reported as SKIP"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  GPIO_CHIP: null
+  GPIO_LINE: null
+  SET_BIAS: "0"
+  DRIVE_OUTPUT: "0"
+  ALLOW_BOARD_LINES: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/GPIO_Line_Config_Validation
+    - ./run.sh ${GPIO_CHIP:+--chip "${GPIO_CHIP}"} ${GPIO_LINE:+--line "${GPIO_LINE}"} --set-bias "${SET_BIAS}" --drive-output "${DRIVE_OUTPUT}" --allow-board-lines "${ALLOW_BOARD_LINES}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh GPIO_Line_Config_Validation.res || true

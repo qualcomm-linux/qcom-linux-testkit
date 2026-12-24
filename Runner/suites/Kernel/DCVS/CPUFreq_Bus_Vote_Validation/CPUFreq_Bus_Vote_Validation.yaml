@@ -1,0 +1,19 @@
+metadata:
+  name: CPUFreq_Bus_Vote_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Pin every CPUFreq policy to frequencies across its table and check the CPU interconnect bandwidth votes qcom-cpufreq-hw casts are exactly the opp-peak-kBps of each OPP and rise with the frequency"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  STEPS: "4"
+  SETTLE_MS: "300"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/CPUFreq_Bus_Vote_Validation
+    - ./run.sh --steps "${STEPS}" --settle-ms "${SETTLE_MS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CPUFreq_Bus_Vote_Validation.res || true

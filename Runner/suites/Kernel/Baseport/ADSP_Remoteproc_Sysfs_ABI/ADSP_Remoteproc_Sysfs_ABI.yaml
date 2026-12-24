@@ -1,0 +1,19 @@
+metadata:
+  name: adsp-remoteproc-sysfs-abi
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional validation of the remoteproc sysfs ABI of every ADSP instance: attributes, invalid-write errno, read-only and busy paths, round trips with restore. Never stops or crashes the DSP. Default build."
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  REQUIRE: 0 # 1 = FAIL instead of SKIP when no ADSP remoteproc exists
+  READ_REPEAT: 20 # repeated reads per attribute
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/ADSP_Remoteproc_Sysfs_ABI
+    - ./run.sh --require "${REQUIRE}" --read-repeat "${READ_REPEAT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ADSP_Remoteproc_Sysfs_ABI.res || true

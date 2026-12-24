@@ -1,0 +1,20 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: Arch_Timer_Cross_CPU_Monotonic
+    description: "Check that the ARM architected counter reads as one monotonic clock across CPUs: pinned processes on every online CPU pair hand CLOCK_MONOTONIC_RAW and CLOCK_MONOTONIC readings back and forth, and any reading earlier than the one it follows is a FAIL. Default build."
+    os:
+        - linux
+    scope:
+        - functional
+
+params:
+    XCPU_ROUNDS: "20000"  # hand-offs per CPU pair and clock
+    XCPU_TIMEOUT: "600"  # bound for all pairs, in seconds
+    XCPU_CPUS: null  # Linux CPU list to pair, default every online CPU
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Baseport/Arch_Timer_Cross_CPU_Monotonic
+        - ./run.sh ${XCPU_ROUNDS:+--rounds "${XCPU_ROUNDS}"} ${XCPU_TIMEOUT:+--timeout "${XCPU_TIMEOUT}"} ${XCPU_CPUS:+--cpus "${XCPU_CPUS}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Arch_Timer_Cross_CPU_Monotonic.res || true

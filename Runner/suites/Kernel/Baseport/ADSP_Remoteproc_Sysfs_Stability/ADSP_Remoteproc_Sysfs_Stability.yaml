@@ -1,0 +1,22 @@
+metadata:
+  name: adsp-remoteproc-sysfs-stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Stability of ADSP remoteproc sysfs under repeated attribute read and coredump write cycles: instance unchanged each iteration, bounded fd and SUnreclaim change, clean kernel log. Default build."
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  REQUIRE: 0 # 1 = FAIL instead of SKIP when no ADSP remoteproc exists
+  ITERATIONS: 300 # read/write cycles
+  MEM_GROWTH_KB: 20480 # allowed MemAvailable drop (gate only if SUnreclaim unreadable)
+  SLAB_GROWTH_KB: 4096 # allowed SUnreclaim growth
+  FD_GROWTH: 2 # allowed extra open fds
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/ADSP_Remoteproc_Sysfs_Stability
+    - ./run.sh --require "${REQUIRE}" --iterations "${ITERATIONS}" --mem-growth-kb "${MEM_GROWTH_KB}" --slab-growth-kb "${SLAB_GROWTH_KB}" --fd-growth "${FD_GROWTH}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ADSP_Remoteproc_Sysfs_Stability.res || true

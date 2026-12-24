@@ -119,6 +119,9 @@ def parse_entities(lines):
         if m and cur_pad is not None:
             fmt, w, h = m.groups()
             cur_entity['pads'][cur_pad].update({'fmt': fmt, 'w': w, 'h': h})
+        if cur_pad is not None and 'fmt:' in line:
+            field = re.search(r'\bfield:([A-Za-z0-9_-]+)', line)
+            cur_entity['pads'][cur_pad]['field'] = field.group(1) if field else None
     return entities
 
 def collect_supported_fourccs(video_ent, entities, fallback_fmt=None):
@@ -414,16 +417,203 @@ def video_supports_format(video, fmt=None, w=None, h=None):
     except Exception:
         return False
 
+
+def tpg_outgoing(entity, entities):
+    """Yield existing source-pad links and their destination entities."""
+    by_name = {item['name']: item for item in entities.values()}
+    for pad_id, pad in entity['pads'].items():
+        if pad['type'].lower() != 'source':
+            continue
+        for link in pad['links']:
+            target = by_name.get(link['target'])
+            if target is not None:
+                yield entity, pad_id, link, target
+
+
+def tpg_link_spec(edge, enabled):
+    """Format a discovered media link, without interpreting it as shell code."""
+    source, pad_id, link, target = edge
+    return f'"{source["name"]}":{pad_id}->"{target["name"]}":{link["pad"]}[{int(enabled)}]'
+
+
+def build_tpg_pipeline_cmds(tpg, entities, mbus=None, width=None, height=None):
+    """Discover TPG -> CSID -> RDI -> video routes and the state they change."""
+    results = []
+    all_edges = [edge for entity in entities.values()
+                 for edge in tpg_outgoing(entity, entities)]
+    for first in tpg_outgoing(tpg, entities):
+        csid = first[3]
+        if not re.fullmatch(r'msm_csid\d+', csid['name']):
+            continue
+        for second in tpg_outgoing(csid, entities):
+            vfe = second[3]
+            if not re.fullmatch(r'msm_vfe\d+_rdi\d+', vfe['name']):
+                continue
+            for third in tpg_outgoing(vfe, entities):
+                video = third[3]
+                if not re.fullmatch(r'/dev/video\d+', video.get('devnode') or ''):
+                    continue
+                route = [first, second, third]
+                if any('IMMUTABLE' in edge[2]['flags'] and
+                       'ENABLED' not in edge[2]['flags'] for edge in route):
+                    continue
+                source_pad = tpg['pads'][first[1]]
+                fmt = normalize_mbus_fmt(mbus or source_pad.get('fmt'))
+                route_width = width or source_pad.get('w')
+                route_height = height or source_pad.get('h')
+                if not fmt or not route_width or not route_height or not tpg.get('devnode'):
+                    continue
+                changed = [edge for edge in route if 'IMMUTABLE' not in edge[2]['flags']]
+                sinks = {(edge[3]['name'], edge[2]['pad']) for edge in route}
+                conflict = False
+                for edge in all_edges:
+                    touches_route = ((edge[3]['name'], edge[2]['pad']) in sinks or
+                                     edge[0]['name'] in (tpg['name'], csid['name'], vfe['name']))
+                    if edge in route or not touches_route or 'ENABLED' not in edge[2]['flags']:
+                        continue
+                    if 'IMMUTABLE' in edge[2]['flags']:
+                        conflict = True
+                        break
+                    if edge not in changed:
+                        changed.append(edge)
+                if conflict:
+                    continue
+                # Setting a CSID/VFE sink format propagates to its source pads.
+                # Snapshot those pads too, including CSID outputs not selected here.
+                pads = [(tpg, first[1])]
+                for entity in (csid, vfe):
+                    pads.extend((entity, pad_id) for pad_id in sorted(entity['pads']))
+                before = []
+                for entity, pad_id in pads:
+                    pad = entity['pads'].get(pad_id, {})
+                    if not all(pad.get(key) for key in ('fmt', 'w', 'h', 'field')):
+                        break
+                    before.append(f'"{entity["name"]}":{pad_id}'
+                                  f'[fmt:{pad["fmt"]}/{pad["w"]}x{pad["h"]} field:{pad["field"]}]')
+                if len(before) != len(pads):
+                    continue
+                results.append({
+                    'SENSOR': tpg['name'], 'VIDEO': video['devnode'],
+                    'YAVTA_DEV': video['devnode'], 'YAVTA_FMT': fourcc_map(fmt),
+                    'YAVTA_W': route_width, 'YAVTA_H': route_height, 'TPG_SUBDEV': tpg['devnode'],
+                    'TPG_ENABLED_LINKS': sum('ENABLED' in edge[2]['flags'] for edge in route),
+                    'MEDIA_CTL_V': [f'"{entity["name"]}":{pad_id}'
+                                    f'[fmt:{fmt}/{route_width}x{route_height} field:none]'
+                                    for entity, pad_id in [(tpg, first[1]),
+                                        (csid, first[2]['pad']), (csid, second[1]),
+                                        (vfe, second[2]['pad']), (vfe, third[1])]],
+                    'MEDIA_CTL_L': [tpg_link_spec(edge, True) for edge in route
+                                    if 'IMMUTABLE' not in edge[2]['flags']],
+                    'TPG_DISABLE_LINK': [tpg_link_spec(edge, False) for edge in changed
+                                         if 'ENABLED' in edge[2]['flags']],
+                    'TPG_RESTORE_LINK': [tpg_link_spec(edge, 'ENABLED' in edge[2]['flags'])
+                                         for edge in changed],
+                    'TPG_RESTORE_FORMAT': before,
+                    'TPG_EXPECT_LINK': [tpg_link_spec(edge, True) for edge in route],
+                })
+    return results
+
+
+def verify_tpg_restore(entities, block, configured=False):
+    """Verify only the link and pad-format state changed by a captured route."""
+    by_name = {item['name']: item for item in entities.values()}
+    checked_formats = 0
+    checked_links = 0
+    format_key = 'MEDIA_CTL_V' if configured else 'TPG_RESTORE_FORMAT'
+    link_key = 'TPG_EXPECT_LINK' if configured else 'TPG_RESTORE_LINK'
+    for line in block.splitlines():
+        if line.startswith(format_key + ':'):
+            match = re.fullmatch(format_key + r':"([^"]+)":(\d+)'
+                                 r'\[fmt:([^/]+)/([0-9]+)x([0-9]+) field:([A-Za-z0-9_-]+)\]', line)
+            if match is None:
+                return False
+            name, pad_id, fmt, width, height, field = match.groups()
+            pad = by_name.get(name, {}).get('pads', {}).get(int(pad_id), {})
+            if (pad.get('fmt'), pad.get('w'), pad.get('h'), pad.get('field')) != (fmt, width, height, field):
+                print(f'Pad state mismatch for {name}:{pad_id}', file=sys.stderr)
+                return False
+            checked_formats += 1
+        elif line.startswith(link_key + ':'):
+            match = re.fullmatch(link_key + r':"([^"]+)":(\d+)->"([^"]+)":(\d+)\[([01])\]', line)
+            if match is None:
+                return False
+            name, pad_id, target, target_pad, enabled = match.groups()
+            links = by_name.get(name, {}).get('pads', {}).get(int(pad_id), {}).get('links', [])
+            found = next((link for link in links if link['target'] == target and
+                          link['pad'] == int(target_pad)), None)
+            if found is None or ('ENABLED' in found['flags']) != (enabled == '1'):
+                print(f'Restoration mismatch for {name}:{pad_id} -> {target}:{target_pad}',
+                      file=sys.stderr)
+                return False
+            checked_links += 1
+    return checked_formats > 0 and (checked_links > 0 or not configured)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("topo", help="media-ctl -p output text file")
+    parser.add_argument('--source', choices=('sensor', 'tpg'), default='sensor')
+    parser.add_argument('--routes', choices=('single', 'all'), default='all',
+                        help='TPG route selection, retain all routes for existing parser callers')
+    parser.add_argument('--capture-method', choices=('yavta', 'gstreamer'), default='yavta',
+                        help='Capture format compatibility for single TPG route selection')
+    parser.add_argument('--verify-restored', help='Check a saved TPG pipeline block after cleanup')
+    parser.add_argument('--verify-configured', help='Check a TPG pipeline block before capture')
+    parser.add_argument('--format', help='TPG media-bus format override')
+    parser.add_argument('--width', type=int)
+    parser.add_argument('--height', type=int)
     args = parser.parse_args()
+    if bool(args.width) != bool(args.height) or any(value is not None and value <= 0
+                                                  for value in (args.width, args.height)):
+        parser.error('--width and --height must be supplied together as positive integers')
+    if args.format and not re.fullmatch(r'S(RGGB|GRBG|GBRG|BGGR)(8|10|12|14)_1X\2', args.format):
+        parser.error('--format must be a RAW Bayer media-bus code, such as SBGGR8_1X8')
  
     with open(args.topo) as f:
         lines = f.readlines()
  
     entities = parse_entities(lines)
     found = False
+
+    if args.verify_restored or args.verify_configured:
+        with open(args.verify_restored or args.verify_configured) as saved:
+            sys.exit(0 if verify_tpg_restore(entities, saved.read(), bool(args.verify_configured)) else 1)
+
+    if args.source == 'tpg':
+        sources = [entity for entity in entities.values()
+                   if re.fullmatch(r'msm_tpg\d+', entity['name'])]
+        pipelines = [pipeline for source in sources for pipeline in
+                     build_tpg_pipeline_cmds(source, entities, args.format, args.width, args.height)]
+        if not pipelines:
+            print('No usable TPG -> CSID -> RDI -> video route found.', file=sys.stderr)
+            sys.exit(1 if sources else 2)
+        candidate_count = len(pipelines)
+        if args.routes == 'single':
+            if args.capture_method == 'gstreamer':
+                pipelines = [pipeline for pipeline in pipelines
+                             if re.fullmatch(r'S(RGGB|GRBG|GBRG|BGGR)8', pipeline['YAVTA_FMT'])]
+                if not pipelines:
+                    print('No discovered TPG route has an unpacked 8-bit Bayer format for JPEG capture.',
+                          file=sys.stderr)
+                    sys.exit(3)
+            # Prefer the enabled path, then fewer conflicting links to change.
+            # Identity tie-breakers make selection independent of topology order.
+            pipelines = [min(pipelines, key=lambda pipeline: (
+                -pipeline['TPG_ENABLED_LINKS'], len(pipeline['TPG_DISABLE_LINK']),
+                pipeline['SENSOR'], pipeline['VIDEO'], tuple(pipeline['TPG_EXPECT_LINK'])))]
+        print(f'TPG routes: discovered={candidate_count} selected={len(pipelines)} mode={args.routes}',
+              file=sys.stderr)
+        for pipeline in pipelines:
+            if args.routes == 'single':
+                print(f'Selected source={pipeline["SENSOR"]} video={pipeline["VIDEO"]} '
+                      f'enabled-links={pipeline["TPG_ENABLED_LINKS"]}/'
+                      f'{len(pipeline["TPG_EXPECT_LINK"])} format={pipeline["YAVTA_FMT"]}',
+                      file=sys.stderr)
+            for key, value in pipeline.items():
+                for item in value if isinstance(value, list) else [value]:
+                    print(f'{key}:{item}')
+            print('--')
+        return
  
     for eid, ent in entities.items():
         if not ent.get('is_sensor'):

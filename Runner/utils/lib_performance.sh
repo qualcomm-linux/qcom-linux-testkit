@@ -5702,6 +5702,24 @@ perf_mem_collect_all() {
 }
 
 
+# cpufreq_cpu_root
+# Print the CPU sysfs root holding cpuN/ and cpufreq/policyN/,
+# CPUFREQ_SYS_CPU_ROOT when set (e.g. for a test fixture).
+cpufreq_cpu_root() {
+    printf '%s\n' "${CPUFREQ_SYS_CPU_ROOT:-/sys/devices/system/cpu}"
+}
+
+# cpufreq_online_cpus
+# Print online CPUs below cpufreq_cpu_root, one CPU index per line.
+cpufreq_online_cpus() {
+    coc_list=$(read_first_line "$(cpufreq_cpu_root)/online")
+    if [ -n "$coc_list" ]; then
+        expand_cpu_list "$coc_list"
+    elif [ -z "${CPUFREQ_SYS_CPU_ROOT:-}" ]; then
+        get_online_cpus
+    fi
+}
+
 # cpufreq_policy_cpu <policy-path>
 # Print one online CPU in this policy. Return 4 for an inactive policy and 1
 # for malformed evidence. This helper does not change online/affinity state.
@@ -5712,7 +5730,7 @@ cpufreq_policy_cpu() (
     else
         cpp_members=$(cat "$cpp_policy/related_cpus") || exit 1
     fi
-    cpp_online=$(get_online_cpus)
+    cpp_online=$(cpufreq_online_cpus)
     [ -n "$cpp_online" ] || exit 1
     for cpp_cpu in $cpp_members; do
         is_unsigned_number "$cpp_cpu" || exit 1
@@ -5723,6 +5741,49 @@ cpufreq_policy_cpu() (
     done
     exit 4
 )
+
+# cpufreq_dt_expected_cpu
+# Print the first devicetree CPU node declaring DVFS and the property found:
+# an OPP table, a Qualcomm frequency domain, a performance domain or a "perf"
+# power domain (e.g. SCMI performance domains). Such a CPU should have a
+# CPUFreq policy. CPU nodes are matched by device_type, whatever their node
+# name (cpu@0, cpu0@0...). Like the kernel's of_get_next_cpu_node(), only CPU
+# nodes with a "fail" or "fail-*" status are excluded; "disabled" CPUs may be
+# brought up later and still count. The devicetree root is CPUFREQ_DT_ROOT when
+# set, else the runtime one. Read-only. Return 0 when found, 1 otherwise,
+# including on non-devicetree systems.
+cpufreq_dt_expected_cpu() {
+    if [ -n "${CPUFREQ_DT_ROOT:-}" ]; then
+        cdec_root="$CPUFREQ_DT_ROOT"
+    else
+        cdec_root=$(dt_runtime_root) || return 1
+    fi
+    [ -d "$cdec_root/cpus" ] || return 1
+    for cdec_type_file in "$cdec_root"/cpus/*/device_type; do
+        [ -r "$cdec_type_file" ] || continue
+        cdec_node=${cdec_type_file%/*}
+        [ "$(dt_property_text "$cdec_node" device_type 2>/dev/null)" = cpu ] || continue
+        case "$(dt_property_text "$cdec_node" status 2>/dev/null)" in
+            fail|fail-*)
+                continue
+                ;;
+        esac
+        for cdec_prop in operating-points-v2 operating-points qcom,freq-domain performance-domains; do
+            if dt_node_has_property "$cdec_node" "$cdec_prop"; then
+                printf '%s %s\n' "${cdec_node##*/}" "$cdec_prop"
+                return 0
+            fi
+        done
+        cdec_pd_names=$(dt_property_text "$cdec_node" power-domain-names 2>/dev/null) || continue
+        case " $cdec_pd_names " in
+            *" perf "*)
+                printf '%s %s\n' "${cdec_node##*/}" "power-domain-names perf"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
 
 # cpufreq_write <attribute-path> <value>
 # Write and verify a control. No stdout, return 1 on rejection/readback mismatch.
@@ -5779,7 +5840,7 @@ cpufreq_validate_policy() (
         # Choose any schedulable member, not necessarily the first online CPU.
         cpufreq_cpu=""
         cpufreq_members=$(cat "$cpufreq_policy/affected_cpus" 2>/dev/null || cat "$cpufreq_policy/related_cpus") || exit 1
-        cpufreq_online=$(get_online_cpus)
+        cpufreq_online=$(cpufreq_online_cpus)
         for cpufreq_member in $cpufreq_members; do
             is_unsigned_number "$cpufreq_member" || exit 1
             printf '%s\n' "$cpufreq_online" | grep -qx "$cpufreq_member" || continue
@@ -5890,4 +5951,443 @@ cpufreq_validate_policy() (
         cpufreq_exercised=$((cpufreq_exercised + 1))
     done
     [ "$cpufreq_exercised" -gt 0 ] || exit 4
+)
+
+# cpufreq_khz_attr <policy-path> <attribute>
+# Print a positive integer kHz attribute, return 1 otherwise.
+cpufreq_khz_attr() {
+    cka_val=$(cat "$1/$2" 2>/dev/null) || return 1
+    is_unsigned_number "$cka_val" || return 1
+    [ "$cka_val" -gt 0 ] || return 1
+    printf '%s\n' "$cka_val"
+}
+
+# cpufreq_try_write <attribute-path> <value>
+# Write that may be rejected, quietly. Return the write status.
+cpufreq_try_write() {
+    { printf '%s\n' "$2" >"$1"; } 2>/dev/null
+}
+
+# cpufreq_abi_check_policy <policy-path> <evidence-directory> <negative 0|1>
+# Cross-check one policy's sysfs ABI (membership, limits, governor, table)
+# and, when <negative> is 1, invalid writes. Return 0 PASS, 1 FAIL, 4 SKIP.
+cpufreq_abi_check_policy() (
+    cabi_policy=$1
+    cabi_ev=$2
+    cabi_neg=${3:-0}
+    cabi_bad=0
+    cabi_root=$(cpufreq_cpu_root)
+    cabi_name=${cabi_policy##*/}
+    cabi_note() {
+        echo "ABI-FAIL $cabi_name: $1"
+        cabi_bad=$((cabi_bad + 1))
+    }
+    [ -r "$cabi_policy/scaling_governor" ] || exit 4
+    cabi_related=$(cat "$cabi_policy/related_cpus" 2>/dev/null)
+    cabi_affected=$(cat "$cabi_policy/affected_cpus" 2>/dev/null)
+    cabi_drv=$(cat "$cabi_policy/scaling_driver" 2>/dev/null)
+    echo "policy=$cabi_name driver=${cabi_drv:-none} related=[$cabi_related] affected=[$cabi_affected]"
+    [ -n "$cabi_related" ] || cabi_note "related_cpus empty"
+    [ -n "$cabi_drv" ] || cabi_note "scaling_driver empty"
+    for cabi_cpu in $cabi_affected; do
+        case " $cabi_related " in
+            *" $cabi_cpu "*) ;;
+            *) cabi_note "affected cpu$cabi_cpu not in related_cpus" ;;
+        esac
+    done
+    for cabi_cpu in $cabi_related; do
+        is_unsigned_number "$cabi_cpu" || { cabi_note "non numeric CPU '$cabi_cpu'"; continue; }
+        if [ "$(cat "$cabi_root/cpu$cabi_cpu/online" 2>/dev/null)" = 0 ]; then
+            echo "cpu$cabi_cpu is offline, cpufreq link not expected, skipped"
+            continue
+        fi
+        cabi_link=$(readlink -f "$cabi_root/cpu$cabi_cpu/cpufreq" 2>/dev/null)
+        if [ -z "$cabi_link" ]; then
+            cabi_note "cpu$cabi_cpu has no cpufreq link"
+        elif [ "${cabi_link##*/}" != "$cabi_name" ]; then
+            cabi_note "cpu$cabi_cpu cpufreq link resolves to ${cabi_link##*/}"
+        fi
+    done
+    cabi_imin=$(cpufreq_khz_attr "$cabi_policy" cpuinfo_min_freq) || cabi_note "cpuinfo_min_freq invalid"
+    cabi_imax=$(cpufreq_khz_attr "$cabi_policy" cpuinfo_max_freq) || cabi_note "cpuinfo_max_freq invalid"
+    cabi_min=$(cpufreq_khz_attr "$cabi_policy" scaling_min_freq) || cabi_note "scaling_min_freq invalid"
+    cabi_max=$(cpufreq_khz_attr "$cabi_policy" scaling_max_freq) || cabi_note "scaling_max_freq invalid"
+    cabi_cur=$(cpufreq_khz_attr "$cabi_policy" scaling_cur_freq) || cabi_note "scaling_cur_freq invalid"
+    cabi_gov=$(cat "$cabi_policy/scaling_governor")
+    cabi_govs=$(cat "$cabi_policy/scaling_available_governors" 2>/dev/null)
+    echo "cpuinfo=[$cabi_imin..$cabi_imax] scaling=[$cabi_min..$cabi_max] cur=$cabi_cur governor=$cabi_gov available=[$cabi_govs]"
+    if [ -n "$cabi_imin" ] && [ -n "$cabi_imax" ] &&
+       [ -n "$cabi_min" ] && [ -n "$cabi_max" ]; then
+        [ "$cabi_imin" -le "$cabi_imax" ] || cabi_note "cpuinfo_min > cpuinfo_max"
+        [ "$cabi_min" -le "$cabi_max" ] || cabi_note "scaling_min > scaling_max"
+        [ "$cabi_min" -ge "$cabi_imin" ] || cabi_note "scaling_min below cpuinfo_min"
+        [ "$cabi_max" -le "$cabi_imax" ] || cabi_note "scaling_max above cpuinfo_max"
+        if [ -n "$cabi_cur" ]; then
+            if [ "$cabi_cur" -lt "$((cabi_imin * 95 / 100))" ] ||
+               [ "$cabi_cur" -gt "$((cabi_imax * 105 / 100))" ]; then
+                cabi_note "scaling_cur_freq $cabi_cur outside cpuinfo range"
+            fi
+        fi
+    fi
+    case " $cabi_govs " in
+        *" $cabi_gov "*) ;;
+        *) cabi_note "governor '$cabi_gov' not in available governors" ;;
+    esac
+    if [ -r "$cabi_policy/scaling_available_frequencies" ]; then
+        cabi_prev=0
+        cabi_n=0
+        cabi_flist=$(cat "$cabi_policy/scaling_available_frequencies")
+        for cabi_f in $cabi_flist; do
+            cabi_n=$((cabi_n + 1))
+            if ! is_unsigned_number "$cabi_f" || [ "$cabi_f" -eq 0 ]; then
+                cabi_note "frequency table entry '$cabi_f' invalid"
+                continue
+            fi
+            [ -z "$cabi_imin" ] || [ "$cabi_f" -ge "$cabi_imin" ] || cabi_note "table $cabi_f below cpuinfo_min"
+            [ -z "$cabi_imax" ] || [ "$cabi_f" -le "$cabi_imax" ] || cabi_note "table $cabi_f above cpuinfo_max"
+            [ "$cabi_f" -ne "$cabi_prev" ] || cabi_note "duplicate table entry $cabi_f"
+            cabi_prev=$cabi_f
+        done
+        [ "$cabi_n" -gt 0 ] || cabi_note "scaling_available_frequencies empty"
+        echo "frequency table entries=$cabi_n"
+    fi
+    if [ "$cabi_neg" = 1 ] && [ "$cabi_bad" -eq 0 ]; then
+        cabi_rc=0
+        printf 'governor=%s min=%s max=%s\n' "$cabi_gov" "$cabi_min" "$cabi_max" >"$cabi_ev/original_state" || exit 1
+        trap 'cabi_rc=$?
+            trap - 0
+            cpufreq_set_limits "$cabi_policy" "$cabi_min" "$cabi_max" || cabi_rc=1
+            cpufreq_write "$cabi_policy/scaling_governor" "$cabi_gov" || cabi_rc=1
+            exit "$cabi_rc"' 0
+        trap 'exit 1' HUP INT TERM
+        if cpufreq_try_write "$cabi_policy/scaling_governor" no_such_governor; then
+            cabi_note "invalid governor name accepted"
+        fi
+        [ "$(cat "$cabi_policy/scaling_governor")" = "$cabi_gov" ] || cabi_note "governor changed by rejected write"
+        if cpufreq_try_write "$cabi_policy/scaling_max_freq" notanumber; then
+            cabi_note "non numeric scaling_max_freq accepted"
+        fi
+        [ "$(cat "$cabi_policy/scaling_max_freq")" = "$cabi_max" ] || cabi_note "scaling_max_freq changed by rejected write"
+        # Out of range requests may be clamped or rejected, never inverted.
+        cpufreq_try_write "$cabi_policy/scaling_max_freq" 1
+        cabi_m1=$(cat "$cabi_policy/scaling_min_freq")
+        cabi_x1=$(cat "$cabi_policy/scaling_max_freq")
+        echo "after max=1 write: min=$cabi_m1 max=$cabi_x1"
+        [ "$cabi_x1" -ge "$cabi_imin" ] || cabi_note "max=1 left scaling_max $cabi_x1 below cpuinfo_min"
+        [ "$cabi_m1" -le "$cabi_x1" ] || cabi_note "max=1 inverted limits min=$cabi_m1 max=$cabi_x1"
+        cpufreq_set_limits "$cabi_policy" "$cabi_min" "$cabi_max" || cabi_note "limits restore failed"
+        cpufreq_try_write "$cabi_policy/scaling_min_freq" "$((cabi_imax * 2))"
+        cabi_m2=$(cat "$cabi_policy/scaling_min_freq")
+        cabi_x2=$(cat "$cabi_policy/scaling_max_freq")
+        echo "after min=2*cpuinfo_max write: min=$cabi_m2 max=$cabi_x2"
+        [ "$cabi_m2" -le "$cabi_imax" ] || cabi_note "min above cpuinfo_max accepted ($cabi_m2)"
+        [ "$cabi_m2" -le "$cabi_x2" ] || cabi_note "inverted limits min=$cabi_m2 max=$cabi_x2"
+        cpufreq_set_limits "$cabi_policy" "$cabi_min" "$cabi_max" || cabi_note "limits restore failed"
+        [ "$(cat "$cabi_policy/scaling_min_freq")-$(cat "$cabi_policy/scaling_max_freq")" = "$cabi_min-$cabi_max" ] ||
+            cabi_note "original limits not restored"
+    fi
+    [ "$cabi_bad" -eq 0 ]
+)
+
+# cpufreq_fd_count
+# Print the number of open file descriptors of the current shell.
+cpufreq_fd_count() {
+    set -- "/proc/$$/fd"/*
+    if [ -e "$1" ]; then
+        echo "$#"
+    else
+        echo 0
+    fi
+}
+
+# cpufreq_stress_policy <policy-path> <evidence-directory> <iterations>
+# Cycle governors and pin table frequencies with readback per iteration,
+# restoring state on exit. Return 0 PASS, 1 FAIL, 4 SKIP.
+cpufreq_stress_policy() (
+    csp_policy=$1
+    csp_ev=$2
+    csp_iters=$3
+    csp_name=${csp_policy##*/}
+    [ -r "$csp_policy/scaling_governor" ] || exit 4
+    csp_gov=$(cat "$csp_policy/scaling_governor") || exit 1
+    csp_govs=$(cat "$csp_policy/scaling_available_governors") || exit 1
+    csp_min=$(cpufreq_khz_attr "$csp_policy" scaling_min_freq) || exit 1
+    csp_max=$(cpufreq_khz_attr "$csp_policy" scaling_max_freq) || exit 1
+    csp_members=$(cat "$csp_policy/related_cpus") || exit 1
+    csp_freqs=""
+    csp_flist=$(cat "$csp_policy/scaling_available_frequencies" 2>/dev/null || true)
+    for csp_f in $csp_flist; do
+        is_unsigned_number "$csp_f" || exit 1
+        if [ "$csp_f" -lt "$csp_min" ] || [ "$csp_f" -gt "$csp_max" ]; then
+            continue
+        fi
+        csp_freqs="${csp_freqs:+$csp_freqs
+}$csp_f"
+    done
+    csp_targets=""
+    for csp_g in $csp_govs; do
+        [ "$csp_g" != userspace ] || continue
+        csp_targets="$csp_targets $csp_g"
+    done
+    if [ -z "$csp_targets" ] && [ -z "$csp_freqs" ]; then
+        echo "$csp_name: nothing to cycle (no governor besides userspace, no frequency table)"
+        exit 4
+    fi
+    csp_rc=0
+    printf 'governor=%s min=%s max=%s\n' "$csp_gov" "$csp_min" "$csp_max" >"$csp_ev/original_state" || exit 1
+    trap 'csp_rc=$?
+        trap - 0
+        cpufreq_set_limits "$csp_policy" "$csp_min" "$csp_max" || csp_rc=1
+        cpufreq_write "$csp_policy/scaling_governor" "$csp_gov" || csp_rc=1
+        exit "$csp_rc"' 0
+    trap 'exit 1' HUP INT TERM
+    csp_nf=$(printf '%s\n' "$csp_freqs" | grep -c .)
+    csp_fd0=$(cpufreq_fd_count)
+    csp_mem0=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null)
+    echo "policy=$csp_name governors=[$csp_targets] freqs=$csp_nf iterations=$csp_iters fd0=$csp_fd0 memavail0_kB=$csp_mem0"
+    echo "iter governor pin_kHz cur_kHz fds"
+    csp_i=1
+    while [ "$csp_i" -le "$csp_iters" ]; do
+        csp_pin=""
+        csp_g_used=$csp_gov
+        for csp_g in $csp_targets; do
+            cpufreq_write "$csp_policy/scaling_governor" "$csp_g" || {
+                echo "FAIL iter=$csp_i: governor $csp_g not applied"
+                exit 1
+            }
+            csp_g_used=$csp_g
+        done
+        if [ "$csp_nf" -gt 0 ]; then
+            csp_k=$(( (csp_i - 1) % csp_nf + 1 ))
+            csp_pin=$(printf '%s\n' "$csp_freqs" | sed -n "${csp_k}p")
+            cpufreq_set_limits "$csp_policy" "$csp_pin" "$csp_pin" || {
+                echo "FAIL iter=$csp_i: pin to $csp_pin kHz rejected or not read back"
+                exit 1
+            }
+            csp_try=0
+            csp_seen=0
+            while [ "$csp_try" -lt 5 ]; do
+                csp_seen=$(cat "$csp_policy/scaling_cur_freq") || exit 1
+                is_unsigned_number "$csp_seen" || exit 1
+                if [ "$csp_seen" -ge "$((csp_pin * 95 / 100))" ] &&
+                   [ "$csp_seen" -le "$((csp_pin * 105 / 100))" ]; then
+                    break
+                fi
+                sleep 1
+                csp_try=$((csp_try + 1))
+            done
+            if [ "$csp_try" -ge 5 ]; then
+                csp_hw=$(cat "$csp_policy/cpuinfo_cur_freq" 2>/dev/null || echo n/a)
+                echo "evidence: scaling_cur_freq=$csp_seen cpuinfo_cur_freq=$csp_hw scaling_max_freq=$(cat "$csp_policy/scaling_max_freq" 2>/dev/null) cpuinfo_max_freq=$(cat "$csp_policy/cpuinfo_max_freq" 2>/dev/null)"
+                if [ "$csp_seen" -gt 0 ] && [ "$csp_seen" -lt "$((csp_pin * 95 / 100))" ]; then
+                    echo "FAIL iter=$csp_i: pinned $csp_pin kHz but cur_freq stayed $csp_seen, below the pin (hardware cap or throttling possible)"
+                else
+                    echo "FAIL iter=$csp_i: pinned $csp_pin kHz but cur_freq stayed $csp_seen, unrelated to the request"
+                fi
+                exit 1
+            fi
+            cpufreq_set_limits "$csp_policy" "$csp_min" "$csp_max" || {
+                echo "FAIL iter=$csp_i: limits restore failed"
+                exit 1
+            }
+        else
+            csp_seen=$(cat "$csp_policy/scaling_cur_freq") || exit 1
+        fi
+        if [ "$(cat "$csp_policy/related_cpus")" != "$csp_members" ]; then
+            echo "FAIL iter=$csp_i: policy membership changed"
+            exit 1
+        fi
+        csp_fd=$(cpufreq_fd_count)
+        echo "$csp_i $csp_g_used ${csp_pin:--} $csp_seen $csp_fd"
+        if [ "$csp_fd" -gt "$((csp_fd0 + 4))" ]; then
+            echo "FAIL iter=$csp_i: file descriptors grew from $csp_fd0 to $csp_fd"
+            exit 1
+        fi
+        csp_i=$((csp_i + 1))
+    done
+    csp_mem1=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null)
+    echo "memavail1_kB=$csp_mem1"
+    if [ -n "$csp_mem0" ] && [ -n "$csp_mem1" ] &&
+       [ "$((csp_mem0 - csp_mem1))" -gt "${CPUFREQ_STRESS_MEM_KB:-20480}" ]; then
+        echo "FAIL: MemAvailable fell $((csp_mem0 - csp_mem1)) kB over $csp_iters iterations"
+        exit 1
+    fi
+    exit 0
+)
+
+# cpufreq_conc_worker <role> <policy-path> <result-file> <end-epoch>
+# One client until <end-epoch>, roles gov, lim or rd. Writes
+# "ops=<n> errors=<n> first=<msg>" to the result file. Return 0 clean, 1 error
+# or no ops, 5 role not exercisable. Restores nothing.
+cpufreq_conc_worker() (
+    ccw_role=$1
+    ccw_policy=$2
+    ccw_out=$3
+    ccw_end=$4
+    ccw_ops=0
+    ccw_err=0
+    ccw_first=""
+    ccw_imin=$(cpufreq_khz_attr "$ccw_policy" cpuinfo_min_freq) || exit 1
+    ccw_imax=$(cpufreq_khz_attr "$ccw_policy" cpuinfo_max_freq) || exit 1
+    ccw_max0=$(cpufreq_khz_attr "$ccw_policy" scaling_max_freq) || exit 1
+    ccw_govs=$(cat "$ccw_policy/scaling_available_governors") || exit 1
+    ccw_flist=$(cat "$ccw_policy/scaling_available_frequencies" 2>/dev/null || true)
+    ccw_pick=""
+    for ccw_g in $ccw_govs; do
+        [ "$ccw_g" != userspace ] || continue
+        ccw_pick="$ccw_pick $ccw_g"
+    done
+    ccw_np=0
+    for ccw_g in $ccw_pick; do ccw_np=$((ccw_np + 1)); done
+    ccw_nf=0
+    for ccw_f in $ccw_flist; do ccw_nf=$((ccw_nf + 1)); done
+    if [ "$ccw_role" = gov ] && [ "$ccw_np" -lt 2 ]; then
+        echo "ops=0 errors=0 first=not exercised: fewer than two non-userspace governors" >"$ccw_out"
+        exit 5
+    fi
+    if [ "$ccw_role" = lim ] && [ "$ccw_nf" -lt 2 ]; then
+        echo "ops=0 errors=0 first=not exercised: fewer than two table frequencies" >"$ccw_out"
+        exit 5
+    fi
+    ccw_bad() {
+        ccw_err=$((ccw_err + 1))
+        [ -n "$ccw_first" ] || ccw_first=$1
+    }
+    while [ "$(date +%s)" -lt "$ccw_end" ]; do
+        case "$ccw_role" in
+            gov)
+                for ccw_g in $ccw_pick; do
+                    # Two writers share the policy, so readback may show the
+                    # other writer's value: only the write status is asserted.
+                    cpufreq_try_write "$ccw_policy/scaling_governor" "$ccw_g" || ccw_bad "governor $ccw_g write rejected"
+                    ccw_ops=$((ccw_ops + 1))
+                done
+                ;;
+            lim)
+                for ccw_f in $ccw_flist; do
+                    if [ "$ccw_f" -ge "$(cat "$ccw_policy/scaling_min_freq")" ] && [ "$ccw_f" -le "$ccw_max0" ]; then
+                        cpufreq_try_write "$ccw_policy/scaling_max_freq" "$ccw_f" || ccw_bad "scaling_max_freq=$ccw_f rejected"
+                        ccw_ops=$((ccw_ops + 1))
+                    fi
+                done
+                cpufreq_try_write "$ccw_policy/scaling_max_freq" "$ccw_max0" || ccw_bad "scaling_max_freq restore rejected"
+                ccw_ops=$((ccw_ops + 1))
+                ;;
+            rd)
+                ccw_v=$(cat "$ccw_policy/scaling_cur_freq" 2>/dev/null)
+                if ! is_unsigned_number "$ccw_v" || [ "$ccw_v" -lt "$((ccw_imin * 95 / 100))" ] || [ "$ccw_v" -gt "$((ccw_imax * 105 / 100))" ]; then
+                    ccw_bad "scaling_cur_freq read '$ccw_v' outside $ccw_imin..$ccw_imax"
+                fi
+                ccw_v=$(cat "$ccw_policy/scaling_max_freq" 2>/dev/null)
+                if ! is_unsigned_number "$ccw_v" || [ "$ccw_v" -lt "$ccw_imin" ] || [ "$ccw_v" -gt "$ccw_imax" ]; then
+                    ccw_bad "scaling_max_freq read '$ccw_v' outside $ccw_imin..$ccw_imax"
+                fi
+                ccw_v=$(cat "$ccw_policy/scaling_governor" 2>/dev/null)
+                case " $ccw_govs " in
+                    *" $ccw_v "*) ;;
+                    *) ccw_bad "scaling_governor read '$ccw_v' not an available governor" ;;
+                esac
+                ccw_ops=$((ccw_ops + 3))
+                ;;
+        esac
+    done
+    echo "ops=$ccw_ops errors=$ccw_err first=$ccw_first" >"$ccw_out"
+    if [ "$ccw_ops" -eq 0 ]; then
+        echo "no operation completed before the end time" >>"$ccw_out"
+        exit 1
+    fi
+    [ "$ccw_err" -eq 0 ]
+)
+
+# cpufreq_concurrency_run <evidence-directory> <duration-seconds> <loaders>
+# Overlap per policy governor, limit and reader clients plus busy loops, wait
+# for every PID and restore. Return 0 PASS, 1 FAIL, 4 SKIP (<2 governors).
+cpufreq_concurrency_run() (
+    ccr_ev=$1
+    ccr_dur=$2
+    ccr_loaders=$3
+    ccr_list=""
+    ccr_pids=""
+    ccr_lpids=""
+    ccr_bad=0
+    ccr_k=0
+    ccr_skipped=0
+    for ccr_p in "$(cpufreq_cpu_root)"/cpufreq/policy*; do
+        [ -d "$ccr_p" ] || continue
+        [ -r "$ccr_p/scaling_governor" ] || continue
+        ccr_g=$(cat "$ccr_p/scaling_available_governors") || exit 1
+        ccr_n=0
+        for ccr_x in $ccr_g; do
+            [ "$ccr_x" = userspace ] || ccr_n=$((ccr_n + 1))
+        done
+        [ "$ccr_n" -ge 2 ] || continue
+        ccr_name=${ccr_p##*/}
+        printf '%s %s %s\n' "$(cat "$ccr_p/scaling_governor")" "$(cat "$ccr_p/scaling_min_freq")" "$(cat "$ccr_p/scaling_max_freq")" >"$ccr_ev/$ccr_name.orig" || exit 1
+        ccr_list="$ccr_list $ccr_p"
+    done
+    [ -n "$ccr_list" ] || exit 4
+    ccr_rc=0
+    # ccr_restore: stop loaders and restore every policy to its saved state.
+    ccr_restore() {
+        for ccr_e in $ccr_pids; do
+            kill "${ccr_e%%:*}" 2>/dev/null
+            wait "${ccr_e%%:*}" 2>/dev/null
+        done
+        ccr_pids=""
+        for ccr_lp in $ccr_lpids; do
+            kill "$ccr_lp" 2>/dev/null
+            wait "$ccr_lp" 2>/dev/null
+        done
+        ccr_lpids=""
+        for ccr_p in $ccr_list; do
+            read -r ccr_og ccr_omin ccr_omax <"$ccr_ev/${ccr_p##*/}.orig" || { ccr_rc=1; continue; }
+            cpufreq_set_limits "$ccr_p" "$ccr_omin" "$ccr_omax" || ccr_rc=1
+            cpufreq_write "$ccr_p/scaling_governor" "$ccr_og" || ccr_rc=1
+        done
+    }
+    trap 'ccr_restore; trap - 0; exit "$ccr_rc"' 0
+    trap 'ccr_rc=1; exit 1' HUP INT TERM
+    ccr_end=$(( $(date +%s) + ccr_dur ))
+    ccr_i=0
+    while [ "$ccr_i" -lt "$ccr_loaders" ]; do
+        ( while [ "$(date +%s)" -lt "$ccr_end" ]; do :; done ) &
+        ccr_lpids="$ccr_lpids $!"
+        ccr_i=$((ccr_i + 1))
+    done
+    echo "concurrency policies=[$ccr_list ] duration=${ccr_dur}s loaders=$ccr_loaders"
+    for ccr_p in $ccr_list; do
+        ccr_name=${ccr_p##*/}
+        for ccr_role in ${CPUFREQ_CONC_ROLES:-gov gov lim rd rd}; do
+            ccr_k=$((ccr_k + 1))
+            ccr_tag="$ccr_name.$ccr_role.$ccr_k"
+            cpufreq_conc_worker "$ccr_role" "$ccr_p" "$ccr_ev/$ccr_tag.res" "$ccr_end" &
+            ccr_pids="$ccr_pids $!:$ccr_tag"
+        done
+    done
+    for ccr_e in $ccr_pids; do
+        wait "${ccr_e%%:*}"
+        ccr_wrc=$?
+        ccr_tag=${ccr_e#*:}
+        echo "client=$ccr_tag rc=$ccr_wrc $(cat "$ccr_ev/$ccr_tag.res" 2>/dev/null || echo 'no result file')"
+        if [ "$ccr_wrc" -eq 5 ]; then
+            ccr_skipped=$((ccr_skipped + 1))
+        elif [ "$ccr_wrc" -ne 0 ]; then
+            ccr_bad=$((ccr_bad + 1))
+        fi
+    done
+    # Contention outcome: every policy still holds a valid governor.
+    ccr_pids=""
+    echo "roles_not_exercised=$ccr_skipped"
+    for ccr_p in $ccr_list; do
+        ccr_g=$(cat "$ccr_p/scaling_governor")
+        ccr_av=$(cat "$ccr_p/scaling_available_governors")
+        case " $ccr_av " in
+            *" $ccr_g "*) echo "${ccr_p##*/} final governor=$ccr_g" ;;
+            *) echo "FAIL ${ccr_p##*/}: final governor '$ccr_g' invalid"; ccr_bad=$((ccr_bad + 1)) ;;
+        esac
+    done
+    ccr_restore
+    echo "failed_clients=$ccr_bad restore_rc=$ccr_rc"
+    [ "$ccr_bad" -eq 0 ] || ccr_rc=1
+    exit "$ccr_rc"
 )
