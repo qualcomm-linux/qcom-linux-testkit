@@ -1,0 +1,21 @@
+metadata:
+  name: Module_Signature_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Bounded repetition of unsigned and damaged module loads checking per-iteration verdicts and fd, process, module-list, unsigned-module taint and kernel-memory/SUnreclaim trend stability (image base build)"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  ITERATIONS: "50"
+  DURATION: "0"
+  ALLOW_TAINT: "1"
+  SLAB_MAX_KB: "2048"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Stress/Module_Signature_Stability
+    - ./run.sh --iterations "${ITERATIONS}" --duration "${DURATION}" --allow-taint "${ALLOW_TAINT}" --slab-max-kb "${SLAB_MAX_KB}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Module_Signature_Stability.res || true
