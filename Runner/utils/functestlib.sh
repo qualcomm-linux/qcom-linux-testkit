@@ -10509,6 +10509,53 @@ tracefs_instance_overruns() {
 }
 
 ###############################################################################
+# tracefs_kprobe_add <group> <p|r>:<event> <symbol> [<fetch-args>]...
+# Creates dynamic kprobe (p) or return probe (r) events <group>/<event> in the
+# tracefs kprobe_events file, one definition per argument (for example
+# 'p:req cpufreq_driver_resolve_freq target=$arg2:u32'). The events then exist
+# in every tracefs instance as events/<group>/<event>. A definition the kernel
+# rejects (no CONFIG_KPROBE_EVENTS, an unknown or not probeable symbol, an
+# unsupported fetch argument) is skipped. Prints the names of the created
+# events. Returns 1 when none was created.
+###############################################################################
+tracefs_kprobe_add() {
+    tka_root=$(tracefs_root) || return 1
+    [ -w "$tka_root/kprobe_events" ] || return 1
+    tka_group=$1
+    shift
+    tka_added=""
+    for tka_def in "$@"; do
+        tka_kind=${tka_def%%:*}
+        tka_rest=${tka_def#*:}
+        tka_name=${tka_rest%% *}
+        tka_body=${tka_rest#"$tka_name"}
+        case "$tka_kind" in p|r) ;; *) continue ;; esac
+        if printf '%s:%s/%s%s\n' "$tka_kind" "$tka_group" "$tka_name" "$tka_body" >>"$tka_root/kprobe_events" 2>/dev/null; then
+            tka_added="${tka_added:+$tka_added }$tka_name"
+        fi
+    done
+    [ -n "$tka_added" ] || return 1
+    printf '%s\n' "$tka_added"
+}
+
+###############################################################################
+# tracefs_kprobe_remove <group> <event>...
+# Removes kprobe events made by tracefs_kprobe_add. Disable them in every
+# instance first (tracefs_instance_remove does), or the kernel keeps them.
+# Returns 1 when an event could not be removed.
+###############################################################################
+tracefs_kprobe_remove() {
+    tkr_root=$(tracefs_root) || return 1
+    tkr_group=$1
+    shift
+    tkr_rc=0
+    for tkr_name in "$@"; do
+        printf -- '-:%s/%s\n' "$tkr_group" "$tkr_name" >>"$tkr_root/kprobe_events" 2>/dev/null || tkr_rc=1
+    done
+    return "$tkr_rc"
+}
+
+###############################################################################
 # qcom_scm_device
 # Prints the device directory bound to the qcom_scm platform driver. Returns 1
 # when no device is bound.
@@ -17995,6 +18042,75 @@ cpufreq_policy_spread_freqs() {
         '
 }
 
+# cpufreq_table_next_khz <kHz-list> <kHz>
+# Print the first frequency of <kHz-list> (ascending, space or comma
+# separated, as cpufreq_policy_spread_freqs lists a policy table) above
+# <kHz>, or <kHz> when none is. Returns 1 when <kHz> is not a number.
+# shellcheck disable=SC2317
+cpufreq_table_next_khz() {
+    is_unsigned_number "${2:-}" || return 1
+    printf '%s\n' "$1" | awk -v f="$2" '{ n = split($0, v, /[ ,]+/); for (i = 1; i <= n; i++) if (v[i] ~ /^[0-9]+$/ && v[i] + 0 > f + 0) { print v[i]; found = 1; exit } } END { if (!found) print f }'
+}
+
+# cpufreq_policy_resolve_khz <policy-dir> <kHz> [max-kHz] [inefficient-kHz-list]
+# Print the frequency a governor request of <kHz> resolves to, as
+# cpufreq_driver_resolve_freq() does for schedutil (CPUFREQ_RELATION_LE):
+# the request is clamped to scaling_min_freq and [max-kHz] (default the
+# policy's scaling_max_freq; both resolved to table frequencies as
+# cpufreq_set_policy() does), then the lowest table frequency
+# (cpufreq_policy_spread_freqs) at or above it is chosen, skipping the
+# frequencies of [inefficient-kHz-list] (space or comma separated, the ones
+# the energy model marks inefficient, see energy_model_inefficient_khz). When
+# that choice is outside the limits, the search is repeated without
+# skipping, as cpufreq_frequency_table_target() does. A request above every
+# frequency resolves to the highest one considered. Returns 1 when the policy lists no frequency or an input is not a
+# number.
+# shellcheck disable=SC2317
+cpufreq_policy_resolve_khz() {
+    is_unsigned_number "${2:-}" || return 1
+    cprk_max=${3:-$(read_first_line "$1/scaling_max_freq")}
+    is_unsigned_number "$cprk_max" || return 1
+    cprk_min=$(read_first_line "$1/scaling_min_freq" 2>/dev/null)
+    is_unsigned_number "$cprk_min" || cprk_min=0
+    cprk_table=$(cpufreq_policy_spread_freqs "$1" 0) || return 1
+    printf '%s\n' "$cprk_table" | awk -v want="$2" -v max="$cprk_max" -v min="$cprk_min" -v skip="${4:-}" '
+        BEGIN {
+            n = split(skip, s, /[ ,]+/)
+            for (i = 1; i <= n; i++) if (s[i] != "") bad[s[i] + 0] = 1
+        }
+        { f[++k] = $1 + 0 }
+        END {
+            if (k == 0) exit 1
+            # cpufreq_set_policy() resolves the limits to table frequencies:
+            # the maximum down (RELATION_H), the minimum up (RELATION_L).
+            hi = ""; lo = ""
+            for (i = 1; i <= k; i++) {
+                if (f[i] <= max + 0) hi = f[i]
+                if (lo == "" && f[i] >= min + 0) lo = f[i]
+            }
+            if (hi == "") hi = f[1]
+            if (lo == "" || lo > hi) lo = hi
+            max = hi; min = lo
+            t = want + 0
+            if (t < min) t = min
+            if (t > max) t = max
+            # cpufreq_table_find_index_al(): the first frequency at or above
+            # the request, else the last one; efficient frequencies only on
+            # the first pass, which counts only when it stays within limits.
+            for (pass = 0; pass < 2; pass++) {
+                pick = ""
+                for (i = 1; i <= k; i++) {
+                    if (pass == 0 && (f[i] in bad)) continue
+                    pick = f[i]
+                    if (f[i] >= t) break
+                }
+                if (pick == "") continue
+                if (pass == 1 || (pick >= min && pick <= max)) { print pick; exit 0 }
+            }
+            exit 1
+        }'
+}
+
 # cpufreq_policy_ref_khz <policy-dir>
 # Print the reference frequency schedutil scales utilization against,
 # arch_scale_freq_ref() = capacity_freq_ref (drivers/base/arch_topology.c):
@@ -18131,6 +18247,33 @@ energy_model_present() {
         return 0
     fi
     return 1
+}
+
+# energy_model_inefficient_khz <debugfs-root> <cpu>
+# Print, space separated, the frequencies (kHz) of the energy model perf
+# domain covering <cpu> whose ps:<kHz>/inefficient reads 1. em_compute_costs()
+# marks a state inefficient when its cost is not below the next higher
+# state's, and em_cpufreq_update_efficiencies() makes cpufreq skip those
+# frequencies (CPUFREQ_RELATION_E). Prints nothing when the domain has none.
+# Returns 1 when <debugfs-root>/energy_model is unreadable, 2 when no domain
+# lists <cpu> in its cpus file (no energy model for that CPU).
+# shellcheck disable=SC2317
+energy_model_inefficient_khz() {
+    emik_root="${1:-/sys/kernel/debug}/energy_model"
+    [ -d "$emik_root" ] && [ -r "$emik_root" ] || return 1
+    for emik_pd in "$emik_root"/*; do
+        [ -r "$emik_pd/cpus" ] || continue
+        cpu_in_list "$2" "$(read_first_line "$emik_pd/cpus")" || continue
+        emik_out=""
+        for emik_ps in "$emik_pd"/ps:*; do
+            [ -r "$emik_ps/inefficient" ] || continue
+            [ "$(read_first_line "$emik_ps/inefficient")" = 1 ] || continue
+            emik_out="${emik_out:+$emik_out }${emik_ps##*/ps:}"
+        done
+        printf '%s\n' "$emik_out"
+        return 0
+    done
+    return 2
 }
 
 # cpufreq_limit_churn_start <state-file> <period-ms> <seconds> <log-file>
