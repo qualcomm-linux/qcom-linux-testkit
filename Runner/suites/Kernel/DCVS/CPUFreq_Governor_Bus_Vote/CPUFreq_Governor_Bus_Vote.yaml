@@ -1,0 +1,20 @@
+metadata:
+  name: CPUFreq_Governor_Bus_Vote
+  format: "Lava-Test Test Definition 1.0"
+  description: "Select performance, userspace (at the maximum and minimum) and schedutil on every CPUFreq policy and check that each online cluster keeps a non-zero CPU interconnect vote (cpuN consumer, or the CPU qcom-bwmon under a pinned memory load) that follows the governor. Base build, debugfs required."
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  GOVERNORS: "performance userspace schedutil"
+  SETTLE_MS: "300"
+  LOAD_MS: "1500"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/CPUFreq_Governor_Bus_Vote
+    - ./run.sh --governors "${GOVERNORS}" --settle-ms "${SETTLE_MS}" --load-ms "${LOAD_MS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CPUFreq_Governor_Bus_Vote.res || true
