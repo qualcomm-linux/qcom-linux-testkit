@@ -1,0 +1,20 @@
+metadata:
+  name: Module_Signature_Reject_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Measure finit_module rejection latency (us, median/min/max after warm-up) of unsigned, tampered and bad-length module images (image base build)"
+  os:
+    - linux
+  scope:
+    - performance
+
+params:
+  SAMPLES: "15"
+  WARMUP: "3"
+  MAX_REJECT_US: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/KPI/Module_Signature_Reject_KPI
+    - ./run.sh --samples "${SAMPLES}" --warmup "${WARMUP}" ${MAX_REJECT_US:+--max-reject-us "${MAX_REJECT_US}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Module_Signature_Reject_KPI.res || true
