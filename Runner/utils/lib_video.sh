@@ -2724,6 +2724,137 @@ video_policy_lookup() {
 }
 
 # -----------------------------------------------------------------------------
+# video_bound_device <video-node>
+# Print the nearest driver-bound ancestor of a runtime video node.
+video_bound_device() (
+    node=${1##*/}
+    device=$(readlink -f "/sys/class/video4linux/$node/device") || exit 1
+    while [ "$device" != /sys/devices ] && [ "$device" != / ]; do
+        [ -d "$device" ] || exit 1
+        if [ -L "$device/driver" ]; then
+            printf '%s\n' "$device"
+            exit 0
+        fi
+        device=${device%/*}
+    done
+    exit 1
+)
+
+# video_device_nodes <resolved-device>
+# Print registered video nodes belonging to this device or its descendants.
+video_device_nodes() (
+    for node in /sys/class/video4linux/video*; do
+        [ -e "$node" ] || continue
+        device=$(readlink -f "$node/device") || continue
+        case "$device" in
+            "$1"|"$1"/*)
+                printf '/dev/%s\n' "${node##*/}"
+                ;;
+        esac
+    done
+)
+
+# video_codec_device
+# Print the one driver-bound device that owns the registered codec V4L2
+# nodes, recognized by its bound driver or module from the driver set that
+# video_runtime_stack_status classifies. Camera and other V4L2 nodes are
+# ignored. Return 1 when no codec node, or more than one codec device, exists.
+video_codec_device() (
+    found=""
+    for node in /sys/class/video4linux/video*; do
+        [ -e "$node" ] || continue
+        device=$(video_bound_device "$node") || continue
+        driver=$(readlink -f "$device/driver") || continue
+        owner=${driver##*/}
+        if [ -L "$driver/module" ]; then
+            module=$(readlink -f "$driver/module") && owner=${module##*/}
+        fi
+        case "$owner" in
+            qcom_iris|qcom-iris|venus_core|venus_dec|venus_enc|qcom-venus|venus-dec|venus-enc|iris_vpu|iris-vpu|msm_vidc)
+                ;;
+            *)
+                continue
+                ;;
+        esac
+        printf '%s\n' "[VIDEO-CODEC] node=/dev/${node##*/} device=$device driver=${driver##*/} owner=$owner" >&2
+        if [ -n "$found" ] && [ "$found" != "$device" ]; then
+            printf '%s\n' "[VIDEO-CODEC] Codec nodes belong to $found and $device, cannot select one" >&2
+            exit 1
+        fi
+        found=$device
+    done
+    [ -n "$found" ] || exit 1
+    printf '%s\n' "$found"
+)
+
+# video_prepare_stream_dir <directory-or-archive> <extract-directory>
+# Resolve reference clips for a decode verifier. A directory is used in place.
+# A tar archive, such as the video_clips_iris.tar.gz that LAVA jobs inject
+# under /home/testkit-media, is extracted into <extract-directory>.
+# Output: the absolute clip directory on stdout, diagnostics on stderr.
+# Returns 0 when ready, 1 when the source is unusable or extraction failed.
+video_prepare_stream_dir() (
+    vpsd_source=$1
+    vpsd_dest=$2
+    if [ -d "$vpsd_source" ]; then
+        cd "$vpsd_source" && pwd -P
+        exit $?
+    fi
+    if [ ! -f "$vpsd_source" ] || [ ! -r "$vpsd_source" ]; then
+        log_error "Reference clips $vpsd_source are not a readable directory or archive" >&2
+        exit 1
+    fi
+    case "$vpsd_source" in
+        *.tar|*.tar.gz|*.tgz|*.tar.xz|*.txz|*.tar.bz2|*.tbz2)
+            ;;
+        *)
+            log_error "Reference clips $vpsd_source are not a supported tar archive" >&2
+            exit 1
+            ;;
+    esac
+    video_ensure_archive_extractor "$vpsd_source" >&2 || exit 1
+    mkdir -p "$vpsd_dest" || exit 1
+    if ! tar -xf "$vpsd_source" -C "$vpsd_dest" >&2; then
+        log_error "Cannot extract reference clips $vpsd_source into $vpsd_dest" >&2
+        exit 1
+    fi
+    cd "$vpsd_dest" && pwd -P
+)
+
+# video_iris_decode_output <config> <clips-directory> <output-file> <log-file> <timeout-seconds>
+# Run one iris_v4l2_test decode case through video_run_once, with VIDEO_APP
+# already resolved, the relative InputPath of <config> resolved in
+# <clips-directory> and its Outputpath pointed at <output-file>, so that the
+# decoded frames can be compared across a lifecycle operation. A staged copy
+# of the config is kept next to <output-file>. Returns 0 when the app passed
+# and wrote a nonempty output, 1 otherwise, with the app output in <log-file>.
+video_iris_decode_output() (
+    vido_staged="${3%.*}.json"
+    video_verify_stage_cfg "$1" "$3" "$vido_staged" || exit 1
+    rm -f "$3"
+    cd "$2" || exit 1
+    # The FFmpeg reference check is not used, the caller compares outputs.
+    VIDEO_VERIFY=off
+    video_run_once "$vido_staged" "$4" "$5" "${SUCCESS_RE:-SUCCESS}" "${LOGLEVEL:-15}" || exit 1
+    [ -s "$3" ]
+)
+
+# video_rebind_driver <device> <driver-directory> <timeout-seconds> <log-file>
+# Bind <device> to its original <driver-directory> unless it is already bound
+# there, never switching drivers. The sysfs write is bounded by
+# run_with_bounded_timeout, call it directly. Returns 0 when bound to that
+# driver, 1 otherwise.
+video_rebind_driver() {
+    [ -d "$1" ] || return 1
+    if [ ! -L "$1/driver" ]; then
+        # shellcheck disable=SC2016 # Positional arguments belong to the bounded child.
+        run_with_bounded_timeout "$3" sh -c 'printf "%s\n" "$1" >"$2/bind"' \
+            sh "${1##*/}" "$2" >"$4" 2>&1 </dev/null || return 1
+    fi
+    [ "$(readlink -f "$1/driver" 2>/dev/null)" = "$2" ]
+}
+
+# -----------------------------------------------------------------------------
 # video_stage_control_override <cfg_json_path> <control> <value> <output_dir>
 #
 # Rewrites the StaticControls entry with "Id": "<control>" to

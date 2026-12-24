@@ -7245,6 +7245,20 @@ dt_property_text() {
 }
 
 ###############################################################################
+# dt_property_string_at <node-dir> <property> <index>
+# Prints entry <index> (from 0) of a NUL-separated device-tree string list,
+# such as power-domain-names. Returns 0 when printed, 1 when the property is
+# absent, unreadable or has no such entry, and 3 for an invalid argument.
+###############################################################################
+dt_property_string_at() {
+    [ -n "${1:-}" ] && [ -n "${2:-}" ] && is_unsigned_number "${3:-}" || return 3
+    [ -r "$1/$2" ] || return 1
+    dtpsa_value=$(tr '\000' '\n' <"$1/$2" | sed -n "$(($3 + 1))p")
+    [ -n "$dtpsa_value" ] || return 1
+    printf '%s\n' "$dtpsa_value"
+}
+
+###############################################################################
 # dt_property_u32_cells <node-dir> <property>
 # Prints the big-endian 32-bit cells of a device-tree property as decimal
 # values on one space-separated line; an empty property prints an empty line.
@@ -14932,6 +14946,240 @@ kill_process() {
     return 0
 }
 
+# device_node_users <device-node>
+# Print "<pid> <comm>" for every process that holds <device-node> open, found
+# through the /proc/<pid>/fd links, without fuser or lsof. Processes whose fd
+# directory is unreadable are not seen, so run as root for a complete answer.
+# Returns 0 when a user was found, 1 when none and 2 when <device-node> is
+# not a character or block device.
+device_node_users() (
+    target=$(readlink -f "$1") || exit 2
+    [ -c "$target" ] || [ -b "$target" ] || exit 2
+    found=1
+    for fd in /proc/[0-9]*/fd/*; do
+        [ "$(readlink "$fd" 2>/dev/null)" = "$target" ] || continue
+        pid=${fd#/proc/}
+        pid=${pid%%/*}
+        comm=$(cat "/proc/$pid/comm" 2>/dev/null) || comm=unknown
+        printf '%s %s\n' "$pid" "$comm"
+        found=0
+    done
+    exit "$found"
+)
+
+# device_genpd_consumers <device-dir> [genpd-bus-devices-dir]
+# Print the sysfs directory of every virtual device that the PM domain core
+# registered for <device-dir> because its driver attached several PM domains
+# (dev_pm_domain_attach_by_id, _by_name or dev_pm_domain_attach_list). Each
+# one is named "genpd:<index>:<device name>" on the genpd bus
+# (genpd_dev_pm_attach_by_id), and its runtime PM, not that of <device-dir>,
+# gates its domain. A candidate whose of_node differs from the one of
+# <device-dir> is ignored. The bus directory defaults to
+# /sys/bus/genpd/devices. Returns 0 when one was found, 1 when none and 2
+# when <device-dir> is not a directory.
+device_genpd_consumers() (
+    [ -d "${1:-}" ] || exit 2
+    name=${1%/}
+    name=${name##*/}
+    bus=${2:-/sys/bus/genpd/devices}
+    of=""
+    if [ -e "$1/of_node" ]; then
+        of=$(readlink -f "$1/of_node" 2>/dev/null) || of=""
+    fi
+    found=1
+    for dev in "$bus"/genpd:*:"$name"; do
+        [ -d "$dev" ] || continue
+        index=${dev##*/genpd:}
+        index=${index%:"$name"}
+        case "$index" in
+            ''|*[!0-9]*)
+                continue
+                ;;
+        esac
+        if [ -n "$of" ] && [ -e "$dev/of_node" ] &&
+           [ "$(readlink -f "$dev/of_node" 2>/dev/null)" != "$of" ]; then
+            continue
+        fi
+        path=$(cd "$dev" && pwd -P) || continue
+        printf '%s\n' "$path"
+        found=0
+    done
+    exit "$found"
+)
+
+# device_link_exists <consumer-dir> <supplier-dir>
+# Return 0 when the driver core lists a device link from <consumer-dir> to
+# <supplier-dir>, that is <consumer-dir>/supplier:<bus>:<name> exists
+# (devlink_add_symlinks), where <bus> is the subsystem of <supplier-dir>.
+# Returns 1 when there is no such link and 2 when a directory is missing.
+device_link_exists() {
+    [ -d "${1:-}" ] && [ -d "${2:-}" ] || return 2
+    dle_bus=""
+    if [ -e "$2/subsystem" ]; then
+        dle_bus=$(readlink -f "$2/subsystem" 2>/dev/null) || dle_bus=""
+        dle_bus=${dle_bus##*/}
+    fi
+    dle_name=${2%/}
+    dle_name=${dle_name##*/}
+    [ -e "$1/supplier:$dle_bus:$dle_name" ] || [ -L "$1/supplier:$dle_bus:$dle_name" ]
+}
+
+# device_runtime_status_wait <state> <timeout-seconds> <log-file> <device-dir>...
+# Poll power/runtime_status of every <device-dir> about once a second until
+# all of them report <state> in the same poll, without changing PM policy.
+# Every reading is appended to <log-file> as "<elapsed> <status> <device>".
+# The states active, suspended, suspending and resuming are waited on.
+# Output: the elapsed seconds on success. Otherwise "<device> <status>" for
+# the device that ended the wait, or for every device not in <state> when
+# the timeout expired.
+# Returns 0 when all reached <state>, 1 on timeout, 2 when a status is
+# unreadable, 3 when a device reports "unsupported" (runtime PM disabled)
+# and 4 for any other state, such as "error".
+device_runtime_status_wait() (
+    want=$1
+    limit=$2
+    log=$3
+    shift 3
+    [ "$#" -gt 0 ] || exit 2
+    started=$(get_monotonic_seconds)
+    while :; do
+        pending=""
+        for dev in "$@"; do
+            if ! state=$(cat "$dev/power/runtime_status" 2>/dev/null); then
+                printf '%s unreadable\n' "$dev"
+                exit 2
+            fi
+            elapsed=$(($(get_monotonic_seconds) - started))
+            printf '%s %s %s\n' "$elapsed" "$state" "$dev" >>"$log"
+            case "$state" in
+                "$want")
+                    ;;
+                active|suspended|suspending|resuming)
+                    pending="$pending$dev $state
+"
+                    ;;
+                unsupported)
+                    printf '%s %s\n' "$dev" "$state"
+                    exit 3
+                    ;;
+                *)
+                    printf '%s %s\n' "$dev" "${state:-empty}"
+                    exit 4
+                    ;;
+            esac
+        done
+        if [ -z "$pending" ]; then
+            printf '%s\n' "$elapsed"
+            exit 0
+        fi
+        if [ "$elapsed" -ge "$limit" ]; then
+            printf '%s' "$pending"
+            exit 1
+        fi
+        sleep 1
+    done
+)
+
+# device_runtime_active_snapshot <output-file> <device-dir>...
+# Write "<device> <ms>" with power/runtime_active_time of every device, or
+# "<device> unavailable" when it cannot be read as a number.
+# Returns 0 when every value was read, 1 otherwise or when <output-file>
+# cannot be written.
+device_runtime_active_snapshot() (
+    out=$1
+    shift
+    : >"$out" || exit 1
+    rc=0
+    for dev in "$@"; do
+        ms=$(kernel_attribute_value "$dev/power/runtime_active_time")
+        if ! is_unsigned_number "$ms"; then
+            ms=unavailable
+            rc=1
+        fi
+        printf '%s %s\n' "$dev" "$ms" >>"$out" || exit 1
+    done
+    exit "$rc"
+)
+
+# device_runtime_active_advanced <before-snapshot> <after-snapshot>
+# Compare two device_runtime_active_snapshot files and print
+# "<device> before=<ms> after=<ms> advanced|not-advanced" for every device
+# of <before-snapshot>. A device absent from <after-snapshot> or a value
+# that is not a number counts as not advanced.
+# Returns 0 when every device advanced, 1 otherwise and 2 when a file is
+# unreadable or <before-snapshot> is empty.
+device_runtime_active_advanced() {
+    [ -r "$1" ] && [ -r "$2" ] && [ -s "$1" ] || return 2
+    awk '
+        FILENAME == ARGV[1] { order[++n] = $1; before[$1] = $2; next }
+        { after[$1] = $2 }
+        END {
+            bad = 0
+            for (i = 1; i <= n; i++) {
+                dev = order[i]
+                b = before[dev]
+                a = (dev in after) ? after[dev] : "unavailable"
+                ok = (b ~ /^[0-9]+$/ && a ~ /^[0-9]+$/ && a + 0 > b + 0)
+                printf "%s before=%s after=%s %s\n", dev, b, a, ok ? "advanced" : "not-advanced"
+                if (!ok)
+                    bad = 1
+            }
+            exit bad
+        }
+    ' "$1" "$2"
+}
+
+# genpd_summary_device_domains <summary-file> <device>...
+# Print "<domain> <status> <device-name> <runtime-status>" for every given
+# device, a name or a sysfs path, attached to a PM domain in a copy of
+# /sys/kernel/debug/pm_genpd/pm_genpd_summary (genpd summary_show). Kernels
+# name an attached device by its kobject path or by its dev_name, so the
+# last path components are matched. A domain status is "on" or
+# "off-<state index>". Returns 0 when a device was found, 1 when none and 2
+# when <summary-file> is unreadable.
+genpd_summary_device_domains() {
+    [ -r "$1" ] || return 2
+    gsdd_file=$1
+    shift
+    awk -v names="$*" '
+        BEGIN {
+            count = split(names, list, " ")
+            for (i = 1; i <= count; i++) {
+                sub(/.*\//, "", list[i])
+                want[list[i]] = 1
+            }
+        }
+        /^-+$/ { body = 1; next }
+        !body { next }
+        /^[^[:space:]]/ { domain = $1; status = $2; next }
+        domain != "" {
+            name = $1
+            sub(/.*\//, "", name)
+            if (name in want) {
+                printf "%s %s %s %s\n", domain, status, name, ($2 == "" ? "unknown" : $2)
+                found = 1
+            }
+        }
+        END { exit !found }
+    ' "$gsdd_file"
+}
+
+# genpd_summary_domain_block <summary-file> <domain>
+# Print the lines of <domain> in a copy of pm_genpd_summary: its state line,
+# its child domains and every attached device with its runtime status, so
+# the holders of a domain that stays on are visible. Returns 0 when the
+# domain was found, 1 when not and 2 when <summary-file> is unreadable.
+genpd_summary_domain_block() {
+    [ -r "$1" ] || return 2
+    awk -v domain="$2" '
+        /^-+$/ { body = 1; next }
+        !body { next }
+        /^[^[:space:]]/ { inside = ($1 == domain); if (inside) found = 1 }
+        inside && NF { print }
+        END { exit !found }
+    ' "$1"
+}
+
 # is_process_running <name>
 #
 # Checks whether a process with the given <name> is currently running.
@@ -18716,6 +18964,45 @@ kernel_log_device_pattern() {
     kldp_pre='^(<[0-9]+>)?(\[[^]]*\] *)*(([^ ]+ +){2,4}kernel: (\[[^]]*\] *)*)?'
     printf '%s[^ ]* %s: .*(%s)|%s[^ ]+: probe of %s failed\n' \
         "$kldp_pre" "$kldp_name" "$2" "$kldp_pre" "$kldp_name"
+}
+
+# kernel_log_window_faults <mark> <output-file> <fault-module-regex> [error-regex]
+# Save the kernel log logged since kernel_log_mark printed <mark> to
+# <output-file>, then write to <output-file>.faults the fault blocks
+# attributed to <fault-module-regex> through kernel_log_filter_faults and the
+# lines matching the optional extended <error-regex>.
+# Returns 0 when anything was found, 1 for a clean window and 2 when the
+# kernel log cannot be read, so a clean window cannot be claimed.
+kernel_log_window_faults() {
+    kernel_log_since "$1" "$2" 2>/dev/null || return 2
+    kernel_log_filter_faults "$2" "$3" >"$2.faults" 2>/dev/null || return 2
+    if [ -n "${4:-}" ]; then
+        grep -E -- "$4" "$2" >>"$2.faults" 2>/dev/null || true
+    fi
+    [ -s "$2.faults" ]
+}
+
+# kernel_log_unseen_errors <log-file> <error-regex> <baseline-log> <output-file>
+# Write to <output-file> the <log-file> lines matching <error-regex> whose
+# message, without the kernel timestamp, does not appear among the
+# <error-regex> lines of <baseline-log>. A message that a driver already logs
+# in a baseline window is then not attributed to a later operation, while a
+# new one is. Returns 0 when such lines exist, 1 when none, 2 when a log is
+# unreadable or the output cannot be written.
+kernel_log_unseen_errors() {
+    [ -r "$1" ] && [ -r "$3" ] || return 2
+    { grep -E -- "$2" "$3" || true; } 2>/dev/null |
+        sed 's/^[[:space:]]*\[[^]]*\][[:space:]]*//' >"$4.seen" || return 2
+    { grep -E -- "$2" "$1" || true; } 2>/dev/null |
+        awk -v seen="$4.seen" '
+            BEGIN { while ((getline line < seen) > 0) known[line] = 1 }
+            {
+                message = $0
+                sub(/^[[:space:]]*\[[^]]*\][[:space:]]*/, "", message)
+                if (!(message in known)) print
+            }
+        ' >"$4" || return 2
+    [ -s "$4" ]
 }
 
 # kernel_log_has_pattern <extended-regex>
