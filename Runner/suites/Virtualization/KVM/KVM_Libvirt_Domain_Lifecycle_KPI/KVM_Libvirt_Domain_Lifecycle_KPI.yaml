@@ -1,0 +1,30 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: KVM_Libvirt_Domain_Lifecycle_KPI
+    description: "Libvirt domain lifecycle latency: define, start, dominfo, autostart, destroy and undefine round trips with median, min and max. Needs a base image with libvirt/virsh, /dev/kvm and guest kernel/rootfs assets; SKIP when virsh, libvirtd, assets or KVM (for example Gunyah) are absent."
+    maintainer:
+        - smuppand@qualcomm.com
+    os:
+        - openembedded
+    scope:
+        - performance
+params:
+    GUEST_KERNEL: ""
+    GUEST_ROOTFS: ""
+    GUEST_CMDLINE: ""
+    LV_URI: "qemu:///system"
+    SAMPLES: "5"
+    WARMUP: "1"
+    MAX_DEFINE_MS: "0"
+    MAX_START_MS: "0"
+    MAX_DESTROY_MS: "0"
+    MAX_UNDEFINE_MS: "0"
+    GUEST_MEM_MB: "128"
+    GUEST_VCPUS: "1"
+    RUNNING_TIMEOUT: "30"
+run:
+    steps:
+        - REPO_PATH=$(pwd)
+        - cd "$REPO_PATH/Runner/suites/Virtualization/KVM/KVM_Libvirt_Domain_Lifecycle_KPI"
+        - ./run.sh --samples "${SAMPLES}" --warmup "${WARMUP}" --max-define-ms "${MAX_DEFINE_MS}" --max-start-ms "${MAX_START_MS}" --max-destroy-ms "${MAX_DESTROY_MS}" --max-undefine-ms "${MAX_UNDEFINE_MS}" --mem-mb "${GUEST_MEM_MB}" --vcpus "${GUEST_VCPUS}" --running-timeout "${RUNNING_TIMEOUT}" || true
+        - '"$REPO_PATH/Runner/utils/send-to-lava.sh" "KVM_Libvirt_Domain_Lifecycle_KPI.res"'
