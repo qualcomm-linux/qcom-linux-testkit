@@ -351,8 +351,8 @@ dcc_sram_log_changes() {
     od -An -v -tx4 "$1" 2>/dev/null | tr -s ' ' '\n' | sed '/^$/d' >"$2.words-before"
     od -An -v -tx4 "$2" 2>/dev/null | tr -s ' ' '\n' | sed '/^$/d' >"$2.words-after"
     awk -v max="${4:-16}" -v l="$3" '
-        NR == FNR { b[FNR] = $1; next }
-        $1 != b[FNR] { n++; if (n <= max) printf "[%s] word %d: 0x%s -> 0x%s\n", l, FNR - 1, b[FNR], $1 }
+        NR == FNR { b[FNR] = "w" $1; next }
+        ("w" $1) != b[FNR] { n++; if (n <= max) printf "[%s] word %d: 0x%s -> 0x%s\n", l, FNR - 1, substr(b[FNR], 2), $1 }
         END { if (n > max) printf "[%s] ... %d of %d changed words omitted\n", l, n - max, n; if (!n) printf "[%s] no SRAM word changed\n", l }
     ' "$2.words-before" "$2.words-after" >"$2.changes"
     while IFS= read -r dslc_line; do
@@ -484,4 +484,15 @@ dcc_sram_reader() {
     done
     printf 'reads=%s failed=%s short=%s bytes=%s\n' "$dsr_n" "$dsr_fail" "$dsr_short" "${dsr_size:-0}" >"$3"
     [ $((dsr_fail + dsr_short)) -eq 0 ]
+}
+
+# dcc_sram_diff_words <before-file> <after-file>
+# Print how many 32-bit words differ between two SRAM dumps, counting the
+# size difference too. A disabled list must give 0 after a software trigger.
+dcc_sram_diff_words() {
+    od -An -v -tx4 "$1" 2>/dev/null | tr -s ' ' '\n' | sed '/^$/d' >"$2.diff-a"
+    od -An -v -tx4 "$2" 2>/dev/null | tr -s ' ' '\n' | sed '/^$/d' >"$2.diff-b"
+    awk 'NR == FNR { a[FNR] = "w" $1; na = FNR; next } { nb = FNR; if (a[FNR] != ("w" $1)) n++ }
+        END { d = na - nb; if (d < 0) d = -d; print n + d }' "$2.diff-a" "$2.diff-b"
+    rm -f "$2.diff-a" "$2.diff-b"
 }
