@@ -7,7 +7,7 @@ client process. A cycle requests the line as an input, repeats the bias that
 holds it, reads it with active-low, enables and disables edge detection,
 drives its resting level as an output (only with `--drive-output 1`,
 otherwise reported as SKIP), returns it to an input and releases it. These
-are the direction, active-low and interrupt options of the Axiom GPIO case,
+cover the direction, active-low and interrupt line request options,
 repeated. Each client call has a deadline of `--client-timeout` seconds: a
 call blocked in the kernel, for example in a line release, FAILs the
 iteration, the lines are left as they are and the result is published.
