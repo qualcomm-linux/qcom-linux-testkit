@@ -6,7 +6,7 @@ Rebind test for the Qualcomm socinfo driver (`drivers/soc/qcom/socinfo.c`,
 Without a rebind, the soc device attributes and the numeric debugfs
 `qcom_socinfo` entries are copies `qcom_socinfo_probe()` took at boot, so
 read tests such as
-[SoCinfo_Attribute_Stability_Validation](../SoCinfo_Attribute_Stability_Validation)
+[SoCinfo_Attribute_Stability_Validation](../../Stress/SoCinfo_Attribute_Stability_Validation)
 only check the read path. This test makes the driver read SMEM again.
 
 ## What is checked

@@ -1,0 +1,22 @@
+metadata:
+  name: LSE_Atomics_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Measure atomic increment cost (median, min, max ns per increment and aggregate Mops/s after warm-up) for LSE LDADDAL, LSE CASAL and LL/SC on one shared counter with 1, 2, 4 ... and all online CPUs, and LDADDAL on per-worker cache lines; skips without the atomics hwcap"
+  os:
+    - linux
+  scope:
+    - performance
+
+params:
+  SAMPLES: "7"
+  WARMUP: "1"
+  KPI_ITERATIONS: "200000"
+  MAX_UNCONTENDED_NS: null
+  MAX_CONTENDED_NS: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/KPI/LSE_Atomics_KPI
+    - ./run.sh --samples "${SAMPLES}" --warmup "${WARMUP}" --kpi-iterations "${KPI_ITERATIONS}" ${MAX_UNCONTENDED_NS:+--max-uncontended-ns "${MAX_UNCONTENDED_NS}"} ${MAX_CONTENDED_NS:+--max-contended-ns "${MAX_CONTENDED_NS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh LSE_Atomics_KPI.res || true

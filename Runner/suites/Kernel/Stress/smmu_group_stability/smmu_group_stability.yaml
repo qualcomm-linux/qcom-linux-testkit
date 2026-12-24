@@ -1,0 +1,20 @@
+metadata:
+  name: smmu_group_stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Stability validation of the IOMMU group sysfs ABI: after the group state settles (unchanged over 3 s, no remoteproc crashed or deleted, at most 60 s), repeated full group state snapshots and batched reads of every group type and reserved_regions keep the reference values, members bound later are logged and adopted while a changed or removed reference member fails, with no unreclaimable slab or kernel memory growth (file handles, tasks and total slab logged only), unchanged IOMMU units and no new SMMU/IOMMU kernel errors or faults. Read-only. Any build."
+  os:
+    - linux
+  scope:
+    - stability
+
+params:
+  ITERATIONS: "200"  # Snapshot and read iterations
+  DURATION: "600"  # Stop after this many seconds, 0 for no limit
+  READS: "50"  # Reads of each group attribute per iteration, each one checked
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Stress/smmu_group_stability
+    - ./run.sh --iterations "${ITERATIONS}" --duration "${DURATION}" --reads "${READS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh smmu_group_stability.res || true

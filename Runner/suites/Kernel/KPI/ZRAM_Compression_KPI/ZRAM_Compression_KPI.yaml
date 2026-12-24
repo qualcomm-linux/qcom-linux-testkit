@@ -1,0 +1,25 @@
+metadata:
+  name: ZRAM_Compression_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Measure zram compression ratio, memory saving and throughput per compression algorithm, with ratio limits, conservative throughput floors and io_stat and kernel-log fault gates"
+  os:
+    - linux
+  scope:
+    - performance
+
+params:
+  ALGORITHMS: "auto"
+  SIZE_MB: "64"
+  RUNS: "3"
+  MIN_RATIO: null
+  MAX_RATIO: null
+  MIN_WRITE_MBPS: "25"
+  MIN_READ_MBPS: "100"
+  REQUIRED: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/KPI/ZRAM_Compression_KPI
+    - ./run.sh --algorithms "${ALGORITHMS}" --size-mb "${SIZE_MB}" --runs "${RUNS}" --required "${REQUIRED}" ${MIN_RATIO:+--min-ratio "${MIN_RATIO}"} ${MAX_RATIO:+--max-ratio "${MAX_RATIO}"} ${MIN_WRITE_MBPS:+--min-write-mbps "${MIN_WRITE_MBPS}"} ${MIN_READ_MBPS:+--min-read-mbps "${MIN_READ_MBPS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ZRAM_Compression_KPI.res || true

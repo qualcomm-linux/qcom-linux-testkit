@@ -1,0 +1,20 @@
+metadata:
+  name: QCOM_SCM_Concurrent_Call_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Issue SCM calls from several CPUs at once (download_mode writers, plus EFI variable reads through a TrustZone uefisecapp client or smcinvoke_client -d QTEE diagnostics as a second caller), require an atomic SCM call in flight together with another call where the image has that second caller, and verify every call completes successfully with no lost call, stuck waitqueue sleep or hung task"
+  os:
+    - linux
+  scope:
+    - functional
+    - stress
+
+params:
+  WORKERS: "" # download_mode writers, empty = online CPUs (at most 8)
+  ITERATIONS: 25 # writes per worker
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Concurrency/QCOM_SCM_Concurrent_Call_Validation
+    - ./run.sh ${WORKERS:+--workers "$WORKERS"} --iterations "$ITERATIONS" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh QCOM_SCM_Concurrent_Call_Validation.res || true
