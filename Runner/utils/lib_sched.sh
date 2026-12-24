@@ -3,9 +3,9 @@
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # lib_sched.sh - CPU scheduler helpers: CPU capacity classes, scheduler
-# fault attribution, sched tracepoint instances, migration and last-level
-# cache move parsing, /proc/schedstat load-balance counters, workload
-# sample and KPI summaries.
+# fault attribution, sched tracepoint instances, migration and per-CPU
+# activity parsing, RT/deadline thread listing, /proc/schedstat
+# load-balance counters, workload sample and KPI summaries.
 # Generic pieces live in functestlib.sh (cpu_allowed_online_list,
 # sysfs_saved_write, decimal_compare, system_resource_field).
 # Source after functestlib.sh. The CPU sysfs root is CPUFREQ_SYS_CPU_ROOT
@@ -474,6 +474,581 @@ sched_trace_llc_moves() {
             else cross++
         }
         END { printf "cross_llc=%d intra_llc=%d unknown=%d\n", cross, intra, unknown }' "$1"
+}
+
+# sched_rt_dl_tasks <cpu-list> [max-lines]
+# List the SCHED_FIFO, SCHED_RR and SCHED_DEADLINE threads whose last CPU
+# (/proc/<pid>/task/<tid>/stat field 39) is in <cpu-list> (CPU numbers
+# separated by spaces or commas), from ${SCHED_PROC_ROOT:-/proc}. Such a
+# thread can raise a CPU's schedutil request on its own: an RT task's
+# uclamp.min defaults to sched_util_clamp_min_rt_default (1024), and a
+# deadline task adds its bandwidth. Prints "rt_dl_threads=<n>" and then at
+# most [max-lines] (default 20) "tid= class=FIFO|RR|DL rtprio= cpu= ticks=
+# comm=" lines, the threads with the most CPU time (utime + stime, field 14
+# + 15, clock ticks since they started) first. Returns 1 when no stat file
+# is readable.
+# shellcheck disable=SC2317
+sched_rt_dl_tasks() {
+    srdt_root=${SCHED_PROC_ROOT:-/proc}
+    set -- "$1" "${2:-20}" "$srdt_root"/[0-9]*/task/[0-9]*/stat
+    [ -r "$3" ] || return 1
+    srdt_cpus=$1
+    srdt_max=$2
+    shift 2
+    # cat skips a thread that exited after the glob; the comm in parentheses
+    # can hold spaces and parentheses, so the fields after the last ")" are
+    # split on their own (field 3 is the first of them).
+    cat "$@" 2>/dev/null | awk -v cpus="$srdt_cpus" -v max="$srdt_max" '
+        BEGIN {
+            n = split(cpus, list, /[ ,]+/)
+            for (i = 1; i <= n; i++) if (list[i] != "") want[list[i]] = 1
+            cls[1] = "FIFO"; cls[2] = "RR"; cls[6] = "DL"
+        }
+        {
+            open_p = index($0, "(")
+            if (!match($0, /\)[^)]*$/) || open_p == 0) next
+            comm = substr($0, open_p + 1, RSTART - open_p - 1)
+            split(substr($0, 1, open_p - 1), head, " ")
+            nf = split(substr($0, RSTART + 2), f, " ")
+            if (nf < 39) next
+            pol = f[39] + 0
+            if (!(pol in cls) || !(f[37] in want)) next
+            rows++
+            line[rows] = sprintf("tid=%s class=%s rtprio=%s cpu=%s ticks=%d comm=%s", head[1], cls[pol], f[38], f[37], f[12] + f[13], comm)
+            ticks[rows] = f[12] + f[13]
+        }
+        END {
+            printf "rt_dl_threads=%d\n", rows
+            for (k = 1; k <= rows && k <= max; k++) {
+                best = 0
+                for (i = 1; i <= rows; i++)
+                    if (!(i in done) && (best == 0 || ticks[i] > ticks[best])) best = i
+                done[best] = 1
+                print line[best]
+            }
+        }'
+}
+
+# sched_trace_awk_lib
+# Print the awk functions the trace summaries share, for a program built as
+# awk "$(sched_trace_awk_lib)"'<program>'. For a tracefs text line:
+#   trace_head()   sets t (ns), cpu (the [NNN] column), by (the comm-pid
+#                  column), ev (the event name with its colon) and evi (its
+#                  field); returns 0 for a line without them;
+#   val(key)       the key=value argument of the event, "" when absent;
+#   caller()       the caller a return probe prints ("(<caller>+off/size <-
+#                  <function>)"), "" for an entry probe;
+#   sugov_side(c)  whether caller c is schedutil (a sugov_* function or
+#                  get_next_freq);
+#   num(v)         whether v is a decimal number;
+#   util_event()   for a cpu_util return probe event (effective_cpu_util,
+#                  cpu= [cfs=] min= max= ret=, as tracefs_kprobe_add creates
+#                  it) from a schedutil caller with numeric fields, sets
+#                  u_cpu, u_cfs (-1 without the field), u_min, u_max and
+#                  u_ret and returns 1. Energy-aware placement and
+#                  sched_cpu_util() call the same function, some with NULL
+#                  pointers whose numeric fetches are not valid.
+# shellcheck disable=SC2317
+sched_trace_awk_lib() {
+    cat <<'AWK_EOF'
+        function trace_head(    i, s) {
+            s = ""; cpu = ""; by = ""; ev = ""; evi = 0
+            for (i = 1; i <= NF && i <= 12; i++) {
+                if (cpu == "" && $i ~ /^\[[0-9]+\]$/) { cpu = substr($i, 2, length($i) - 2) + 0 }
+                else if (cpu == "") { by = (by == "" ? $i : by " " $i) }
+                else if ($i ~ /^[0-9]+\.[0-9]+:$/) { s = $i; sub(/:$/, "", s); ev = $(i + 1); evi = i + 1; break }
+            }
+            if (s == "" || cpu == "") return 0
+            t = s * 1e9
+            return 1
+        }
+        function val(key,    j) {
+            for (j = evi + 1; j <= NF; j++) if (index($j, key "=") == 1) return substr($j, length(key) + 2)
+            return ""
+        }
+        function caller(    c) {
+            if ($(evi + 2) != "<-") return ""
+            c = $(evi + 1)
+            sub(/^\(/, "", c)
+            sub(/\+.*/, "", c)
+            return c
+        }
+        function sugov_side(c) {
+            return (c ~ /^sugov_/ || c == "get_next_freq")
+        }
+        function num(v) {
+            return (v ~ /^[0-9]+$/)
+        }
+        function util_event() {
+            if (ev != "cpu_util:" || !sugov_side(caller())) return 0
+            u_cpu = val("cpu"); u_cfs = val("cfs"); u_min = val("min"); u_max = val("max"); u_ret = val("ret")
+            if (u_cpu == "" || !num(u_min) || !num(u_max) || !num(u_ret)) return 0
+            u_cpu += 0; u_min += 0; u_max += 0; u_ret += 0
+            u_cfs = (num(u_cfs) ? u_cfs + 0 : -1)
+            return 1
+        }
+AWK_EOF
+}
+
+# sched_trace_cpu_activity <trace-file> <cpu-list> <from-ns|-> <to-ns|-> [max-lines]
+# Summarize a tracefs text trace with a "mono" trace_clock between <from-ns>
+# and <to-ns> (CLOCK_MONOTONIC; "-" for the first or last event) for the CPUs
+# in <cpu-list> (numbers separated by spaces or commas). sched_switch events
+# are taken from the listed CPUs' [NNN] column; cpu_frequency and
+# cpu_frequency_limits events by their cpu_id, whichever CPU emitted them (a
+# slow-switch policy changes frequency from its sugov kthread, which may run
+# on any CPU). "by=" is the task that was running when the event was emitted
+# (the comm-pid column). Optional kprobe events, as tracefs_kprobe_add
+# creates them, are summarized when present:
+#   sugov_request  (cpufreq_driver_resolve_freq, pol= target= [freq=]): the
+#                  raw frequency schedutil computed and, from a return probe,
+#                  the table frequency it resolved to, from schedutil
+#                  callers (an entry probe names none). A CPU can evaluate
+#                  another CPU's policy (a remote update, with
+#                  dvfs_possible_from_any_cpu), so requests are grouped by
+#                  the policy pointer, not by the emitting CPU. A group
+#                  belongs to the listed CPUs when a sugov:<cpu> kthread of
+#                  a listed CPU targeted the same pointer, or, without such a
+#                  target, when most of its requests follow, on the same
+#                  CPU and within 1 ms, a schedutil cpu_util event of a
+#                  listed CPU: schedutil reads the inputs of every CPU of
+#                  the policy (sugov_get_util()) just before it computes
+#                  the request, so that event is from the same evaluation.
+#                  Policies with the same frequency table are told apart
+#                  this way. Groups another sugov kthread targeted are left
+#                  out. get_next_freq() returns early, without this call,
+#                  while the raw frequency equals the cached one, so only
+#                  changes of schedutil's raw frequency are seen;
+#   cpufreq_target (__cpufreq_driver_target, pol= target= relation=) and
+#   cpufreq_fast   (cpufreq_driver_fast_switch, pol= target=): requests that
+#                  reached the cpufreq core, from sugov:<cpu> kthreads of the
+#                  listed CPUs, fast switches on the listed CPUs, or any
+#                  other task (relation=fast for a fast switch);
+#   cpu_util       (effective_cpu_util return, see sched_trace_awk_lib): per
+#                  listed CPU the run queue's aggregated minimum (uclamp.min
+#                  with IRQ and deadline bandwidth) and maximum (uclamp.max)
+#                  performance schedutil read, through its pointers.
+# Prints:
+#   "window_ms= cpus= switches= freq_events= no_switch_cpus=<list|-> limit_events= request_events= target_events= util_events="
+#     (request_events counts the listed CPUs' requests; util_events only the
+#     schedutil callers on the listed CPUs)
+#     (a CPU without a switch in the window ran one task throughout, or
+#     stayed idle, and gets no task line);
+#   "task pid= comm= class=CFS nice=|RT rtprio=|DL|idle cpus= runtime_ms= share_pct="
+#     for at most [max-lines] (default 15) tasks, the longest runtime first;
+#     share_pct is of the window on one CPU, and class comes from the
+#     sched_switch prio (below 0 deadline, below 100 RT, rtprio = 99 - prio);
+#   "freq t_ms= khz= cpu_ids= on_cpu= by=" per frequency change (the events
+#     of one change, one per policy CPU, merged), the first [max-lines];
+#   "limits t_ms= min= max= cpu_id= on_cpu= by=", the first [max-lines];
+#   "request pol= owner=sugov:<cpu>|eval n= raw_min= raw_max= raw_last= freq_min= freq_max= on_cpus="
+#     per policy pointer group of the listed CPUs (freq_* - without a
+#     return probe; owner eval: attributed by the evaluation, see above);
+#   "target t_ms= khz= relation= on_cpu= by=", the first [max-lines];
+#   "util cpu= n= ret_max= min_max= max_min= max_max=" per listed CPU (the
+#     highest result and minimum, the lowest and highest maximum).
+# t_ms is after the window start. Returns 1 for an unreadable file.
+# shellcheck disable=SC2317
+sched_trace_cpu_activity() {
+    [ -r "$1" ] || return 1
+    awk -v cpus="$2" -v from="$3" -v to="$4" -v max="${5:-15}" "$(sched_trace_awk_lib)"'
+        function cls(p, pid) {
+            if (pid == 0) return "idle"
+            if (p < 0) return "DL"
+            if (p < 100) return "RT rtprio=" (99 - p)
+            return "CFS nice=" (p - 120)
+        }
+        function credit(c, upto,    k) {
+            if (!(c in since)) return
+            k = who[c]
+            run[k] += upto - since[c]
+            if (index("," where[k] ",", "," c ",") == 0) where[k] = (where[k] == "" ? c : where[k] "," c)
+        }
+        BEGIN {
+            n = split(cpus, list, /[ ,]+/)
+            for (i = 1; i <= n; i++) if (list[i] != "") { want[list[i] + 0] = 1; shown = (shown == "" ? list[i] : shown "," list[i]) }
+        }
+        {
+            if (!trace_head()) next
+            # the last schedutil input read per CPU, also just before the
+            # window, for the request that follows it
+            if (ev == "cpu_util:" && util_event()) { lastu[cpu] = u_cpu; lastt[cpu] = t }
+            if (from != "-" && t < from + 0) next
+            if (to != "-" && t > to + 0) next
+            if (first == "") first = t
+            last = t
+            if (ev == "sched_switch:") {
+                if (!(cpu in want)) next
+                pc = val("prev_comm"); pp = val("prev_pid"); pr = val("prev_prio")
+                nc = val("next_comm"); np = val("next_pid"); nr = val("next_prio")
+                if (pp == "" || np == "") next
+                switches++
+                if (!(cpu in since)) {
+                    # who ran before the first switch: the prev task, from the window start
+                    k = pp SUBSEP pc
+                    who[cpu] = k; since[cpu] = (from != "-" ? from + 0 : t)
+                    name[k] = pc; prio[k] = pr + 0; tpid[k] = pp + 0
+                }
+                credit(cpu, t)
+                k = np SUBSEP nc
+                name[k] = nc; prio[k] = nr + 0; tpid[k] = np + 0
+                who[cpu] = k; since[cpu] = t
+            } else if (ev == "cpu_frequency:") {
+                st = val("state"); id = val("cpu_id")
+                if (id == "" || !((id + 0) in want)) next
+                nfreq++
+                # one change emits an event per policy CPU back to back
+                if (nchg > 0 && cs[nchg] == st && cc[nchg] == cpu && t - ct[nchg] < 1000000) {
+                    ci[nchg] = ci[nchg] "," id
+                } else {
+                    nchg++; ct[nchg] = t; cs[nchg] = st; ci[nchg] = id; cc[nchg] = cpu; cb[nchg] = by
+                }
+            } else if (ev == "cpu_frequency_limits:") {
+                id = val("cpu_id")
+                if (id == "" || !((id + 0) in want)) next
+                nlim++
+                lt[nlim] = t; lmin[nlim] = val("min"); lmax[nlim] = val("max"); li[nlim] = id; lc[nlim] = cpu; lb[nlim] = by
+            } else if (ev == "sugov_request:") {
+                cl = caller()
+                if (cl != "" && !sugov_side(cl)) next
+                g = val("pol")
+                if (g == "") g = "-"
+                f = val("target") + 0
+                rf = val("freq")
+                if (!(g in gn)) { gorder[++ng] = g; gfmin[g] = ""; gfmax[g] = ""; gcpus[g] = "" }
+                gn[g]++
+                # from the same evaluation: the last schedutil input read on
+                # this CPU was of a listed CPU, within 1 ms, and no request
+                # followed it yet
+                if ((cpu in lastu) && (lastu[cpu] in want) && t >= lastt[cpu] && t - lastt[cpu] <= 1000000) gm[g]++
+                delete lastu[cpu]
+                if (gn[g] == 1 || f < graw_lo[g]) graw_lo[g] = f
+                if (gn[g] == 1 || f > graw_hi[g]) graw_hi[g] = f
+                graw_last[g] = f
+                if (num(rf)) {
+                    rf += 0
+                    if (gfmin[g] == "" || rf < gfmin[g]) gfmin[g] = rf
+                    if (gfmax[g] == "" || rf > gfmax[g]) gfmax[g] = rf
+                }
+                if (index("," gcpus[g] ",", "," cpu ",") == 0) gcpus[g] = (gcpus[g] == "" ? cpu : gcpus[g] "," cpu)
+            } else if (ev == "cpufreq_target:" || ev == "cpufreq_fast:") {
+                g = val("pol")
+                if (by ~ /^sugov:[0-9]+-/) {
+                    sc = by; sub(/^sugov:/, "", sc); sub(/-.*/, "", sc)
+                    if (g != "") gowner[g] = sc
+                    if (!((sc + 0) in want)) next
+                } else if (ev == "cpufreq_fast:" && !(cpu in want)) next
+                ntgt++
+                tr[ntgt] = (ev == "cpufreq_fast:" ? "fast" : val("relation"))
+                tt[ntgt] = t; tf[ntgt] = val("target"); tc[ntgt] = cpu; tb[ntgt] = by
+            } else if (util_event()) {
+                if (!(u_cpu in want)) next
+                nutil++
+                pn[u_cpu]++
+                if (pn[u_cpu] == 1 || u_ret > pret[u_cpu]) pret[u_cpu] = u_ret
+                if (pn[u_cpu] == 1 || u_min > pmin[u_cpu]) pmin[u_cpu] = u_min
+                if (pn[u_cpu] == 1 || u_max < pmaxlo[u_cpu]) pmaxlo[u_cpu] = u_max
+                if (pn[u_cpu] == 1 || u_max > pmaxhi[u_cpu]) pmaxhi[u_cpu] = u_max
+            }
+        }
+        END {
+            lo = (from != "-" ? from + 0 : first)
+            hi = (to != "-" ? to + 0 : last)
+            for (c in since) credit(c, hi)
+            win = hi - lo
+            quiet = ""
+            for (i = 1; i <= n; i++) if (list[i] != "" && !((list[i] + 0) in since)) quiet = (quiet == "" ? list[i] : quiet "," list[i])
+            # request groups of the listed CPUs: targeted by a listed sugov
+            # kthread, else (no owner) mostly from their evaluations
+            for (k = 1; k <= ng; k++) {
+                g = gorder[k]
+                if (g in gowner) {
+                    if ((gowner[g] + 0) in want) { gtag[g] = "sugov:" gowner[g]; nreq += gn[g] }
+                } else if (gm[g] * 2 > gn[g]) {
+                    gtag[g] = "eval"; nreq += gn[g]
+                }
+            }
+            printf "window_ms=%.1f cpus=%s switches=%d freq_events=%d no_switch_cpus=%s limit_events=%d request_events=%d target_events=%d util_events=%d\n", win / 1e6, shown, switches, nfreq, (quiet == "" ? "-" : quiet), nlim, nreq, ntgt, nutil
+            for (k = 1; k <= max; k++) {
+                best = ""
+                for (key in run) if (!(key in done) && (best == "" || run[key] > run[best])) best = key
+                if (best == "") break
+                done[best] = 1
+                printf "task pid=%d comm=%s class=%s cpus=%s runtime_ms=%.1f share_pct=%.1f\n", tpid[best], name[best], cls(prio[best], tpid[best]), where[best], run[best] / 1e6, (win > 0 ? 100 * run[best] / win : 0)
+            }
+            for (k = 1; k <= nchg && k <= max; k++)
+                printf "freq t_ms=%.1f khz=%s cpu_ids=%s on_cpu=%d by=%s\n", (ct[k] - lo) / 1e6, cs[k], ci[k], cc[k], cb[k]
+            for (k = 1; k <= nlim && k <= max; k++)
+                printf "limits t_ms=%.1f min=%s max=%s cpu_id=%s on_cpu=%d by=%s\n", (lt[k] - lo) / 1e6, lmin[k], lmax[k], li[k], lc[k], lb[k]
+            for (k = 1; k <= ng; k++) {
+                g = gorder[k]
+                if (!(g in gtag)) continue
+                printf "request pol=%s owner=%s n=%d raw_min=%d raw_max=%d raw_last=%d freq_min=%s freq_max=%s on_cpus=%s\n", g, gtag[g], gn[g], graw_lo[g], graw_hi[g], graw_last[g], (gfmin[g] == "" ? "-" : gfmin[g]), (gfmax[g] == "" ? "-" : gfmax[g]), gcpus[g]
+            }
+            for (k = 1; k <= ntgt && k <= max; k++)
+                printf "target t_ms=%.1f khz=%s relation=%s on_cpu=%d by=%s\n", (tt[k] - lo) / 1e6, tf[k], tr[k], tc[k], tb[k]
+            for (i = 1; i <= n; i++) {
+                c = list[i] + 0
+                if (list[i] != "" && (c in pn))
+                    printf "util cpu=%d n=%d ret_max=%d min_max=%d max_min=%d max_max=%d\n", c, pn[c], pret[c], pmin[c], pmaxlo[c], pmaxhi[c]
+            }
+        }' "$1"
+}
+
+# sched_trace_task_share <activity-file> [pid ...]
+# Sum the share of the task lines of a sched_trace_cpu_activity output
+# ("task pid= comm= ... share_pct="), leaving out the idle task (pid 0) and
+# every listed pid. Prints "<share-pct> <tasks>": the summed share with one
+# decimal and up to six of those tasks as comm/pid:share%, separated by
+# commas ("-" for none). Returns 1 for an unreadable file.
+# shellcheck disable=SC2317
+sched_trace_task_share() {
+    [ -r "$1" ] || return 1
+    stts_file=$1
+    shift
+    awk -v skip="$*" '
+        BEGIN {
+            n = split(skip, sl, /[ ,]+/)
+            for (i = 1; i <= n; i++) if (sl[i] != "") ex[sl[i]] = 1
+            ex["0"] = 1
+        }
+        $1 != "task" { next }
+        {
+            for (k in f) delete f[k]
+            for (i = 2; i <= NF; i++) { split($i, kv, "="); f[kv[1]] = kv[2] }
+            if (f["pid"] in ex) next
+            sum += f["share_pct"]
+            if (m++ < 6) {
+                sep = (names == "" ? "" : ",")
+                names = names sep f["comm"] "/" f["pid"] ":" f["share_pct"] "%"
+            }
+        }
+        END { printf "%.1f %s\n", sum, (names == "" ? "-" : names) }' "$stts_file"
+}
+
+# sched_trace_util_inputs <trace-file> <cpu-list> <from-ns|-> <to-ns|-> <level>
+# Per CPU of <cpu-list>, the inputs schedutil read between <from-ns> and
+# <to-ns> (CLOCK_MONOTONIC, "-" for the first or last event) from the
+# cpu_util return probe (effective_cpu_util, cpu= cfs= min= max= ret=, see
+# sched_trace_awk_lib), from schedutil callers only. cfs= is the CFS
+# utilization schedutil passed in (max of util_avg, runnable_avg and
+# util_est), ret= the CPU utilization with RT, DL and IRQ added, min= and
+# max= the run queue's aggregated minimum (uclamp.min, IRQ and deadline
+# bandwidth) and maximum (uclamp.max) performance. perf is the level that
+# CPU asks of its policy, as sugov_effective_cpu_perf() computes it:
+# max(min, min(ret + ret / 4, max)), without an iowait boost; a shared
+# policy runs at the highest perf of its CPUs. bound is max(min, max), the
+# highest perf that CPU can ask whatever its utilization: schedutil adds
+# the iowait boost to the utilization before sugov_effective_cpu_perf()
+# caps it, so the boost stays within the bound too. Prints per CPU with
+# events:
+#   "input cpu= n= ret_last= cfs_last= min_last= max_last= perf_last=
+#    ret_max= cfs_max= perf_max= min_max= max_min= above= max_le= min_ge=
+#    min_eq= bound_max="
+# (*_max the highest, max_min the lowest max; cfs -1 without the field)
+# above counts the events with perf above <level>, max_le those with max at
+# most <level>, min_ge and min_eq those with min at least or equal to it.
+# Returns 1 for an unreadable file, 2 when no listed CPU has an event.
+# shellcheck disable=SC2317
+sched_trace_util_inputs() {
+    [ -r "$1" ] || return 1
+    awk -v cpus="$2" -v from="$3" -v to="$4" -v level="$5" "$(sched_trace_awk_lib)"'
+        BEGIN {
+            n = split(cpus, list, /[ ,]+/)
+            for (i = 1; i <= n; i++) if (list[i] != "") want[list[i] + 0] = 1
+            level += 0
+        }
+        {
+            if (!trace_head() || !util_event()) next
+            if (from != "-" && t < from + 0) next
+            if (to != "-" && t > to + 0) next
+            if (!(u_cpu in want)) next
+            uc = u_cpu; r = u_ret; mi = u_min; ma = u_max; cf = u_cfs
+            p = r + int(r / 4)
+            if (p > ma) p = ma
+            if (mi > p) p = mi
+            cnt[uc]++
+            lr[uc] = r; lc[uc] = cf; lmi[uc] = mi; lma[uc] = ma; lp[uc] = p
+            if (cnt[uc] == 1 || r > mr[uc]) mr[uc] = r
+            if (cnt[uc] == 1 || cf > mc[uc]) mc[uc] = cf
+            if (cnt[uc] == 1 || p > mp[uc]) mp[uc] = p
+            if (cnt[uc] == 1 || mi > mmi[uc]) mmi[uc] = mi
+            if (cnt[uc] == 1 || ma < lmx[uc]) lmx[uc] = ma
+            b = (mi > ma ? mi : ma)
+            if (cnt[uc] == 1 || b > mb[uc]) mb[uc] = b
+            if (p > level) ab[uc]++
+            if (ma <= level) mle[uc]++
+            if (mi >= level) mge[uc]++
+            if (mi == level) meq[uc]++
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                if (list[i] == "") continue
+                c = list[i] + 0
+                if (!(c in cnt)) continue
+                seen = 1
+                printf "input cpu=%d n=%d ret_last=%d cfs_last=%d min_last=%d max_last=%d perf_last=%d ret_max=%d cfs_max=%d perf_max=%d min_max=%d max_min=%d above=%d max_le=%d min_ge=%d min_eq=%d bound_max=%d\n", c, cnt[c], lr[c], lc[c], lmi[c], lma[c], lp[c], mr[c], mc[c], mp[c], mmi[c], lmx[c], ab[c] + 0, mle[c] + 0, mge[c] + 0, meq[c] + 0, mb[c]
+            }
+            exit (seen ? 0 : 2)
+        }' "$1"
+}
+
+# sched_debug_cpu_summary <sched-debug-file> <cpu-list>
+# Summarize a copy of /sys/kernel/debug/sched/debug (kernel/sched/debug.c)
+# for the CPUs in <cpu-list> (numbers separated by spaces or commas). The
+# root cfs_rq ("cfs_rq[N]:/", or "cfs_rq[N]:" without group scheduling)
+# holds the CFS signals schedutil reads; sched/debug prints no RT, DL or IRQ
+# utilization, only the RT and DL task counts. Prints per CPU found:
+#   "rq cpu= nr_running= cfs_util_avg= cfs_runnable_avg= cfs_util_est=
+#    cfs_queued= cfs_runnable= rt_running= dl_running= throttled=<group,...|->
+#    runnable=<comm/pid[:group],...|->"
+# cfs_queued counts the queued CFS tasks of the hierarchy (h_nr_queued, or
+# h_nr_running before 6.14) and cfs_runnable those not delayed for dequeue
+# (h_nr_runnable, - when absent); a field the kernel does not print is -.
+# throttled= lists the task groups whose cfs_rq on that CPU is throttled by
+# CFS bandwidth control. runnable= lists the tasks in state R on that CPU,
+# the running one first with a leading ">", with their task group when
+# sched/debug prints it (a throttled task stays in state R off the cfs_rq).
+# A root cfs_rq missing from the file (fully decayed and off the leaf list)
+# reads 0. Returns 1 for an unreadable file, 2 when no listed CPU is in it.
+# shellcheck disable=SC2317
+sched_debug_cpu_summary() {
+    [ -r "$1" ] || return 1
+    awk -v cpus="$2" '
+        function fld(    v) {
+            v = $0
+            sub(/^[^:]*:[ \t]*/, "", v)
+            return v
+        }
+        BEGIN {
+            n = split(cpus, list, /[ ,]+/)
+            for (i = 1; i <= n; i++) if (list[i] != "") want[list[i] + 0] = 1
+        }
+        /^cpu#[0-9]+/ {
+            cur = $1
+            sub(/^cpu#/, "", cur)
+            sub(/[^0-9].*$/, "", cur)
+            cur += 0
+            sect = "cpu"
+            if (cur in want) found[cur] = 1
+            next
+        }
+        /^(cfs_rq|rt_rq|dl_rq)\[[0-9]+\]:/ {
+            sect = $0
+            sub(/\[.*$/, "", sect)
+            grp = $0
+            sub(/^[^:]*:/, "", grp)
+            gsub(/[ \t]/, "", grp)
+            # the root cfs_rq: no group path, or "/"
+            root = (grp == "" || grp == "/")
+            next
+        }
+        /^runnable tasks:/ { sect = "tasks"; next }
+        cur == "" || !(cur in want) { next }
+        sect == "cpu" && $1 == ".nr_running" { nrr[cur] = fld() }
+        sect == "cfs_rq" && root {
+            if ($1 == ".util_avg") ua[cur] = fld()
+            else if ($1 == ".runnable_avg") ra[cur] = fld()
+            else if ($1 == ".util_est" || $1 == ".util_est_enqueued") ue[cur] = fld()
+            else if ($1 == ".h_nr_queued" || ($1 == ".h_nr_running" && !(cur in hq))) hq[cur] = fld()
+            else if ($1 == ".h_nr_runnable") hr[cur] = fld()
+        }
+        sect == "cfs_rq" && $1 == ".throttled" && fld() + 0 > 0 && !root {
+            thr[cur] = (thr[cur] == "" ? grp : thr[cur] "," grp)
+        }
+        sect == "rt_rq" && $1 == ".rt_nr_running" { rt[cur] = fld() }
+        sect == "dl_rq" && $1 == ".dl_nr_running" { dl[cur] = fld() }
+        # print_task(): ">R" for the running task, " R" for a runnable one,
+        # then the comm right aligned in 15 columns and the pid
+        sect == "tasks" && /^(>R| R) / {
+            comm = substr($0, 4, 15)
+            sub(/^ +/, "", comm)
+            gsub(/ /, "_", comm)
+            nr = split(substr($0, 19), rest, " ")
+            item = (substr($0, 1, 1) == ">" ? ">" : "") comm "/" rest[1]
+            if (nr > 1 && rest[nr] ~ /^\//) item = item ":" rest[nr]
+            if (run[cur] == "") run[cur] = item
+            else if (substr($0, 1, 1) == ">") run[cur] = item "," run[cur]
+            else run[cur] = run[cur] "," item
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                if (list[i] == "") continue
+                c = list[i] + 0
+                if (!(c in found)) continue
+                seen = 1
+                printf "rq cpu=%d nr_running=%s cfs_util_avg=%s cfs_runnable_avg=%s cfs_util_est=%s cfs_queued=%s cfs_runnable=%s rt_running=%s dl_running=%s throttled=%s runnable=%s\n", c, (c in nrr ? nrr[c] : "-"), (c in ua ? ua[c] : 0), (c in ra ? ra[c] : 0), (c in ue ? ue[c] : 0), (c in hq ? hq[c] : 0), (c in hr ? hr[c] : "-"), (c in rt ? rt[c] : "-"), (c in dl ? dl[c] : "-"), (c in thr ? thr[c] : "-"), (c in run ? run[c] : "-")
+            }
+            exit (seen ? 0 : 2)
+        }' "$1"
+}
+
+# sched_debug_cpu_tasks <sched-debug-file> <cpu>
+# Print every task sched/debug lists for <cpu> (print_rq(): each task whose
+# task_cpu() is that CPU, in any state, the running one marked ">"), one
+# "task state=<[>]S|R|D|...> comm= pid= group=<path|->" line each (spaces
+# in the comm as "_"). Returns 1 for an unreadable file, 2 when the CPU
+# lists no task.
+# shellcheck disable=SC2317
+sched_debug_cpu_tasks() {
+    [ -r "$1" ] || return 1
+    awk -v want="$2" '
+        /^cpu#[0-9]+/ {
+            cur = $1
+            sub(/^cpu#/, "", cur)
+            sub(/[^0-9].*$/, "", cur)
+            sect = "cpu"
+            next
+        }
+        /^(cfs_rq|rt_rq|dl_rq)\[[0-9]+\]:/ { sect = "rq"; next }
+        /^runnable tasks:/ { sect = "tasks"; next }
+        sect == "tasks" && cur != "" && cur + 0 == want + 0 && /^(>R| [A-Za-z]) / {
+            comm = substr($0, 4, 15)
+            sub(/^ +/, "", comm)
+            gsub(/ /, "_", comm)
+            nr = split(substr($0, 19), rest, " ")
+            # the column header (" S task PID ...") has no pid
+            if (rest[1] !~ /^[0-9]+$/) next
+            grp = "-"
+            if (nr > 1 && rest[nr] ~ /^\//) grp = rest[nr]
+            st = (substr($0, 1, 1) == ">" ? ">" : "") substr($0, 2, 1)
+            printf "task state=%s comm=%s pid=%s group=%s\n", st, comm, rest[1], grp
+            found = 1
+        }
+        END { exit (found ? 0 : 2) }' "$1"
+}
+
+# sched_debug_runnable_leak <rq-summary> [capacity]
+# Name a runnable accounting leak in one sched_debug_cpu_summary line ("rq
+# cpu= ..."): the root cfs_rq counting more runnable tasks than queued ones
+# (h_nr_runnable above h_nr_queued, which the kernel keeps at most equal:
+# a task delayed for dequeue is queued but not runnable), or, with
+# [capacity] and without h_nr_runnable, a root runnable_avg of at least nine
+# tenths of the CPU capacity with nr_running 0 and no task in state R. The
+# PELT runnable_avg follows h_nr_runnable, so a leaked count makes an idle
+# CPU report full utilization to schedutil. Prints the finding, nothing
+# otherwise. Returns 0 when it printed one, 1 otherwise.
+# shellcheck disable=SC2317
+sched_debug_runnable_leak() {
+    printf '%s\n' "$1" | awk -v cap="${2:-}" '
+        {
+            for (i = 1; i <= NF; i++) { split($i, kv, "="); f[kv[1]] = kv[2] }
+            q = f["cfs_queued"]; r = f["cfs_runnable"]
+            if (q ~ /^[0-9]+$/ && r ~ /^[0-9]+$/) {
+                if (r + 0 > q + 0) {
+                    printf "root cfs_rq h_nr_runnable %d > h_nr_queued %d: runnable accounting leak (kernel)\n", r, q
+                    found = 1
+                }
+                exit
+            }
+            ra = f["cfs_runnable_avg"]
+            if (cap ~ /^[0-9]+$/ && cap + 0 > 0 && ra ~ /^[0-9]+$/ && f["nr_running"] == "0" && f["runnable"] == "-" && ra * 10 >= cap * 9) {
+                printf "root cfs_rq runnable_avg %d near capacity %d with nr_running 0 and no task in state R: runnable accounting leak (kernel)\n", ra, cap
+                found = 1
+            }
+            exit
+        }
+        END { exit (found ? 0 : 1) }'
 }
 
 # sched_schedstat_lb_totals <schedstat-file>
