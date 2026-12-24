@@ -379,34 +379,335 @@ perf_run_stress_load() {
         "$prsl_directory" "$prsl_log" 30 "stress load" -- "$@"
 }
 
-# perf_stress_kernel_errors DIRECTORY START-UPTIME
-# Capture through the shared scanner and retain only timestamped load-period
-# faults. Return 0 for new faults, 1 for none, 2 for unavailable evidence.
-# Matched lines are replayed on stdout as [KERNEL-FAULT], at most 40, so a FAIL
-# can be judged from the console log alone.
-perf_stress_kernel_errors() {
-    scan_dmesg_errors "$1" '.*' '^$' >/dev/null 2>&1 || true
-    [ "${DMESG_ACCESS_STATUS:-}" = available ] || return 2
-    awk -v start="$2" '
-        /^\[[ ]*[0-9]+\.[0-9]+\]/ {
-            timestamped=1
-            stamp=$0
-            sub(/^\[[ ]*/, "", stamp)
-            sub(/\].*/, "", stamp)
-            selected=(stamp+0 >= start+0)
-        }
-        selected {print}
-        END {if (!timestamped) exit 2}
-    ' "$1/dmesg_snapshot.log" >"$1/dmesg_load.log" || return 2
-    kernel_log_filter_faults "$1/dmesg_load.log" '.*' '^$' >"$1/dmesg_errors.log"
-    grep -Ei 'soft lockup|hard LOCKUP|blocked for more than|rcu.*stall|Out of memory:|oom-kill:|invoked oom-killer|I/O error|EXT4-fs error|BTRFS.*(error|corrupt)|XFS.*[Cc]orrupt' \
-        "$1/dmesg_load.log" >>"$1/dmesg_errors.log" || true
-    [ -s "$1/dmesg_errors.log" ] || return 1
-    log_warn "Kernel faults since uptime $2, $(awk 'END {print NR}' "$1/dmesg_errors.log") lines, artifact $1/dmesg_errors.log"
-    # Kernel text can carry LAVA protocol records, keep the replay inert.
-    sed 's/<LAVA_/< LAVA_/g' "$1/dmesg_errors.log" >"$1/dmesg_errors_console.log" &&
-        log_file_with_label KERNEL-FAULT "$1/dmesg_errors_console.log" 40
+# Kernel code that stress loads run, for perf_stress_kernel_errors, as
+# whole symbol names where "*" stands for further symbol characters: the
+# scheduler and IPC, memory management, and block and filesystem I/O. Network
+# loads add PERF_STRESS_NET_FAULT_SYMBOLS. A WARNING raised in another
+# subsystem's worker, such as drm_fb_helper_damage_work, names none of them.
+PERF_STRESS_FAULT_SYMBOLS='__schedule schedule schedule_* sched_* __sched_*
+enqueue_* __enqueue_* dequeue_* __dequeue_* pick_next_* pick_task* put_prev_*
+set_next_* try_to_wake_up ttwu_* wake_up_* __wake_up* update_curr*
+update_load_avg update_rq_clock* update_cfs_* update_blocked_averages
+load_balance newidle_balance rebalance_domains task_tick_* scheduler_tick
+finish_task_switch context_switch __switch_to migration_cpu_stop
+move_queued_task select_task_rq* wakeup_preempt* check_preempt_* resched_*
+psi_* cpuacct_* futex_* __futex_* do_futex pipe_* __pipe_* anon_pipe_*
+__alloc_* alloc_pages* alloc_frozen_pages* __folio_* folio_* warn_alloc
+get_page_from_freelist rmqueue* __rmqueue* free_pcppages_bulk free_unref_*
+__free_pages* __free_one_page kmalloc* __kmalloc* kmem_cache_* kfree*
+__slab_* ___slab_alloc slab_* vmalloc* __vmalloc* vfree vmap* vunmap
+handle_mm_fault __handle_mm_fault do_page_fault do_anonymous_page do_wp_page
+wp_page_copy do_fault do_swap_page filemap_* shrink_* kswapd* balance_pgdat
+try_to_free_pages do_try_to_free_pages compact_* kcompactd* migrate_pages*
+migrate_folio* isolate_* lru_* unmap_* try_to_unmap* zap_* do_mmap
+mmap_region __mmap_region do_vmi_munmap __do_munmap vms_* vma_* mprotect_*
+madvise_* do_madvise out_of_memory oom_* cma_* swap_* zswap_* mem_cgroup_*
+__mem_cgroup_* memcg_* vmstat_* pte_* __pte_* pmd_* tlb_* flush_tlb_*
+drain_*pages* submit_bio* bio_* __bio_* blk_* __blk_* blkdev_* ext4_* __ext4_*
+jbd2_* __jbd2_* xfs_* btrfs_* f2fs_* iomap_* mpage_* block_* __block_*
+generic_perform_write generic_file_* wb_* writeback_* __writeback_*
+do_writepages vfs_fsync* do_fsync'
+# shellcheck disable=SC2034  # Stress runners pass it for network loads.
+PERF_STRESS_NET_FAULT_SYMBOLS='tcp_* __tcp_* inet_* __inet_* sock_* __sock_*
+sk_* __sk_* skb_* __skb_* kfree_skb* consume_skb ip_* __ip_* ip6_* ipv6_*
+loopback_* __dev_queue_xmit dev_hard_start_xmit'
+# Kernel source paths of the same code, as WARNING headers name them.
+PERF_STRESS_FAULT_FILES='kernel/sched/|kernel/futex/|mm/|block/|ipc/|fs/(ext4|jbd2|xfs|btrfs|f2fs|iomap)/|fs/(buffer|pipe|splice|fs-writeback)[.]c'
+# Signs that fail a stress load wherever they are raised, including those
+# without a fault header or stack: lockups, hung tasks, RCU stalls, OOM,
+# memory accounting and page state corruption, atomic context violations,
+# SErrors, and I/O and filesystem errors.
+PERF_STRESS_SEVERE_ERE='soft lockup|hard LOCKUP|workqueue lockup|blocked for more than|rcu.*stall|Out of memory:|oom-kill:|invoked oom-killer|Bad rss-counter state|non-zero pgtables_bytes|Bad page (state|map)|scheduling while atomic|SError Interrupt|I/O error|EXT4-fs error|BTRFS.*(error|corrupt)|XFS.*[Cc]orrupt'
+# SMMU fault reports. They name a device, never a code path of the load, so
+# they are listed with the other kernel faults.
+PERF_STRESS_SMMU_ERE='Unhandled context fault'
+
+# perf_stress_kernel_window_start KMSG-FILE
+# Start the kernel log window of a stress load: take a kernel_log_window_mark
+# mark, kept in PERF_STRESS_KERNEL_MARK for perf_stress_kernel_errors, and
+# copy /dev/kmsg from that marker into KMSG-FILE with kernel_log_follow_start.
+# The caller's cleanup must call kernel_log_follow_stop.
+perf_stress_kernel_window_start() {
+    PERF_STRESS_KERNEL_MARK=$(kernel_log_window_mark) || PERF_STRESS_KERNEL_MARK=""
+    kernel_log_follow_start "$1" "$PERF_STRESS_KERNEL_MARK" || true
     return 0
+}
+
+# perf_stress_fault_replay LABEL FAULTS WINDOW HEADER-ERE OUT
+# Replay on stdout, as [LABEL] lines, the raw WINDOW lines of the first fault
+# in FAULTS, from its header to the end of its trace (60 lines at most), so
+# the console shows the stack and Workqueue line the decision used. OUT keeps
+# the replay.
+perf_stress_fault_replay() {
+    PSFR_HEADER=$(awk -v hdr="$4" '
+        {
+            s = $0
+            sub(/^[[:space:]]*/, "", s)
+            while (s ~ /^\[[^]]*\]/) sub(/^\[[^]]*\][[:space:]]*/, "", s)
+            if (s ~ hdr) {print; exit}
+        }' "$2") || return 0
+    [ -n "$PSFR_HEADER" ] || return 0
+    PSFR_HEADER=$PSFR_HEADER awk '
+        BEGIN {h = ENVIRON["PSFR_HEADER"]}
+        p {print; if (++n >= 60 || $0 ~ /---\[ end trace/) exit}
+        !p && $0 == h {p = 1; n = 1; print}
+    ' "$3" >"$5" || return 0
+    log_file_with_label_escaped "$1" "$5" 60
+}
+
+# perf_stress_kernel_errors DIRECTORY [TASK-ERE] [EXTRA-SYMBOLS]
+# Check the kernel log of a stress load for faults, from the marker of
+# perf_stress_kernel_window_start or of the previous check to a new marker
+# written now. The window comes from the kernel_log_follow_start copy when it
+# is complete, else from a dmesg snapshot cut at the two markers by
+# kernel_log_since. The markers, not timestamps, bound the window.
+# Fault headers start a fault, and an Oops or panic header within that fault
+# continues it. A fault counts wherever it is raised, except a WARNING,
+# UBSAN or refcount_t report, which counts when its header, call trace,
+# Workqueue work function, CPU line or lockdep task line names
+# PERF_STRESS_FAULT_SYMBOLS, the space-separated EXTRA-SYMBOLS or a
+# PERF_STRESS_FAULT_FILES path, or its task matches TASK-ERE (the stress
+# tool). Lines matching PERF_STRESS_SEVERE_ERE count wherever they are
+# raised. Other such reports and SMMU fault reports are logged as other
+# kernel faults during load and do not count. The verdict follows these
+# decisions. The fault header set is KERNEL_FAULT_HEADER_ERE when the library
+# defines it. The artifacts hold the kernel_log_filter_faults blocks, and the
+# window lines of a fault that parser does not delimit.
+# Evidence goes to DIRECTORY: dmesg_load.log, kernel-faults.log and
+# kernel-other-faults.log, replayed on stdout.
+# Returns 0 for counted faults, 1 for none in a complete window, 2 when no
+# kernel log can be read, 3 for none in an incomplete window, so faults of
+# the lost part cannot be excluded.
+perf_stress_kernel_errors() {
+    pske_dir=$1
+    pske_window="$pske_dir/dmesg_load.log"
+    pske_counted="$pske_dir/kernel-faults.log"
+    pske_other="$pske_dir/kernel-other-faults.log"
+    mkdir -p "$pske_dir" || return 2
+    pske_start=${PERF_STRESS_KERNEL_MARK:-}
+    pske_mark=$(kernel_log_window_mark) || pske_mark=""
+    # The next check starts at this marker, whatever this one finds.
+    PERF_STRESS_KERNEL_MARK=$pske_mark
+    pske_complete=0
+    pske_have=0
+    kernel_log_follow_window "$pske_mark" "$pske_window"
+    case $? in
+        0)
+            pske_complete=1
+            pske_have=1
+            ;;
+        1)
+            pske_have=1
+            ;;
+    esac
+    pske_source="/dev/kmsg copy: $KERNEL_LOG_FOLLOW_STATUS"
+    if [ "$pske_complete" -eq 0 ]; then
+        scan_dmesg_errors "$pske_dir" '.*' '' >/dev/null 2>&1 || true
+        if [ "${DMESG_ACCESS_STATUS:-}" = available ] &&
+           kernel_log_since "$pske_start" "$pske_dir/dmesg_since.log" \
+               "$pske_dir/dmesg_snapshot.log" "$pske_mark"; then
+            if [ "$KERNEL_LOG_SINCE_STATUS" = exact ] && [ -n "$pske_start" ]; then
+                cp "$pske_dir/dmesg_since.log" "$pske_window" || return 2
+                pske_complete=1
+                pske_have=1
+                pske_source="dmesg between the window markers, $pske_source"
+            else
+                pske_source="dmesg window start $KERNEL_LOG_SINCE_STATUS, the ring buffer no longer holds it, $pske_source"
+                if [ "$pske_have" -eq 0 ]; then
+                    cp "$pske_dir/dmesg_since.log" "$pske_window" || return 2
+                    pske_have=1
+                fi
+            fi
+        fi
+    fi
+    if [ "$pske_have" -eq 0 ]; then
+        log_warn "No kernel log of the stress load window: $pske_source"
+        return 2
+    fi
+
+    # WARNING attribution: whole symbols in a frame, header or Workqueue line,
+    # the source path of the header, or the stress tool's task name.
+    pske_syms=$(printf '%s %s\n' "$PERF_STRESS_FAULT_SYMBOLS" "${3:-}" | awk '
+        {
+            for (i = 1; i <= NF; i++) {
+                s = $i
+                gsub(/\*/, "[[:alnum:]_.]*", s)
+                if (out == "") out = s; else out = out "|" s
+            }
+        }
+        END {print out}')
+    pske_ere="(^|[^[:alnum:]_])($pske_syms)([.][[:alnum:]_.]*)?[+]0x|Workqueue: [^ ]+ ($pske_syms)( |\$)|(^|[ /])($PERF_STRESS_FAULT_FILES)[^ :]*:[0-9]"
+    # Lockdep names tasks as "<comm>/<pid> is trying to acquire" and the like.
+    [ -z "${2:-}" ] || pske_ere="$pske_ere|(CPU#[0-9]+: |Comm: ?|task:? ?|[[])($2)|(^|[] ])($2)[^ /]*/[0-9]+ "
+    pske_header="^${KERNEL_FAULT_HEADER_ERE:-(BUG:|WARNING:|Oops[: -]|Internal error:|Kernel panic|kernel BUG at|Unable to handle|Unhandled fault|invalid opcode:|UBSAN:|refcount_t:)}"
+    pske_decisions="$pske_dir/kernel-fault-decisions.log"
+    pske_blocks="$pske_dir/kernel-fault-blocks.log"
+    # One pass over the window groups the headers into faults and decides
+    # each fault. It writes "<C|O> <1|0> <header line>" for every header:
+    # counted or other, and whether the header starts its fault.
+    awk -v hdr="$pske_header" -v ere="$pske_ere" -v severe="$PERF_STRESS_SEVERE_ERE" \
+        -v smmu="$PERF_STRESS_SMMU_ERE" '
+        BEGIN {
+            ere = tolower(ere)
+            severe = tolower(severe)
+            attributable = "^(WARNING:|UBSAN:|refcount_t:)"
+            lockdep = "^WARNING: (possible .*locking|inconsistent lock state|suspicious RCU usage)"
+        }
+        function decide(i, k, h) {
+            k = split(heads[i], h, "\n")
+            for (j = 1; j <= k; j++) {
+                print (warn[i] && !hit[i] ? "O" : "C") " " (j == 1) " " h[j]
+            }
+        }
+        {
+            t = $0
+            sub(/^[[:space:]]*/, "", t)
+            while (t ~ /^\[[^]]*\]/) sub(/^\[[^]]*\][[:space:]]*/, "", t)
+            low = tolower($0)
+        }
+        t ~ hdr || t ~ smmu {
+            # An Oops after an abort or BUG header, or a panic right after a
+            # fault, reports that fault.
+            cont = ev && ((open && t ~ /^(Internal error:|Oops)/) ||
+                (t ~ /^Kernel panic/ && NR - last_line <= 20))
+            if (!cont) {
+                ev++
+                heads[ev] = $0
+                warn[ev] = (t ~ attributable || t ~ smmu)
+                # Lockdep reports run long, without an end of trace line.
+                cap[ev] = (t ~ lockdep) ? 2000 : 160
+                hit[ev] = 0
+            } else {
+                heads[ev] = heads[ev] "\n" $0
+                # A WARNING that ends in an Oops or a panic is a crash.
+                if (t !~ attributable) warn[ev] = 0
+            }
+            if (low ~ severe) hit[ev] = 1
+            open = 1
+            n = 0
+        }
+        open {
+            last_line = NR
+            if (++n > cap[ev] || t ~ /^---\[ end trace/) {
+                open = 0
+                next
+            }
+            if ((t ~ hdr || t ~ /[+]0[xX]/ || t ~ /^Workqueue:/ || t ~ /^CPU: / ||
+                 t ~ /^[^ ]+\/[0-9]+ /) && low ~ ere) hit[ev] = 1
+        }
+        END {
+            for (i = 1; i <= ev; i++) decide(i)
+        }
+    ' "$pske_window" >"$pske_decisions" || return 2
+    # Fault blocks as the library parser delimits them, split by the
+    # decision for their header. A block whose header has no decision counts.
+    kernel_log_filter_faults "$pske_window" '.*' '' >"$pske_blocks" || return 2
+    awk -v hdr="$pske_header" -v decisions="$pske_decisions" -v counted="$pske_counted" '
+        function flush() {
+            if (block != "") {
+                if (count) print block > counted; else print block
+            }
+            block = ""
+            count = 0
+        }
+        BEGIN {
+            printf "" > counted
+            while ((getline line < decisions) > 0) {
+                decision[substr(line, 5)] = substr(line, 1, 1)
+            }
+            close(decisions)
+        }
+        {
+            t = $0
+            sub(/^[[:space:]]*/, "", t)
+            while (t ~ /^\[[^]]*\]/) sub(/^\[[^]]*\][[:space:]]*/, "", t)
+            if (t ~ hdr) {
+                flush()
+                count = decision[$0] != "O"
+            }
+            if (block == "") block = $0; else block = block "\n" $0
+        }
+        END {flush()}
+    ' "$pske_blocks" >"$pske_other" || return 2
+    # A fault the library parser does not delimit, such as an "Internal
+    # error:" that is not an Oops or an SMMU report, is copied from the
+    # window: from its header to the end of its trace, 60 lines at most, or
+    # the next header. An SMMU report is one line.
+    awk -v hdr="$pske_header" -v smmu="$PERF_STRESS_SMMU_ERE" -v blocks="$pske_blocks" \
+        -v decisions="$pske_decisions" -v counted="$pske_counted" -v other="$pske_other" '
+        BEGIN {
+            while ((getline line < blocks) > 0) inblock[line] = 1
+            close(blocks)
+            while ((getline line < decisions) > 0) {
+                h = substr(line, 5)
+                if (!(h in inblock)) want[h] = substr(line, 1, 1)
+            }
+            close(decisions)
+        }
+        {
+            t = $0
+            sub(/^[[:space:]]*/, "", t)
+            while (t ~ /^\[[^]]*\]/) sub(/^\[[^]]*\][[:space:]]*/, "", t)
+            head = (t ~ hdr || t ~ smmu)
+        }
+        p && head {p = 0}
+        p {
+            print >> out
+            if (++n >= 60 || t ~ /^---\[ end trace/) p = 0
+            next
+        }
+        $0 in want {
+            out = (want[$0] == "O") ? other : counted
+            print >> out
+            delete want[$0]
+            p = !(t ~ smmu)
+            n = 1
+        }
+    ' "$pske_window" || return 2
+    grep -Ei -- "$PERF_STRESS_SEVERE_ERE" "$pske_window" >"$pske_dir/kernel-severe.log"
+    awk -v first="$pske_counted" '
+        BEGIN {
+            while ((getline line < first) > 0) seen[line] = 1
+            close(first)
+        }
+        !($0 in seen)' "$pske_dir/kernel-severe.log" >"$pske_dir/kernel-severe-lines.log" &&
+        cat "$pske_dir/kernel-severe-lines.log" >>"$pske_counted" || return 2
+    pske_counted_n=$(grep -c '^C 1 ' "$pske_decisions")
+    pske_severe_n=$(awk 'END {print NR}' "$pske_dir/kernel-severe-lines.log")
+
+    if [ -s "$pske_other" ]; then
+        log_warn "Other kernel faults during load: $(grep -c '^O 1 ' "$pske_decisions") WARNING, UBSAN, refcount_t or SMMU report(s) outside the paths the stress load runs, not counted, artifact $pske_other"
+        # One line per kind of fault, then the first one in full.
+        sed -n 's/^O 1 //p' "$pske_decisions" | awk '
+            {
+                s = $0
+                sub(/^[[:space:]]*/, "", s)
+                while (s ~ /^\[[^]]*\]/) sub(/^\[[^]]*\][[:space:]]*/, "", s)
+                gsub(/0x[0-9a-fA-F]+/, "0x*", s)
+                if (!(s in count)) order[++kinds] = s
+                count[s]++
+            }
+            END {
+                for (i = 1; i <= kinds && i <= 10; i++) print count[order[i]] "x " order[i]
+                if (kinds > 10) print (kinds - 10) " more kinds"
+            }' >"$pske_dir/kernel-other-kinds.log"
+        log_file_with_label_escaped KERNEL-OTHER-FAULT "$pske_dir/kernel-other-kinds.log" 11
+        perf_stress_fault_replay KERNEL-OTHER-FAULT "$pske_other" "$pske_window" \
+            "$pske_header|$PERF_STRESS_SMMU_ERE" "$pske_dir/kernel-other-console.log"
+    fi
+    if grep -q '^C ' "$pske_decisions" || [ -s "$pske_dir/kernel-severe-lines.log" ]; then
+        log_warn "Kernel faults during load: $pske_counted_n fault(s) and $pske_severe_n other system-wide sign(s), artifact $pske_counted ($pske_source)"
+        log_file_with_label_escaped KERNEL-FAULT "$pske_counted" 60
+        perf_stress_fault_replay KERNEL-FAULT "$pske_counted" "$pske_window" \
+            "$pske_header" "$pske_dir/kernel-faults-trace.log"
+        return 0
+    fi
+    if [ "$pske_complete" -eq 0 ]; then
+        log_warn "Kernel log of the stress load window is incomplete, faults of the lost part cannot be excluded: $pske_source"
+        return 3
+    fi
+    log_info "No kernel fault of the stress load in its kernel log window ($pske_source)"
+    return 1
 }
 
 # ---------------------------------------------------------------------------

@@ -220,6 +220,7 @@ parse_args() {
 }
 
 cleanup() {
+    kernel_log_follow_stop
     managed_timeout_cancel_bounded || return 1
     if [ -n "$SCRATCH_DIR" ]; then
         # Only the unique directory created by this invocation is owned.
@@ -303,8 +304,8 @@ CUSTOM=0
 if [ -s "$ARG_FILE" ] || [ -n "$BY_CLASS" ]; then
     CUSTOM=1
 fi
-START_UPTIME=$(awk '{print $1}' /proc/uptime)
 START_TIME=$(awk '{print int($1)}' /proc/uptime)
+[ "$DRYRUN" -eq 1 ] || perf_stress_kernel_window_start "$RUN_DIR/kmsg.log"
 END_TIME=0
 if [ -n "$STABILITY_HOURS" ]; then
     END_TIME=$((START_TIME + STABILITY_HOURS * 3600))
@@ -487,7 +488,7 @@ while [ "$ITERATION" -le "$REPEAT" ] || [ "$END_TIME" -gt 0 ]; do
                         test_result_finish FAIL "No completed $stressor operations in $LOG"
                 done
             fi
-            perf_stress_kernel_errors "$RUN_DIR/kernel-${ITERATION}-${workload}" "$START_UPTIME"
+            perf_stress_kernel_errors "$RUN_DIR/kernel-${ITERATION}-${workload}" stress-ng
             KERNEL_RC=$?
             case "$KERNEL_RC" in
                 0)
@@ -495,6 +496,9 @@ while [ "$ITERATION" -le "$REPEAT" ] || [ "$END_TIME" -gt 0 ]; do
                     ;;
                 2)
                     test_result_finish FAIL "Kernel log unavailable, cannot exclude OOM or kernel faults during stress"
+                    ;;
+                3)
+                    test_result_finish FAIL "Kernel log of iteration $ITERATION workload $workload is incomplete, cannot exclude OOM or kernel faults, inspect $RUN_DIR/kernel-${ITERATION}-${workload}"
                     ;;
             esac
             test_result_record PASS "Completed iteration $ITERATION workload $workload"

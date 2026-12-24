@@ -46,3 +46,14 @@ stressor and no captured kernel faults. Logs remain under `logs/`, separated
 by invocation, iteration and workload. `Stress-ng.res` contains the final
 PASS/FAIL/SKIP verdict, and shared LAVA orchestration exits zero after publication.
 Use `--help` for the complete CLI.
+
+Kernel faults are read between kernel log markers written at the load start
+and at each check, from a `/dev/kmsg` copy (`kmsg.log`) when it holds the whole
+window, else from dmesg. Oopses, BUGs, panics and other crash reports always
+count. A `WARNING:`, UBSAN or `refcount_t:` report whose header, call trace,
+`Workqueue:` function, CPU line and lockdep task lines name none of the
+scheduler, IPC, memory, block and filesystem code the load runs, nor the
+stress tool's tasks, is printed as an other kernel fault and does not count,
+like SMMU fault reports. Lockups, hung tasks, RCU stalls,
+OOM, memory accounting or page state errors, SErrors and I/O or filesystem
+errors always count. A kernel log that no longer covers the whole load fails the test.

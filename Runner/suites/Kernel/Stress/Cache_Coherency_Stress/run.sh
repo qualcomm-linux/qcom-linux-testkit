@@ -111,6 +111,7 @@ parse_args() {
 
 cleanup() {
     managed_timeout_cancel_bounded
+    kernel_log_follow_stop
 }
 # shellcheck disable=SC2034  # Shared result finalizer invokes cleanup.
 TEST_RESULT_CLEANUP=cleanup
@@ -141,7 +142,6 @@ CPUS=$(perf_allowed_cpus "$CPU_LIST") || test_result_finish FAIL "Cannot select 
 taskset -c "$CPUS" true || test_result_finish FAIL "Cannot apply CPU affinity $CPUS"
 CPU_COUNT=$(printf '%s\n' "$CPUS" | awk -F, '{print NF}')
 RUN_DIR=$(test_create_run_directory "$SCRIPT_DIR/logs") || test_result_finish FAIL "Cannot create evidence directory"
-START_UPTIME=$(awk '{print $1}' /proc/uptime)
 ITERATION=1
 
 [ "$CPU_COUNT" -ge 2 ] || test_result_finish SKIP "Cross-CPU coherency requires two allowed online CPUs"
@@ -160,6 +160,7 @@ fi
 for option in --cc_test --no_affinity; do
     grep -q -- "$option" "$RUN_DIR/help.log" || test_result_finish SKIP "Installed stressapptest lacks $option"
 done
+perf_stress_kernel_window_start "$RUN_DIR/kmsg.log"
 while [ "$ITERATION" -le "$REPEAT" ]; do
     AVAILABLE=$(perf_available_memory_kb) || test_result_finish FAIL "Cannot determine effective available memory"
     MEMORY=$(perf_memory_budget_mib "$AVAILABLE" "$MEM_PERCENT" "$HEADROOM" "$MEM_CAP") ||
@@ -185,7 +186,7 @@ while [ "$ITERATION" -le "$REPEAT" ]; do
         }
         END {exit (bad || count<minimum)}' "$LOG" ||
         test_result_finish FAIL "Missing completed coherency counter checks in $LOG"
-    perf_stress_kernel_errors "$RUN_DIR/kernel-$ITERATION" "$START_UPTIME"
+    perf_stress_kernel_errors "$RUN_DIR/kernel-$ITERATION" stressapptest
     KERNEL_RC=$?
     case "$KERNEL_RC" in
         0)
@@ -193,6 +194,9 @@ while [ "$ITERATION" -le "$REPEAT" ]; do
             ;;
         2)
             test_result_finish FAIL "Kernel log unavailable for coherency health validation"
+            ;;
+        3)
+            test_result_finish FAIL "Kernel log of coherency iteration $ITERATION is incomplete, faults cannot be excluded, inspect $RUN_DIR/kernel-$ITERATION"
             ;;
     esac
     test_result_record PASS "Completed cache coherency iteration $ITERATION"
