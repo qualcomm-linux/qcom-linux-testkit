@@ -67,6 +67,29 @@ OSTREE_WORKSPACE = "/var/lib/lava-testkit"
 # the result is derived from the arm phase and LAVA's ramdump test case.
 # STATE_DIR is a persistent directory both phases can reach.
 REBOOT_MODES = ("warm", "power-cycle", "crashdump")
+# Suites that fall back to a tool from the test_binaries bundle when the image
+# lacks it. The bundle is staged below /home/testkit-media/tools and each
+# consumer receives the directory of its own tool as APP_FALLBACK_DIR, unless
+# its override parameter or APP_FALLBACK_DIR already names a path. The listed
+# unset values are YAML defaults that name the image or the staged path. An
+# optional consumer is staged only when its YAML declares or consumes
+# APP_FALLBACK_DIR, so older definitions keep their image-only behavior.
+STAGED_TOOL_SUITES = {
+    "Runner/suites/Multimedia/Video/Video_V4L2_Runner": dict(
+        tool="iris_v4l2_test", override="APP_PATH", unset={"", "/usr/bin/iris_v4l2_test"},
+        fallback_unset={""}, optional=False),
+    # The runner prefers an installed iris_v4l2_test over the staged copy.
+    **{suite: dict(tool="iris_v4l2_test", override="APP", unset={""},
+                   fallback_unset={"", "/home/testkit-media/tools/Lava_binaries"}, optional=False)
+       for suite in ("Runner/suites/Multimedia/Video/Video_Runtime_PM_Validation",
+                     "Runner/suites/Multimedia/Video/Video_Driver_Rebind_Validation")},
+    # Yocto images do not ship stressapptest. The runner prefers an installed
+    # copy and an explicit BINARY over the staged one.
+    **{suite: dict(tool="stressapptest", override="BINARY", unset={""}, fallback_unset={""}, optional=True)
+       for suite in ("Runner/suites/Kernel/Stress/Stressapptest",
+                     "Runner/suites/Kernel/Stress/Cache_Coherency_Stress")},
+}
+STAGED_TOOLS = tuple(sorted({use["tool"] for use in STAGED_TOOL_SUITES.values()}))
 IMAGE_DISTROS = {profile: profile for profile in PREMERGE_PROFILES} | {
     "meta-qcom-main": "qcom-distro",
     "meta-qcom-lts-6.18": "qcom-distro_linux-qcom-6.18",
@@ -299,7 +322,8 @@ def media_asset(name, urls, saved, cache, access, dispatcher_access):
                 expanded = 0
                 files = 0
                 wav_parents = set()
-                video_apps = []
+                entries_seen = {}
+                tools = defaultdict(list)
                 models = {}
                 deadline = time.monotonic() + 120
                 with gzip.open(archive_path, "rb") as payload:
@@ -309,6 +333,12 @@ def media_asset(name, urls, saved, cache, access, dispatcher_access):
                             if (path.is_absolute() or ".." in path.parts or "\\" in member.name or
                                     not (member.isfile() or member.isdir()) or member.mode & 0o7000 or member.issparse()):
                                 raise ValueError(f"Unsafe entry in {name} media archive")
+                            # A later entry with the same path replaces the earlier
+                            # file on extraction, e.g. an inspected ARM64 tool.
+                            entry = path.as_posix()
+                            if entry in entries_seen and (member.isfile() or entries_seen[entry]):
+                                raise ValueError(f"{name} media archive entry {entry} occurs more than once")
+                            entries_seen[entry] = entries_seen.get(entry, False) or member.isfile()
                             expanded += member.size
                             if count > 100000 or expanded > 16 * 1024 ** 3 or time.monotonic() > deadline:
                                 raise ValueError(f"{name} archive exceeds inspection limits (100000 entries, 16 GiB, 2 minutes)")
@@ -318,14 +348,14 @@ def media_asset(name, urls, saved, cache, access, dispatcher_access):
                                     wav_parents.add(path.parent.as_posix())
                                 if name == "aiml" and path.suffix == ".tflite":
                                     models.setdefault(path.name, []).append(path.as_posix())
-                                if name == "test_binaries" and path.name == "iris_v4l2_test":
+                                if name == "test_binaries" and path.name in STAGED_TOOLS:
                                     # Inspect ELF metadata, never execute a downloaded
                                     # tool on the controller. All selected boards are ARM64.
                                     header = archive.extractfile(member).read(64)
-                                    if (len(header) == 64 and header[:7] == b"\x7fELF\x02\x01\x01" and
-                                            header[16:18] in {b"\x02\x00", b"\x03\x00"} and
-                                            header[18:20] == b"\xb7\x00"):
-                                        video_apps.append(path.as_posix())
+                                    arm64 = (len(header) == 64 and header[:7] == b"\x7fELF\x02\x01\x01" and
+                                             header[16:18] in {b"\x02\x00", b"\x03\x00"} and
+                                             header[18:20] == b"\xb7\x00")
+                                    tools[path.name].append((path.as_posix(), arm64))
                     # Read the gzip trailer too, otherwise a damaged CRC can go
                     # unnoticed when tar stops at its earlier end-of-archive marker.
                     while payload.read(1024 * 1024):
@@ -343,9 +373,22 @@ def media_asset(name, urls, saved, cache, access, dispatcher_access):
                         raise ValueError("Audio archive directory is not a portable shell path")
                     metadata["directory"] = str(PurePosixPath("/home/testkit-media/audio") / directory)
                 elif name == "test_binaries":
-                    if len(video_apps) != 1 or not re.fullmatch(r"[A-Za-z0-9_./-]+", video_apps[0]):
-                        raise ValueError("Test_binaries archive must contain one ARM64 iris_v4l2_test at an unambiguous path")
-                    metadata["directory"] = str(PurePosixPath("/home/testkit-media/tools") / PurePosixPath(video_apps[0]).parent)
+                    # Record each tool present as exactly one ARM64 ELF at a portable
+                    # path. stage_media rejects the bundle for a consumer whose tool
+                    # is missing, so one consumer does not require every tool.
+                    metadata["tools"] = {}
+                    for tool in STAGED_TOOLS:
+                        found = [entry for entry, arm64 in tools[tool] if arm64]
+                        if len(found) == 1 and re.fullmatch(r"[A-Za-z0-9_./-]+", found[0]):
+                            metadata["tools"][tool] = str(PurePosixPath("/home/testkit-media/tools") /
+                                                          PurePosixPath(found[0]).parent)
+                            print(f"Staged tool: {tool} at {found[0]}")
+                        else:
+                            print(f"Staged tool unavailable: {tool}, {len(found)} ARM64 ELF of "
+                                  f"{len(tools[tool])} entries: {', '.join(entry for entry, _ in tools[tool]) or 'none'}")
+                    if "iris_v4l2_test" in metadata["tools"]:
+                        # Earlier requests pinned the video tool directory under this key.
+                        metadata["directory"] = metadata["tools"]["iris_v4l2_test"]
                 elif name == "aiml":
                     # Definitions name their graph by file name, so each name
                     # must resolve to exactly one staged path.
@@ -356,7 +399,9 @@ def media_asset(name, urls, saved, cache, access, dispatcher_access):
                             raise ValueError(f"AI/ML archive graph {model} is ambiguous or not a portable shell path")
                     metadata["models"] = {model: str(PurePosixPath("/home/testkit-media/aiml") / paths[0])
                                           for model, paths in sorted(models.items())}
-                if pinned and metadata != pinned:
+                # The URL, size and SHA256 pin the content. Derived fields added by a
+                # later controller, such as staged tools, must not invalidate a pin.
+                if pinned and any(metadata.get(key) != value for key, value in pinned.items()):
                     raise ValueError(f"{name} media changed since the original attempt, start a new workflow run")
                 print(f"Media verified: {name}, {metadata['bytes']} bytes, SHA256 {metadata['sha256sum']}")
                 if name == "aiml":
@@ -368,6 +413,12 @@ def media_asset(name, urls, saved, cache, access, dispatcher_access):
     if isinstance(cache[name], str):
         raise ValueError(cache[name])
     return cache[name]
+
+
+def yaml_parameter_use(document, parameter):
+    """Return whether a definition declares a parameter and whether its steps expand it."""
+    return (parameter in (document.get("params") or {}),
+            any(re.search(r"\$\{?" + parameter + r"\b", step) for step in document["run"]["steps"]))
 
 
 def stage_media(job, documents, resolve, token_name):
@@ -393,18 +444,11 @@ def stage_media(job, documents, resolve, token_name):
             if not params.get("VIDEO_CLIP_PATH") and not params.get("VIDEO_CLIP_URL") and needs_clips:
                 name, parameter = "video", "VIDEO_CLIP_PATH"
         elif suite == "Runner/suites/Multimedia/Video/Video_V4L2_Runner":
-            if (params.get("APP_PATH", "") in {"", "/usr/bin/iris_v4l2_test"} and
-                    not params.get("APP_FALLBACK_DIR")):
-                required.append((definition, "test_binaries", "APP_FALLBACK_DIR"))
             if not params.get("CLIPS_TAR"):
                 name, parameter = "video", "CLIPS_TAR"
         elif suite in {"Runner/suites/Multimedia/Video/Video_Runtime_PM_Validation",
                        "Runner/suites/Multimedia/Video/Video_Driver_Rebind_Validation"}:
             # Their defaults name the staged paths, replace them like unset values.
-            # The runner prefers an installed iris_v4l2_test over the staged copy.
-            if (not params.get("APP") and params.get("APP_FALLBACK_DIR", "").rstrip("/") in
-                    {"", "/home/testkit-media/tools/Lava_binaries"}):
-                required.append((definition, "test_binaries", "APP_FALLBACK_DIR"))
             if params.get("STREAMS", "") in {"", "/home/testkit-media/video_clips_iris.tar.gz"}:
                 name, parameter = "video", "STREAMS"
         elif suite.startswith("Runner/suites/AI_ML/") and params.get("TFLITE_MODEL_ASSET"):
@@ -412,13 +456,20 @@ def stage_media(job, documents, resolve, token_name):
             # TFLITE_MODEL is a path the job provisions itself and is kept.
             if not params.get("TFLITE_MODEL"):
                 name, parameter = "aiml", "TFLITE_MODEL"
+        use = STAGED_TOOL_SUITES.get(suite)
+        if (use and params.get(use["override"], "") in use["unset"] and
+                params.get("APP_FALLBACK_DIR", "").rstrip("/") in use["fallback_unset"]):
+            declared, consumed = yaml_parameter_use(documents[definition["path"]], "APP_FALLBACK_DIR")
+            if use["optional"] and not (declared or consumed):
+                print(f"Media not staged: {definition['name']} does not take APP_FALLBACK_DIR, "
+                      f"it needs {use['tool']} from the image")
+            else:
+                required.append((definition, "test_binaries", "APP_FALLBACK_DIR"))
         if not name:
             continue
         required.append((definition, name, parameter))
     for definition, name, parameter in required:
-        document = documents[definition["path"]]
-        if parameter not in (document.get("params") or {}) or not any(
-                re.search(r"\$\{?" + parameter + r"\b", step) for step in document["run"]["steps"]):
+        if not all(yaml_parameter_use(documents[definition["path"]], parameter)):
             raise ValueError(f"{definition['path']} does not consume {parameter}. Rebase the PR onto the media YAML update.")
     if not required:
         return
@@ -436,6 +487,12 @@ def stage_media(job, documents, resolve, token_name):
     if len(images) != 1:
         raise ValueError("Media staging requires one QDL or fastboot rootfs deployment")
     bundles = {name: resolve(name) for name in sorted({name for definition, name, parameter in required})}
+    for definition, name, parameter in required:
+        if name == "test_binaries":
+            tool = STAGED_TOOL_SUITES[PurePosixPath(definition["path"]).parent.as_posix()]["tool"]
+            if tool not in bundles[name].get("tools", {}):
+                raise ValueError(f"Test_binaries archive must contain one ARM64 {tool} at an unambiguous path, "
+                                 f"required by {definition['path']}")
     # Commit only a complete overlay configuration, failed preparation must leave
     # the original deployment valid and retain its existing overlays and params.
     image = deepcopy(images[0])
@@ -470,6 +527,8 @@ def stage_media(job, documents, resolve, token_name):
                 print(f"Media not staged: {definition['name']} names {asset}, "
                       f"the AI/ML bundle has {', '.join(bundles[name]['models'])}")
                 continue
+        elif name == "test_binaries":
+            destination = bundles[name]["tools"][STAGED_TOOL_SUITES[PurePosixPath(definition["path"]).parent.as_posix()]["tool"]]
         else:
             destination = bundles[name].get("directory", "/home/testkit-media/video_clips_iris.tar.gz")
         definition.setdefault("params", {})[parameter] = destination

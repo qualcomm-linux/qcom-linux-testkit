@@ -4,6 +4,7 @@
 """Offline controller regression tests, no credentials, targets or PR execution."""
 
 from contextlib import redirect_stdout
+from copy import deepcopy
 import io
 from pathlib import Path, PurePosixPath
 import json
@@ -1109,7 +1110,8 @@ class MediaStagingTests(unittest.TestCase):
                                 "from": "url", "params": dict(params or {})})
         bundles = {"video": dict(url=QLI_MEDIA + "test-media-assets/video_clips_iris.tar.gz", sha256sum="1" * 64),
                    "test_binaries": dict(url=QLI_MEDIA + "Test_binaries.tar.gz", sha256sum="2" * 64,
-                                         directory="/home/testkit-media/tools/bin")}
+                                         directory="/home/testkit-media/tools/bin",
+                                         tools={"iris_v4l2_test": "/home/testkit-media/tools/bin"})}
         resolve = Mock(side_effect=bundles.__getitem__)
         with redirect_stdout(io.StringIO()):
             preparation.stage_media(job, documents, resolve, "fixture-token-name")
@@ -1127,6 +1129,31 @@ class MediaStagingTests(unittest.TestCase):
             self.assertEqual(params[PurePosixPath(suite).name],
                              {"STREAMS": VIDEO_CLIPS, "APP_FALLBACK_DIR": "/home/testkit-media/tools/bin"})
         self.assertEqual(params["Baseline"], {})
+
+    def test_v4l2_runner_defaults_stage_its_tool_and_clips(self):
+        path = "Runner/suites/Multimedia/Video/Video_V4L2_Runner/Video_V4L2_Runner.yaml"
+        documents = {path: {"metadata": {"name": "Video_V4L2_Runner"},
+                            "params": {"APP_PATH": "/usr/bin/iris_v4l2_test", "APP_FALLBACK_DIR": None, "CLIPS_TAR": None},
+                            "run": {"steps": ['export PATH="${PATH}:${APP_FALLBACK_DIR}"',
+                                              './run.sh --app "${APP_PATH}" ${CLIPS_TAR:+--clips-tar "${CLIPS_TAR}"}']}},
+                     DEFINITION: {"metadata": {"name": "Example"}, "run": {"steps": ["./run.sh"]}}}
+        job, params, resolve = self.stage(documents)
+        self.assertEqual(sorted(call.args[0] for call in resolve.call_args_list), ["test_binaries", "video"])
+        self.assertEqual(params["Video_V4L2_Runner"], {"APP_FALLBACK_DIR": "/home/testkit-media/tools/bin",
+                                                       "CLIPS_TAR": VIDEO_CLIPS})
+
+    def test_bundle_without_the_video_tool_fails_video_preparation(self):
+        job = template_jobs()["pre-merge-basic"]
+        job["actions"][0]["deploy"]["rootfs_image"] = "image/rootfs.img"
+        path = f"{VIDEO_SUITES[0]}/{PurePosixPath(VIDEO_SUITES[0]).name}.yaml"
+        job["actions"][-1]["test"]["definitions"].append(
+            {"name": PurePosixPath(path).stem, "path": path, "repository": SOURCE_URL, "from": "url",
+             "params": {"STREAMS": "/data/clips"}})
+        bundle = dict(url=QLI_MEDIA + "Test_binaries.tar.gz", sha256sum="2" * 64,
+                      tools={"stressapptest": "/home/testkit-media/tools/bin"})
+        with self.assertRaisesRegex(ValueError, "must contain one ARM64 iris_v4l2_test at an unambiguous path, "
+                                                f"required by {path}"), redirect_stdout(io.StringIO()):
+            preparation.stage_media(job, lifecycle_documents(), Mock(return_value=bundle), "fixture-token-name")
 
     def test_lifecycle_overrides_are_kept(self):
         for override, staged in (({"STREAMS": "/data/clips"}, ["test_binaries"]),
@@ -1372,6 +1399,169 @@ class ModelBundleTests(unittest.TestCase):
     def test_rerun_without_a_pinned_bundle_needs_a_new_run(self):
         with self.assertRaisesRegex(ValueError, "No aiml media bundle is pinned"):
             self.inspect(["model.tflite"], urls={})
+
+
+STRESS_SUITES = ("Runner/suites/Kernel/Stress/Stressapptest", "Runner/suites/Kernel/Stress/Cache_Coherency_Stress")
+STRESS_DEFINITIONS = (f"{STRESS_SUITES[0]}/Stressapptest.yaml", f"{STRESS_SUITES[0]}/Stressapptest_Warm.yaml",
+                      f"{STRESS_SUITES[1]}/Cache_Coherency_Stress.yaml")
+STAGED_TOOLS_DIR = "/home/testkit-media/tools/Lava_binaries"
+
+
+def stress_documents(steps=None):
+    """Stress YAMLs as PR #713 shapes them, with BINARY and APP_FALLBACK_DIR."""
+    documents = {}
+    for path in STRESS_DEFINITIONS:
+        documents[path] = {
+            "metadata": {"name": PurePosixPath(path).stem, "format": "Lava-Test Test Definition 1.0"},
+            "params": {"BINARY": None, "APP_FALLBACK_DIR": None, "DURATION": 300},
+            "run": {"steps": steps or [
+                f"cd {PurePosixPath(path).parent}",
+                'if [ -n "${BINARY:-}" ]; then set -- "$@" --binary "${BINARY}"; fi',
+                'if [ -n "${APP_FALLBACK_DIR:-}" ]; then set -- "$@" --binary-dir "${APP_FALLBACK_DIR}"; fi',
+                './run.sh -s "${DURATION}" "$@" || true']}}
+    return documents | {DEFINITION: {"metadata": {"name": "Example"}, "run": {"steps": ["./run.sh"]}}}
+
+
+class StressToolStagingTests(unittest.TestCase):
+    def stage(self, documents, params=None, tools=None):
+        job = template_jobs()["pre-merge-basic"]
+        job["actions"][0]["deploy"]["rootfs_image"] = "image/rootfs.img"
+        definitions = job["actions"][-1]["test"]["definitions"]
+        for path in STRESS_DEFINITIONS:
+            definitions.append({"name": PurePosixPath(path).stem, "path": path, "repository": SOURCE_URL,
+                                "from": "url", "params": dict(params or {})})
+        bundles = {"test_binaries": dict(url=QLI_MEDIA + "Test_binaries.tar.gz", sha256sum="2" * 64,
+                                         directory=STAGED_TOOLS_DIR,
+                                         tools={"iris_v4l2_test": STAGED_TOOLS_DIR,
+                                                "stressapptest": STAGED_TOOLS_DIR} if tools is None else tools)}
+        resolve = Mock(side_effect=bundles.__getitem__)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            preparation.stage_media(job, documents, resolve, "fixture-token-name")
+        return job, {item["name"]: item.get("params", {}) for item in definitions}, resolve, output.getvalue()
+
+    def test_defaults_stage_the_tool_bundle(self):
+        job, params, resolve, output = self.stage(stress_documents())
+        resolve.assert_called_once_with("test_binaries")
+        overlay = job["actions"][0]["deploy"]["qcomflash"]["overlays"]["testkit-test_binaries"]
+        self.assertEqual(overlay, dict(url=QLI_MEDIA + "Test_binaries.tar.gz", sha256sum="2" * 64,
+                                       headers={"QLIAuthorization": "fixture-token-name"},
+                                       format="tar", compression="gz", path="/home/testkit-media/tools"))
+        for path in STRESS_DEFINITIONS:
+            self.assertEqual(params[PurePosixPath(path).stem], {"APP_FALLBACK_DIR": STAGED_TOOLS_DIR})
+            self.assertIn(f"Media staged: {PurePosixPath(path).stem} uses APP_FALLBACK_DIR={STAGED_TOOLS_DIR}", output)
+        self.assertEqual(params["Baseline"], {})
+
+    def test_stressapptest_uses_its_own_directory(self):
+        tools = {"iris_v4l2_test": "/home/testkit-media/tools/video", "stressapptest": "/home/testkit-media/tools/stress"}
+        job, params, resolve, output = self.stage(stress_documents(), tools=tools)
+        self.assertEqual(params["Cache_Coherency_Stress"], {"APP_FALLBACK_DIR": "/home/testkit-media/tools/stress"})
+
+    def test_overrides_are_kept(self):
+        for override in ({"BINARY": "/opt/stressapptest"}, {"APP_FALLBACK_DIR": "/opt/tools"}):
+            with self.subTest(override=override):
+                job, params, resolve, output = self.stage(stress_documents(), override)
+                resolve.assert_not_called()
+                self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+                for path in STRESS_DEFINITIONS:
+                    self.assertEqual(params[PurePosixPath(path).stem], override)
+
+    def test_bundle_without_stressapptest_fails_preparation(self):
+        with self.assertRaisesRegex(ValueError, "one ARM64 stressapptest at an unambiguous path, required by "
+                                                "Runner/suites/Kernel/Stress/Stressapptest/Stressapptest.yaml"):
+            self.stage(stress_documents(), tools={"iris_v4l2_test": STAGED_TOOLS_DIR})
+
+    def test_failed_tool_check_leaves_the_deployment_unchanged(self):
+        job = template_jobs()["pre-merge-basic"]
+        job["actions"][0]["deploy"]["rootfs_image"] = "image/rootfs.img"
+        job["actions"][-1]["test"]["definitions"].append(
+            {"name": "Stressapptest", "path": STRESS_DEFINITIONS[0], "repository": SOURCE_URL, "from": "url"})
+        before = deepcopy(job)
+        bundle = dict(url=QLI_MEDIA + "Test_binaries.tar.gz", sha256sum="2" * 64, tools={})
+        with self.assertRaisesRegex(ValueError, "one ARM64 stressapptest"), redirect_stdout(io.StringIO()):
+            preparation.stage_media(job, stress_documents(), Mock(return_value=bundle), "fixture-token-name")
+        self.assertEqual(job, before)
+
+    def test_yaml_must_consume_the_declared_fallback_parameter(self):
+        with self.assertRaisesRegex(ValueError, "does not consume APP_FALLBACK_DIR"):
+            self.stage(stress_documents(steps=['./run.sh ${BINARY:+--binary "${BINARY}"}']))
+
+    def test_older_yaml_without_the_fallback_parameter_is_not_staged(self):
+        documents = stress_documents(steps=['./run.sh ${BINARY:+--binary "${BINARY}"}'])
+        for path in STRESS_DEFINITIONS:
+            del documents[path]["params"]["APP_FALLBACK_DIR"]
+        job, params, resolve, output = self.stage(documents)
+        resolve.assert_not_called()
+        self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+        self.assertEqual(params["Stressapptest"], {})
+        self.assertIn("Media not staged: Stressapptest does not take APP_FALLBACK_DIR, "
+                      "it needs stressapptest from the image", output)
+
+
+def elf_header(machine=b"\xb7\x00", kind=b"\x02\x00"):
+    """A 64-byte little-endian ELF64 header for the given e_type and e_machine."""
+    return (b"\x7fELF\x02\x01\x01" + bytes(9) + kind + machine).ljust(64, b"\0")
+
+
+class ToolBundleTests(unittest.TestCase):
+    def inspect(self, members, saved=None):
+        def download(url, access, download_path=None):
+            with tarfile.open(download_path, "w:gz") as archive:
+                for member, payload in members:
+                    info = tarfile.TarInfo(member)
+                    info.size = len(payload)
+                    info.mode = 0o755
+                    archive.addfile(info, io.BytesIO(payload))
+            return dict(sha256sum="5" * 64, bytes=Path(download_path).stat().st_size)
+        access = {}
+        output = io.StringIO()
+        with patch.object(preparation, "check_download", side_effect=download), redirect_stdout(output):
+            metadata = preparation.media_asset("test_binaries", {"test_binaries": QLI_MEDIA + "Test_binaries.tar.gz"},
+                                               saved, {}, access, access)
+        return metadata, output.getvalue()
+
+    def test_each_arm64_tool_maps_to_its_directory(self):
+        metadata, output = self.inspect([("Lava_binaries/iris_v4l2_test", elf_header()),
+                                         ("Lava_binaries/stressapptest", elf_header(kind=b"\x03\x00")),
+                                         ("Lava_binaries/README", b"text")])
+        self.assertEqual(metadata["tools"], {"iris_v4l2_test": STAGED_TOOLS_DIR, "stressapptest": STAGED_TOOLS_DIR})
+        self.assertEqual(metadata["directory"], STAGED_TOOLS_DIR)
+        self.assertIn("Staged tool: stressapptest at Lava_binaries/stressapptest", output)
+
+    def test_unusable_stressapptest_is_not_offered(self):
+        x86 = elf_header(machine=b"\x3e\x00")
+        for members, reason in (
+                ([], "0 ARM64 ELF of 0 entries: none"),
+                ([("Lava_binaries/stressapptest", x86)], "0 ARM64 ELF of 1 entries: Lava_binaries/stressapptest"),
+                ([("Lava_binaries/stressapptest", b"#!/bin/sh\n".ljust(64))], "0 ARM64 ELF of 1 entries"),
+                ([("Lava_binaries/stressapptest", elf_header(kind=b"\x01\x00"))], "0 ARM64 ELF of 1 entries"),
+                ([("a/stressapptest", elf_header()), ("b/stressapptest", elf_header())], "2 ARM64 ELF of 2 entries"),
+                ([("a b/stressapptest", elf_header())], "1 ARM64 ELF of 1 entries: a b/stressapptest")):
+            with self.subTest(reason=reason):
+                metadata, output = self.inspect([("Lava_binaries/iris_v4l2_test", elf_header()), *members])
+                self.assertEqual(metadata["tools"], {"iris_v4l2_test": STAGED_TOOLS_DIR})
+                self.assertIn(f"Staged tool unavailable: stressapptest, {reason}", output)
+
+    def test_bundle_without_the_video_tool_still_serves_stressapptest(self):
+        metadata, output = self.inspect([("tools/stressapptest", elf_header())])
+        self.assertEqual(metadata["tools"], {"stressapptest": "/home/testkit-media/tools/tools"})
+        self.assertNotIn("directory", metadata)
+
+    def test_duplicate_entries_cannot_replace_an_inspected_tool(self):
+        x86 = elf_header(machine=b"\x3e\x00")
+        for later in ("Lava_binaries/stressapptest", "./Lava_binaries/stressapptest", "Lava_binaries//stressapptest"):
+            with self.subTest(later=later), self.assertRaisesRegex(
+                    ValueError, "entry Lava_binaries/stressapptest occurs more than once"):
+                self.inspect([("Lava_binaries/stressapptest", elf_header()), (later, x86)])
+
+    def test_pins_from_earlier_requests_remain_valid(self):
+        members = [("Lava_binaries/iris_v4l2_test", elf_header()), ("Lava_binaries/stressapptest", elf_header())]
+        current, _ = self.inspect(members)
+        legacy = {key: current[key] for key in ("url", "sha256sum", "bytes", "expanded_bytes", "directory")}
+        self.assertEqual(self.inspect(members, saved={"test_binaries": legacy})[0], current)
+        for key, value in (("sha256sum", "6" * 64), ("directory", "/home/testkit-media/tools/other")):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "media changed since the original attempt"):
+                self.inspect(members, saved={"test_binaries": legacy | {key: value}})
 
 
 if __name__ == "__main__":
