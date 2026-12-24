@@ -19456,11 +19456,27 @@ kernel_seconds_delta_ms() {
 # either value is not a non-negative decimal number.
 # shellcheck disable=SC2317
 decimal_greater_than() {
-    awk -v a="$1" -v b="$2" 'BEGIN {
-        if (a !~ /^[0-9]+(\.[0-9]+)?$/ || b !~ /^[0-9]+(\.[0-9]+)?$/) {
-            exit 1
-        }
-        exit !(a + 0 > b + 0)
+    case "$1$2" in
+        *-*) return 1 ;;
+    esac
+    decimal_compare "$1" gt "$2"
+}
+
+# decimal_compare <a> <op> <b>
+# Compare two decimal numbers, which may be negative, with op lt, le, gt, ge
+# or eq. Returns 0 when the relation holds, 1 when it does not, the op is
+# unknown or a value is not a decimal number.
+# shellcheck disable=SC2317
+decimal_compare() {
+    awk -v a="$1" -v op="$2" -v b="$3" 'BEGIN {
+        if (a !~ /^-?[0-9]+(\.[0-9]+)?$/ || b !~ /^-?[0-9]+(\.[0-9]+)?$/) exit 1
+        a += 0; b += 0
+        if (op == "lt") exit !(a < b)
+        if (op == "le") exit !(a <= b)
+        if (op == "gt") exit !(a > b)
+        if (op == "ge") exit !(a >= b)
+        if (op == "eq") exit !(a == b)
+        exit 1
     }'
 }
 
