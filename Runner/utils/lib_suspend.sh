@@ -273,3 +273,207 @@ suspend_release_power_key() {
     [ "$(suspend_power_key_inhibitor_pid "$2" 2>/dev/null)" = "$1" ] || return 1
     kill "$1" 2>/dev/null
 }
+
+# suspend_fail_counters
+# Prints "<name>=<value>" for every counter of the suspend statistics that
+# counts a failure (fail and failed_*), space separated in name order, so
+# two readings around a cycle compare as strings; read with
+# suspend_read_counter from /sys/power/suspend_stats, else
+# /sys/kernel/debug/suspend_stats. Unreadable counters read "?". Returns 1
+# when neither source lists a counter.
+suspend_fail_counters() {
+    sfc_names=""
+    if [ -d /sys/power/suspend_stats ]; then
+        for sfc_file in /sys/power/suspend_stats/fail /sys/power/suspend_stats/failed_*; do
+            [ -f "$sfc_file" ] && sfc_names="$sfc_names ${sfc_file##*/}"
+        done
+    elif [ -r /sys/kernel/debug/suspend_stats ]; then
+        sfc_names=$(sed -n -e 's/^\(fail\): .*/\1/p' -e 's/^\(failed_[a-z_]*\): .*/\1/p' /sys/kernel/debug/suspend_stats 2>/dev/null | sort | tr '\n' ' ')
+    fi
+    [ -n "$(printf '%s' "$sfc_names" | tr -d ' ')" ] || return 1
+    sfc_out=""
+    for sfc_name in $sfc_names; do
+        sfc_value=$(suspend_read_counter "$sfc_name") || sfc_value="?"
+        sfc_out="${sfc_out:+$sfc_out }$sfc_name=$sfc_value"
+    done
+    printf '%s\n' "$sfc_out"
+}
+
+# suspend_fail_counters_moved BEFORE AFTER
+# Print, space separated, "<name>=<a>-><b>" for each counter of two
+# suspend_fail_counters readings that is readable in both and changed.
+# A counter unreadable ("?") in either reading is not evidence and is
+# skipped. Returns 0 when one moved, 1 when none did.
+suspend_fail_counters_moved() {
+    sfcm_out=$(printf '%s\n%s\n' "$1" "$2" | awk 'NR == 1 { for (i = 1; i <= NF; i++) { split($i, kv, "="); a[kv[1]] = kv[2] } next }
+        { for (i = 1; i <= NF; i++) { split($i, kv, "="); n = kv[1]
+            if ((n in a) && a[n] ~ /^[0-9]+$/ && kv[2] ~ /^[0-9]+$/ && a[n] != kv[2]) printf "%s%s=%s->%s", sep, n, a[n], kv[2]; sep = " " } }')
+    [ -n "$sfcm_out" ] || return 1
+    printf '%s\n' "$sfcm_out"
+}
+
+# suspend_log_cycle_evidence LOG
+# Judge one suspend cycle from its kernel log (records since a mark taken
+# before it), for a kernel whose suspend statistics cannot be read.
+# pm_suspend() logs "PM: suspend entry (<mode>)" and "PM: suspend exit"
+# around enter_state() whether it succeeded or not, so both lines prove
+# only that the cycle ran; a failure is logged by suspend.c ("Some devices
+# failed to suspend", "late/noirq suspend of devices failed"), the PM core
+# ("failed to suspend ...: error <n>", "<callback>(): <fn> returns <n>")
+# and the freezer ("Freezing ... failed|aborted"). Prints "complete" or
+# "failed: <first failure line>". Returns 0 complete, 1 failed, 2 when LOG
+# has no entry and exit pair (unreadable, empty or rotated).
+suspend_log_cycle_evidence() {
+    grep -q 'PM: suspend entry (' "$1" 2>/dev/null && grep -q 'PM: suspend exit' "$1" 2>/dev/null || return 2
+    slce_bad=$(grep -m 1 -E 'Some devices failed to suspend|(late |noirq )?suspend of devices failed|failed to (suspend|resume|freeze|quiesce|thaw|restore|recover)[a-z ]*: error -?[0-9]+|\(\): [^ ]+ returns -?[0-9]+|Freezing [a-z ]+ (failed|aborted) after' "$1" 2>/dev/null)
+    if [ -n "$slce_bad" ]; then
+        printf 'failed: %s\n' "$slce_bad"
+        return 1
+    fi
+    printf 'complete\n'
+}
+
+# suspend_rtc_wake_cycle RTC SECONDS LOG
+# Suspends to RAM in the mode /sys/power/mem_sleep selects and wakes after
+# SECONDS through the alarm of RTC (a class name such as rtc0): with
+# rtcwake when the image has it, else by arming
+# /sys/class/rtc/RTC/wakealarm and writing "mem" to /sys/power/state. The
+# rtcwake or /sys/power/state call is bounded to SECONDS plus 120 s of awake
+# time, so a call that fails to suspend or hangs still ends with a verdict;
+# the timer does not run while the system is suspended, so a board that does
+# not wake cannot be recovered from userspace. The output goes to LOG.
+# Returns 0 when the cycle returned without an error, 1 otherwise, 2 when
+# neither path is usable (no rtcwake and no writable wakealarm).
+suspend_rtc_wake_cycle() {
+    srwc_rtc="$1"
+    srwc_s="$2"
+    srwc_log="$3"
+    if command -v rtcwake >/dev/null 2>&1; then
+        printf 'rtcwake -d %s -m mem -s %s\n' "$srwc_rtc" "$srwc_s" >"$srwc_log"
+        run_with_bounded_timeout "$((srwc_s + 120))" rtcwake -d "$srwc_rtc" -m mem -s "$srwc_s" >>"$srwc_log" 2>&1
+        return
+    fi
+    srwc_alarm="/sys/class/rtc/$srwc_rtc/wakealarm"
+    [ -w "$srwc_alarm" ] || return 2
+    printf 'wakealarm +%s on %s, mem to /sys/power/state\n' "$srwc_s" "$srwc_rtc" >"$srwc_log"
+    { printf '0\n' >"$srwc_alarm"; } 2>>"$srwc_log" || return 1
+    { printf '+%s\n' "$srwc_s" >"$srwc_alarm"; } 2>>"$srwc_log" || return 1
+    # shellcheck disable=SC2016 # The child shell expands its argument.
+    run_with_bounded_timeout "$((srwc_s + 120))" sh -c 'printf "mem\n" >/sys/power/state' >>"$srwc_log" 2>&1 || {
+        printf '0\n' >"$srwc_alarm" 2>/dev/null
+        return 1
+    }
+}
+
+# suspend_mem_sleep_variants MODES
+# Print, space separated, the mem_sleep variants a suspend test cycles
+# through: for MODES "auto" each of s2idle and deep that /sys/power/mem_sleep
+# offers (the selected one, or "default", when it lists neither); otherwise
+# MODES itself. Returns 1, printing the first variant of MODES that is not
+# offered, when one is not.
+suspend_mem_sleep_variants() {
+    if [ "$1" != auto ]; then
+        for smsv_m in $1; do
+            if ! suspend_mem_sleep_offers "$smsv_m"; then
+                printf '%s\n' "$smsv_m"
+                return 1
+            fi
+        done
+        printf '%s\n' "$1"
+        return 0
+    fi
+    smsv_out=""
+    for smsv_m in s2idle deep; do
+        if suspend_mem_sleep_offers "$smsv_m"; then
+            smsv_out="${smsv_out:+$smsv_out }$smsv_m"
+        fi
+    done
+    [ -n "$smsv_out" ] || smsv_out=$(suspend_selected_mem_sleep 2>/dev/null || printf 'default\n')
+    printf '%s\n' "$smsv_out"
+}
+
+# suspend_rtc_alarm_select DEV
+# Print the class name (such as rtc0) of the RTC whose alarm wakes the board
+# for suspend_rtc_wake_cycle: DEV (/dev/rtcN), or for DEV "auto" the RTC
+# rtc_select_device picks when it has a wakealarm, else the first RTC with a
+# wakealarm. Runs rtc_capture_inventory itself when its counters are unset.
+# Returns 1 when DEV is not an RTC character device, 2 when the chosen RTC
+# has no wakealarm or none has one.
+suspend_rtc_alarm_select() {
+    [ -n "${RTC_USABLE_COUNT:-}" ] || rtc_capture_inventory /dev/null >/dev/null 2>&1 || :
+    sras_name=""
+    if [ "$1" != auto ]; then
+        rtc_select_device "$1" >/dev/null 2>&1 || return 1
+        sras_name=${SELECTED_RTC##*/}
+    elif rtc_select_device auto >/dev/null 2>&1 && [ -e "/sys/class/rtc/${SELECTED_RTC##*/}/wakealarm" ]; then
+        sras_name=${SELECTED_RTC##*/}
+    else
+        for sras_r in /sys/class/rtc/rtc*; do
+            [ -e "$sras_r/wakealarm" ] || continue
+            sras_name=${sras_r##*/}
+            break
+        done
+    fi
+    [ -n "$sras_name" ] && [ -e "/sys/class/rtc/$sras_name/wakealarm" ] || return 2
+    printf '%s\n' "$sras_name"
+}
+
+# suspend_rtc_wake_cycle_checked RTC SECONDS PREFIX
+# Run suspend_rtc_wake_cycle (output in PREFIX-suspend.log) and judge the
+# cycle from the kernel's own accounting: the success counter must grow by
+# one and no readable failure counter (suspend_fail_counters) may move,
+# read with suspend_read_counter. An unreadable counter is not evidence:
+# without a readable success counter the cycle is judged from its kernel
+# log instead (suspend_log_cycle_evidence). The kernel log of the cycle
+# goes to PREFIX-kernel.log, and for a cycle that did not complete its PM
+# lines to PREFIX-pm.log. Sets SUSPEND_CYCLE_ENTRY to the variant the
+# kernel logged (suspend_entry_mode, "unlogged" without one),
+# SUSPEND_CYCLE_MARK to the kernel_log_mark taken before it (for a caller's
+# own kernel log judgement), SUSPEND_CYCLE_SECONDS to the time the call
+# took and SUSPEND_CYCLE_NOTE to "rc=<n> success <a>-><b> entry=<mode>
+# fail_counters=[<before>] -> [<after>] evidence=<suspend_stats|kernel-log|
+# none>[ <detail>]". Returns 0 when the cycle completed, 1 when it did not,
+# 2 when the call returned 0 but neither the counters nor the kernel log
+# can tell whether it completed.
+# shellcheck disable=SC2034 # SUSPEND_CYCLE_* are this helper's output.
+suspend_rtc_wake_cycle_checked() {
+    srwcc_ok0=$(suspend_read_counter success || echo "?")
+    srwcc_fail0=$(suspend_fail_counters || echo "unavailable")
+    srwcc_mark=$(kernel_log_mark 2>/dev/null || printf '0\n')
+    SUSPEND_CYCLE_MARK=$srwcc_mark
+    srwcc_t0=$(get_monotonic_seconds)
+    srwcc_rc=0
+    suspend_rtc_wake_cycle "$1" "$2" "$3-suspend.log" || srwcc_rc=$?
+    SUSPEND_CYCLE_SECONDS=$(($(get_monotonic_seconds) - srwcc_t0))
+    srwcc_ok1=$(suspend_read_counter success || echo "?")
+    srwcc_fail1=$(suspend_fail_counters || echo "unavailable")
+    kernel_log_since "$srwcc_mark" "$3-kernel.log" 2>/dev/null || : >"$3-kernel.log"
+    SUSPEND_CYCLE_ENTRY=$(suspend_entry_mode "$3-kernel.log" 2>/dev/null || echo unlogged)
+    SUSPEND_CYCLE_NOTE="rc=$srwcc_rc success $srwcc_ok0->$srwcc_ok1 entry=$SUSPEND_CYCLE_ENTRY fail_counters=[$srwcc_fail0] -> [$srwcc_fail1]"
+    srwcc_ret=1
+    if is_unsigned_number "$srwcc_ok0" && is_unsigned_number "$srwcc_ok1"; then
+        SUSPEND_CYCLE_NOTE="$SUSPEND_CYCLE_NOTE evidence=suspend_stats"
+        if srwcc_moved=$(suspend_fail_counters_moved "$srwcc_fail0" "$srwcc_fail1"); then
+            SUSPEND_CYCLE_NOTE="$SUSPEND_CYCLE_NOTE moved=[$srwcc_moved]"
+        elif [ "$srwcc_rc" -eq 0 ] && [ "$srwcc_ok1" -eq $((srwcc_ok0 + 1)) ]; then
+            srwcc_ret=0
+        fi
+    else
+        srwcc_ev_rc=0
+        srwcc_ev=$(suspend_log_cycle_evidence "$3-kernel.log") || srwcc_ev_rc=$?
+        case "$srwcc_ev_rc" in
+            0)
+                SUSPEND_CYCLE_NOTE="$SUSPEND_CYCLE_NOTE evidence=kernel-log 'PM: suspend entry' and 'PM: suspend exit' with no failure line"
+                [ "$srwcc_rc" -ne 0 ] || srwcc_ret=0
+                ;;
+            1) SUSPEND_CYCLE_NOTE="$SUSPEND_CYCLE_NOTE evidence=kernel-log $srwcc_ev" ;;
+            *)
+                SUSPEND_CYCLE_NOTE="$SUSPEND_CYCLE_NOTE evidence=none (no readable suspend_stats success counter and no 'PM: suspend entry'/'PM: suspend exit' pair in the kernel log)"
+                [ "$srwcc_rc" -ne 0 ] || srwcc_ret=2
+                ;;
+        esac
+    fi
+    [ "$srwcc_ret" -eq 0 ] && return 0
+    grep -E 'PM: |Freezing|suspend|resume' "$3-kernel.log" 2>/dev/null | tail -n 20 >"$3-pm.log" || :
+    return "$srwcc_ret"
+}
