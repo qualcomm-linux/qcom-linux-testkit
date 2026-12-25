@@ -1,0 +1,54 @@
+metadata:
+  name: Video_V4L2_Encode_Error_Resilience_KPI
+  format: Lava-Test Test Definition 1.0
+  description: >
+    Encode throughput KPI of the V4L2 encoder with multi-slice enabled: one warm-up and several samples per codec and resolution, median, min and max frames per second reported in a table under results. Base and overlay builds.
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Multimedia/Video
+  requirements:
+    - PR03151
+    - PR03290
+    - PR03301
+    - PR05288
+    - PR13444
+    - PR13445
+    - PR13446
+    - PR29732
+    - PR41684
+    - PR43075
+params:
+  # Optional iris_v4l2_test path and staged fallback directory, an installed tool takes precedence.
+  APP: null
+  APP_FALLBACK_DIR: "/home/testkit-media/tools/Lava_binaries"
+  # codec list
+  CODECS: "avc hevc"
+  # WxH list
+  RESOLUTIONS: "320x240 1280x720"
+  # frames per encode, raise to 120 or more for a stable rate
+  FRAMES: "30"
+  # slices per frame
+  SLICES_TARGET: "4"
+  # reported samples after one warm-up
+  SAMPLES: "5"
+  # optional median goal in frames per second, unset = none
+  MIN_FPS: ""
+  # per-encode deadline in seconds
+  TIMEOUT: "120"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_V4L2_Encode_Error_Resilience_KPI
+    - |
+      ./run.sh ${APP:+--app "${APP}"} ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} \
+        ${CODECS:+--codecs "${CODECS}"} \
+        ${RESOLUTIONS:+--resolutions "${RESOLUTIONS}"} \
+        ${FRAMES:+--frames "${FRAMES}"} \
+        ${SLICES_TARGET:+--slices-target "${SLICES_TARGET}"} \
+        ${SAMPLES:+--samples "${SAMPLES}"} \
+        ${MIN_FPS:+--min-fps "${MIN_FPS}"} \
+        ${TIMEOUT:+--timeout "${TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_V4L2_Encode_Error_Resilience_KPI.res
