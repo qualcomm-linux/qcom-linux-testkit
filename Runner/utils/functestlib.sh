@@ -17995,8 +17995,13 @@ cpu_hotplug_scan_kernel_faults() {
         "$1" >"$2" 2>/dev/null
     kernel_log_filter_faults "$1" "$chskf_stack" >>"$2" 2>/dev/null || true
     if [ -n "${3:-}" ]; then
-        grep -E 'BUG:|WARNING:|Oops|Internal error:|Unable to handle kernel|Kernel panic|kernel BUG at' "$1" 2>/dev/null |
-            grep -vxF -f "$2" >"$3" 2>/dev/null || true
+        # busybox grep -v -f with an empty pattern file selects no line.
+        if [ -s "$2" ]; then
+            grep -E 'BUG:|WARNING:|Oops|Internal error:|Unable to handle kernel|Kernel panic|kernel BUG at' "$1" 2>/dev/null |
+                grep -vxF -f "$2" >"$3" 2>/dev/null || true
+        else
+            grep -E 'BUG:|WARNING:|Oops|Internal error:|Unable to handle kernel|Kernel panic|kernel BUG at' "$1" >"$3" 2>/dev/null || true
+        fi
     fi
     [ -s "$2" ]
 }
