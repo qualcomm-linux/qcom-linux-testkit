@@ -13,6 +13,12 @@ through ctypes:
                            level, exit 0 when the routines can run
   elfnote PATH...          print the GNU property BTI and PAC markings of ELF
                            files
+  cpu-features             read the EL0 ID register view with MRS on every
+                           CPU and check it against the HWCAPs, /proc/cpuinfo,
+                           sysfs identification registers, SVE/SME vector
+                           instructions, PACIA without PAuth and a default
+                           KVM vCPU, printing a "check <name> <status>" line
+                           per assertion
   atomic-init FILE         create a zeroed shared counter page
   atomic-worker            increment the shared counter N times with LSE
                            LDADDAL, LSE CASAL, LL/SC LDAXR/STLXR or the kernel
@@ -296,7 +302,44 @@ ROUTINES = {
         0xd5380640,  # mrs x0, id_aa64isar2_el1
         0xd65f03c0,  # ret
     ),
+    "sve_rdvl": (
+        0xd503245f,  # bti c
+        0x04bf5020,  # rdvl x0, #1
+        0xd65f03c0,  # ret
+    ),
+    "sme_rdsvl": (
+        0xd503245f,  # bti c
+        0x04bf5820,  # rdsvl x0, #1
+        0xd65f03c0,  # ret
+    ),
 }
+
+# Registers of the ID space (op0 3, op1 0, CRn 0) that the kernel emulates
+# for EL0, see Documentation/arch/arm64/cpu-feature-registers.rst, as (name,
+# CRm, op2). "mrs x0, <register>" is 0xd5380000 | CRm << 8 | op2 << 5, the
+# words GNU as emits for these names. Each gets a routine mrs_<name>.
+ID_REGISTERS = (
+    ("MIDR_EL1", 0, 0),
+    ("MPIDR_EL1", 0, 5),
+    ("REVIDR_EL1", 0, 6),
+    ("ID_AA64PFR0_EL1", 4, 0),
+    ("ID_AA64PFR1_EL1", 4, 1),
+    ("ID_AA64ZFR0_EL1", 4, 4),
+    ("ID_AA64SMFR0_EL1", 4, 5),
+    ("ID_AA64DFR0_EL1", 5, 0),
+    ("ID_AA64ISAR0_EL1", 6, 0),
+    ("ID_AA64ISAR1_EL1", 6, 1),
+    ("ID_AA64ISAR2_EL1", 6, 2),
+    ("ID_AA64MMFR0_EL1", 7, 0),
+    ("ID_AA64MMFR1_EL1", 7, 1),
+    ("ID_AA64MMFR2_EL1", 7, 2),
+)
+for _name, _crm, _op2 in ID_REGISTERS:
+    ROUTINES["mrs_" + _name.lower()] = (
+        0xd503245f,  # bti c
+        0xd5380000 | _crm << 8 | _op2 << 5,  # mrs x0, <register>
+        0xd65f03c0,  # ret
+    )
 
 # Routine contracts (AAPCS64 arguments x0, x1, x2, result x0):
 #   ret42, nolanding42()                  -> 42, nolanding42 has no landing pad
@@ -329,6 +372,10 @@ ROUTINES = {
 #   read_isar1(), read_isar2()            MRS ID_AA64ISAR1_EL1 or
 #                                         ID_AA64ISAR2_EL1, emulated by the
 #                                         kernel for EL0
+#   mrs_<register>()                      MRS of one ID_REGISTERS entry
+#   sve_rdvl(), sme_rdsvl()               the SVE or streaming SVE vector
+#                                         length in bytes, SIGILL without
+#                                         SVE or SME
 
 PROT_READ = 0x1
 PROT_WRITE = 0x2
@@ -372,6 +419,11 @@ LIBC.getauxval.restype = ctypes.c_ulong
 LIBC.getauxval.argtypes = [ctypes.c_ulong]
 LIBC.sched_getcpu.restype = ctypes.c_int
 LIBC.sched_getcpu.argtypes = []
+LIBC.prctl.restype = ctypes.c_int
+LIBC.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,
+                       ctypes.c_ulong, ctypes.c_ulong]
+LIBC.ioctl.restype = ctypes.c_int
+LIBC.ioctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p]
 MAP_FAILED = ctypes.c_void_p(-1).value
 
 U64 = ctypes.c_uint64
@@ -511,7 +563,7 @@ def trap_name(status):
 
 def cpu_list(text):
     cpus = []
-    for part in text.split(","):
+    for part in text.replace(" ", ",").replace("\n", ",").split(","):
         part = part.strip()
         if not part:
             continue
@@ -1140,6 +1192,408 @@ def cmd_bti_kpi(args):
     return 0
 
 
+# --------------------------------------------------------------- CPU features
+
+HWCAP_SVE = 1 << 22
+HWCAP2_SME = 1 << 23
+PR_SVE_GET_VL = 51
+PR_SME_GET_VL = 64
+PR_VL_LEN_MASK = 0xFFFF
+MPIDR_EMULATED = 1 << 31
+
+# HWCAPs derived from one ID register field, from arm64_elf_hwcaps[] in
+# arch/arm64/kernel/cpufeature.c: (name in /proc/cpuinfo, AT_HWCAP word 1 or
+# 2, bit, register, lowest field bit, signed field, minimum). The kernel sets
+# the HWCAP when the sanitised field is at least the minimum, and the same
+# field is visible in the EL0 view of the register.
+HWCAP_FIELDS = (
+    ("fp", 1, 0, "ID_AA64PFR0_EL1", 16, True, 0),
+    ("asimd", 1, 1, "ID_AA64PFR0_EL1", 20, True, 0),
+    ("aes", 1, 3, "ID_AA64ISAR0_EL1", 4, False, 1),
+    ("pmull", 1, 4, "ID_AA64ISAR0_EL1", 4, False, 2),
+    ("sha1", 1, 5, "ID_AA64ISAR0_EL1", 8, False, 1),
+    ("sha2", 1, 6, "ID_AA64ISAR0_EL1", 12, False, 1),
+    ("crc32", 1, 7, "ID_AA64ISAR0_EL1", 16, False, 1),
+    ("atomics", 1, 8, "ID_AA64ISAR0_EL1", 20, False, 2),
+    ("fphp", 1, 9, "ID_AA64PFR0_EL1", 16, True, 1),
+    ("asimdhp", 1, 10, "ID_AA64PFR0_EL1", 20, True, 1),
+    ("asimdrdm", 1, 12, "ID_AA64ISAR0_EL1", 28, False, 1),
+    ("jscvt", 1, 13, "ID_AA64ISAR1_EL1", 12, False, 1),
+    ("fcma", 1, 14, "ID_AA64ISAR1_EL1", 16, False, 1),
+    ("lrcpc", 1, 15, "ID_AA64ISAR1_EL1", 20, False, 1),
+    ("dcpop", 1, 16, "ID_AA64ISAR1_EL1", 0, False, 1),
+    ("sha3", 1, 17, "ID_AA64ISAR0_EL1", 32, False, 1),
+    ("sm3", 1, 18, "ID_AA64ISAR0_EL1", 36, False, 1),
+    ("sm4", 1, 19, "ID_AA64ISAR0_EL1", 40, False, 1),
+    ("asimddp", 1, 20, "ID_AA64ISAR0_EL1", 44, False, 1),
+    ("sha512", 1, 21, "ID_AA64ISAR0_EL1", 12, False, 2),
+    ("sve", 1, 22, "ID_AA64PFR0_EL1", 32, False, 1),
+    ("asimdfhm", 1, 23, "ID_AA64ISAR0_EL1", 48, False, 1),
+    ("dit", 1, 24, "ID_AA64PFR0_EL1", 48, False, 1),
+    ("uscat", 1, 25, "ID_AA64MMFR2_EL1", 32, False, 1),
+    ("ilrcpc", 1, 26, "ID_AA64ISAR1_EL1", 20, False, 2),
+    ("flagm", 1, 27, "ID_AA64ISAR0_EL1", 52, False, 1),
+    ("ssbs", 1, 28, "ID_AA64PFR1_EL1", 4, False, 2),
+    ("sb", 1, 29, "ID_AA64ISAR1_EL1", 36, False, 1),
+    ("dcpodp", 2, 0, "ID_AA64ISAR1_EL1", 0, False, 2),
+    ("flagm2", 2, 7, "ID_AA64ISAR0_EL1", 52, False, 2),
+    ("frint", 2, 8, "ID_AA64ISAR1_EL1", 32, False, 1),
+    ("i8mm", 2, 13, "ID_AA64ISAR1_EL1", 52, False, 1),
+    ("bf16", 2, 14, "ID_AA64ISAR1_EL1", 44, False, 1),
+    ("dgh", 2, 15, "ID_AA64ISAR1_EL1", 48, False, 1),
+    ("rng", 2, 16, "ID_AA64ISAR0_EL1", 60, False, 1),
+    ("bti", 2, 17, "ID_AA64PFR1_EL1", 0, False, 1),
+    ("ecv", 2, 19, "ID_AA64MMFR0_EL1", 60, False, 1),
+    ("afp", 2, 20, "ID_AA64MMFR1_EL1", 44, False, 1),
+    ("sme", 2, 23, "ID_AA64PFR1_EL1", 24, False, 1),
+)
+
+# PACA and PACG are set when any of their fields is implemented.
+HWCAP_ANY_FIELDS = (
+    ("paca", 1, 30, (("ID_AA64ISAR1_EL1", 4), ("ID_AA64ISAR1_EL1", 8), ("ID_AA64ISAR2_EL1", 12))),
+    ("pacg", 1, 31, (("ID_AA64ISAR1_EL1", 24), ("ID_AA64ISAR1_EL1", 28), ("ID_AA64ISAR2_EL1", 8))),
+)
+
+# Fields the kernel hides from EL0 (FTR_HIDDEN with safe value 0), so the
+# emulated read must return 0 whatever the CPU implements.
+MASKED_FIELDS = (
+    ("ID_AA64ISAR0_EL1", 56, "TLB"),
+    ("ID_AA64MMFR0_EL1", 56, "FGT"),
+    ("ID_AA64MMFR0_EL1", 44, "EXS"),
+    ("ID_AA64MMFR2_EL1", 40, "FWB"),
+    ("ID_AA64MMFR2_EL1", 36, "IDS"),
+    ("ID_AA64MMFR2_EL1", 24, "NV"),
+)
+
+# Not compared between a KVM guest and the host EL0 view: errata workarounds
+# clear the BF16 and SSBS user view only (user_feature_fixup()), and the host
+# shows SVE, SME and BTI only when its kernel is built with them
+# (FTR_VISIBLE_IF_IS_ENABLED), while a guest may still see the CPU's fields.
+KVM_UNCOMPARED_HWCAPS = ("bf16", "ssbs", "sve", "sme", "bti")
+
+# arm64 KVM ioctls and the KVM_REG_ARM64 | KVM_REG_SIZE_U64 |
+# KVM_REG_ARM64_SYSREG register id of op0 3, op1 0, CRn 0.
+KVM_GET_API_VERSION = 0xAE00
+KVM_CREATE_VM = 0xAE01
+KVM_CREATE_VCPU = 0xAE41
+KVM_ARM_VCPU_INIT = 0x4020AEAE
+KVM_ARM_PREFERRED_TARGET = 0x8020AEAF
+KVM_GET_ONE_REG = 0x4010AEAB
+KVM_SYSREG_ID = 0x6030000000130000 | 3 << 14
+
+
+def field(value, low, signed=False):
+    raw = (value >> low) & 0xF
+    return raw - 16 if signed and raw >= 8 else raw
+
+
+def check(name, status, message):
+    print("check %s %s %s" % (name, status, message), flush=True)
+    return status
+
+
+def read_id_view(code, cpus):
+    """MRS every ID_REGISTERS entry on each CPU, in a trap child so that a
+    read the kernel does not emulate is reported, not fatal. Return
+    {cpu: {register: value}} and the CPUs that failed with their reason."""
+    names = [name for name, _, _ in ID_REGISTERS]
+    calls = [code.fn(FN_U64, "mrs_" + name.lower()) for name in names]
+    shared = mmap.mmap(-1, PAGE)
+    views, errors = {}, {}
+
+    def read_all():
+        struct.pack_into("<q", shared, 0, LIBC.sched_getcpu())
+        for index, call in enumerate(calls):
+            struct.pack_into("<q", shared, 8, index)
+            struct.pack_into("<Q", shared, 24 + 8 * index, call())
+        struct.pack_into("<q", shared, 8, len(calls))
+        struct.pack_into("<q", shared, 16, LIBC.sched_getcpu())
+        return 0
+
+    for cpu in cpus:
+        shared[:] = b"\xff" * PAGE
+        status = run_trap_child(code, read_all, cpu, expect=0)
+        before, done, after = struct.unpack_from("<qqq", shared, 0)
+        if status != 0:
+            where = names[done] if 0 <= done < len(names) else "setup"
+            errors[cpu] = "MRS %s %s" % (where, trap_name(status))
+            continue
+        if before != cpu or after != cpu:
+            errors[cpu] = "pinned reads ran on CPU%d and CPU%d" % (before, after)
+            continue
+        views[cpu] = dict(zip(names, struct.unpack_from("<%dQ" % len(names), shared, 24)))
+    del shared
+    return views, errors
+
+
+def read_cpuinfo(path):
+    """Return {cpu: {key: value}} from the per-processor blocks."""
+    blocks, current = {}, None
+    with open(path) as handle:
+        for line in handle:
+            key, sep, value = line.partition(":")
+            if not sep:
+                continue
+            key, value = key.strip(), value.strip()
+            if key == "processor" and value.isdigit():
+                current = blocks.setdefault(int(value), {})
+            elif current is not None:
+                current[key] = value
+    return blocks
+
+
+def read_sysfs_identification(root, cpu):
+    regs = {}
+    for name in ("midr_el1", "revidr_el1"):
+        path = os.path.join(root, "cpu%d" % cpu, "regs", "identification", name)
+        try:
+            with open(path) as handle:
+                regs[name] = handle.read().strip()
+        except OSError:
+            pass
+    return regs
+
+
+def check_identification(views, cpuinfo, sysfs_root):
+    bad, sysfs_cpus = [], 0
+    for cpu, view in sorted(views.items()):
+        midr = view["MIDR_EL1"]
+        print("ident cpu%d MIDR_EL1 0x%016x MPIDR_EL1 0x%016x REVIDR_EL1 0x%016x" % (
+            cpu, midr, view["MPIDR_EL1"], view["REVIDR_EL1"]))
+        if view["MPIDR_EL1"] != MPIDR_EMULATED:
+            bad.append("CPU%d MPIDR_EL1=0x%x, the kernel emulates 0x%x" % (cpu, view["MPIDR_EL1"], MPIDR_EMULATED))
+        if view["REVIDR_EL1"] != 0:
+            bad.append("CPU%d REVIDR_EL1=0x%x, the kernel emulates 0" % (cpu, view["REVIDR_EL1"]))
+        info = cpuinfo.get(cpu, {})
+        want = (("CPU implementer", midr >> 24 & 0xFF), ("CPU variant", midr >> 20 & 0xF),
+                ("CPU part", midr >> 4 & 0xFFF), ("CPU revision", midr & 0xF))
+        for key, value in want:
+            try:
+                got = int(info[key], 0)
+            except (KeyError, ValueError):
+                bad.append("CPU%d /proc/cpuinfo has no readable '%s'" % (cpu, key))
+                continue
+            if got != value:
+                bad.append("CPU%d /proc/cpuinfo %s=0x%x, MRS MIDR_EL1 gives 0x%x" % (cpu, key, got, value))
+        regs = read_sysfs_identification(sysfs_root, cpu)
+        if not regs:
+            continue
+        sysfs_cpus += 1
+        print("sysfs cpu%d midr_el1 %s revidr_el1 %s" % (
+            cpu, regs.get("midr_el1", "missing"), regs.get("revidr_el1", "missing")))
+        for name, text in sorted(regs.items()):
+            try:
+                value = int(text, 16)
+            except ValueError:
+                bad.append("CPU%d sysfs %s=%r is not hexadecimal" % (cpu, name, text))
+                continue
+            if name == "midr_el1" and value != midr:
+                bad.append("CPU%d sysfs midr_el1=0x%x, MRS MIDR_EL1 pinned to it gives 0x%x" % (cpu, value, midr))
+        if len(regs) != 2:
+            bad.append("CPU%d exports only %s under regs/identification" % (cpu, ",".join(sorted(regs))))
+    if bad:
+        return check("identification", "FAIL", "; ".join(bad[:6]))
+    return check("identification", "PASS", "MRS MIDR_EL1 pinned to each of %d CPUs matches /proc/cpuinfo%s, MPIDR_EL1 and REVIDR_EL1 read the emulated 0x%x and 0" % (
+        len(views), " and sysfs on %d CPUs" % sysfs_cpus if sysfs_cpus else " (no sysfs regs/identification)",
+        MPIDR_EMULATED))
+
+
+def check_hwcaps(view, cap, cap2, cpuinfo):
+    words = {1: cap, 2: cap2}
+    rows, bad, flagged = [], [], 0
+    for name, word, bit, reg, low, signed, minimum in HWCAP_FIELDS:
+        value = field(view[reg], low, signed)
+        rows.append((name, word, bit, "%s[%d:%d]=%d min=%d" % (reg, low + 3, low, value, minimum), int(value >= minimum)))
+    for name, word, bit, sources in HWCAP_ANY_FIELDS:
+        values = [field(view[reg], low) for reg, low in sources]
+        text = " ".join("%s[%d:%d]=%d" % (reg, low + 3, low, v) for (reg, low), v in zip(sources, values))
+        rows.append((name, word, bit, text + " min=1(any)", int(max(values) >= 1)))
+    cpu_flags = {cpu: set(info.get("Features", "").split()) for cpu, info in cpuinfo.items()}
+    for name, word, bit, text, expect in rows:
+        have = (words[word] >> bit) & 1
+        listed = sorted(cpu for cpu, flags in cpu_flags.items() if name in flags)
+        if not cpu_flags:
+            shown = "unknown"
+        elif len(listed) == len(cpu_flags):
+            shown = "1"
+        elif not listed:
+            shown = "0"
+        else:
+            shown = "mixed"
+        verdict = "ok" if have == expect and shown in ("unknown", str(have)) else "FAIL"
+        print("field %s hwcap%s bit %d %s expect=%d hwcap=%d cpuinfo=%s %s" % (
+            name, "" if word == 1 else "2", bit, text, expect, have, shown, verdict))
+        if have != expect:
+            bad.append("%s HWCAP=%d but %s" % (name, have, text))
+        if shown not in ("unknown", str(have)):
+            flagged += 1
+            bad.append("%s HWCAP=%d but /proc/cpuinfo lists it on CPUs %s of %d" % (
+                name, have, ",".join(str(c) for c in listed) or "none", len(cpu_flags)))
+    status = "FAIL" if bad else "PASS"
+    message = "; ".join(bad[:6]) if bad else "%d HWCAP bits agree with the EL0 ID register fields and /proc/cpuinfo Features on %d CPUs" % (len(rows), len(cpu_flags))
+    return check("hwcap-fields", status, message)
+
+
+def check_masked(view):
+    bad = ["%s.%s[%d:%d]=%d" % (reg, name, low + 3, low, field(view[reg], low))
+           for reg, low, name in MASKED_FIELDS if field(view[reg], low)]
+    if bad:
+        return check("masked-fields", "FAIL", "EL0 view exposes fields the kernel hides: " + ", ".join(bad))
+    return check("masked-fields", "PASS", "%d hidden system fields read as 0 in the EL0 view" % len(MASKED_FIELDS))
+
+
+def vector_check(code, cpus, name, present, prctl_op, routine, instruction):
+    vl = LIBC.prctl(prctl_op, 0, 0, 0, 0)
+    vl = vl & PR_VL_LEN_MASK if vl >= 0 else None
+    print("vec %s hwcap=%d prctl_vl=%s" % (name, present, vl if vl is not None else "none"))
+    bad = []
+    call = code.fn(FN_U64, routine)
+    if present and not vl:
+        bad.append("the %s HWCAP is set but prctl reports no vector length" % name)
+    if not present and vl is not None:
+        bad.append("prctl reports %s vector length %d without the %s HWCAP" % (name, vl, name))
+    for cpu in cpus:
+        if present:
+            if pin(cpu) != cpu:
+                bad.append("could not run on CPU%d" % cpu)
+                continue
+            got = call()
+            print("vec cpu%d %s exit %d" % (cpu, instruction, got))
+            if got != vl:
+                bad.append("CPU%d %s=%d, prctl vector length %s" % (cpu, instruction, got, vl))
+        else:
+            status = run_trap_child(code, call, cpu)
+            print("vec cpu%d %s %s" % (cpu, instruction, "signal %d" % (status // 16) if 16 * SIGILL <= status < 16 * (SIGILL + 1) else trap_name(status)))
+            if not 16 * SIGILL <= status < 16 * (SIGILL + 1):
+                bad.append("CPU%d %s without the %s HWCAP: %s, not SIGILL" % (cpu, instruction, name, trap_name(status)))
+    if bad:
+        return check("vector-" + name, "FAIL", "; ".join(bad[:6]))
+    if present:
+        return check("vector-" + name, "PASS", "%s on %d CPUs returns the prctl vector length %d bytes" % (instruction, len(cpus), vl))
+    return check("vector-" + name, "PASS", "%s raises SIGILL on %d CPUs, matching the absent %s HWCAP and ID field" % (instruction, len(cpus), name))
+
+
+def check_pac_absent(code, cpus):
+    """Without the paca HWCAP, PACIA must trap (no PAuth) or leave the
+    pointer unchanged (keys disabled by the kernel) on every CPU."""
+    pointer, modifier = PAC_PTRS[0], PAC_MODS[0]
+    sign = code.fn(FN_U64_U64_U64, "pac_sign")
+    bad = []
+    for cpu in cpus:
+        status = run_trap_child(code, lambda: sign(pointer, modifier), cpu, expect=pointer)
+        print("pac-absent cpu%d pacia %s" % (cpu, trap_name(status)))
+        if status == WRONG_VALUE:
+            bad.append("CPU%d signs pointers with PACIA although paca is not exposed" % cpu)
+        elif status != 0 and not 16 * SIGILL <= status < 16 * (SIGILL + 1):
+            bad.append("CPU%d PACIA %s" % (cpu, trap_name(status)))
+    if bad:
+        return check("pac-absent", "FAIL", "; ".join(bad[:6]))
+    return check("pac-absent", "PASS", "PACIA signs nothing on %d CPUs without the paca HWCAP" % len(cpus))
+
+
+def kvm_ioctl(fd, request, arg, what):
+    rc = LIBC.ioctl(fd, request, arg)
+    if rc < 0:
+        raise fail_errno(what)
+    return rc
+
+
+def kvm_id_view(path):
+    """Create a VM with one default vCPU and read its ID_AA64 registers."""
+    fds = []
+    try:
+        try:
+            fds.append(os.open(path, os.O_RDWR | os.O_CLOEXEC))
+        except OSError as exc:
+            raise ClientError("cannot open %s: %s" % (path, exc.strerror)) from exc
+        version = kvm_ioctl(fds[0], KVM_GET_API_VERSION, None, "KVM_GET_API_VERSION")
+        fds.append(kvm_ioctl(fds[0], KVM_CREATE_VM, None, "KVM_CREATE_VM"))
+        init = (ctypes.c_uint32 * 8)()
+        kvm_ioctl(fds[1], KVM_ARM_PREFERRED_TARGET, ctypes.addressof(init), "KVM_ARM_PREFERRED_TARGET")
+        fds.append(kvm_ioctl(fds[1], KVM_CREATE_VCPU, None, "KVM_CREATE_VCPU"))
+        kvm_ioctl(fds[2], KVM_ARM_VCPU_INIT, ctypes.addressof(init), "KVM_ARM_VCPU_INIT target %d" % init[0])
+        value = U64()
+        one = (U64 * 2)()
+        view = {}
+        for name, crm, op2 in ID_REGISTERS:
+            if not name.startswith("ID_AA64"):
+                continue
+            one[0] = KVM_SYSREG_ID | crm << 3 | op2
+            one[1] = ctypes.addressof(value)
+            kvm_ioctl(fds[2], KVM_GET_ONE_REG, ctypes.addressof(one), "KVM_GET_ONE_REG %s" % name)
+            view[name] = value.value
+        return version, init[0], view
+    finally:
+        for fd in reversed(fds):
+            os.close(fd)
+
+
+def check_kvm(path, host):
+    if not os.path.exists(path):
+        return check("kvm", "SKIP", "%s is absent, the kernel runs without KVM (for example under a hypervisor), no guest ID register view to compare" % path)
+    if not os.access(path, os.R_OK | os.W_OK):
+        return check("kvm", "SKIP", "%s is not read-write for uid %d, run as root for the KVM vCPU view" % (path, os.getuid()))
+    try:
+        version, target, guest = kvm_id_view(path)
+    except ClientError as exc:
+        return check("kvm", "FAIL", "%s is present but a default vCPU ID register view could not be read: %s" % (path, exc))
+    print("kvm api=%d target=%d" % (version, target))
+    for name in sorted(guest):
+        print("kvm %s 0x%016x" % (name, guest[name]))
+    bad = []
+    for name, _, _, reg, low, signed, _ in HWCAP_FIELDS:
+        if name in KVM_UNCOMPARED_HWCAPS:
+            continue
+        g, h = field(guest[reg], low, signed), field(host[reg], low, signed)
+        if g > h:
+            bad.append("%s %s[%d:%d] guest=%d host=%d" % (name, reg, low + 3, low, g, h))
+    if bad:
+        return check("kvm", "FAIL", "a default vCPU advertises features the host lacks: " + ", ".join(bad[:8]))
+    return check("kvm", "PASS", "default vCPU (target %d) ID registers read through KVM_GET_ONE_REG expose no feature above the host EL0 view" % target)
+
+
+def cmd_cpu_features(args):
+    cap, cap2 = hwcaps()
+    print("idregs 1")
+    print("hwcap 0x%016x hwcap2 0x%016x cpuid=%d" % (cap, cap2, bool(cap & HWCAP_CPUID)))
+    if not cap & HWCAP_CPUID:
+        check("emulation", "SKIP", "the cpuid HWCAP is not set, the kernel does not emulate EL0 ID register reads")
+        return 0
+    code = Code(args.workdir)
+    allowed = os.sched_getaffinity(0)
+    wanted = cpu_list(args.cpus)
+    cpus = [cpu for cpu in wanted if cpu in allowed]
+    excluded = [cpu for cpu in wanted if cpu not in allowed]
+    print("cpus visited=%s excluded=%s" % (",".join(map(str, cpus)) or "none", ",".join(map(str, excluded)) or "none"))
+    if not cpus:
+        raise ClientError("none of the CPUs %s is in this task's affinity mask" % args.cpus)
+    views, errors = read_id_view(code, cpus)
+    for cpu in cpus:
+        for name, value in sorted(views.get(cpu, {}).items()):
+            if name.startswith("ID_AA64"):
+                print("el0 cpu%d %s 0x%016x" % (cpu, name, value))
+    results = []
+    if errors:
+        results.append(check("emulation", "FAIL", "; ".join("CPU%d %s" % item for item in sorted(errors.items()))))
+    else:
+        results.append(check("emulation", "PASS", "%d emulated ID registers read with MRS on each of %d CPUs" % (len(ID_REGISTERS), len(cpus))))
+    if views:
+        cpuinfo = read_cpuinfo(args.cpuinfo)
+        host = views[min(views)]
+        results.append(check_identification(views, cpuinfo, args.sysfs))
+        results.append(check_hwcaps(host, cap, cap2, {cpu: cpuinfo.get(cpu, {}) for cpu in views}))
+        results.append(check_masked(host))
+        good = sorted(views)
+        results.append(vector_check(code, good, "sve", bool(cap & HWCAP_SVE), PR_SVE_GET_VL, "sve_rdvl", "rdvl"))
+        results.append(vector_check(code, good, "sme", bool(cap2 & HWCAP2_SME), PR_SME_GET_VL, "sme_rdsvl", "rdsvl"))
+        if not cap & HWCAP_PACA:
+            results.append(check_pac_absent(code, good))
+        if args.kvm != "none":
+            results.append(check_kvm(args.kvm, host))
+    os.sched_setaffinity(0, allowed)
+    return 1 if "FAIL" in results else 0
+
+
 # --------------------------------------------------------------- main
 
 def positive(text):
@@ -1168,6 +1622,11 @@ def main():
                          help="keep repeating the measured work for at least this long after the start")
 
     add("probe", cmd_probe)
+    cmd = add("cpu-features", cmd_cpu_features)
+    cmd.add_argument("--cpus", required=True, help="CPUs whose EL0 view is read")
+    cmd.add_argument("--cpuinfo", default="/proc/cpuinfo")
+    cmd.add_argument("--sysfs", default="/sys/devices/system/cpu")
+    cmd.add_argument("--kvm", default="/dev/kvm", help="KVM device, none to skip the guest view")
     cmd = add("elfnote", cmd_elfnote, workdir=False)
     cmd.add_argument("paths", nargs="+")
     cmd = add("atomic-init", cmd_atomic_init, workdir=False)
