@@ -6391,3 +6391,194 @@ cpufreq_concurrency_run() (
     [ "$ccr_bad" -eq 0 ] || ccr_rc=1
     exit "$ccr_rc"
 )
+
+# cpufreq_policy_lmh_irq_name <policy-path>
+# Print the name of the Limits Management hardware (LMh) throttle interrupt
+# that qcom-cpufreq-hw requests for the policy, "dcvsh-irq-<policy CPU>",
+# when interrupt_action_total finds it for a CPU of the policy. With that
+# interrupt the driver's ->get(), and so cpuinfo_cur_freq, reads the
+# hardware's current vote, which LMh holds below the request while it
+# throttles. Read-only. Returns 1 when the policy has no such interrupt.
+cpufreq_policy_lmh_irq_name() {
+    cplin_related=$(cat "$1/related_cpus" 2>/dev/null) || return 1
+    for cplin_cpu in $cplin_related; do
+        if interrupt_action_total "dcvsh-irq-$cplin_cpu" >/dev/null 2>&1; then
+            printf 'dcvsh-irq-%s\n' "$cplin_cpu"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# cpufreq_policy_cur_source <policy-path>
+# Print the attribute that reports the policy's current frequency and what
+# it reflects, as "<attribute> <measured> <evidence>", where <measured> is
+# hw_vote when the value comes from the hardware or firmware and
+# request_path when it is the request read back:
+#   cpuinfo_cur_freq hw_vote lmh_current_vote(<irq>)  qcom-cpufreq-hw with
+#                                       LMh: the hardware's current vote
+#   cpuinfo_cur_freq request_path perf_state_readback(no_dcvsh_irq)
+#                                       qcom-cpufreq-hw without LMh: the
+#                                       requested LUT index read back
+#   cpuinfo_cur_freq hw_vote driver_get(<driver>)  another driver's ->get()
+#   scaling_cur_freq request_path <why cpuinfo_cur_freq is not usable>
+# cpuinfo_cur_freq is root-only (0400) and reads "<unknown>" when ->get()
+# returns 0. Reading it once here is the only side effect: when it differs
+# from the frequency the core last set, the core resynchronizes to it.
+cpufreq_policy_cur_source() {
+    cpcs_drv=$(cat "$1/scaling_driver" 2>/dev/null)
+    if [ ! -e "$1/cpuinfo_cur_freq" ]; then
+        printf 'scaling_cur_freq request_path cpuinfo_cur_freq_absent(driver=%s)\n' "${cpcs_drv:-unknown}"
+        return 0
+    fi
+    if ! cpcs_val=$(cat "$1/cpuinfo_cur_freq" 2>/dev/null); then
+        printf 'scaling_cur_freq request_path cpuinfo_cur_freq_unreadable(uid=%s)\n' "$(id -u 2>/dev/null)"
+        return 0
+    fi
+    if ! is_unsigned_number "$cpcs_val" || [ "$cpcs_val" -eq 0 ]; then
+        printf 'scaling_cur_freq request_path cpuinfo_cur_freq_reads(%s)\n' "$(printf '%s' "$cpcs_val" | tr -c 'A-Za-z0-9<>' '_')"
+        return 0
+    fi
+    case "$cpcs_drv" in
+        qcom-cpufreq-hw)
+            if cpcs_lmh=$(cpufreq_policy_lmh_irq_name "$1"); then
+                printf 'cpuinfo_cur_freq hw_vote lmh_current_vote(%s)\n' "$cpcs_lmh"
+            else
+                printf 'cpuinfo_cur_freq request_path perf_state_readback(no_dcvsh_irq)\n'
+            fi
+            ;;
+        *)
+            printf 'cpuinfo_cur_freq hw_vote driver_get(%s)\n' "${cpcs_drv:-unknown}"
+            ;;
+    esac
+}
+
+# cpufreq_policy_cooling_devices <policy-path>
+# Print the sysfs directory of every thermal cooling device of type
+# "cpufreq-cpuN" for a CPU of the policy, one per line. cpufreq_cooling
+# names its device after a CPU of the policy ("cpufreq-" and the CPU device
+# name) and caps the policy through a freq QoS maximum request, which
+# scaling_max_freq includes. The thermal class root is CPUFREQ_THERMAL_ROOT
+# when set. Read-only. Returns 1 when the policy has none.
+cpufreq_policy_cooling_devices() {
+    cpcd_rel=$(cat "$1/related_cpus" 2>/dev/null)
+    cpcd_rc=1
+    for cpcd_dev in "${CPUFREQ_THERMAL_ROOT:-/sys/class/thermal}"/cooling_device*; do
+        [ -r "$cpcd_dev/type" ] || continue
+        cpcd_type=$(cat "$cpcd_dev/type" 2>/dev/null)
+        case "$cpcd_type" in
+            cpufreq-cpu*) ;;
+            *) continue ;;
+        esac
+        case " $cpcd_rel " in
+            *" ${cpcd_type#cpufreq-cpu} "*) ;;
+            *) continue ;;
+        esac
+        printf '%s\n' "$cpcd_dev"
+        cpcd_rc=0
+    done
+    return "$cpcd_rc"
+}
+
+# cpufreq_policy_cooling_active <policy-path>
+# Print "<cooling_device>:<cur_state>/<max_state>", comma separated, for each
+# cpufreq cooling device of the policy (cpufreq_policy_cooling_devices) whose
+# cur_state is above 0. Each one holds a freq QoS cap on the policy, so
+# scaling_max_freq can read below the user limit while it is active.
+# Read-only. Returns 0 when one is active, 1 otherwise.
+cpufreq_policy_cooling_active() {
+    cpca_devs=$(cpufreq_policy_cooling_devices "$1") || return 1
+    cpca_list=""
+    while IFS= read -r cpca_dev; do
+        cpca_cur=$(cat "$cpca_dev/cur_state" 2>/dev/null)
+        if ! is_unsigned_number "$cpca_cur" || [ "$cpca_cur" -eq 0 ]; then
+            continue
+        fi
+        cpca_list="${cpca_list:+$cpca_list,}${cpca_dev##*/}:$cpca_cur/$(cat "$cpca_dev/max_state" 2>/dev/null)"
+    done <<EOF
+$cpca_devs
+EOF
+    [ -n "$cpca_list" ] || return 1
+    printf '%s\n' "$cpca_list"
+}
+
+# cpufreq_policy_cooling_cap_khz <policy-path>
+# Print the kHz cap that the active cpufreq cooling devices of the policy
+# (cpufreq_policy_cooling_active) hold on it: the lowest, over the devices,
+# of the frequency <cur_state> entries below the top of the policy's
+# frequency table, as cpufreq_cooling's get_state_freq indexes its table or
+# energy model. The table is scaling_available_frequencies with
+# scaling_boost_frequencies; when the boost entries change the result, the
+# cap without them follows, space separated. Read-only. Returns 1 when no
+# cooling device is active, the table is unreadable or a state lies beyond
+# it.
+cpufreq_policy_cooling_cap_khz() {
+    cpcc_devs=$(cpufreq_policy_cooling_devices "$1") || return 1
+    cpcc_avail=$(cat "$1/scaling_available_frequencies" 2>/dev/null) || return 1
+    cpcc_boost=$(cat "$1/scaling_boost_frequencies" 2>/dev/null) || cpcc_boost=""
+    cpcc_states=""
+    while IFS= read -r cpcc_dev; do
+        cpcc_cur=$(cat "$cpcc_dev/cur_state" 2>/dev/null)
+        if ! is_unsigned_number "$cpcc_cur" || [ "$cpcc_cur" -eq 0 ]; then
+            continue
+        fi
+        cpcc_states="$cpcc_states $cpcc_cur"
+    done <<EOF
+$cpcc_devs
+EOF
+    [ -n "$cpcc_states" ] || return 1
+    cpcc_out=$(awk -v avail="$cpcc_avail" -v boost="$cpcc_boost" -v states="$cpcc_states" '
+        function cap(list,   n, w, i, j, m, t, u, seen, k, s, lo, x) {
+            n = split(list, w, " ")
+            m = 0
+            for (i = 1; i <= n; i++) {
+                if (w[i] !~ /^[0-9]+$/ || (w[i] in seen)) continue
+                seen[w[i]] = 1
+                x = w[i] + 0
+                for (j = m; j >= 1 && t[j] < x; j--) t[j + 1] = t[j]
+                t[j + 1] = x
+                m++
+            }
+            if (m == 0) return ""
+            k = split(states, u, " ")
+            lo = ""
+            for (i = 1; i <= k; i++) {
+                s = u[i] + 0
+                if (s + 1 > m) return ""
+                if (lo == "" || t[s + 1] < lo) lo = t[s + 1]
+            }
+            return lo
+        }
+        BEGIN {
+            a = cap(avail " " boost)
+            b = cap(avail)
+            out = a
+            if (b != "" && b != a) out = (out == "" ? b : out " " b)
+            print out
+        }')
+    [ -n "$cpcc_out" ] || return 1
+    printf '%s\n' "$cpcc_out"
+}
+
+# cpufreq_policy_request_held <policy-path> <requested-kHz>
+# Print what holds a userspace request below <requested-kHz>: the active
+# cpufreq cooling devices of the policy (cpufreq_policy_cooling_active),
+# whose freq QoS maximum caps the policy, and scaling_max_freq when it
+# reads below the request, as "cooling=<list> scaling_max_freq=<kHz>",
+# either part omitted when it does not apply. LMh throttling does not
+# change scaling_max_freq and is not reported here, see
+# cpufreq_policy_cur_source. Read-only. Returns 0 when something holds the
+# request, 1 otherwise.
+cpufreq_policy_request_held() {
+    cprh_held=""
+    if cprh_cool=$(cpufreq_policy_cooling_active "$1"); then
+        cprh_held="cooling=$cprh_cool"
+    fi
+    cprh_max=$(cat "$1/scaling_max_freq" 2>/dev/null) || cprh_max=""
+    if is_unsigned_number "$cprh_max" && is_unsigned_number "$2" &&
+        [ "$cprh_max" -lt "$2" ]; then
+        cprh_held="${cprh_held:+$cprh_held }scaling_max_freq=$cprh_max"
+    fi
+    [ -n "$cprh_held" ] || return 1
+    printf '%s\n' "$cprh_held"
+}
