@@ -1,0 +1,27 @@
+metadata:
+  name: CoreSight-Dual-ETR-Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of repeated two-ETR tracing: ITERATIONS rounds of two sources (STM and a CPU ETM/ETE, else two CPU sources), each enabled with only its own ETR activated, traced together into both ETRs, each round checking per-ETR trace ID isolation, with file descriptor, sink state and CoreSight kernel log checks across the run (MemAvailable is reported for information only and is not a pass criterion) and a TIME_BUDGET guard that publishes the verdict"
+  os:
+    - linux
+  scope:
+    - stress
+  level: stability
+  area: Kernel/DEBUG
+  requirements:
+    - FR60359
+  build_requirement: debug
+
+params:
+  ITERATIONS: "5"
+  WORKLOAD: "2000"
+  STM_MESSAGES: "200"
+  BUFFER_SIZE: "0x100000"
+  TIME_BUDGET: "840"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/CoreSight-Dual-ETR-Stability
+    - ./run.sh --iterations "${ITERATIONS}" --workload "${WORKLOAD}" --stm-messages "${STM_MESSAGES}" --buffer-size "${BUFFER_SIZE}" --time-budget "${TIME_BUDGET}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CoreSight-Dual-ETR-Stability.res || true

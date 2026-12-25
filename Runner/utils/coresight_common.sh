@@ -258,87 +258,119 @@ coresight_capture() (
     echo "Captured $(wc -c <"$cs_out/trace.bin") bytes, raw trace retained at $cs_out/trace.bin"
 )
 
-# coresight_frame_id_bytes <trace-file>
+# coresight_frame_decode <trace-file> <ids|summary|stream> [trace-id] [max-bytes] [stream-file]
 # Decode CoreSight formatter frames (16 bytes: ID or data in even bytes, data
-# in odd bytes, auxiliary bits in byte 15) and print "<trace-id> <data-bytes>"
-# for every non-null trace ID seen. Prints nothing for an empty or unframed
-# capture. Uses od and awk only.
-coresight_frame_id_bytes() {
-    od -An -v -tu1 "$1" 2>/dev/null | awk '
-        BEGIN { p2[0] = 1; for (i = 1; i < 8; i++) p2[i] = p2[i - 1] * 2 }
-        { for (i = 1; i <= NF; i++) buf[n++] = $i }
-        END {
+# in odd bytes, auxiliary bits in byte 15) as a stream, one frame at a time,
+# so memory stays constant and the time grows linearly with the capture size.
+# ids prints "<trace-id> <data-bytes>" and summary prints "<trace-id>
+# <data-bytes> <async>" for every non-null trace ID seen, where <async> is 1
+# when that ID's de-formatted stream contains an ETMv4/ETE alignment
+# synchronization packet (eleven 0x00 bytes then 0x80). stream prints the
+# de-formatted data bytes of [trace-id], one decimal byte per line, in
+# capture order; with ids or summary, [stream-file] receives that stream.
+# With [max-bytes] above 0 only the first [max-bytes] of the capture, in whole
+# frames, are decoded. Prints nothing for an empty or unframed capture. Uses
+# od and awk only.
+coresight_frame_decode() {
+    od -An -v -tu1 "$1" 2>/dev/null | awk -v mode="$2" -v want="${3:--1}" -v max="${4:-0}" -v sf="${5:-}" '
+        function put(id, v) {
+            cnt[id]++
+            if (trk) {
+                if (v == 0) {
+                    z[id]++
+                } else {
+                    if (v == 128 && z[id] >= 11) as[id] = 1
+                    z[id] = 0
+                }
+            }
+            if (id == want) {
+                if (mode == "stream") print v
+                else if (sf != "") print v > sf
+            }
+        }
+        BEGIN {
+            p2[0] = 1
+            for (i = 1; i < 8; i++) p2[i] = p2[i - 1] * 2
+            trk = (mode == "summary")
+            want += 0
+            maxf = int(max / 16)
             cur = 0
-            for (f = 0; f + 16 <= n; f += 16) {
-                aux = buf[f + 15]
+            k = 0
+            nfr = 0
+        }
+        {
+            for (j = 1; j <= NF; j++) {
+                fr[k++] = $j
+                if (k < 16) continue
+                k = 0
+                aux = fr[15]
                 for (i = 0; i < 8; i++) {
-                    b = buf[f + 2 * i]
+                    b = fr[2 * i]
                     abit = int(aux / p2[i]) % 2
                     if (b % 2 == 1) {
                         nid = int(b / 2)
                         if (i < 7) {
                             if (abit) {
-                                cnt[cur]++
+                                put(cur, fr[2 * i + 1])
                                 cur = nid
                             } else {
                                 cur = nid
-                                cnt[cur]++
+                                put(cur, fr[2 * i + 1])
                             }
                         } else {
                             cur = nid
                         }
                     } else {
-                        cnt[cur]++
-                        if (i < 7) {
-                            cnt[cur]++
-                        }
+                        put(cur, b + abit)
+                        if (i < 7) put(cur, fr[2 * i + 1])
                     }
                 }
+                if (maxf > 0 && ++nfr >= maxf) exit
             }
+        }
+        END {
+            if (mode == "stream") exit
             for (id in cnt) {
-                if (id != 0 && id != 127) {
-                    print id, cnt[id]
-                }
+                if (id == 0 || id == 127) continue
+                if (mode == "summary") print id, cnt[id], as[id] + 0
+                else print id, cnt[id]
             }
         }
     '
+}
+
+# coresight_frame_id_bytes <trace-file>
+# Print "<trace-id> <data-bytes>" for every non-null trace ID in a capture of
+# CoreSight formatter frames, decoded by coresight_frame_decode.
+coresight_frame_id_bytes() {
+    coresight_frame_decode "$1" ids
 }
 
 # coresight_frame_stream <trace-file> <trace-id>
 # Print the de-formatted data bytes of one trace ID, one decimal byte per line,
 # in capture order. The formatter rules match coresight_frame_id_bytes.
 coresight_frame_stream() {
-    od -An -v -tu1 "$1" 2>/dev/null | awk -v want="$2" '
-        BEGIN { p2[0] = 1; for (i = 1; i < 8; i++) p2[i] = p2[i - 1] * 2 }
-        { for (i = 1; i <= NF; i++) buf[n++] = $i }
-        END {
-            cur = 0
-            for (f = 0; f + 16 <= n; f += 16) {
-                aux = buf[f + 15]
-                for (i = 0; i < 8; i++) {
-                    b = buf[f + 2 * i]
-                    abit = int(aux / p2[i]) % 2
-                    if (b % 2 == 1) {
-                        nid = int(b / 2)
-                        if (i < 7) {
-                            if (abit) {
-                                if (cur == want) print buf[f + 2 * i + 1]
-                                cur = nid
-                            } else {
-                                cur = nid
-                                if (cur == want) print buf[f + 2 * i + 1]
-                            }
-                        } else {
-                            cur = nid
-                        }
-                    } else if (cur == want) {
-                        print b + abit
-                        if (i < 7) print buf[f + 2 * i + 1]
-                    }
-                }
-            }
-        }
-    '
+    coresight_frame_decode "$1" stream "$2"
+}
+
+# coresight_frame_tail_summary <trace-file> <max-bytes>
+# Print coresight_frame_id_summary lines for the newest whole formatter
+# frames of a capture, at most <max-bytes> (0 or less decodes the whole
+# capture). Frames are aligned to the start of the capture, so the window
+# starts on a 16-byte boundary. <trace-file>.tail is scratch and is removed.
+# Return 1 when the window cannot be cut.
+coresight_frame_tail_summary() {
+    cfts_total=$(wc -c <"$1" 2>/dev/null | tr -d ' ')
+    case "$cfts_total" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    cfts_skip=0
+    if [ "$2" -gt 0 ] && [ "$cfts_total" -gt "$2" ]; then
+        cfts_skip=$(((cfts_total - $2 + 15) / 16 * 16))
+    fi
+    tail -c "$((cfts_total - cfts_skip))" "$1" >"$1.tail" 2>/dev/null || { rm -f "$1.tail"; return 1; }
+    coresight_frame_decode "$1.tail" summary
+    rm -f "$1.tail"
 }
 
 # coresight_stream_has_async <byte-stream-file>
@@ -353,36 +385,51 @@ coresight_stream_has_async() {
     ' "$1"
 }
 
-# coresight_source_stream_check <capture-dir>
+# coresight_source_stream_check <capture-dir> [max-bytes]
 # Check that a coresight_capture directory holds trace from the enabled source
 # itself, not only formatter padding: data for the trace ID saved in
 # traceid.txt, containing an ETMv4/ETE alignment synchronization packet.
-# Writes trace-ids.txt and source-stream.txt there and prints a one-line
-# description. Returns 0 when both hold, 1 otherwise.
+# The capture is decoded once. With [max-bytes] above 0 only its first
+# [max-bytes] are decoded, which bounds the time for a large buffer. Writes
+# trace-ids.txt ("<trace-id> <data-bytes> <async>" per ID) and
+# source-stream.txt there and prints a one-line description that starts with
+# the source's byte count. Returns 0 when both hold, 1 otherwise.
 coresight_source_stream_check() {
     cssc_dir=$1
+    cssc_max=${2:-0}
     cssc_id_hex=$(cat "$cssc_dir/traceid.txt" 2>/dev/null) || cssc_id_hex=""
-    coresight_frame_id_bytes "$cssc_dir/trace.bin" >"$cssc_dir/trace-ids.txt"
-    cssc_ids=$(tr '\n' ';' <"$cssc_dir/trace-ids.txt")
-    case "$cssc_id_hex" in
-        0x[0-9a-fA-F]*|[0-9]*) ;;
-        *)
-            printf 'the source reported no trace ID through mgmt/trctraceid (trace IDs and bytes in the capture: %s)\n' "${cssc_ids:-none}"
-            return 1
-            ;;
+    cssc_total=$(wc -c <"$cssc_dir/trace.bin" 2>/dev/null | tr -d ' ')
+    cssc_scope=""
+    case "$cssc_max" in
+        0x[0-9a-fA-F]*) cssc_max=$((cssc_max)) ;;
+        ""|*[!0-9]*) cssc_max=0 ;;
     esac
-    cssc_id=$((cssc_id_hex))
-    coresight_frame_stream "$cssc_dir/trace.bin" "$cssc_id" >"$cssc_dir/source-stream.txt"
-    cssc_bytes=$(wc -l <"$cssc_dir/source-stream.txt" | tr -d ' ')
+    if [ "$cssc_max" -gt 0 ] && [ "${cssc_total:-0}" -gt "$cssc_max" ]; then
+        cssc_scope=", decoded the first $((cssc_max / 16 * 16)) of $cssc_total bytes"
+    fi
+    case "$cssc_id_hex" in
+        0x[0-9a-fA-F]*|[0-9]*) cssc_id=$((cssc_id_hex)) ;;
+        *) cssc_id=-1 ;;
+    esac
+    : >"$cssc_dir/source-stream.txt"
+    coresight_frame_decode "$cssc_dir/trace.bin" summary "$cssc_id" "$cssc_max" "$cssc_dir/source-stream.txt" >"$cssc_dir/trace-ids.txt"
+    cssc_ids=$(tr '\n' ';' <"$cssc_dir/trace-ids.txt")
+    if [ "$cssc_id" -lt 0 ]; then
+        printf 'the source reported no trace ID through mgmt/trctraceid (trace IDs, bytes and sync in the capture: %s%s)\n' "${cssc_ids:-none}" "$cssc_scope"
+        return 1
+    fi
+    cssc_line=$(awk -v id="$cssc_id" '$1 == id' "$cssc_dir/trace-ids.txt")
+    cssc_bytes=$(printf '%s\n' "$cssc_line" | awk '{ print $2 + 0 }')
+    cssc_async=$(printf '%s\n' "$cssc_line" | awk '{ print $3 + 0 }')
     if [ "$cssc_bytes" -eq 0 ]; then
-        printf 'no data for the source trace ID %s (trace IDs and bytes in the capture: %s)\n' "$cssc_id_hex" "${cssc_ids:-none}"
+        printf 'no data for the source trace ID %s (trace IDs, bytes and sync in the capture: %s%s)\n' "$cssc_id_hex" "${cssc_ids:-none}" "$cssc_scope"
         return 1
     fi
-    if ! coresight_stream_has_async "$cssc_dir/source-stream.txt"; then
-        printf '%s bytes for the source trace ID %s, but no alignment synchronization packet\n' "$cssc_bytes" "$cssc_id_hex"
+    if [ "$cssc_async" -ne 1 ]; then
+        printf '%s bytes for the source trace ID %s, but no alignment synchronization packet%s\n' "$cssc_bytes" "$cssc_id_hex" "$cssc_scope"
         return 1
     fi
-    printf '%s bytes for the source trace ID %s, with an alignment synchronization packet\n' "$cssc_bytes" "$cssc_id_hex"
+    printf '%s bytes for the source trace ID %s, with an alignment synchronization packet%s\n' "$cssc_bytes" "$cssc_id_hex" "$cssc_scope"
 }
 
 # Each TPDM integration_test write makes the driver (coresight-tpdm.c) issue
@@ -751,17 +798,28 @@ coresight_active_sink_for() (
     exit 1
 )
 
-# coresight_multi_capture <sysfs-root> <dev-root> <outdir> <sinks> <sources> [workload-loops] [stm-messages]
+# coresight_multi_capture <sysfs-root> <dev-root> <outdir> <sinks> <sources> [workload-loops] [stm-messages] [tpdm-writes]
 # Trace several sources at once. Every listed sink and source must be idle.
 # Enables the space-separated sink directories <sinks>, then every source
 # named in <sources>, holding each CPU source's CPU out of power-down idle,
 # and saves "<name> <trace-id> <cpu|->" per source to <outdir>/sources.txt.
+# A <sources> entry "<name>=<sink-name>" routes that source to one of the
+# listed sinks: only that sink is activated (enable_sink) while the source is
+# enabled, because the kernel binds a sysfs source to the first activated
+# sink on its output connections when it is enabled
+# (coresight_find_activated_sysfs_sink in coresight-sysfs.c) and keeps that
+# path until the source is disabled. A plain "<name>" entry is enabled with
+# every listed sink activated. After each routed enable the TMC_CTL value
+# (mgmt/ctl, bit 0 TraceCaptEn) of every listed sink is printed and appended
+# to <outdir>/routing.txt.
 # It then starts, at the same time, one finite workload of [workload-loops]
 # (default 20000) shell iterations pinned to each CPU source's CPU and, for
 # an STM source, [stm-messages] (default 200) writes to its STM device, and
 # waits for every worker. The worker window is saved to <outdir>/window.txt
 # as "<start-ns> <end-ns> <start-uptime> <end-uptime>" for clock_ns_interval. Sources are disabled and each sink is read to
 # <outdir>/<sink-name>.bin. Owned controls are restored on every exit.
+# With [tpdm-writes] above 0, a source that has an integration_test control
+# (a TPDM) gets that many writes of 1 while the other workers run.
 # Logs stdout. Return 0 captured, 1 failed, 4 when a component is busy.
 coresight_multi_capture() (
     cm_root=$1
@@ -771,13 +829,28 @@ coresight_multi_capture() (
     cm_sources=$5
     cm_loops=${6:-20000}
     cm_msgs=${7:-200}
+    cm_tpdm_writes=${8:-0}
     for cm_s in $cm_sinks; do
         if [ "$(cat "$cm_s/enable_sink" 2>/dev/null)" != 0 ]; then
             echo "Sink ${cm_s##*/} is not idle, leave existing tracing untouched"
             exit 4
         fi
     done
-    for cm_n in $cm_sources; do
+    cm_names=""
+    for cm_s in $cm_sinks; do
+        cm_names="$cm_names ${cm_s##*/}"
+    done
+    for cm_e in $cm_sources; do
+        cm_n=${cm_e%%=*}
+        if [ "$cm_n" != "$cm_e" ]; then
+            case "$cm_names " in
+                *" ${cm_e#*=} "*) ;;
+                *)
+                    echo "Source $cm_n is routed to ${cm_e#*=}, which is not one of the listed sinks"
+                    exit 1
+                    ;;
+            esac
+        fi
         if [ "$(cat "$cm_root/$cm_n/enable_source" 2>/dev/null)" != 0 ]; then
             echo "Source $cm_n is not idle, leave existing tracing untouched"
             exit 4
@@ -802,15 +875,27 @@ coresight_multi_capture() (
         exit "$cm_rc"' 0
     trap 'exit 1' HUP INT TERM
     : >"$cm_out/sources.txt" || exit 1
-    for cm_s in $cm_sinks; do
-        cm_sinks_on="$cm_s $cm_sinks_on"
-        if ! coresight_write "$cm_s/enable_sink" 1; then
-            echo "Cannot enable sink ${cm_s##*/}"
-            exit 1
-        fi
-    done
+    : >"$cm_out/routing.txt" || exit 1
+    cm_sinks_on=$cm_sinks
     cm_stm=""
-    for cm_n in $cm_sources; do
+    cm_tpdms=""
+    for cm_e in $cm_sources; do
+        cm_n=${cm_e%%=*}
+        cm_to=""
+        [ "$cm_n" = "$cm_e" ] || cm_to=${cm_e#*=}
+        for cm_s in $cm_sinks; do
+            cm_v=1
+            [ -z "$cm_to" ] || [ "${cm_s##*/}" = "$cm_to" ] || cm_v=0
+            [ "$(cat "$cm_s/enable_sink" 2>/dev/null)" != "$cm_v" ] || continue
+            if ! coresight_write "$cm_s/enable_sink" "$cm_v"; then
+                if [ "$cm_v" = 1 ]; then
+                    echo "Cannot enable sink ${cm_s##*/}"
+                else
+                    echo "Cannot deactivate sink ${cm_s##*/} before enabling $cm_n"
+                fi
+                exit 1
+            fi
+        done
         cm_cpu=-
         if [ -r "$cm_root/$cm_n/cpu" ]; then
             cm_cpu=$(cat "$cm_root/$cm_n/cpu") || exit 1
@@ -824,6 +909,8 @@ coresight_multi_capture() (
             esac
         elif [ -c "/dev/$cm_n" ]; then
             cm_stm=$cm_n
+        elif [ "$cm_tpdm_writes" -gt 0 ] && [ -e "$cm_root/$cm_n/integration_test" ]; then
+            cm_tpdms="$cm_tpdms $cm_n"
         fi
         cm_owned="$cm_n $cm_owned"
         if ! coresight_write "$cm_root/$cm_n/enable_source" 1; then
@@ -832,6 +919,14 @@ coresight_multi_capture() (
         fi
         cm_id=$(coresight_source_traceid "$cm_root/$cm_n") || cm_id=-
         printf '%s %s %s\n' "$cm_n" "$cm_id" "$cm_cpu" >>"$cm_out/sources.txt"
+        if [ -n "$cm_to" ]; then
+            cm_ctl=""
+            for cm_s in $cm_sinks; do
+                cm_ctl="$cm_ctl ${cm_s##*/}=$(cat "$cm_s/mgmt/ctl" 2>/dev/null || printf 'unreadable')"
+            done
+            printf '%s %s%s\n' "$cm_n" "$cm_to" "$cm_ctl" >>"$cm_out/routing.txt"
+            echo "Enabled $cm_n (trace ID $cm_id) with only $cm_to activated, TMC_CTL:$cm_ctl"
+        fi
     done
     echo "Tracing $(tr '\n' ';' <"$cm_out/sources.txt") into$(for cm_s in $cm_sinks; do printf ' %s' "${cm_s##*/}"; done)"
     cm_pids=""
@@ -847,6 +942,11 @@ coresight_multi_capture() (
         coresight_stm_write "/dev/$cm_stm" "$cm_msgs" "$cm_out/stm-written.txt" "$cm_root/$cm_stm" &
         cm_pids="$cm_pids $!"
     fi
+    for cm_n in $cm_tpdms; do
+        # shellcheck disable=SC2016 # Expanded by the writer shell.
+        sh -c 'i=0; while [ "$i" -lt "$2" ]; do printf "1\n" >"$1" || exit 1; i=$((i + 1)); done' sh "$cm_root/$cm_n/integration_test" "$cm_tpdm_writes" &
+        cm_pids="$cm_pids $!"
+    done
     # shellcheck disable=SC2086 # PID list.
     if ! wait_pids_bounded 120 "$cm_out/workers.txt" $cm_pids; then
         echo "A trace workload did not finish within 120 s, see $cm_out/workers.txt"
@@ -1254,57 +1354,14 @@ coresight_ctcu_release() {
 }
 
 # coresight_frame_id_summary <trace-file>
-# Decode CoreSight formatter frames in one pass and print
+# Decode CoreSight formatter frames in one streaming pass and print
 # "<trace-id> <data-bytes> <async>" for every non-null trace ID, where
 # <async> is 1 when that ID's de-formatted stream contains an ETMv4/ETE
 # alignment synchronization packet (eleven 0x00 bytes then 0x80) and 0
-# otherwise. The formatter rules match coresight_frame_id_bytes and
-# coresight_frame_stream, so several sources sharing one sink are checked
-# without a decode pass per source.
+# otherwise (coresight_frame_decode summary), so several sources sharing one
+# sink are checked without a decode pass per source.
 coresight_frame_id_summary() {
-    od -An -v -tu1 "$1" 2>/dev/null | awk '
-        function emit(id, v) {
-            cnt[id]++
-            if (v == 0) {
-                z[id]++
-            } else {
-                if (v == 128 && z[id] >= 11) as[id] = 1
-                z[id] = 0
-            }
-        }
-        BEGIN { p2[0] = 1; for (i = 1; i < 8; i++) p2[i] = p2[i - 1] * 2 }
-        { for (i = 1; i <= NF; i++) buf[n++] = $i }
-        END {
-            cur = 0
-            for (f = 0; f + 16 <= n; f += 16) {
-                aux = buf[f + 15]
-                for (i = 0; i < 8; i++) {
-                    b = buf[f + 2 * i]
-                    abit = int(aux / p2[i]) % 2
-                    if (b % 2 == 1) {
-                        nid = int(b / 2)
-                        if (i < 7) {
-                            if (abit) {
-                                emit(cur, buf[f + 2 * i + 1])
-                                cur = nid
-                            } else {
-                                cur = nid
-                                emit(cur, buf[f + 2 * i + 1])
-                            }
-                        } else {
-                            cur = nid
-                        }
-                    } else {
-                        emit(cur, b + abit)
-                        if (i < 7) emit(cur, buf[f + 2 * i + 1])
-                    }
-                }
-            }
-            for (id in cnt) {
-                if (id != 0 && id != 127) print id, cnt[id], as[id] + 0
-            }
-        }
-    '
+    coresight_frame_decode "$1" summary
 }
 
 # Known kernel issues that coresight_kernel_faults reports as a warning, not
