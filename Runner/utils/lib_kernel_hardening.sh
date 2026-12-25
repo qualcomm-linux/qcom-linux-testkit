@@ -876,3 +876,163 @@ hardening_kpi_goal() {
         log_info "$1: $2 $4 meets the goal of $3 $4"
     fi
 }
+
+# ---------- Arm64 CPU feature exposure helpers ----------
+# Parsers for the per-CPU EL0 ID register, PAC and vector output of the
+# bundled arm64_hardening_client.py cpu-features command and of an installed
+# idregs-arm64, and for the /proc/cpuinfo Features lines.
+
+# cpu_features_views <register-log> <online-cpu-list>
+# Require a complete, identical system-wide EL0 view on every selected CPU.
+cpu_features_views() {
+    awk -v cpus="$2" '
+        BEGIN { total = split(cpus, list, /[[:space:]]+/); for (i = 1; i <= total; i++) if (list[i] != "") expected["cpu" list[i]] = 1 }
+        $1 == "el0" && $2 in expected && $3 ~ /^ID_AA64/ && $4 ~ /^0x[0-9a-fA-F]+$/ {
+            if (length($4) != 18) bad = 1
+            key = $2 SUBSEP $3
+            if (key in observed) bad = 1
+            observed[key] = tolower($4)
+            registers[$3] = 1
+            if ($3 in value && value[$3] != tolower($4)) bad = 1
+            value[$3] = tolower($4)
+            count++
+        }
+        END {
+            for (cpu in expected) for (reg in registers) if (!(cpu SUBSEP reg in observed)) bad = 1
+            exit bad || !count
+        }
+    ' "$1"
+}
+
+# cpu_features_validate_pac <log> <online-cpu-list>
+# Require all per-CPU keys, corrupt-modifier faults and key-reset evidence.
+cpu_features_validate_pac() {
+    awk -v cpus="$2" '
+        BEGIN { n = split(cpus, list, /[[:space:]]+/); for (i = 1; i <= n; i++) if (list[i] != "") expected["cpu" list[i]] = 1 }
+        $2 in expected && $4 == "sign" {
+            if ($8 !~ /^(ok|unsigned)$/) bad = 1
+            if ($8 == "ok") signed_keys++
+            keys[$2, $3]++
+        }
+        $2 in expected && $3 == "APGA" { if ($6 != "ok") bad = 1; keys[$2, $3]++ }
+        $2 in expected && $4 == "corrupt" {
+            if ($5 != "signal" || ($6 != 4 && $6 != 11)) bad = 1
+            faults[$2, $3]++
+        }
+        $2 == "reset" && $3 ~ /^AP/ { if ($4 != "changed") bad = 1; resets[$3]++ }
+        END {
+            split("APIA APIB APDA APDB APGA", names, " ")
+            for (key_index in names) {
+                key = names[key_index]
+                if (resets[key] != 1) bad = 1
+                for (cpu in expected) {
+                    if (keys[cpu, key] != 1) bad = 1
+                    if (key != "APGA" && faults[cpu, key] != 1) bad = 1
+                }
+            }
+            exit bad || !signed_keys
+        }
+    ' "$1"
+}
+
+# cpu_features_validate_kvm_pac <pac-log>
+# Require the idregs-arm64 "pac" KVM evidence: a PAC-enabled guest whose
+# four keys authenticate their own signature and reject a wrong modifier,
+# and a PAC-disabled guest whose four signing attempts leave the pointer
+# unchanged and that exits through the expected trap.
+cpu_features_validate_kvm_pac() {
+    awk '
+        $2 == "kvm-ptrauth" && $4 == "auth" { if ($5 != "0x0000000080000000") bad = 1; auth++ }
+        $2 == "kvm-ptrauth" && $4 == "wrong" { if ($5 == "0x0000000080000000") bad = 1; wrong++ }
+        $2 == "kvm-ptrauth" && $3 == "done" { positive = $4 == 1 }
+        $2 == "kvm-noptrauth" && $4 == "sign" { if ($5 != "0x0000000080000000") bad = 1; negative_keys++ }
+        $2 == "kvm-noptrauth" && $3 == "done" { negative = $4 == 1 && $6 > 0 && $8 ~ /^0x2000000/ }
+        END { exit bad || !positive || !negative || auth != 4 || wrong != 4 || negative_keys != 4 }
+    ' "$1"
+}
+
+# cpu_features_vector <vector-log> <feature> <instruction> <online-cpu-list> <decoded-features>
+# Compare instruction availability, HWCAP, decoded registers and CPU flags.
+cpu_features_vector() {
+    local log="$1" feature="$2" instruction="$3" cpus="$4" decoded_features="$5" hw register_value flags
+    hw=$(awk -v feature="$feature" '
+        $1 == "vec" && $2 == "hwcap" { for (i = 3; i < NF; i += 2) if ($i == feature) print $(i + 1) }
+    ' "$log")
+    case "$hw" in
+        0|1)
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    flags=$(awk -v feature="$feature" '
+        /^Features[[:space:]]*:/ { count++; have = 0; for (i = 3; i <= NF; i++) if ($i == feature) have = 1; if (!have) absent++ }
+        END { if (!count) print "unknown"; else if (absent == count) print 0; else if (!absent) print 1; else print "mixed" }
+    ' /proc/cpuinfo)
+    [ "$flags" = "$hw" ] || return 1
+    if [ -s "$decoded_features" ]; then
+        register_value=$(awk -v feature="FEAT_$(printf '%s' "$feature" | tr '[:lower:]' '[:upper:]')" '$1 == feature {print $2}' "$decoded_features")
+        case "$register_value:$hw" in
+            present:1|absent:0)
+                ;;
+            unknown:*|'':*)
+                return 2
+                ;;
+            *)
+                return 1
+                ;;
+        esac
+    else
+        return 2
+    fi
+    [ -n "$instruction" ] || return 0
+    awk -v cpus="$cpus" -v instruction="$instruction" -v present="$hw" '
+        BEGIN { n = split(cpus, list, /[[:space:]]+/); for (i = 1; i <= n; i++) if (list[i] != "") expected["cpu" list[i]] = 1 }
+        $2 in expected && $3 == instruction {
+            seen[$2]++
+            if (present && ($4 != "exit" || $5 != 0)) bad = 1
+            if (!present && ($4 != "signal" || $5 != 4)) bad = 1
+        }
+        END { for (cpu in expected) if (seen[cpu] != 1) bad = 1; exit bad }
+    ' "$log"
+}
+
+# cpu_reporting_flags <cpuinfo-file> <online-cpu-list>
+# Emit CPU/flag rows and verify complete, consistent Arm64 userspace exposure.
+cpu_reporting_flags() {
+    awk -F ':' -v online="$2" '
+        BEGIN {
+            n = split(online, cpus, /[[:space:]]+/)
+            for (i = 1; i <= n; i++) if (cpus[i] != "") { expected[cpus[i]] = 1; expected_count++ }
+        }
+        {
+            key = $1
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+            if (key == "processor") {
+                cpu = $2
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", cpu)
+                if (cpu !~ /^[0-9]+$/ || seen[cpu]++) bad = 1
+            }
+            if (key == "Features" && cpu in expected) {
+                if (features[cpu]++) bad = 1
+                n = split($2, tokens, /[[:space:]]+/)
+                for (i = 1; i <= n; i++) {
+                    flag = tokens[i]
+                    if (flag == "") continue
+                    if (flag !~ /^[a-z][a-z0-9_]*$/ || exposed[cpu, flag]++) bad = 1
+                    flags[flag] = 1
+                    count[cpu]++
+                    print cpu "|" flag
+                }
+            }
+        }
+        END {
+            for (cpu in expected) {
+                if (seen[cpu] != 1 || features[cpu] != 1 || !count[cpu]) bad = 1
+                for (flag in flags) if (!exposed[cpu, flag]) bad = 1
+            }
+            if (!expected_count) bad = 1
+            exit bad
+        }
+    ' "$1"
+}

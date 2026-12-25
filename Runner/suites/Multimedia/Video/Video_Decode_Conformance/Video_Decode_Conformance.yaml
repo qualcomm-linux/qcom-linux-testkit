@@ -1,0 +1,24 @@
+metadata:
+  name: Video_Decode_Conformance
+  format: Lava-Test Test Definition 1.0
+  description: Hardware V4L2 decode conformance of reference clips, every decoded frame must equal a software decode and repeat identically across rounds, through FFmpeg v4l2m2m when it has the decoders, else GStreamer v4l2 elements with a bundled raw-frame comparator on base images.
+  os:
+  - linux
+  scope:
+  - functional
+  level: functional
+  area: Multimedia/Video
+params:
+  TIMEOUT: "60"
+  CODECS: "h264,hevc,vp9"
+  ROUNDS: "2"
+  # Job-injected video_clips_iris.tar.gz, extracted under the suite results. No download.
+  STREAMS: "/home/testkit-media/video_clips_iris.tar.gz"
+  BACKEND: null
+  FFMPEG: null
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_Decode_Conformance
+    - ./run.sh --timeout "$TIMEOUT" --codecs "$CODECS" --rounds "$ROUNDS" ${STREAMS:+--streams "${STREAMS}"} ${BACKEND:+--backend "${BACKEND}"} ${FFMPEG:+--ffmpeg "${FFMPEG}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_Decode_Conformance.res

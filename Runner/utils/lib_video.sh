@@ -1978,8 +1978,22 @@ video_framemd5() {
 }
 
 # video_framemd5_hashes <framemd5 file>: the md5 column, one line per frame.
+# Returns 1 when the file holds no frame, or a frame line without exactly six
+# fields or a 32-digit hexadecimal md5, so truncated output is not compared.
+# The printed column is the same either way.
 video_framemd5_hashes() {
-    awk -F',' '!/^#/ && NF >= 6 { gsub(/[[:space:]]/, "", $6); print $6 }' "$1"
+    awk -F',' '
+        /^#/ || /^[[:space:]]*$/ { next }
+        NF < 6 { bad = 1; next }
+        {
+            hash = $6
+            gsub(/[[:space:]]/, "", hash)
+            if (NF != 6 || length(hash) != 32 || hash ~ /[^0-9a-fA-F]/) bad = 1
+            print hash
+            frames++
+        }
+        END { exit bad || !frames }
+    ' "$1"
 }
 
 # video_md5_compare <reference list> <output list> <tag>
@@ -3190,4 +3204,358 @@ video_stage_control_override() {
     log_info "video_stage_control_override: ${vsc_ctrl}=${vsc_val} staged -> ${vsc_tmp} (source unchanged: ${vsc_cfg})" >&2
     printf '%s\n' "$vsc_tmp"
     return 0
+}
+
+# ---------- Video codec correctness helpers ----------
+# video_quality_hardware_evidence <log-file> <codec-node-file>
+# Require the actual FFmpeg-selected V4L2 node to match runtime codec inventory.
+video_quality_hardware_evidence() {
+    local node nodes found=0
+    nodes=$(sed -n 's/.*Using device \(\/dev\/video[0-9][0-9]*\).*/\1/p' "$1" | sort -u)
+    while IFS= read -r node; do
+        [ -n "$node" ] || continue
+        if grep -qxF "$node" "$2"; then
+            found=1
+        else
+            return 1
+        fi
+    done <<EOF
+$nodes
+EOF
+    [ "$found" = 1 ]
+}
+
+# video_yuv_summary_value <yuv_frame_compare log> <key>
+# Prints the value of <key> (frames_ref, frames_test, compared, y_psnr_avg,
+# y_psnr_min, worst_frame, identical, first_difference) from the summary line
+# that yuv_frame_compare.py prints last. Returns 1 when the log has no
+# summary line or the key is absent, so a truncated comparison is not judged.
+video_yuv_summary_value() {
+    awk -v key="$2" '
+        $1 == "summary" { line = $0 }
+        END {
+            n = split(line, words, " ")
+            for (i = 2; i <= n; i++) {
+                if (index(words[i], key "=") == 1) {
+                    print substr(words[i], length(key) + 2)
+                    found = 1
+                }
+            }
+            exit !found
+        }
+    ' "$1"
+}
+
+# video_codec_fourcc <h264|hevc|vp9>
+# Prints the V4L2 compressed pixel format of the codec (H264, HEVC, VP90).
+# Returns 1 for another codec.
+video_codec_fourcc() {
+    case "$1" in
+        h264) printf 'H264\n' ;;
+        hevc) printf 'HEVC\n' ;;
+        vp9) printf 'VP90\n' ;;
+        *) return 1 ;;
+    esac
+}
+
+# video_quality_find_clip <clip-directory> <h264|hevc|vp9>
+# Prints the first elementary-stream or container clip of the codec in the
+# directory, by name: <codec>-* or an h264 (.h264, .264), hevc (.h265, .hevc,
+# .265) or vp9 (.ivf, .webm) file, as in the video_clips_iris bundle.
+# Hash, md5 and raw YUV files are ignored. Returns 1 when none exists.
+video_quality_find_clip() {
+    local candidate
+    case "$2" in
+        h264) set -- "$1" "$1/h264-"* "$1/"*.h264 "$1/"*.264 ;;
+        hevc) set -- "$1" "$1/hevc-"* "$1/"*.h265 "$1/"*.hevc "$1/"*.265 ;;
+        vp9) set -- "$1" "$1/vp9-"* "$1/"*.ivf "$1/"*.webm ;;
+        *) return 1 ;;
+    esac
+    shift
+    for candidate in "$@"; do
+        case "$candidate" in
+            *.md5|*.hashes|*.yuv|*.framemd5) continue ;;
+        esac
+        if [ -f "$candidate" ] && [ -s "$candidate" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# video_quality_codec_nodes <output-directory>
+# Write the runtime V4L2 memory-to-memory nodes to codec-nodes.txt, their
+# compressed input formats to decode-formats.log and their capture formats to
+# encode-formats.log in <output-directory>, through bounded v4l2-ctl
+# commands. VIDEO_SYSFS_CLASS and VIDEO_DEV_ROOT override /sys/class/video4linux
+# and /dev. Returns 1 when no codec node is accessible.
+video_quality_codec_nodes() {
+    local node dev caps
+    : >"$1/codec-nodes.txt" || return 1
+    : >"$1/decode-formats.log"
+    : >"$1/encode-formats.log"
+    for node in "${VIDEO_SYSFS_CLASS:-/sys/class/video4linux}"/video*; do
+        dev="${VIDEO_DEV_ROOT:-/dev}/${node##*/}"
+        [ -c "$dev" ] || continue
+        test_run_command "capabilities-${node##*/}" v4l2-ctl -d "$dev" --all || continue
+        caps="$1/capabilities-${node##*/}.log"
+        grep -Eq 'Video Memory-to-Memory' "$caps" || continue
+        printf '%s\n' "$dev" >>"$1/codec-nodes.txt"
+        if test_run_command "output-formats-${node##*/}" v4l2-ctl -d "$dev" --list-formats-out; then
+            cat "$1/output-formats-${node##*/}.log" >>"$1/decode-formats.log"
+        fi
+        if test_run_command "capture-formats-${node##*/}" v4l2-ctl -d "$dev" --list-formats; then
+            cat "$1/capture-formats-${node##*/}.log" >>"$1/encode-formats.log"
+        fi
+    done
+    [ -s "$1/codec-nodes.txt" ]
+}
+
+# video_quality_ffmpeg_usable <ffmpeg> <decode|encode> <codec-list>
+# Probe an installed FFmpeg for the V4L2 memory-to-memory path of at least
+# one codec of the comma-separated list, saving decoders.log, encoders.log,
+# filters.log and ffmpeg-help.log under TEST_RUN_DIR. Encode also needs the
+# psnr and testsrc2 filters. Prints the reason and returns 1 when FFmpeg
+# cannot validate the operation, so the caller can use another backend.
+video_quality_ffmpeg_usable() {
+    local codec kind=decoders found=""
+    if ! command -v "$1" >/dev/null 2>&1; then
+        printf '%s is not installed\n' "$1"
+        return 1
+    fi
+    [ "$2" = encode ] && kind=encoders
+    # Probe logs go to stderr, stdout carries only the reason.
+    if ! test_run_command "$kind" "$1" -hide_banner "-$kind" >&2 ||
+        ! test_run_command filters "$1" -hide_banner -filters >&2 ||
+        ! test_run_command ffmpeg-help "$1" -hide_banner -h full >&2; then
+        printf '%s could not list its %s and filters\n' "$1" "$kind"
+        return 1
+    fi
+    for codec in $(printf '%s\n' "$3" | tr ',' ' '); do
+        if grep -Eq "[[:space:]]${codec}_v4l2m2m[[:space:]]" "$TEST_RUN_DIR/$kind.log"; then
+            found="${found:+$found,}$codec"
+        fi
+    done
+    if [ -z "$found" ]; then
+        printf '%s has no *_v4l2m2m %s for %s\n' "$1" "${kind%s}" "$3"
+        return 1
+    fi
+    if [ "$2" = encode ] && { ! grep -Eq '[[:space:]]psnr[[:space:]]' "$TEST_RUN_DIR/filters.log" ||
+        ! grep -Eq '[[:space:]]testsrc2[[:space:]]' "$TEST_RUN_DIR/filters.log"; }; then
+        printf '%s lacks the psnr or testsrc2 filter\n' "$1"
+        return 1
+    fi
+    printf '%s has v4l2m2m %s for %s\n' "$1" "${kind%s}" "$found"
+}
+
+# video_ffmpeg_fps_args <ffmpeg-help-log>
+# Prints the FFmpeg option and value that keep every decoded frame, "-fps_mode
+# passthrough" on current FFmpeg and "-vsync 0" on older releases.
+video_ffmpeg_fps_args() {
+    if grep -q -- '-fps_mode' "$1" 2>/dev/null; then
+        printf '%s\n' '-fps_mode passthrough'
+    else
+        printf '%s\n' '-vsync 0'
+    fi
+}
+
+# video_quality_backend <auto|ffmpeg|gstreamer> <ffmpeg> <decode|encode> <codec-list>
+# Prints "<backend> <reason>". In auto mode FFmpeg is chosen only when
+# video_quality_ffmpeg_usable accepts it, otherwise GStreamer, so an FFmpeg
+# without the v4l2m2m codecs or the quality filters does not skip every case.
+video_quality_backend() {
+    local reason
+    case "$1" in
+        ffmpeg) printf 'ffmpeg requested\n' ;;
+        gstreamer) printf 'gstreamer requested\n' ;;
+        *)
+            if reason=$(video_quality_ffmpeg_usable "$2" "$3" "$4"); then
+                printf 'ffmpeg %s\n' "$reason"
+            else
+                printf 'gstreamer %s\n' "$reason"
+            fi
+            ;;
+    esac
+}
+
+# ---------- Video codec quality round helpers ----------
+# video_kernel_error_regex
+# Prints the extended regex of the qcom-iris and qcom-venus firmware error
+# lines (sys error, watchdog interrupt, cpu watchdog error, SFR message,
+# session error). They are plain dev_err lines, not fault blocks, so pass the
+# regex as the error expression of test_kernel_window_check: a firmware
+# failure the driver recovers from is still judged.
+video_kernel_error_regex() {
+    printf '%s\n' 'qcom-(iris|venus)[^ ]* [^ ]+: (sys error|received watchdog interrupt|cpu watchdog error received|SFR message from FW|session error received)'
+}
+
+# video_kernel_smmu_note <kernel-log>
+# Log every "Unhandled context fault" of <kernel-log> as a warning. An SMMU
+# context fault is printed against the SMMU device, so it cannot be
+# attributed to the video SID here, but it stays visible. Always returns 0.
+video_kernel_smmu_note() {
+    grep -F 'Unhandled context fault' "$1" >"$1.smmu" 2>/dev/null || return 0
+    log_warn "SMMU context faults in the window are not attributed to a master, artifact=$1.smmu"
+    log_file_with_label_escaped SMMU-FAULT "$1.smmu" 10
+    return 0
+}
+
+# video_ffmpeg_psnr_luma <log>
+# Prints the luma (y:) PSNR of the last FFmpeg psnr filter summary in <log>,
+# not the weighted Y/U/V average. Returns 1 when the log has no summary.
+video_ffmpeg_psnr_luma() {
+    vfpl_y=$(sed -n 's/.*PSNR y:\([^ ]*\) .*/\1/p' "$1" 2>/dev/null | tail -n 1)
+    [ -n "$vfpl_y" ] || return 1
+    printf '%s\n' "$vfpl_y"
+}
+
+# video_yuv_md5_compare <label> <width> <height> <reference> <test> [expected-frames]
+# Compare two tightly packed I420 files frame by frame with the bundled
+# yuv_frame_compare.py md5 mode as the bounded command <label>. Read the
+# result with video_yuv_summary_value from TEST_RUN_DIR/<label>.log.
+# Returns 0 when both have the same nonzero frame count, equal to
+# <expected-frames> when given, and every frame is identical, 1 otherwise.
+video_yuv_md5_compare() {
+    test_run_command "$1" python3 "$TOOLS/yuv_frame_compare.py" md5 --width "$2" --height "$3" "$4" "$5" || true
+    vymc_ref=$(video_yuv_summary_value "$TEST_RUN_DIR/$1.log" frames_ref) || return 1
+    vymc_test=$(video_yuv_summary_value "$TEST_RUN_DIR/$1.log" frames_test) || return 1
+    vymc_same=$(video_yuv_summary_value "$TEST_RUN_DIR/$1.log" identical) || return 1
+    is_decimal_in_range "$vymc_ref" 1 100000000 || return 1
+    [ "$vymc_ref" = "$vymc_test" ] && [ "$vymc_same" = "$vymc_ref" ] || return 1
+    [ -z "${6:-}" ] || [ "$vymc_ref" = "$6" ]
+}
+
+# video_encode_ffmpeg_round <ffmpeg> <codec> <round> <WxH> <frames> <min-psnr>
+# One FFmpeg encode quality round: testsrc2 through <codec>_v4l2m2m, FFmpeg
+# evidence of a runtime codec node from TEST_RUN_DIR/codec-nodes.txt, a
+# complete software decode of <frames> frames and the luma PSNR against the
+# same testsrc2 source of at least <min-psnr>. The frame-keeping option comes
+# from TEST_RUN_DIR/ffmpeg-help.log. Records PASS or FAIL and sets
+# TEST_RUN_VALIDATED on PASS.
+# shellcheck disable=SC2034 # TEST_RUN_VALIDATED is read by test_run_finish.
+video_encode_ffmpeg_round() {
+    vefr_label="encode-$2-$3"
+    vefr_out="$TEST_RUN_DIR/$vefr_label.$2"
+    vefr_src="testsrc2=size=$4:rate=30"
+    vefr_fps=$(video_ffmpeg_fps_args "$TEST_RUN_DIR/ffmpeg-help.log")
+    if ! test_run_command "$vefr_label" "$1" -nostdin -y -hide_banner -loglevel verbose \
+        -f lavfi -i "$vefr_src" -frames:v "$5" -pix_fmt nv12 -c:v "${2}_v4l2m2m" \
+        -b:v 4M -f "$2" "$vefr_out"; then
+        test_result_record FAIL "Hardware encode failed: codec=$2 round=$3"
+        return 0
+    fi
+    if ! video_quality_hardware_evidence "$TEST_RUN_DIR/$vefr_label.log" "$TEST_RUN_DIR/codec-nodes.txt" ||
+       [ ! -s "$vefr_out" ]; then
+        test_result_record FAIL "Encode lacks a runtime V4L2 codec device or nonempty output: codec=$2 round=$3"
+        return 0
+    fi
+    # shellcheck disable=SC2086 # vefr_fps is an option and its value.
+    if ! test_run_command "$vefr_label-decode" "$1" -nostdin -y -hide_banner -loglevel verbose \
+        -c:v "$2" -i "$vefr_out" $vefr_fps -f framemd5 "$TEST_RUN_DIR/$vefr_label.md5" ||
+       ! video_framemd5_hashes "$TEST_RUN_DIR/$vefr_label.md5" >"$TEST_RUN_DIR/$vefr_label.hashes"; then
+        test_result_record FAIL "Encoded output could not be fully decoded in software: codec=$2 round=$3"
+        return 0
+    fi
+    vefr_count=$(wc -l <"$TEST_RUN_DIR/$vefr_label.hashes" | tr -d ' ')
+    if ! test_run_command "$vefr_label-psnr" "$1" -nostdin -hide_banner -loglevel info -r 30 \
+        -c:v "$2" -i "$vefr_out" -f lavfi -i "$vefr_src" -frames:v "$5" \
+        -lavfi '[0:v]format=yuv420p,setpts=PTS-STARTPTS[a];[1:v]format=yuv420p,setpts=PTS-STARTPTS[b];[a][b]psnr' \
+        -f null -; then
+        test_result_record FAIL "PSNR comparison failed: codec=$2 round=$3"
+        return 0
+    fi
+    vefr_psnr=$(video_ffmpeg_psnr_luma "$TEST_RUN_DIR/$vefr_label-psnr.log") || vefr_psnr=""
+    if [ "$vefr_count" = "$5" ] && video_psnr_ok "$vefr_psnr" "$6"; then
+        TEST_RUN_VALIDATED=1
+        test_result_record PASS "codec=$2 round=$3 ${2}_v4l2m2m encoded_frames=$vefr_count luma PSNR=$vefr_psnr dB (minimum $6)"
+    else
+        test_result_record FAIL "codec=$2 round=$3 encoded_frames=$vefr_count expected=$5 luma PSNR=${vefr_psnr:-missing} minimum=$6 dB"
+    fi
+}
+
+# video_encode_gstreamer_round <codec> <round> <width> <height> <frames> <min-psnr> <bitrate> <encoder> <parser> <hw-decoder> <sw-decoder> [io-args]
+# One GStreamer encode quality round. One moving videotestsrc pattern feeds
+# <encoder> and, through a tee, a raw I420 reference, so the comparison is
+# frame exact. The stream is decoded by <sw-decoder> and <hw-decoder> (either
+# may be empty, <io-args> apply to the encoder and the hardware decoder). The
+# first decode must have <frames> frames at a luma PSNR average of at least
+# <min-psnr>, and the hardware decode must equal the software decode frame
+# for frame. Records PASS, FAIL or SKIP and sets TEST_RUN_VALIDATED on the
+# quality PASS.
+# shellcheck disable=SC2034 # TEST_RUN_VALIDATED is read by test_run_finish.
+video_encode_gstreamer_round() {
+    vegr_codec=$1 vegr_round=$2 vegr_w=$3 vegr_h=$4 vegr_frames=$5 vegr_min=$6
+    vegr_rate=$7 vegr_enc=$8 vegr_parser=$9
+    shift 9
+    vegr_hw=$1 vegr_sw=$2 vegr_io=${3:-}
+    vegr_label="encode-$vegr_codec-$vegr_round"
+    vegr_ref="$TEST_RUN_DIR/$vegr_label.source.yuv"
+    vegr_out="$TEST_RUN_DIR/$vegr_label.$vegr_codec"
+    # shellcheck disable=SC2086 # The pipeline is gst-launch argument words.
+    if ! test_run_command "$vegr_label" gst-launch-1.0 -e -v videotestsrc num-buffers="$vegr_frames" \
+        pattern=smpte horizontal-speed=4 ! \
+        video/x-raw,format=NV12,width="$vegr_w",height="$vegr_h",framerate=30/1 ! tee name=source \
+        source. ! queue ! videoconvert ! video/x-raw,format=I420 ! filesink location="$vegr_ref" \
+        source. ! queue ! $vegr_enc extra-controls="controls,video_bitrate=$vegr_rate" $vegr_io ! \
+        $vegr_parser ! filesink location="$vegr_out" ||
+       ! gstreamer_validate_log "$TEST_RUN_DIR/$vegr_label.log" "$vegr_label"; then
+        test_result_record FAIL "Hardware encode failed: codec=$vegr_codec round=$vegr_round element=$vegr_enc"
+        return 0
+    fi
+    if [ ! -s "$vegr_out" ]; then
+        test_result_record FAIL "Hardware encode produced no $vegr_codec stream: codec=$vegr_codec round=$vegr_round element=$vegr_enc"
+        return 0
+    fi
+    log_info "[VIDEO-ENCODE] $vegr_label stream_bytes=$(wc -c <"$vegr_out") source_bytes=$(wc -c <"$vegr_ref")"
+    vegr_decoders="$vegr_sw"
+    if [ -n "$vegr_hw" ]; then
+        vegr_decoders="${vegr_decoders:+$vegr_decoders }$vegr_hw"
+    fi
+    if [ -z "$vegr_decoders" ]; then
+        test_result_record SKIP "codec=$vegr_codec encoded stream has no software or hardware GStreamer decoder to check it"
+        return 0
+    fi
+    vegr_ok=1
+    for vegr_dec in $vegr_decoders; do
+        vegr_extra=""
+        if [ "$vegr_dec" = "$vegr_hw" ]; then
+            vegr_extra="$vegr_io"
+        fi
+        # shellcheck disable=SC2086 # The pipeline is gst-launch argument words.
+        if ! test_run_command "$vegr_label-$vegr_dec" gst-launch-1.0 -e -v filesrc location="$vegr_out" ! \
+            $vegr_parser ! $vegr_dec $vegr_extra ! videoconvert ! video/x-raw,format=I420 ! \
+            filesink location="$TEST_RUN_DIR/$vegr_label.$vegr_dec.yuv" ||
+           ! gstreamer_validate_log "$TEST_RUN_DIR/$vegr_label-$vegr_dec.log" "$vegr_label-$vegr_dec"; then
+            test_result_record FAIL "Encoded $vegr_codec stream could not be decoded by $vegr_dec: round=$vegr_round"
+            vegr_ok=0
+        fi
+    done
+    [ "$vegr_ok" = 1 ] || return 0
+    # Quality comes from the software decode when available, the hardware
+    # decode then has to match it bit for bit.
+    vegr_dec=${vegr_decoders%% *}
+    test_run_command "$vegr_label-psnr" python3 "$TOOLS/yuv_frame_compare.py" psnr --width "$vegr_w" \
+        --height "$vegr_h" "$vegr_ref" "$TEST_RUN_DIR/$vegr_label.$vegr_dec.yuv" || true
+    vegr_log="$TEST_RUN_DIR/$vegr_label-psnr.log"
+    vegr_fref=$(video_yuv_summary_value "$vegr_log" frames_ref)
+    vegr_ftest=$(video_yuv_summary_value "$vegr_log" frames_test)
+    vegr_psnr=$(video_yuv_summary_value "$vegr_log" y_psnr_avg)
+    vegr_worst=$(video_yuv_summary_value "$vegr_log" y_psnr_min)
+    if [ "$vegr_fref" = "$vegr_frames" ] && [ "$vegr_ftest" = "$vegr_frames" ] && video_psnr_ok "$vegr_psnr" "$vegr_min"; then
+        TEST_RUN_VALIDATED=1
+        test_result_record PASS "codec=$vegr_codec round=$vegr_round $vegr_enc frames=$vegr_ftest decoded by $vegr_dec, luma PSNR average=$vegr_psnr dB worst=$vegr_worst dB (minimum $vegr_min)"
+    else
+        test_result_record FAIL "codec=$vegr_codec round=$vegr_round $vegr_enc source_frames=${vegr_fref:-unknown} decoded_frames=${vegr_ftest:-unknown} expected=$vegr_frames by $vegr_dec, luma PSNR average=${vegr_psnr:-missing} worst=${vegr_worst:-missing} minimum=$vegr_min dB $(grep -m 1 '^yuv_frame_compare:' "$vegr_log")"
+    fi
+    if [ -n "$vegr_sw" ] && [ -n "$vegr_hw" ]; then
+        if video_yuv_md5_compare "$vegr_label-md5" "$vegr_w" "$vegr_h" "$TEST_RUN_DIR/$vegr_label.$vegr_sw.yuv" \
+            "$TEST_RUN_DIR/$vegr_label.$vegr_hw.yuv" "$vegr_frames"; then
+            test_result_record PASS "codec=$vegr_codec round=$vegr_round $vegr_hw decode of the encoded stream equals $vegr_sw on all $vegr_frames frames"
+        else
+            test_result_record FAIL "codec=$vegr_codec round=$vegr_round $vegr_hw decode differs from $vegr_sw: identical=$(video_yuv_summary_value "$TEST_RUN_DIR/$vegr_label-md5.log" identical || printf unknown) of $(video_yuv_summary_value "$TEST_RUN_DIR/$vegr_label-md5.log" frames_ref || printf unknown), first_difference=$(video_yuv_summary_value "$TEST_RUN_DIR/$vegr_label-md5.log" first_difference)"
+        fi
+    elif [ -n "$vegr_hw" ]; then
+        log_info "[VIDEO-ENCODE] $vegr_label: no software $vegr_codec decoder, the PSNR above covers the hardware encode and decode round trip"
+    fi
 }
