@@ -6582,3 +6582,339 @@ cpufreq_policy_request_held() {
     [ -n "$cprh_held" ] || return 1
     printf '%s\n' "$cprh_held"
 }
+
+# cpufreq_policy_snapshot <policy-path> <evidence-directory>
+# Save the policy's governor, userspace request and limits in the variables
+# cpufreq_restore_policy_logged reads (cpufreq_policy, cpufreq_governor,
+# cpufreq_request, cpufreq_min, cpufreq_max), clear cpufreq_changed and the
+# record of written limits (cpufreq_written_min, cpufreq_written_max,
+# cpufreq_limits_log, cpufreq_limits_targets), and keep
+# <evidence-directory> for the restore's write errors. The caller sets
+# cpufreq_changed=1 just before its first write, and records the limits it
+# writes. scaling_max_freq reads policy->max, which includes every freq QoS
+# maximum, a cpufreq cooling device's cap among them: a caller that writes
+# the limits checks cpufreq_policy_cooling_active after the snapshot, since
+# writing a capped snapshot back would keep the cap as a user limit. Print
+# the snapshot as "governor=<g> min=<kHz> max=<kHz> setspeed=<kHz>|none".
+# Returns 1 when an attribute is unreadable.
+cpufreq_policy_snapshot() {
+    cpufreq_policy=$1
+    cpufreq_evidence_dir=$2
+    cpufreq_changed=0
+    cpufreq_written_min=""
+    cpufreq_written_max=""
+    cpufreq_limits_log=""
+    cpufreq_limits_targets=""
+    cpufreq_min=$(cat "$1/scaling_min_freq" 2>/dev/null) || return 1
+    cpufreq_max=$(cat "$1/scaling_max_freq" 2>/dev/null) || return 1
+    cpufreq_governor=$(cat "$1/scaling_governor" 2>/dev/null) || return 1
+    cpufreq_request=""
+    if [ "$cpufreq_governor" = userspace ]; then
+        cpufreq_request=$(cat "$1/scaling_setspeed" 2>/dev/null) || return 1
+    fi
+    printf 'governor=%s min=%s max=%s setspeed=%s\n' "$cpufreq_governor" "$cpufreq_min" "$cpufreq_max" "${cpufreq_request:-none}"
+}
+
+# cpufreq_minmax_left_values <client-log> <targets>
+# Print the kHz values that a "transition --method minmax" run of
+# cpufreq_kpi_client.py logging to <client-log> may have left in
+# scaling_min_freq or scaling_max_freq, space separated: the target and the
+# limits read after the last request it logged, and the next of the
+# space-separated <targets>, the request it may have been making when it
+# stopped (the first target when it logged none).
+cpufreq_minmax_left_values() {
+    if [ ! -r "$1" ]; then
+        printf '%s\n' "$2" | awk '{ print $1 }'
+        return 0
+    fi
+    awk -v targets="$2" '
+        $1 == "TRANS" {
+            left = ""
+            for (i = 2; i <= NF; i++) {
+                p = index($i, "=")
+                k = substr($i, 1, p - 1)
+                if (k == "seq") seq = substr($i, p + 1) + 0
+                if (k == "to" || k == "limit_min" || k == "limit_max") left = left " " substr($i, p + 1)
+            }
+        }
+        END {
+            n = split(targets, t, " ")
+            if (seq + 1 <= n) left = left " " t[seq + 1]
+            m = split(left, w, " ")
+            out = ""
+            sep = ""
+            for (i = 1; i <= m; i++) {
+                if (w[i] !~ /^[0-9]+$/ || (w[i] in seen)) continue
+                seen[w[i]] = 1
+                out = out sep w[i]
+                sep = " "
+            }
+            print out
+        }
+    ' "$1"
+}
+
+# cpufreq_restore_limit <policy-path> <scaling_min_freq|scaling_max_freq> <original-kHz> <left-kHz>
+# Write <original-kHz> back to a limit the caller wrote, only while it reads
+# what the caller left there (<left-kHz>, space separated). The limit reads
+# policy->min or policy->max, the aggregate of every freq QoS request, so a
+# value the caller left can read lower than written. Two such readings count
+# as the caller's, and every other reading is another writer's:
+#   - the cap of the active cpufreq cooling devices
+#     (cpufreq_policy_cooling_cap_khz) when the caller left a higher value;
+#   - with a driver whose own freq QoS cap sysfs does not show
+#     (cpufreq_policy_driver_cap_note), any value below one the caller left
+#     other than <original-kHz>: a sysfs writer replaces the user request,
+#     so the caller's request may still sit under that cap, and leaving it
+#     would keep the policy pinned at the caller's value once the cap lifts.
+# The write is read back for up to 1 s (sysfs_attr_wait_value), since
+# policy->max follows it in the queued policy update. Print one line with
+# the outcome. Returns 0 when restored or already at <original-kHz>; 2 when
+# written but held at the cap of an active cooling device, which is named
+# (or anywhere below <original-kHz> when that cap cannot be computed); 3 when the limit reads a value another writer set, which is left in
+# place; 1 when the limit is unreadable, the write is rejected (the errno is
+# shown) or it reads back anything else, with the caps and any driver cap
+# that sysfs does not show. The write error goes to
+# <cpufreq_evidence_dir>/restore-<attribute>.err.
+cpufreq_restore_limit() {
+    if ! crl_now=$(sysfs_attr_read "$1/$2"); then
+        printf '%s is unreadable, not restored to %s kHz\n' "$2" "$3"
+        return 1
+    fi
+    if [ "$crl_now" = "$3" ]; then
+        printf '%s reads its original %s kHz\n' "$2" "$3"
+        return 0
+    fi
+    crl_cool=$(cpufreq_policy_cooling_active "$1") || crl_cool=""
+    crl_caps=""
+    if [ -n "$crl_cool" ]; then
+        crl_caps=$(cpufreq_policy_cooling_cap_khz "$1") || crl_caps=""
+    fi
+    crl_drv=$(cpufreq_policy_driver_cap_note "$1") || crl_drv=""
+    crl_why=$(awk -v left="$4" -v now="$crl_now" -v orig="$3" -v caps="$crl_caps" -v drv="$crl_drv" 'BEGIN {
+        n = split(left, w, " ")
+        top = 0
+        pin = 0
+        for (i = 1; i <= n; i++) {
+            if (w[i] == now) {
+                print "left"
+                exit
+            }
+            if (now ~ /^[0-9]+$/ && w[i] + 0 > now + 0) {
+                top = 1
+                if (w[i] != orig) pin = 1
+            }
+        }
+        m = split(caps, c, " ")
+        for (j = 1; j <= m; j++) if (top && c[j] == now) {
+            print "cooling"
+            exit
+        }
+        if (pin && drv != "") print "driver"
+        else print "foreign"
+    }')
+    crl_list=$(printf '%s\n' "$4" | awk '{ $1 = $1; gsub(/ /, " or "); print }')
+    case "$crl_why" in
+        cooling) crl_from="$crl_now kHz, the cap of $crl_cool over the $crl_list kHz this run left" ;;
+        driver) crl_from="$crl_now kHz, below the $crl_list kHz this run left (possibly a driver cap: $crl_drv)" ;;
+        left) crl_from="$crl_now kHz" ;;
+        *)
+            crl_amb=""
+            if [ -n "$crl_cool" ]; then
+                crl_amb="; $crl_cool is active${crl_caps:+ with a cap of $crl_caps kHz} and does not explain the reading"
+            fi
+            printf '%s changed to %s kHz by another writer during the run (this run left %s kHz there), not overwritten with the original %s kHz%s; caps: %s\n' \
+                "$2" "$crl_now" "$crl_list" "$3" "$crl_amb" "$(cpufreq_policy_cap_evidence "$1")"
+            return 3
+            ;;
+    esac
+    crl_err="${cpufreq_evidence_dir:-.}/restore-$2.err"
+    if ! sysfs_attr_write "$1/$2" "$3" "$crl_err"; then
+        printf '%s=%s kHz was rejected (%s), it still reads %s kHz\n' "$2" "$3" "$(cat "$crl_err" 2>/dev/null)" "$crl_now"
+        return 1
+    fi
+    if crl_back=$(sysfs_attr_wait_value "$1/$2" "$3" 1000); then
+        printf '%s restored to %s kHz from %s\n' "$2" "$3" "$crl_from"
+        return 0
+    fi
+    crl_cool=$(cpufreq_policy_cooling_active "$1") || crl_cool=""
+    if [ -n "$crl_cool" ] && is_unsigned_number "$crl_back" && [ "$crl_back" -lt "$3" ]; then
+        crl_caps=$(cpufreq_policy_cooling_cap_khz "$1") || crl_caps=""
+        case " $crl_caps " in
+            "  " | *" $crl_back "*)
+                printf '%s written back as %s kHz, held at %s kHz by %s (the cpufreq cooling freq QoS cap), so the original limit is in place\n' "$2" "$3" "$crl_back" "$crl_cool"
+                return 2
+                ;;
+        esac
+    fi
+    printf '%s written back as %s kHz but reads %s kHz after 1 s, which no active cpufreq cooling cap explains%s; caps: %s\n' \
+        "$2" "$3" "$crl_back" "${crl_drv:+ (possibly a driver cap: $crl_drv)}" "$(cpufreq_policy_cap_evidence "$1")"
+    return 1
+}
+
+# cpufreq_restore_policy_logged
+# Restore a cpufreq_policy_snapshot whose cpufreq_changed is 1: each limit
+# the caller wrote, through cpufreq_restore_limit, then the governor and any
+# userspace request; log the outcome and clear cpufreq_changed. The caller
+# records what it may have left in each limit: space-separated kHz values in
+# cpufreq_written_min and cpufreq_written_max, and with cpufreq_limits_log
+# and cpufreq_limits_targets a minmax client run, whose
+# cpufreq_minmax_left_values count for both limits. A limit without such a
+# value is not written, so one the caller never wrote keeps its value. A
+# limit another writer changed is left as it reads, and the outcomes and
+# failures are collected in cpufreq_restore_note. A restore that fails, for
+# example on a policy with no online CPU (EBUSY), is kept for
+# cpufreq_restore_retry_pending. Returns 0 when restored, 3 when a limit
+# was left to another writer, 1 when a setting could not be restored.
+cpufreq_restore_policy_logged() {
+    cpufreq_restore_note=""
+    [ "${cpufreq_changed:-0}" = 1 ] || return 0
+    crpl_name=${cpufreq_policy##*/}
+    crpl_min=${cpufreq_written_min:-}
+    crpl_max=${cpufreq_written_max:-}
+    if [ -n "${cpufreq_limits_log:-}" ]; then
+        crpl_left=$(cpufreq_minmax_left_values "$cpufreq_limits_log" "${cpufreq_limits_targets:-}")
+        crpl_min="$crpl_min $crpl_left"
+        crpl_max="$crpl_max $crpl_left"
+    fi
+    crpl_rc=0
+    crpl_kept=""
+    # Raise scaling_max_freq first when its original is above what it reads,
+    # as cpufreq_set_limits orders the writes.
+    crpl_order="scaling_min_freq scaling_max_freq"
+    crpl_now_max=$(sysfs_attr_read "$cpufreq_policy/scaling_max_freq" 2>/dev/null)
+    if is_unsigned_number "$crpl_now_max" && is_unsigned_number "$cpufreq_max" && [ "$cpufreq_max" -gt "$crpl_now_max" ]; then
+        crpl_order="scaling_max_freq scaling_min_freq"
+    fi
+    for crpl_attr in $crpl_order; do
+        if [ "$crpl_attr" = scaling_min_freq ]; then
+            crpl_orig=$cpufreq_min
+            crpl_left=$crpl_min
+        else
+            crpl_orig=$cpufreq_max
+            crpl_left=$crpl_max
+        fi
+        [ -n "$(printf '%s' "$crpl_left" | tr -d ' ')" ] || continue
+        crpl_lrc=0
+        crpl_line=$(cpufreq_restore_limit "$cpufreq_policy" "$crpl_attr" "$crpl_orig" "$crpl_left") || crpl_lrc=$?
+        case "$crpl_lrc" in
+            0)
+                log_info "[$crpl_name] $crpl_line"
+                ;;
+            2)
+                log_warn "[$crpl_name] $crpl_line"
+                ;;
+            3)
+                log_warn "[$crpl_name] $crpl_line"
+                cpufreq_restore_note="${cpufreq_restore_note:+$cpufreq_restore_note; }$crpl_line"
+                crpl_kept="${crpl_kept:+$crpl_kept and }$crpl_attr"
+                [ "$crpl_rc" -eq 1 ] || crpl_rc=3
+                ;;
+            *)
+                cpufreq_restore_note="${cpufreq_restore_note:+$cpufreq_restore_note; }$crpl_line"
+                crpl_rc=1
+                ;;
+        esac
+    done
+    if ! cpufreq_write "$cpufreq_policy/scaling_governor" "$cpufreq_governor" 2>/dev/null; then
+        cpufreq_restore_note="${cpufreq_restore_note:+$cpufreq_restore_note; }scaling_governor not restored to $cpufreq_governor, it reads '$(cat "$cpufreq_policy/scaling_governor" 2>&1)'"
+        crpl_rc=1
+    fi
+    if [ -n "$cpufreq_request" ] && ! cpufreq_write "$cpufreq_policy/scaling_setspeed" "$cpufreq_request" 2>/dev/null; then
+        cpufreq_restore_note="${cpufreq_restore_note:+$cpufreq_restore_note; }scaling_setspeed not restored to $cpufreq_request, it reads '$(cat "$cpufreq_policy/scaling_setspeed" 2>&1)'"
+        crpl_rc=1
+    fi
+    cpufreq_changed=0
+    if [ "$crpl_rc" -eq 1 ]; then
+        if ! cpufreq_policy_cpu "$cpufreq_policy" >/dev/null 2>&1; then
+            cpufreq_restore_note="$cpufreq_restore_note; $crpl_name has no online CPU, so its sysfs writes fail (EBUSY) and its user limits stay as this run left them while it is inactive, the restore is retried at the end of the run"
+        fi
+        log_fail "Could not restore $crpl_name to governor=$cpufreq_governor${cpufreq_request:+ setspeed=$cpufreq_request} limits=$cpufreq_min..$cpufreq_max: $cpufreq_restore_note"
+        cpufreq_restore_pending="${cpufreq_restore_pending:+$cpufreq_restore_pending
+}$cpufreq_policy|$cpufreq_governor|$cpufreq_request|$cpufreq_min|$cpufreq_max|$crpl_min|$crpl_max"
+        return 1
+    fi
+    cpufreq_written_min=""
+    cpufreq_written_max=""
+    cpufreq_limits_log=""
+    if [ -n "$crpl_kept" ]; then
+        log_info "Restored $crpl_name governor=$cpufreq_governor${cpufreq_request:+ setspeed=$cpufreq_request}; $crpl_kept left to another writer"
+    else
+        log_info "Restored $crpl_name: governor=$cpufreq_governor${cpufreq_request:+ setspeed=$cpufreq_request}"
+    fi
+    return "$crpl_rc"
+}
+
+# cpufreq_restore_retry_pending
+# Retry, once, every restore that cpufreq_restore_policy_logged could not
+# complete, for example of a policy whose CPUs were offline and are back.
+# Returns 1 when one still fails.
+cpufreq_restore_retry_pending() {
+    [ -n "${cpufreq_restore_pending:-}" ] || return 0
+    crrp_list=$cpufreq_restore_pending
+    cpufreq_restore_pending=""
+    crrp_rc=0
+    while IFS='|' read -r crrp_policy crrp_gov crrp_req crrp_min crrp_max crrp_wmin crrp_wmax; do
+        [ -n "$crrp_policy" ] || continue
+        log_info "Retrying the restore of ${crrp_policy##*/} at the end of the run"
+        cpufreq_policy=$crrp_policy
+        cpufreq_governor=$crrp_gov
+        cpufreq_request=$crrp_req
+        cpufreq_min=$crrp_min
+        cpufreq_max=$crrp_max
+        cpufreq_written_min=$crrp_wmin
+        cpufreq_written_max=$crrp_wmax
+        cpufreq_limits_log=""
+        cpufreq_changed=1
+        cpufreq_restore_policy_logged || [ "$?" -eq 3 ] || crrp_rc=1
+    done <<EOF
+$crrp_list
+EOF
+    return "$crrp_rc"
+}
+
+# cpufreq_policy_driver_cap_note <policy-path>
+# Print a note when the policy's scaling_driver caps policy->max through a
+# freq QoS maximum request of its own that sysfs does not show:
+# scmi-cpufreq ("scmi") applies the firmware's performance limit
+# notifications that way (limits_freq_req), so scaling_max_freq and
+# scaling_min_freq can read below the user limits with no cooling device
+# active. Read-only. Returns 1 for any other driver.
+cpufreq_policy_driver_cap_note() {
+    cpdc_drv=$(cat "$1/scaling_driver" 2>/dev/null) || return 1
+    case "$cpdc_drv" in
+        scmi)
+            printf 'scaling_driver %s applies firmware performance limits as a freq QoS max request that sysfs does not show\n' "$cpdc_drv"
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# cpufreq_policy_cap_evidence <policy-path>
+# Print one line naming the limits that can hold the policy below
+# cpuinfo_max_freq: "scaling_max=<kHz> cpuinfo_max=<kHz> cooling=<list>
+# lmh_irq=<name>:<count>|none boost=<value> driver=<scaling_driver>", where
+# <list> holds "<cooling_device>:<cur_state>/<max_state>" for each
+# cpufreq_policy_cooling_devices entry, or "none", and the driver is
+# followed by cpufreq_policy_driver_cap_note in parentheses when the driver
+# has a cap of its own that sysfs does not show. Read-only, returns 0.
+cpufreq_policy_cap_evidence() {
+    cpce_cool=""
+    cpce_devs=$(cpufreq_policy_cooling_devices "$1") || cpce_devs=""
+    while IFS= read -r cpce_dev; do
+        [ -n "$cpce_dev" ] || continue
+        cpce_cool="${cpce_cool:+$cpce_cool,}${cpce_dev##*/}:$(cat "$cpce_dev/cur_state" 2>/dev/null)/$(cat "$cpce_dev/max_state" 2>/dev/null)"
+    done <<EOF
+$cpce_devs
+EOF
+    cpce_lmh=none
+    if cpce_irq=$(cpufreq_policy_lmh_irq_name "$1"); then
+        cpce_lmh="$cpce_irq:$(interrupt_action_total "$cpce_irq" 2>/dev/null || echo unreadable)"
+    fi
+    cpce_boost=$(cat "$1/boost" 2>/dev/null || cat "$(cpufreq_cpu_root)/cpufreq/boost" 2>/dev/null || echo n/a)
+    cpce_drv=$(cat "$1/scaling_driver" 2>/dev/null) || cpce_drv=unreadable
+    cpce_note=$(cpufreq_policy_driver_cap_note "$1") || cpce_note=""
+    printf 'scaling_max=%s cpuinfo_max=%s cooling=%s lmh_irq=%s boost=%s driver=%s%s\n' \
+        "$(cat "$1/scaling_max_freq" 2>/dev/null)" "$(cat "$1/cpuinfo_max_freq" 2>/dev/null)" \
+        "${cpce_cool:-none}" "$cpce_lmh" "$cpce_boost" "${cpce_drv:-none}" "${cpce_note:+ ($cpce_note)}"
+}
