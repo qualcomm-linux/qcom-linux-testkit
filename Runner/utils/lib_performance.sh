@@ -7442,3 +7442,209 @@ cpu_hotplug_batch_offline() {
     done
     printf 'offline=%s busy=%s failed=none\n' "${offline:-none}" "${busy:-none}"
 }
+
+# ---------- Saved CPUFreq policies ----------
+# cpufreq_policy_save <policy-path> <save-directory>
+# Save one policy for cpufreq_saved_policies_restore, so a suite can change
+# several policies and restore all of them: <save-directory>/path, the
+# cpufreq_policy_snapshot line in <save-directory>/original_state, the
+# per-policy boost setting in <save-directory>/boost when the policy has
+# one, and the active cpufreq cooling devices in <save-directory>/cooling.
+# While a cooling device is active, scaling_max_freq reads its cap, not the
+# user limit, so the caller must not write the limits of that policy. Print
+# the snapshot line. Returns 1 when the policy is unreadable (an inactive
+# policy answers EBUSY) or <save-directory> cannot be written.
+cpufreq_policy_save() {
+    mkdir -p "$2" || return 1
+    rm -f "$2/changed" "$2/boost" "$2/cooling"
+    printf '%s\n' "$1" >"$2/path" || return 1
+    cpsv_line=$(cpufreq_policy_snapshot "$1" "$2") || return 1
+    printf '%s\n' "$cpsv_line" >"$2/original_state" || return 1
+    if [ -r "$1/boost" ]; then
+        cat "$1/boost" >"$2/boost" 2>/dev/null || rm -f "$2/boost"
+    fi
+    if cpsv_cool=$(cpufreq_policy_cooling_active "$1"); then
+        printf '%s\n' "$cpsv_cool" >"$2/cooling"
+    fi
+    printf '%s\n' "$cpsv_line"
+}
+
+# cpufreq_policy_written_read <save-directory>
+# Set cpufreq_written_min and cpufreq_written_max from <save-directory>/changed:
+# "<min-kHz-list>|<max-kHz-list>" as cpufreq_policy_written records it, or
+# "<min-kHz> <max-kHz>" as cpu_set_frequency records it. Both are empty when
+# nothing was recorded.
+cpufreq_policy_written_read() {
+    cpufreq_written_min=""
+    cpufreq_written_max=""
+    [ -f "$1/changed" ] || return 0
+    if grep -q '|' "$1/changed" 2>/dev/null; then
+        IFS='|' read -r cpufreq_written_min cpufreq_written_max <"$1/changed" || :
+    else
+        read -r cpufreq_written_min cpufreq_written_max <"$1/changed" || :
+    fi
+}
+
+# cpufreq_policy_written <save-directory> <min-kHz-list> <max-kHz-list>
+# Mark a policy saved with cpufreq_policy_save as changed and record, before
+# the write, the scaling_min_freq and scaling_max_freq values the caller may
+# leave there (space separated, empty for a limit it does not write), added
+# to those recorded earlier. Call it with two empty lists before changing
+# only the governor or boost. Returns 1 when the record cannot be written.
+cpufreq_policy_written() {
+    cpufreq_policy_written_read "$1"
+    printf '%s|%s\n' "$cpufreq_written_min${2:+ $2}" "$cpufreq_written_max${3:+ $3}" >"$1/changed"
+}
+
+# cpufreq_policy_saved_max_check <save-directory>
+# Call after writing cpuinfo_max_freq to scaling_max_freq of a policy saved
+# with cpufreq_policy_save. With the user limit at the top and no active
+# cpufreq cooling device, scaling_max_freq reads the lowest other freq QoS
+# maximum, such as an SCMI firmware limit, which sysfs does not show. When
+# it still reads the saved maximum after 1 s and that is below
+# cpuinfo_max_freq, the saved maximum was that cap, not the user limit: it
+# is replaced in original_state by cpuinfo_max_freq, the user limit
+# consistent with the reading, the cap is saved in <save-directory>/max_cap,
+# so cpufreq_saved_policies_restore neither writes the cap back as a user
+# limit nor fails when the cap still holds, and a note is printed. Returns
+# 0 when the saved maximum was replaced, 1 otherwise.
+cpufreq_policy_saved_max_check() {
+    cpsm_p=$(cat "$1/path" 2>/dev/null) || return 1
+    ! cpufreq_policy_cooling_active "$cpsm_p" >/dev/null || return 1
+    cpsm_state=$(cat "$1/original_state" 2>/dev/null) || return 1
+    cpsm_saved=$(kv_get "$cpsm_state" max)
+    cpsm_top=$(cat "$cpsm_p/cpuinfo_max_freq" 2>/dev/null) || return 1
+    is_unsigned_number "$cpsm_saved" && is_unsigned_number "$cpsm_top" || return 1
+    [ "$cpsm_saved" -lt "$cpsm_top" ] || return 1
+    ! cpsm_now=$(sysfs_attr_wait_value "$cpsm_p/scaling_max_freq" "$cpsm_top" 1000) || return 1
+    [ "$cpsm_now" = "$cpsm_saved" ] || return 1
+    printf '%s\n' "$cpsm_state" | awk -v m="$cpsm_top" '{
+        for (i = 1; i <= NF; i++) if ($i ~ /^max=/) $i = "max=" m
+        print
+    }' >"$1/original_state" || return 1
+    printf '%s\n' "$cpsm_saved" >"$1/max_cap" || return 1
+    printf '%s: scaling_max_freq still reads the saved %s kHz with the user limit at %s kHz and no cpufreq cooling device active, so another freq QoS cap held it%s; the user limit to restore is taken as %s kHz\n' \
+        "${cpsm_p##*/}" "$cpsm_saved" "$cpsm_top" \
+        "$(cpufreq_policy_driver_cap_note "$cpsm_p" | sed 's/^/ (/; s/$/)/')" "$cpsm_top"
+}
+
+# cpufreq_saved_max_restore <save-directory> <max-list>
+# Restore scaling_max_freq of a policy whose saved maximum
+# cpufreq_policy_saved_max_check replaced because a firmware cap held it
+# (<save-directory>/max_cap): when it reads a value of <max-list>, the cap
+# or a value below the cap that cpufreq_policy_driver_cap_note or an active
+# cpufreq cooling device explains, the saved maximum (cpuinfo_max_freq) is
+# written, and a readback held at the cap, or below it so explained, counts
+# as restored, logged as a warning naming the cap.
+# Another reading is left to its writer and logged. Returns 1 when the write
+# is rejected or the readback is above the cap but not the saved maximum.
+cpufreq_saved_max_restore() {
+    csmr_p=$(cat "$1/path" 2>/dev/null) || return 1
+    csmr_cap=$(cat "$1/max_cap" 2>/dev/null) || return 1
+    csmr_want=$(kv_get "$(cat "$1/original_state" 2>/dev/null)" max)
+    csmr_name=${csmr_p##*/}
+    csmr_now=$(sysfs_attr_read "$csmr_p/scaling_max_freq" 2>/dev/null) || csmr_now=""
+    csmr_drv=$(cpufreq_policy_driver_cap_note "$csmr_p" 2>/dev/null ||
+        cpufreq_policy_cooling_active "$csmr_p" 2>/dev/null) || csmr_drv=""
+    if [ "$csmr_now" = "$csmr_want" ]; then
+        log_info "[$csmr_name] scaling_max_freq reads its original $csmr_want kHz"
+        return 0
+    fi
+    case " $2 $csmr_cap " in
+        *" $csmr_now "*) ;;
+        *)
+            if ! is_unsigned_number "$csmr_now" || [ "$csmr_now" -gt "$csmr_cap" ] || [ -z "$csmr_drv" ]; then
+                log_warn "[$csmr_name] scaling_max_freq changed to ${csmr_now:-unreadable} kHz by another writer during the run, not overwritten with the original $csmr_want kHz; caps: $(cpufreq_policy_cap_evidence "$csmr_p")"
+                return 0
+            fi
+            ;;
+    esac
+    if ! sysfs_attr_write "$csmr_p/scaling_max_freq" "$csmr_want" "$1/restore-scaling_max_freq.err"; then
+        log_fail "[$csmr_name] scaling_max_freq=$csmr_want kHz was rejected ($(cat "$1/restore-scaling_max_freq.err" 2>/dev/null)), it reads $csmr_now kHz"
+        return 1
+    fi
+    if csmr_back=$(sysfs_attr_wait_value "$csmr_p/scaling_max_freq" "$csmr_want" 1000); then
+        log_info "[$csmr_name] scaling_max_freq restored to $csmr_want kHz from $csmr_now kHz, the firmware cap of $csmr_cap kHz seen at the start has lifted"
+        return 0
+    fi
+    if is_unsigned_number "$csmr_back" && { [ "$csmr_back" = "$csmr_cap" ] || { [ "$csmr_back" -lt "$csmr_cap" ] && [ -n "$csmr_drv" ]; }; }; then
+        log_warn "[$csmr_name] scaling_max_freq written back as $csmr_want kHz, held at $csmr_back kHz by the firmware cap of $csmr_cap kHz seen at the start${csmr_drv:+ ($csmr_drv)}, so the original user limit is in place"
+        return 0
+    fi
+    log_fail "[$csmr_name] scaling_max_freq written back as $csmr_want kHz but reads $csmr_back kHz, above the firmware cap of $csmr_cap kHz seen at the start; caps: $(cpufreq_policy_cap_evidence "$csmr_p")"
+    return 1
+}
+
+# cpufreq_saved_policies_restore <base-directory>
+# Restore every policy saved under <base-directory>/* with
+# cpufreq_policy_save and marked by cpufreq_policy_written or
+# cpu_set_frequency (cpufreq_policy_written_read), through
+# cpufreq_restore_policy_logged: first the saved per-policy boost, since
+# with boost off the cpufreq core holds a freq QoS maximum at the highest
+# base frequency (policy_set_boost(), boost_freq_req) and a boost
+# frequency written back to scaling_max_freq would read that; then a limit
+# is written back only while it reads a value the caller recorded, so a
+# cooling or firmware cap present at the save is never written back as a
+# user limit, then the governor and the userspace request. The maximum of a
+# policy with a firmware cap found by cpufreq_policy_saved_max_check is
+# restored first by cpufreq_saved_max_restore, which accepts a readback
+# held by that cap. A restore that fails,
+# for example while the policy has no online CPU, is retried once through
+# cpufreq_restore_retry_pending. Returns 1 when something could not be
+# restored.
+# shellcheck disable=SC2034 # The cpufreq_* globals are read by the restore helpers.
+cpufreq_saved_policies_restore() {
+    cspr_rc=0
+    for cspr_dir in "$1"/*; do
+        [ -f "$cspr_dir/changed" ] || continue
+        cspr_state=$(cat "$cspr_dir/original_state" 2>/dev/null)
+        cpufreq_policy=$(cat "$cspr_dir/path" 2>/dev/null)
+        cpufreq_evidence_dir=$cspr_dir
+        cpufreq_governor=$(kv_get "$cspr_state" governor)
+        cpufreq_min=$(kv_get "$cspr_state" min)
+        cpufreq_max=$(kv_get "$cspr_state" max)
+        cpufreq_request=$(kv_get "$cspr_state" setspeed)
+        [ "$cpufreq_request" != none ] || cpufreq_request=""
+        cpufreq_policy_written_read "$cspr_dir"
+        if [ -f "$cspr_dir/boost" ]; then
+            cspr_boost=$(cat "$cspr_dir/boost")
+            if [ "$(cat "$cpufreq_policy/boost" 2>/dev/null)" != "$cspr_boost" ]; then
+                if sysfs_attr_write "$cpufreq_policy/boost" "$cspr_boost" "$cspr_dir/restore-boost.err"; then
+                    log_info "[${cpufreq_policy##*/}] boost restored to $cspr_boost before its limits"
+                else
+                    log_fail "Could not restore ${cpufreq_policy##*/} boost=$cspr_boost: $(cat "$cspr_dir/restore-boost.err" 2>/dev/null)"
+                    cspr_rc=1
+                fi
+            fi
+        fi
+        if [ -s "$cspr_dir/max_cap" ] && [ -n "$(printf '%s' "$cpufreq_written_max" | tr -d ' ')" ]; then
+            cpufreq_saved_max_restore "$cspr_dir" "$cpufreq_written_max" || cspr_rc=1
+            cpufreq_written_max=""
+        fi
+        cpufreq_limits_log=""
+        cpufreq_changed=1
+        cpufreq_restore_policy_logged || [ "$?" -eq 3 ] || cspr_rc=1
+        rm -f "$cspr_dir/changed"
+    done
+    cpufreq_restore_retry_pending || cspr_rc=1
+    return "$cspr_rc"
+}
+
+# cpufreq_policy_state <policy-path>
+# Print the DCVS state of a policy that a suite compares across an
+# operation such as suspend: "governor=<g> min=<kHz> max=<kHz>
+# setspeed=<kHz>|none boost=<0|1>|none cur=<kHz>", setspeed only under the
+# userspace governor, boost only for a policy with a per-policy boost
+# attribute, cur from scaling_cur_freq. Unreadable attributes read
+# "unreadable". Read-only.
+cpufreq_policy_state() {
+    cpst_gov=$(cat "$1/scaling_governor" 2>/dev/null) || cpst_gov=unreadable
+    cpst_speed=none
+    [ "$cpst_gov" != userspace ] || cpst_speed=$(cat "$1/scaling_setspeed" 2>/dev/null) || cpst_speed=unreadable
+    cpst_boost=none
+    [ ! -e "$1/boost" ] || cpst_boost=$(cat "$1/boost" 2>/dev/null) || cpst_boost=unreadable
+    printf 'governor=%s min=%s max=%s setspeed=%s boost=%s cur=%s\n' "$cpst_gov" \
+        "$(cat "$1/scaling_min_freq" 2>/dev/null || printf unreadable)" \
+        "$(cat "$1/scaling_max_freq" 2>/dev/null || printf unreadable)" \
+        "$cpst_speed" "$cpst_boost" "$(cat "$1/scaling_cur_freq" 2>/dev/null || printf unreadable)"
+}
