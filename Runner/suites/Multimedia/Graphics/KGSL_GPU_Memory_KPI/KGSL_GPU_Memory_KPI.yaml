@@ -1,0 +1,24 @@
+metadata:
+  name: KGSL_GPU_Memory_KPI
+  format: Lava-Test Test Definition 1.0
+  description: "Overlay image (KGSL on /dev/kgsl-3d0) required. Measure KGSL alloc, mmap and unmap+free latency per size (4K..64M) with warm-up, report median/min/max in microseconds."
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Multimedia/Graphics
+  requirements:
+    - PR26260
+params:
+  DEVICE: "/dev/kgsl-3d0"
+  TIMEOUT: "600"
+  SAMPLES: "20"
+  WARMUP: "3"
+  MAX_MEDIAN_US: "0"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/KGSL_GPU_Memory_KPI
+    - ./run.sh ${DEVICE:+--device "${DEVICE}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${SAMPLES:+--samples "${SAMPLES}"} ${WARMUP:+--warmup "${WARMUP}"} ${MAX_MEDIAN_US:+--max-median-us "${MAX_MEDIAN_US}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KGSL_GPU_Memory_KPI.res
