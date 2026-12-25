@@ -1,0 +1,33 @@
+metadata:
+  name: IOMMU_DMA_Map_Benchmark_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "KPI measurement of dma_map and dma_unmap latency through the IOMMU with the kernel DMA map benchmark (CONFIG_DMA_MAP_BENCHMARK, base image with the driver built): an unbound IOMMU-attached platform device is bound through driver_override, then granules of 1, 511 and 512 pages, 1 and all-CPU threads and the three DMA directions are measured (median, min, max of several samples after a warm-up, ns per call), with DMA-API debug error and leak checks and an IOMMU fault scan, and the device restored on exit. Optional goals are parameters."
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Kernel/KPI
+  requirements:
+    - PR12900
+    - PR40190
+
+params:
+  GRANULES: "1 511 512"
+  THREADS: "1 auto"
+  DIRECTIONS: "bidirectional to-device from-device"
+  DMA_BITS: "32"
+  SECONDS_RUN: "3"
+  SAMPLES: "3"
+  WARMUP_SECONDS: "1"
+  MAP_MODE: "single"
+  DEVICE: ""
+  MAX_MAP_NS: ""
+  MAX_UNMAP_NS: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/KPI/IOMMU_DMA_Map_Benchmark_KPI
+    - ./run.sh --granules "${GRANULES}" --threads "${THREADS}" --directions "${DIRECTIONS}" --dma-bits "${DMA_BITS}" --seconds "${SECONDS_RUN}" --samples "${SAMPLES}" --warmup-seconds "${WARMUP_SECONDS}" --map-mode "${MAP_MODE}" ${DEVICE:+--device "${DEVICE}"} ${MAX_MAP_NS:+--max-map-ns "${MAX_MAP_NS}"} ${MAX_UNMAP_NS:+--max-unmap-ns "${MAX_UNMAP_NS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IOMMU_DMA_Map_Benchmark_KPI.res || true
