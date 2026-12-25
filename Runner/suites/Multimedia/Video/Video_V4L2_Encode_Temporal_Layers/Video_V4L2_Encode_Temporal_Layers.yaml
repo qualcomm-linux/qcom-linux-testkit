@@ -1,0 +1,34 @@
+metadata:
+  name: Video_V4L2_Encode_Temporal_Layers
+  format: Lava-Test Test Definition 1.0
+  description: "Verify hierarchical-P temporal layer encoding of the V4L2 encoder with iris_v4l2_test: the temporal-id cycle of every frame matches the layer count, the base layer decodes cleanly with N/2^(L-1) frames, random intra refresh keeps the cycle, and a mid-stream layer-count change through DynamicControls takes effect. Image base and overlay builds."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/Video
+  requirements:
+    - PR03290
+    - PR03301
+    - PR05288
+    - PR13446
+    - PR29732
+    - PR41684
+    - PR43075
+params:
+  APP: null
+  APP_FALLBACK_DIR: "/home/testkit-media/tools/Lava_binaries"
+  CODECS: "avc hevc"
+  SIZES: "1280x720"
+  FRAMES: "48"
+  TIMEOUT: "300"
+  FPS: "30"
+  LAYERS: "2 3 4"
+  REFRESH_PERIOD: "10"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_V4L2_Encode_Temporal_Layers
+    - ./run.sh ${APP:+--app "${APP}"} ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} --codecs "${CODECS}" --sizes "${SIZES}" --frames "${FRAMES}" --timeout "${TIMEOUT}" --fps "${FPS}" --layers "${LAYERS}" --refresh-period "${REFRESH_PERIOD}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_V4L2_Encode_Temporal_Layers.res
