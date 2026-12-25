@@ -432,6 +432,48 @@ coresight_source_stream_check() {
     printf '%s bytes for the source trace ID %s, with an alignment synchronization packet%s\n' "$cssc_bytes" "$cssc_id_hex" "$cssc_scope"
 }
 
+# coresight_source_window_check <capture-dir> <window-bytes>
+# Bounded coresight_source_stream_check for a large buffer: the oldest
+# <window-bytes> of the capture and, when the capture is larger, its newest
+# <window-bytes> must both hold data for the source's trace ID with an
+# alignment synchronization packet. <window-bytes> 0 decodes the whole
+# capture once. Writes trace-ids.txt and, for the newest window,
+# trace-ids-newest.txt in <capture-dir>. Prints a one-line description that
+# starts with the oldest window's source byte count. Returns 0 when every
+# decoded window holds, 1 otherwise.
+coresight_source_window_check() {
+    cswc_dir=$1
+    case "$2" in
+        0x[0-9a-fA-F]*) cswc_win=$(($2)) ;;
+        ""|*[!0-9]*) cswc_win=0 ;;
+        *) cswc_win=$2 ;;
+    esac
+    if ! cswc_old=$(coresight_source_stream_check "$cswc_dir" "$cswc_win"); then
+        printf '%s\n' "$cswc_old"
+        return 1
+    fi
+    cswc_total=$(wc -c <"$cswc_dir/trace.bin" 2>/dev/null | tr -d ' ')
+    if [ "$cswc_win" -le 0 ] || [ "${cswc_total:-0}" -le "$cswc_win" ]; then
+        printf '%s\n' "$cswc_old"
+        return 0
+    fi
+    if ! coresight_frame_tail_summary "$cswc_dir/trace.bin" "$cswc_win" >"$cswc_dir/trace-ids-newest.txt"; then
+        printf '%s; the newest %s bytes could not be cut from the %s-byte capture\n' "$cswc_old" "$cswc_win" "$cswc_total"
+        return 1
+    fi
+    cswc_id_hex=$(cat "$cswc_dir/traceid.txt" 2>/dev/null)
+    cswc_line=$(awk -v id="$((cswc_id_hex))" '$1 == id' "$cswc_dir/trace-ids-newest.txt")
+    cswc_bytes=$(printf '%s\n' "$cswc_line" | awk '{ print $2 + 0 }')
+    cswc_async=$(printf '%s\n' "$cswc_line" | awk '{ print $3 + 0 }')
+    if [ "$cswc_bytes" -eq 0 ] || [ "$cswc_async" -ne 1 ]; then
+        printf '%s; but the newest %s bytes hold %s bytes for the source trace ID %s with async=%s (trace IDs, bytes and sync there: %s)\n' \
+            "$cswc_old" "$cswc_win" "$cswc_bytes" "$cswc_id_hex" "$cswc_async" "$(tr '\n' ';' <"$cswc_dir/trace-ids-newest.txt")"
+        return 1
+    fi
+    printf '%s; newest %s bytes: %s bytes for the source trace ID %s, with an alignment synchronization packet\n' \
+        "$cswc_old" "$cswc_win" "$cswc_bytes" "$cswc_id_hex"
+}
+
 # Each TPDM integration_test write makes the driver (coresight-tpdm.c) issue
 # INTEGRATION_TEST_CYCLE (10) ATB transfers of 32 or 64 bits. The byte floor
 # assumes the narrower 32-bit transfer, so a route that delivers the test
