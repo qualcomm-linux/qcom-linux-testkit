@@ -1,0 +1,25 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: KVM_QEMU_Guest_Sharing_Stability
+    description: "Base image stability validation: repeated QEMU guest boots with 9p and tap network checks, asserting every iteration and no leaked QEMU processes, work directories or tap interface"
+    maintainer:
+        - smuppand@qualcomm.com
+    os:
+        - openembedded
+    scope:
+        - stability
+    level: stability
+    area: Virtualization/KVM
+    requirements:
+        - FR99728
+    build_requirement: base
+params:
+    ITERATIONS: "3"
+    TRANSPORTS: "9p network"
+    GUEST_TIMEOUT: "120"
+run:
+    steps:
+        - REPO_PATH=$(pwd)
+        - cd "$REPO_PATH/Runner/suites/Virtualization/KVM/KVM_QEMU_Guest_Sharing_Stability"
+        - ./run.sh --iterations "$ITERATIONS" --transports "$TRANSPORTS" --guest-timeout "$GUEST_TIMEOUT" || true
+        - '"$REPO_PATH/Runner/utils/send-to-lava.sh" "KVM_QEMU_Guest_Sharing_Stability.res"'
