@@ -1,0 +1,26 @@
+metadata:
+  name: IOMMU_DMA_Map_Benchmark_Functional_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional validation of the kernel DMA map benchmark driver (CONFIG_DMA_MAP_BENCHMARK, base image with the driver built) on an unbound IOMMU-attached platform device bound through driver_override: sanity run, granule boundaries 1 to 1024 pages, the three DMA directions, DMA mask widths, scatter-gather mode, one thread per CPU, EINVAL for every out-of-range ioctl argument, bind/run/unbind cycles with the debugfs node removed and recreated, single-device exclusivity, DMA-API debug error and leak checks and an IOMMU fault scan. The device is restored on exit."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+  requirements:
+    - PR12900
+    - PR40190
+
+params:
+  SECONDS_RUN: "1"
+  WIDE_BITS: "48"
+  CYCLES: "3"
+  DEVICE: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/IOMMU_DMA_Map_Benchmark_Functional_Validation
+    - ./run.sh --seconds "${SECONDS_RUN}" --wide-bits "${WIDE_BITS}" --cycles "${CYCLES}" ${DEVICE:+--device "${DEVICE}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IOMMU_DMA_Map_Benchmark_Functional_Validation.res || true
