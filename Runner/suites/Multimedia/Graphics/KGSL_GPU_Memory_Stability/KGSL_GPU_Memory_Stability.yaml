@@ -1,0 +1,23 @@
+metadata:
+  name: KGSL_GPU_Memory_Stability
+  format: Lava-Test Test Definition 1.0
+  description: "Overlay image (KGSL on /dev/kgsl-3d0) required. Repeated KGSL alloc/free (default 10000 cycles) with data checks, double-free refusal, and per-process counters and fd count back at baseline."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Multimedia/Graphics
+  requirements:
+    - PR26260
+params:
+  DEVICE: "/dev/kgsl-3d0"
+  TIMEOUT: "900"
+  ITERATIONS: "10000"
+  DURATION: "0"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/KGSL_GPU_Memory_Stability
+    - ./run.sh ${DEVICE:+--device "${DEVICE}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${ITERATIONS:+--iterations "${ITERATIONS}"} ${DURATION:+--duration "${DURATION}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KGSL_GPU_Memory_Stability.res
