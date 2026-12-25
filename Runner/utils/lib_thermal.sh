@@ -356,3 +356,41 @@ thermal_run_controlled_load() {
     export THERMAL_CONTROLLED_LOAD_PID THERMAL_LOAD_SAMPLE_FAILURES
     return "$trcl_rc"
 }
+
+# thermal_cdev_passive_zones_hot <cooling-device-dir>
+# Print "<zone>:<type> temp=<m°C> passive_trip=<m°C>", one per line, for
+# each thermal zone bound to the cooling device (a cdevN link of the zone)
+# whose temperature is at or above one of its passive trip points. Its
+# governor may then set the device's cur_state at the next zone update and
+# override a user write. The thermal class root is CPUFREQ_THERMAL_ROOT
+# when set, as for cpufreq_policy_cooling_devices. Read-only. Returns 0
+# when such a zone exists, 1 otherwise.
+thermal_cdev_passive_zones_hot() {
+    tcpz_rc=1
+    tcpz_cdev=$(readlink -f "$1" 2>/dev/null) || return 1
+    for tcpz_zone in "${CPUFREQ_THERMAL_ROOT:-/sys/class/thermal}"/thermal_zone*; do
+        tcpz_bound=0
+        for tcpz_link in "$tcpz_zone"/cdev[0-9]*; do
+            [ -L "$tcpz_link" ] || continue
+            [ "$(readlink -f "$tcpz_link" 2>/dev/null)" = "$tcpz_cdev" ] && tcpz_bound=1
+        done
+        [ "$tcpz_bound" -eq 1 ] || continue
+        tcpz_temp=$(cat "$tcpz_zone/temp" 2>/dev/null)
+        case "$tcpz_temp" in
+            ''|*[!0-9-]*) continue ;;
+        esac
+        for tcpz_type in "$tcpz_zone"/trip_point_*_type; do
+            [ "$(cat "$tcpz_type" 2>/dev/null)" = passive ] || continue
+            tcpz_trip=$(cat "${tcpz_type%_type}_temp" 2>/dev/null)
+            case "$tcpz_trip" in
+                ''|*[!0-9-]*) continue ;;
+            esac
+            if [ "$tcpz_temp" -ge "$tcpz_trip" ]; then
+                printf '%s:%s temp=%s passive_trip=%s\n' "${tcpz_zone##*/}" "$(cat "$tcpz_zone/type" 2>/dev/null)" "$tcpz_temp" "$tcpz_trip"
+                tcpz_rc=0
+                break
+            fi
+        done
+    done
+    return "$tcpz_rc"
+}
