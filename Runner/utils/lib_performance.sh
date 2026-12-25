@@ -6918,3 +6918,273 @@ EOF
         "$(cat "$1/scaling_max_freq" 2>/dev/null)" "$(cat "$1/cpuinfo_max_freq" 2>/dev/null)" \
         "${cpce_cool:-none}" "$cpce_lmh" "$cpce_boost" "${cpce_drv:-none}" "${cpce_note:+ ($cpce_note)}"
 }
+
+# ---------- CPU policy feedback and batch hotplug helpers ----------
+# cpu_policy_limit_evidence <policy>
+# Print one line with the policy's current scaling and cpuinfo frequency
+# limits and governor, the evidence behind a rejected limit write. Read-only.
+cpu_policy_limit_evidence() {
+    printf 'policy=%s' "${1##*/}"
+    for cple_attr in scaling_min_freq scaling_max_freq cpuinfo_min_freq cpuinfo_max_freq scaling_governor; do
+        printf ' %s=%s' "$cple_attr" "$(cat "$1/$cple_attr" 2>/dev/null || printf unreadable)"
+    done
+    printf '\n'
+}
+
+# cpu_allowed_cpus
+# Print, one per line, the runtime-online CPUs that the current process's
+# Cpus_allowed_list permits. Returns 1 when the affinity list is unreadable.
+cpu_allowed_cpus() (
+    allowed=$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' /proc/self/status)
+    [ -n "$allowed" ] || exit 1
+    cpu_list_common "$(get_online_cpus | tr '\n' ',')" "$allowed"
+)
+
+# cpu_set_frequency <policy> <frequency>
+# Select an image-supported frequency with the userspace governor. The
+# limits are first widened to the cpuinfo range through
+# cpufreq_policy_set_range, unless $TEST_RUN_DIR/policies/<policy>/cooling
+# exists: a cooling device held the policy's cap at the snapshot, so its
+# limits are left alone. The limits written are recorded as "<min> <max>"
+# (empty when none) in $TEST_RUN_DIR/policies/<policy>/changed before the
+# first write, for cpufreq_restore_policy_logged.
+# shellcheck disable=SC2016
+cpu_set_frequency() {
+    local saved="$TEST_RUN_DIR/policies/${1##*/}" low="" high=""
+    if [ ! -f "$saved/cooling" ]; then
+        low=$(cat "$1/cpuinfo_min_freq") || return 1
+        high=$(cat "$1/cpuinfo_max_freq") || return 1
+    fi
+    # Register before the first write so partial changes are restored too.
+    printf '%s %s\n' "$low" "$high" >"$saved/changed" || return 1
+    test_run_command "set-${1##*/}-$2" sh -c '
+        . "$1"
+        . "${1%/*}/lib_performance.sh"
+        if [ -n "$5" ] && ! cpufreq_policy_set_range "$2" "$5" "$4"; then
+            printf "limit widening failed: requested min=%s max=%s\n" "$5" "$4"
+            cpu_policy_limit_evidence "$2"
+            exit 1
+        fi
+        if ! printf "userspace\n" >"$2/scaling_governor" ||
+            ! printf "%s\n" "$3" >"$2/scaling_setspeed"; then
+            printf "userspace selection failed: requested=%s setspeed=%s\n" "$3" \
+                "$(cat "$2/scaling_setspeed" 2>/dev/null || printf unreadable)"
+            cpu_policy_limit_evidence "$2"
+            exit 1
+        fi
+    ' sh "$TOOLS/functestlib.sh" "$1" "$2" "$high" "$low"
+}
+
+# cpu_frequency_samples <policy> <cpu> <frequency> <label> <sample-count> <tolerance-percent> [attribute]
+# Wait for two in-tolerance observations of <policy>/<attribute> (default
+# scaling_cur_freq) with <cpu> busy, then read every requested measured
+# sample. Bound settling and measurement by TEST_RUN_TIMEOUT, retain evidence
+# and return 1 on invalid feedback without recording a testcase verdict.
+# shellcheck disable=SC2016
+cpu_frequency_samples() {
+    local policy="$1" cpu="$2" requested="$3" label="$4" source failed=0
+    local samples="$5" tolerance="$6"
+    source="$policy/${7:-scaling_cur_freq}"
+    if ! printf '%s' '' >"$TEST_RUN_DIR/$label-settling.log"; then
+        log_error "Cannot retain CPUFreq settling evidence under $TEST_RUN_DIR"
+        return 1
+    fi
+    if ! test_run_command --stdout-only "$label" taskset -c "$cpu" sh -c '
+        . "$7"
+        start=$(get_monotonic_seconds)
+        settled=0
+        while [ "$settled" -lt 2 ]; do
+            busy=0
+            while [ "$busy" -lt 10000 ]; do
+                busy=$((busy + 1))
+            done
+            value=$(cat "$1") || exit 1
+            elapsed=$(($(get_monotonic_seconds) - start))
+            printf "elapsed=%ss requested=%s observed=%s provider=%s\n" \
+                "$elapsed" "$3" "$value" "$1" >>"$6"
+            if ! is_decimal_in_range "$value" 1 100000000; then
+                printf "status=invalid-feedback\n" >>"$6"
+                exit 1
+            fi
+            if [ "$elapsed" -ge "$5" ]; then
+                printf "status=settling-deadline\n" >>"$6"
+                exit 1
+            fi
+            if awk -v value="$value" -v target="$3" -v tolerance="$4" \
+                "
+                BEGIN {
+                    difference = value - target
+                    if (difference < 0) difference = -difference
+                    exit difference * 100 > target * tolerance
+                }
+                "; then
+                settled=$((settled + 1))
+            else
+                settled=0
+            fi
+            sleep 0.2
+        done
+        printf "status=settled consecutive=%s elapsed=%ss\n" "$settled" "$elapsed" >>"$6"
+        sample=0
+        while [ "$sample" -lt "$2" ]; do
+            busy=0
+            while [ "$busy" -lt 10000 ]; do
+                busy=$((busy + 1))
+            done
+            cat "$1" || exit 1
+            sleep 0.2
+            sample=$((sample + 1))
+        done
+    ' sh "$source" "$samples" "$requested" "$tolerance" \
+        "$TEST_RUN_TIMEOUT" "$TEST_RUN_DIR/$label-settling.log" "$TOOLS/functestlib.sh"; then
+        log_file_with_label CPUFREQ-SETTLING "$TEST_RUN_DIR/$label-settling.log" 20
+        log_error "$label feedback did not settle or complete within ${TEST_RUN_TIMEOUT}s, inspect $TEST_RUN_DIR/$label-settling.log and $TEST_RUN_DIR/$label.log"
+        return 1
+    fi
+    log_file_with_label CPUFREQ-SETTLING "$TEST_RUN_DIR/$label-settling.log" 20
+    if ! awk -v target="$requested" -v tolerance="$tolerance" \
+        -v expected="$samples" '
+        {
+            count++
+            if ($0 !~ /^[0-9]+$/ || $1 <= 0 || $1 > 100000000) bad = 1
+            difference = $1 - target
+            if (difference < 0) difference = -difference
+            if (difference * 100 > target * tolerance) bad = 1
+        }
+        END { exit bad || count != expected }
+    ' "$TEST_RUN_DIR/$label.log"; then
+        failed=1
+    fi
+    if [ "$failed" -eq 0 ]; then
+        log_info "$label repeated feedback within ${tolerance}% of $requested kHz, provider=${source##*/}"
+    else
+        log_error "$label frequency feedback differs from request=$requested kHz, provider=${source##*/}"
+    fi
+    return "$failed"
+}
+
+# cpu_runtime_ratio_deviation <low-ticks> <high-ticks> <low-kHz> <high-kHz>
+# Print, in percent with two decimals, how far the runtime ratio of one
+# pinned workload at the low and high frequency differs from the frequency
+# ratio. Returns 1 for non-positive input.
+cpu_runtime_ratio_deviation() {
+    awk -v low="$1" -v high="$2" -v lo="$3" -v hi="$4" '
+        BEGIN {
+            if (low <= 0 || high <= 0 || lo <= 0 || hi <= 0) exit 1
+            expected = hi / lo
+            difference = low / high - expected
+            if (difference < 0) difference = -difference
+            printf "%.2f\n", difference * 100 / expected
+        }'
+}
+
+# cpu_frequency_log_scaled <log> <min-kHz> <max-kHz>
+# Return 0 when every line of <log> is a frequency within [min, max] and at
+# least one is above <min-kHz>, so the governor scaled up.
+cpu_frequency_log_scaled() {
+    awk -v minimum="$2" -v maximum="$3" '
+        /^[0-9]+$/ && $1 > minimum && $1 <= maximum { scaled = 1 }
+        !/^[0-9]+$/ || $1 < minimum || $1 > maximum { bad = 1 }
+        END { exit bad || !scaled }
+    ' "$1"
+}
+
+# cpu_timed_loop <cpu> <iterations> <label>
+# Measure a fixed pinned workload using monotonic procfs time, no Python needed.
+# shellcheck disable=SC2016
+cpu_timed_loop() {
+    test_run_command --stdout-only "$3" taskset -c "$1" sh -c '
+        start=$(awk "{print int(\$1 * 100)}" /proc/uptime)
+        iteration=0
+        while [ "$iteration" -lt "$1" ]; do
+            iteration=$((iteration + 1))
+        done
+        end=$(awk "{print int(\$1 * 100)}" /proc/uptime)
+        printf "%s\n" "$((end - start))"
+    ' sh "$2"
+}
+
+
+# cpu_hotplug_restore
+# Restore the CPUs recorded by cpu_hotplug_record_offlined_cpu through the
+# shared cpu_hotplug_cleanup_registered, then require the initial online
+# mask. test_run_cleanup stops owned load workers before calling it.
+# On failure, log each recorded CPU's online state and both online masks.
+cpu_hotplug_restore() {
+    local cpu state failed=0
+    cpu_hotplug_cleanup_registered || failed=1
+    [ "$(get_online_cpus)" = "$TEST_RUN_INITIAL_CPUS" ] || failed=1
+    if [ "$failed" -ne 0 ]; then
+        for cpu in $CPU_HOTPLUG_OFFLINED_CPUS; do
+            state=$(cpu_hotplug_read_state "$cpu")
+            log_error "[HOTPLUG-RESTORE] CPU$cpu online=${state:-unreadable}"
+        done
+        log_error "[HOTPLUG-RESTORE] online=$(get_online_cpus | tr '\n' ' ')initial=$(printf '%s\n' "$TEST_RUN_INITIAL_CPUS" | tr '\n' ' ')"
+    fi
+    [ "$failed" -eq 0 ]
+}
+
+# cpu_hotplug_transition <cpu> <0|1> <label>
+# Reuse bounded state writes and require sysfs plus scheduler-mask readback.
+# shellcheck disable=SC2016
+cpu_hotplug_transition() {
+    local cpu="$1" state="$2" label="$3"
+    if [ "$state" = 0 ]; then
+        cpu_hotplug_record_offlined_cpu "$cpu"
+    fi
+    if ! test_run_command "$label" sh -c \
+        '
+            . "$1"
+            cpu_hotplug_write_state "$2" "$3" "$4" "$5"
+        ' \
+        sh "$TOOLS/functestlib.sh" "$cpu" "$state" "$label" "$TEST_RUN_DIR"; then
+        return 1
+    fi
+    [ "$(cpu_hotplug_read_state "$cpu")" = "$state" ] || return 1
+    if [ "$state" = 1 ]; then
+        cpu_hotplug_in_online_mask "$cpu" && cpu_is_schedulable "$cpu"
+    else
+        ! cpu_hotplug_in_online_mask "$cpu"
+    fi
+}
+
+# cpu_hotplug_batch_offline <out-dir> <retries> <retry-delay> <cpu>...
+# Take the CPUs offline one after another, keeping the earlier ones offline,
+# through cpu_hotplug_try_offline_with_retry, so a transient EBUSY from
+# cpu_down() is retried <retries> times <retry-delay> seconds apart. Each CPU
+# is recorded with cpu_hotplug_record_offlined_cpu first, so cleanup restores
+# it. An accepted request must read back offline in cpuN/online and the
+# online mask. Prints "offline=<cpus> busy=<cpus> failed=<cpu|none>", where
+# busy lists the CPUs left online after EBUSY persisted (its contract allows
+# the caller to defer them). Request logs go to <out-dir>/cpuN-offline.log.
+# Returns 0 when no request failed, 1 on a non-EBUSY failure or a readback
+# mismatch, which stops the batch at that CPU. Each CPU is added to the
+# cleanup registry first, so call it with a redirect, not in a command
+# substitution, or the registry is lost with the subshell.
+cpu_hotplug_batch_offline() {
+    local out="$1" retries="$2" delay="$3" cpu status offline="" busy=""
+    shift 3
+    for cpu in "$@"; do
+        cpu_hotplug_record_offlined_cpu "$cpu"
+        status=0
+        cpu_hotplug_try_offline_with_retry "$cpu" "$retries" "$delay" "$out" \
+            >"$out/cpu$cpu-offline.log" 2>&1 || status=$?
+        case "$status" in
+            0)
+                if [ "$(cpu_hotplug_read_state "$cpu")" != 0 ] || cpu_hotplug_in_online_mask "$cpu"; then
+                    printf 'offline=%s busy=%s failed=%s\n' "${offline:-none}" "${busy:-none}" "$cpu"
+                    return 1
+                fi
+                offline="${offline:+$offline,}$cpu"
+                ;;
+            2)
+                busy="${busy:+$busy,}$cpu"
+                ;;
+            *)
+                printf 'offline=%s busy=%s failed=%s\n' "${offline:-none}" "${busy:-none}" "$cpu"
+                return 1
+                ;;
+        esac
+    done
+    printf 'offline=%s busy=%s failed=none\n' "${offline:-none}" "${busy:-none}"
+}
