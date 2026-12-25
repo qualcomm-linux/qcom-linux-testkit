@@ -1,0 +1,26 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: IPI_Delivery_Validation
+    description: "Check that arm64 inter-processor interrupts reach their target CPUs: pinned wakeup ping-pong over every ordered CPU pair must raise the sleeper CPU's Rescheduling or Function call IPI count, and membarrier(PRIVATE_EXPEDITED) from one CPU must raise the Function call count on every CPU running a thread of the process. Default build."
+    os:
+        - linux
+    scope:
+        - functional
+    level: functional
+    area: Kernel/Baseport
+    requirements:
+        - PR40242
+
+params:
+    IPI_ROUNDS: "1000"  # round trips per ordered CPU pair
+    IPI_CALLS: "1000"  # membarrier calls per issuer CPU
+    IPI_MIN_GROWTH: "10"  # least IPI count growth on a targeted CPU
+    IPI_TIMEOUT: "600"  # bound per client run, in seconds
+    IPI_CPUS: null  # Linux CPU list, default online CPUs without isolated ones
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Baseport/IPI_Delivery_Validation
+        - ./run.sh ${IPI_ROUNDS:+--rounds "${IPI_ROUNDS}"} ${IPI_CALLS:+--calls "${IPI_CALLS}"} ${IPI_MIN_GROWTH:+--min-growth "${IPI_MIN_GROWTH}"} ${IPI_TIMEOUT:+--timeout "${IPI_TIMEOUT}"} ${IPI_CPUS:+--cpus "${IPI_CPUS}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh IPI_Delivery_Validation.res || true
