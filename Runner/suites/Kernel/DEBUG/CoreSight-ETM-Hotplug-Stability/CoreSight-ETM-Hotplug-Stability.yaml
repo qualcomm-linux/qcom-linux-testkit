@@ -1,0 +1,27 @@
+metadata:
+  name: CoreSight-ETM-Hotplug-Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of CoreSight ETM/ETE tracing stability under repeated CPU hotplug: CYCLES (default 20) offline/online cycles on one traced CPU per CPUFreq policy (CPUS=all for every CPU) with a concurrent source toggling, within MAX_SECONDS, every cycle re-validated, descriptors of the test and every CPU, source and sink checked at the end. A baseline capture before the first hotplug must hold the CPU's trace (another reachable sink is tried, and each sink without it FAILs), otherwise the CPU is not cycled. Requires the debug build (distro=debug). Hot-plugs CPUs and restores them."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Kernel/DEBUG
+  requirements:
+    - PR40244
+    - PR40253
+
+params:
+  CYCLES: "20"
+  CPUS: ""
+  MAX_SECONDS: "900"
+  CONCURRENT: "1"
+  SINK: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/CoreSight-ETM-Hotplug-Stability
+    - ./run.sh --cycles "${CYCLES}" --concurrent "${CONCURRENT}" --max-seconds "${MAX_SECONDS}" ${CPUS:+--cpus "${CPUS}"} ${SINK:+--sink "${SINK}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CoreSight-ETM-Hotplug-Stability.res || true
