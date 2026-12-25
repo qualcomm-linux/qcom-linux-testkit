@@ -18318,6 +18318,48 @@ cpu_hotplug_scan_kernel_faults() {
     [ -s "$2" ]
 }
 
+# cpu_hotplug_fault_report <kernel-log> <out-dir> <what> [extra-module-regex]
+# Judge the kernel log of a window in which a test took CPUs offline and
+# online: the CPU bring-up and teardown failure messages
+# (cpu_hotplug_failure_messages, saved in <out-dir>/hotplug-failures.log);
+# the soft and hard lockup, RCU stall and workqueue lockup detector lines
+# anywhere in the window (saved in <out-dir>/hotplug-lockups.log), as
+# liveness failures of the whole window; and through kernel_fault_report
+# the other fault blocks, hung tasks included, whose header, stack or work
+# function names a CPU hotplug callback path (cpuhp_*, _cpu_up/_cpu_down,
+# takedown_cpu, cpu_die, smpboot, the scheduler, timer, RCU and workqueue
+# CPU callbacks, the suspend-time secondary CPU freeze and thaw) or
+# [extra-module-regex].
+# Idle-path frames do not attribute a block: an interrupt taken on an idle
+# CPU carries do_idle, cpuidle and secondary_start_kernel under its
+# handler, so a driver fault raised there is reported as another fault and
+# not counted. <what> names the window in the messages. Returns 0 when a
+# failure message, a detector line or an attributed fault was found, 1 when
+# none was, 2 when <kernel-log> is unreadable, so a clean window cannot be
+# claimed.
+# shellcheck disable=SC2317
+cpu_hotplug_fault_report() {
+    [ -r "$1" ] || return 2
+    chfr_ere='cpuhp_[a-z_]+|_cpu_(up|down)|(^|[^a-z_])cpu_die|takedown_cpu|smpboot_[a-z_]+|sched_cpu_(activate|deactivate|dying|starting)|(hrtimers|timers)_(prepare|dead)_cpu|rcutree_[a-z_]*cpu|workqueue_(online|offline)_cpu|irq_migrate_all_off_this_cpu|(freeze|thaw)_secondary_cpus'
+    chfr_rc=1
+    if cpu_hotplug_failure_messages "$1" "$2/hotplug-failures.log"; then
+        log_file_with_label_escaped HOTPLUG-FAILURE "$2/hotplug-failures.log" 40
+        chfr_rc=0
+    fi
+    if grep -E 'soft lockup|hard LOCKUP|rcu: INFO: .*stall|detected stalls? on CPUs|self-detected stall|workqueue lockup' \
+        "$1" >"$2/hotplug-lockups.log" 2>/dev/null; then
+        log_file_with_label_escaped LOCKUP "$2/hotplug-lockups.log" 40
+        chfr_rc=0
+    fi
+    chfr_krc=0
+    kernel_fault_report "$1" "$chfr_ere${4:+|$4}" "$2" "$3" || chfr_krc=$?
+    case "$chfr_krc" in
+        0) chfr_rc=0 ;;
+        2) [ "$chfr_rc" -eq 0 ] || chfr_rc=2 ;;
+    esac
+    return "$chfr_rc"
+}
+
 # numeric_min_median_max <file>
 # Print "<count> <min> <median> <max>" for the numbers in <file>, one per line,
 # with three decimals. Returns 1 when the file has no number.
