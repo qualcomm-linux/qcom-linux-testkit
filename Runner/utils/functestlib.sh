@@ -18284,6 +18284,17 @@ cpu_cluster_key() {
     printf 'unknown\n'
 }
 
+# cpu_hotplug_failure_messages <kernel-log> <output-file>
+# Save to <output-file> the CPU hotplug, PSCI and cpuidle failure messages
+# of arm64 smp.c and psci.c, kernel/cpu.c and cpuidle-psci.c in
+# <kernel-log>: lines the kernel prints for a failed bring-up or teardown,
+# not fault blocks. Returns 0 when one was found, 1 when none was.
+# shellcheck disable=SC2317
+cpu_hotplug_failure_messages() {
+    grep -E 'CPU[0-9]+: failed to (boot|come online)|failed to boot CPU[0-9]+|CPU[0-9]+: failed in unknown state|CPU[0-9]+: died during early boot|may not have shut down cleanly|CPU[0-9]+: is stuck in kernel|CPU[0-9]+: will not boot|CPU[0-9]+ failed to report (dead|alive) state|Failed to offline CPU|CPU [0-9]+ (UP|DOWN) state .* failed|failed to PSCI idle|CPUidle PSCI: .*[Ff]ailed|Error taking CPU[0-9]+ (up|down)' \
+        "$1" >"$2" 2>/dev/null
+}
+
 # cpu_hotplug_scan_kernel_faults <kernel-log> <output-file> [other-faults-file]
 # Save to <output-file> the CPU hotplug, PSCI and cpuidle failure messages of
 # arm64 smp.c and psci.c, kernel/cpu.c and cpuidle-psci.c, lockup, stall and
@@ -18296,8 +18307,9 @@ cpu_cluster_key() {
 # shellcheck disable=SC2317
 cpu_hotplug_scan_kernel_faults() {
     chskf_stack='cpuhp|_cpu_(up|down)|cpu_(up|down|die)|cpu_startup_entry|takedown_cpu|secondary_start_kernel|__secondary_switched|do_idle|cpuidle|psci|smpboot|sched_cpu_|migration_cpu|multi_cpu_stop|stop_machine|tick_nohz|tick_cpu_dying|hrtimers_(prepare|dead|cpu)|timers_(prepare|dead)_cpu|rcutree_|rcu_report_dead|workqueue_(online|offline)_cpu|irq_migrate|irq_affinity_online|ct_(idle|kernel)_'
-    grep -E 'CPU[0-9]+: failed to (boot|come online)|failed to boot CPU[0-9]+|CPU[0-9]+: failed in unknown state|CPU[0-9]+: died during early boot|may not have shut down cleanly|CPU[0-9]+: is stuck in kernel|CPU[0-9]+: will not boot|CPU[0-9]+ failed to report (dead|alive) state|Failed to offline CPU|CPU [0-9]+ (UP|DOWN) state .* failed|failed to PSCI idle|CPUidle PSCI: .*[Ff]ailed|Error taking CPU[0-9]+ (up|down)|blocked for more than|soft lockup|hard LOCKUP|rcu: INFO: .*stall|detected stalls? on CPUs|self-detected stall|workqueue lockup' \
-        "$1" >"$2" 2>/dev/null
+    cpu_hotplug_failure_messages "$1" "$2" || :
+    grep -E 'blocked for more than|soft lockup|hard LOCKUP|rcu: INFO: .*stall|detected stalls? on CPUs|self-detected stall|workqueue lockup' \
+        "$1" >>"$2" 2>/dev/null
     kernel_log_filter_faults "$1" "$chskf_stack" >>"$2" 2>/dev/null || true
     if [ -n "${3:-}" ]; then
         grep -E 'BUG:|WARNING:|Oops|Internal error:|Unable to handle kernel|Kernel panic|kernel BUG at' "$1" 2>/dev/null |
