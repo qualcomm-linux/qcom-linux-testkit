@@ -1,0 +1,5 @@
+# EXPECT verdict=FAIL errors=3 ignored=0
+[    1.500000] interconnect: provider registered (fixture filler)
+[   20.100000] rpmh: request timed out
+[   20.200000] icc: update failed
+[   20.300000] cpufreq: failed to update policy

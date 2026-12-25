@@ -1,0 +1,4 @@
+# EXPECT verdict=FAIL errors=1 ignored=0
+[    1.500000] interconnect: provider registered (fixture filler)
+[   12.345678] Error sending AMC RPMH requests (-110)
+[   13.000000] interconnect: provider sync_state done (fixture filler)

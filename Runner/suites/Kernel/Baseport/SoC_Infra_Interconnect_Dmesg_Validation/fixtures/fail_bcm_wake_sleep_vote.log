@@ -1,0 +1,4 @@
+# EXPECT verdict=FAIL errors=2 ignored=0
+[    1.500000] interconnect: provider registered (fixture filler)
+[   14.100000] Error sending WAKE RPMH requests (-110)
+[   14.200000] Error sending SLEEP RPMH requests (-110)
