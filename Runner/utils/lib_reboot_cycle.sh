@@ -68,8 +68,10 @@ REBOOT_EFI_PROBE_VAR="6f1d3c2a-9b4e-4f7a-8c5d-2e0b7a91c4f3-TestkitResetProbe"
 # and RUNTIME_ACCESS (drivers/firmware/efi/efi-pstore.c).
 REBOOT_EFI_PROBE_ATTRS=7
 # Reset script run by reboot_schedule and reboot_trigger_pending as
-# sh -c "$REBOOT_TRIGGER_SCRIPT" reboot-trigger <delay> <panic|reboot> [arg].
+# sh -c "$REBOOT_TRIGGER_SCRIPT" reboot-trigger <delay> <panic|reboot|force> [arg].
 # Arguments are passed positionally, so no value is parsed as shell code.
+# force runs reboot -f, which resets through reboot(2) without the service
+# manager stopping any unit.
 # shellcheck disable=SC2016 # Expanded by the trigger shell.
 REBOOT_TRIGGER_SCRIPT='
     sleep "$1"
@@ -77,6 +79,8 @@ REBOOT_TRIGGER_SCRIPT='
     if [ "$2" = panic ]; then
         echo 1 >/proc/sys/kernel/sysrq
         echo c >/proc/sysrq-trigger
+    elif [ "$2" = force ]; then
+        reboot -f
     elif command -v systemctl >/dev/null 2>&1; then
         if [ -n "$3" ]; then
             systemctl reboot --reboot-argument="$3"
@@ -736,19 +740,20 @@ reboot_kernel_mode_set() {
     [ "$(reboot_kernel_mode_get || true)" = "$1" ] || return 2
 }
 
-# reboot_schedule <delay-seconds> <panic|reboot> <log-file> [reboot-argument]
+# reboot_schedule <delay-seconds> <panic|reboot|force> <log-file> [reboot-argument]
 # Start a detached process that triggers the reset after <delay-seconds>, so
 # the caller can publish its result first. panic enables sysrq and triggers a
 # crash; reboot requests an orderly reboot, with the optional argument for
-# reboot-mode drivers, and falls back to an immediate sysrq reboot when the
-# orderly one did not happen within 90 seconds. Returns 1 when the process
+# reboot-mode drivers; force runs reboot -f, which skips the orderly stop.
+# reboot and force fall back to an immediate sysrq reboot when the reset did
+# not happen within 90 seconds. Returns 1 when the process
 # could not be started.
 reboot_schedule() {
     case "$1" in
         ''|*[!0-9]*) return 3 ;;
     esac
     case "$2" in
-        panic|reboot) ;;
+        panic|reboot|force) ;;
         *) return 3 ;;
     esac
     if command -v setsid >/dev/null 2>&1; then
@@ -764,13 +769,13 @@ reboot_schedule() {
     return 0
 }
 
-# reboot_arm_pending <panic|reboot> [reboot-argument]
+# reboot_arm_pending <panic|reboot|force> [reboot-argument]
 # Record a reset for reboot_trigger_pending in a later trigger step, instead
 # of scheduling it. It counts as the test reset for reboot_arm_finish, so no
 # fallback reboot is added. Call it last, just before the arm PASS.
 reboot_arm_pending() {
     case "$1" in
-        panic|reboot) ;;
+        panic|reboot|force) ;;
         *) return 3 ;;
     esac
     reboot_state_set pending "$1${2:+ $2}" || return 1
