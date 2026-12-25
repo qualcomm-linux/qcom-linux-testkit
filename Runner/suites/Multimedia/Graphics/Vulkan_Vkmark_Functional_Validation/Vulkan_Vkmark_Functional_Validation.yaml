@@ -1,0 +1,26 @@
+metadata:
+  name: Vulkan_Vkmark_Functional_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 1/2 base or overlay. Runs vkmark on the hardware Vulkan device with the wayland and kms winsys at 1920x1080 and fullscreen, checks scene FPS, score and device, negative winsys and device paths and kernel faults."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/Graphics
+  requirements:
+    - PR29830
+
+params:
+  WINSYS_LIST: "wayland,kms"
+  SIZE: "1920x1080"
+  SCENES: "vertex texture shading cube clear effect2d desktop"
+  SCENE_DURATION: "5"
+  WAIT_SECS: "10"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/Vulkan_Vkmark_Functional_Validation
+    - WINSYS_LIST="${WINSYS_LIST}" SIZE="${SIZE}" SCENES="${SCENES}" SCENE_DURATION="${SCENE_DURATION}" WAIT_SECS="${WAIT_SECS}" ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Vulkan_Vkmark_Functional_Validation.res || true
