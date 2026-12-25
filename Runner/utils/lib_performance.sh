@@ -8047,3 +8047,40 @@ cpufreq_level_tolerance_pct() {
             printf "%.2f\n", pct
         }'
 }
+
+# cpufreq_concurrency_overlap <concurrency-log> [policy]
+# Summarize the client lines cpufreq_concurrency_run printed, over every
+# client that ran (rc other than 5) or those of [policy]: print
+# "clients=<n> overlap_cs=<cs> hp_cycles=<n> inactive=<n> busy=<n>
+# max_hotplug_ms=<ms> removed=<n>", overlap_cs being the time all of them
+# ran together (latest start to earliest end, 0 when they did not overlap),
+# hp_cycles the hotplug writes of the hp clients, inactive the cycles that
+# left a policy without an online CPU and removed the rate_limit_us writes
+# that found the schedutil tunables gone. Returns 1 when no client ran.
+cpufreq_concurrency_overlap() {
+    awk -v pol="${2:-}" '
+        /^client=/ {
+            split($1, c, "=")
+            if (pol != "" && index(c[2], pol ".") != 1) next
+            split("", v)
+            for (i = 2; i <= NF; i++) {
+                split($i, kv, "=")
+                v[kv[1]] = kv[2]
+            }
+            if (v["rc"] == 5 || v["start_cs"] == "") next
+            n++
+            if (v["start_cs"] + 0 > ms) ms = v["start_cs"] + 0
+            if (me == "" || v["end_cs"] + 0 < me) me = v["end_cs"] + 0
+            busy += v["busy"]
+            inact += v["inactive"]
+            rem += v["removed"]
+            if (c[2] ~ /\.hp\./) hp += v["ops"]
+            if (v["max_hotplug_ms"] + 0 > mh) mh = v["max_hotplug_ms"] + 0
+        }
+        END {
+            if (!n) exit 1
+            ov = me - ms
+            if (ov < 0) ov = 0
+            printf "clients=%d overlap_cs=%d hp_cycles=%d inactive=%d busy=%d max_hotplug_ms=%d removed=%d\n", n, ov, hp, inact, busy, mh, rem
+        }' "$1"
+}
