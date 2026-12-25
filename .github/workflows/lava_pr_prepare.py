@@ -67,8 +67,9 @@ OSTREE_WORKSPACE = "/var/lib/lava-testkit"
 # the result is derived from the arm phase and LAVA's ramdump test case.
 # STATE_DIR is a persistent directory both phases can reach.
 REBOOT_MODES = ("warm", "power-cycle", "crashdump")
-# Suites that fall back to a tool from the test_binaries bundle when the image
-# lacks it. The bundle is staged below /home/testkit-media/tools and each
+# Suites that fall back to a staged tool when the image lacks it, from the
+# test_binaries bundle or from the tool's own standalone file (see
+# STANDALONE_TOOLS_DIR). Both are staged below /home/testkit-media/tools and each
 # consumer receives the directory of its own tool as APP_FALLBACK_DIR, unless
 # its override parameter or APP_FALLBACK_DIR already names a path. The listed
 # unset values are YAML defaults that name the image or the staged path. An
@@ -90,6 +91,11 @@ STAGED_TOOL_SUITES = {
                      "Runner/suites/Kernel/Stress/Cache_Coherency_Stress")},
 }
 STAGED_TOOLS = tuple(sorted({use["tool"] for use in STAGED_TOOL_SUITES.values()}))
+# A media_urls entry named after a staged tool is one standalone ARM64 ELF.
+# It replaces the test_binaries lookup for that tool and is staged as a single
+# file in this directory. Requests saved without such an entry keep using the
+# bundle, so their reruns stage the same binary.
+STANDALONE_TOOLS_DIR = "/home/testkit-media/tools/Kernel"
 IMAGE_DISTROS = {profile: profile for profile in PREMERGE_PROFILES} | {
     "meta-qcom-main": "qcom-distro",
     "meta-qcom-lts-6.18": "qcom-distro_linux-qcom-6.18",
@@ -306,6 +312,51 @@ def check_download(url, access=None, download_path=None):
     raise ValueError(f"Too many redirects checking artifact: {parsed.path}")
 
 
+def arm64_elf_executable(header):
+    """Inspect ELF metadata, never execute a downloaded tool on the controller."""
+    # ELF64 little-endian, ET_EXEC or ET_DYN, EM_AARCH64. All selected boards are ARM64.
+    return (len(header) == 64 and header[:7] == b"\x7fELF\x02\x01\x01" and
+            header[16:18] in {b"\x02\x00", b"\x03\x00"} and header[18:20] == b"\xb7\x00")
+
+
+def standalone_tool_names(media_urls):
+    """Return the staged tools a request fetches as standalone files."""
+    # Requests saved before a tool had its own URL keep the bundle on reruns.
+    return tuple(tool for tool in STAGED_TOOLS if media_urls.get(tool))
+
+
+def standalone_tool(name, url, pinned, access, dispatcher_access):
+    """Pin one standalone tool binary, staged as a file in STANDALONE_TOOLS_DIR."""
+    try:
+        if dispatcher_access is not access and dispatcher_access.get("qli_token") != access.get("qli_token"):
+            check_download(url, dispatcher_access)
+        with tempfile.TemporaryDirectory(prefix="testkit-tool-") as temporary:
+            path = Path(temporary) / name
+            metadata = check_download(url, access, download_path=path)
+            with open(path, "rb") as binary:
+                header = binary.read(64)
+    except (ValueError, RuntimeError, OSError) as error:
+        print(f"Staged tool unavailable: {name}, download failed from {url}")
+        raise ValueError(f"Cannot download standalone {name} from {url}: {error}") from None
+    if not arm64_elf_executable(header):
+        if header[:4] != b"\x7fELF":
+            found = "not an ELF file"
+        elif len(header) < 64:
+            found = f"a truncated ELF of {len(header)} bytes"
+        else:
+            found = (f"ELF class {header[4]}, data {header[5]}, type 0x{header[16:18][::-1].hex()}, "
+                     f"machine 0x{header[18:20][::-1].hex()}")
+        print(f"Staged tool unavailable: {name}, {url} is {found}")
+        raise ValueError(f"Standalone {name} at {url} is not an ARM64 ELF executable ({found})")
+    metadata.update(url=url, tools={name: STANDALONE_TOOLS_DIR})
+    # The URL, size and SHA256 pin the binary for reruns.
+    if pinned and any(metadata.get(key) != value for key, value in pinned.items()):
+        raise ValueError(f"Standalone {name} at {url} changed since the original attempt, start a new workflow run")
+    print(f"Staged tool: {name} at {url}")
+    print(f"Media verified: {name}, {metadata['bytes']} bytes, SHA256 {metadata['sha256sum']}")
+    return metadata
+
+
 def media_asset(name, urls, saved, cache, access, dispatcher_access):
     """Inspect each required bundle once, pin its content and retain only metadata."""
     if name not in cache:
@@ -314,6 +365,9 @@ def media_asset(name, urls, saved, cache, access, dispatcher_access):
             url = pinned["url"] if pinned else urls.get(name)
             if not url:
                 raise ValueError(f"No {name} media bundle is pinned for this request, start a new workflow run")
+            if name in STAGED_TOOLS:
+                cache[name] = standalone_tool(name, url, pinned, access, dispatcher_access)
+                return cache[name]
             if dispatcher_access is not access and dispatcher_access.get("qli_token") != access.get("qli_token"):
                 check_download(url, dispatcher_access)
             with tempfile.TemporaryDirectory(prefix="testkit-media-") as temporary:
@@ -349,12 +403,7 @@ def media_asset(name, urls, saved, cache, access, dispatcher_access):
                                 if name == "aiml" and path.suffix == ".tflite":
                                     models.setdefault(path.name, []).append(path.as_posix())
                                 if name == "test_binaries" and path.name in STAGED_TOOLS:
-                                    # Inspect ELF metadata, never execute a downloaded
-                                    # tool on the controller. All selected boards are ARM64.
-                                    header = archive.extractfile(member).read(64)
-                                    arm64 = (len(header) == 64 and header[:7] == b"\x7fELF\x02\x01\x01" and
-                                             header[16:18] in {b"\x02\x00", b"\x03\x00"} and
-                                             header[18:20] == b"\xb7\x00")
+                                    arm64 = arm64_elf_executable(archive.extractfile(member).read(64))
                                     tools[path.name].append((path.as_posix(), arm64))
                     # Read the gzip trailer too, otherwise a damaged CRC can go
                     # unnoticed when tar stops at its earlier end-of-archive marker.
@@ -421,8 +470,12 @@ def yaml_parameter_use(document, parameter):
             any(re.search(r"\$\{?" + parameter + r"\b", step) for step in document["run"]["steps"]))
 
 
-def stage_media(job, documents, resolve, token_name):
-    """Attach media to the flashed filesystem and wire selected YAML consumers."""
+def stage_media(job, documents, resolve, token_name, standalone_tools=()):
+    """Attach media to the flashed filesystem and wire selected YAML consumers.
+
+    A tool in standalone_tools is resolved as its own media entry instead of
+    from the test_binaries bundle.
+    """
     required = []
     for definition in entries(job):
         suite = PurePosixPath(definition["path"]).parent.as_posix()
@@ -464,7 +517,8 @@ def stage_media(job, documents, resolve, token_name):
                 print(f"Media not staged: {definition['name']} does not take APP_FALLBACK_DIR, "
                       f"it needs {use['tool']} from the image")
             else:
-                required.append((definition, "test_binaries", "APP_FALLBACK_DIR"))
+                source = use["tool"] if use["tool"] in standalone_tools else "test_binaries"
+                required.append((definition, source, "APP_FALLBACK_DIR"))
         if not name:
             continue
         required.append((definition, name, parameter))
@@ -486,7 +540,15 @@ def stage_media(job, documents, resolve, token_name):
             images.append(deploy["images"]["rootfs"])
     if len(images) != 1:
         raise ValueError("Media staging requires one QDL or fastboot rootfs deployment")
-    bundles = {name: resolve(name) for name in sorted({name for definition, name, parameter in required})}
+    bundles = {}
+    for name in sorted({name for definition, name, parameter in required}):
+        try:
+            bundles[name] = resolve(name)
+        except ValueError as error:
+            if name not in STAGED_TOOLS:
+                raise
+            consumers = sorted({definition["path"] for definition, source, parameter in required if source == name})
+            raise ValueError(f"{error}, required by {', '.join(consumers)}") from None
     for definition, name, parameter in required:
         if name == "test_binaries":
             tool = STAGED_TOOL_SUITES[PurePosixPath(definition["path"]).parent.as_posix()]["tool"]
@@ -500,7 +562,9 @@ def stage_media(job, documents, resolve, token_name):
     overlays = image.setdefault("overlays", {})
     if image.pop("apply-overlay", False):
         overlays["lava"] = True
-    for name, bundle in bundles.items():
+    # LAVA applies overlays in order. Standalone tools come after the archives,
+    # so a verified tool file is never replaced by an extracted archive member.
+    for name, bundle in sorted(bundles.items(), key=lambda item: item[0] in STAGED_TOOLS):
         key = f"testkit-{name}"
         if key in overlays:
             raise ValueError(f"Template already declares the {key} overlay")
@@ -511,6 +575,10 @@ def stage_media(job, documents, resolve, token_name):
             overlay.update(format="tar", compression="gz", path="/home/testkit-media/audio")
         elif name == "test_binaries":
             overlay.update(format="tar", compression="gz", path="/home/testkit-media/tools")
+        elif name in STAGED_TOOLS:
+            # A file overlay lands without the execute bit. The runner adds
+            # it with chmod u+x when it resolves the binary as root.
+            overlay.update(format="file", path=f"{STANDALONE_TOOLS_DIR}/{name}")
         elif name == "aiml":
             overlay.update(format="tar", compression="gz", path="/home/testkit-media/aiml")
         else:
@@ -527,7 +595,7 @@ def stage_media(job, documents, resolve, token_name):
                 print(f"Media not staged: {definition['name']} names {asset}, "
                       f"the AI/ML bundle has {', '.join(bundles[name]['models'])}")
                 continue
-        elif name == "test_binaries":
+        elif name == "test_binaries" or name in STAGED_TOOLS:
             destination = bundles[name]["tools"][STAGED_TOOL_SUITES[PurePosixPath(definition["path"]).parent.as_posix()]["tool"]]
         else:
             destination = bundles[name].get("directory", "/home/testkit-media/video_clips_iris.tar.gz")
@@ -1872,9 +1940,11 @@ def prepare(folder):
     if not legacy_media:
         manifest["media_assets"] = deepcopy(previous["media_assets"]) if previous else {}
         manifest["media_urls"] = deepcopy(previous["media_urls"]) if previous else config["media_urls"]
-    resolve_media = partial(media_asset, urls=manifest.get("media_urls", config["media_urls"]),
+    media_urls = manifest.get("media_urls", config["media_urls"])
+    resolve_media = partial(media_asset, urls=media_urls,
                             saved=previous.get("media_assets") if previous else None,
                             cache=media_cache, access=access, dispatcher_access=dispatcher_access)
+    standalone_tools = standalone_tool_names(media_urls)
     (folder / "jobs").mkdir()
     baseline_job_count = 0
     verified_image_urls = set()
@@ -1984,7 +2054,7 @@ def prepare(folder):
             preparation_error = ""
             if not legacy_media:
                 try:
-                    stage_media(job, documents, resolve_media, token_name)
+                    stage_media(job, documents, resolve_media, token_name, standalone_tools)
                 except ValueError as error:
                     preparation_error = f"Media setup for {target}/{variant}/{group}: {error}"
                     print(preparation_error)

@@ -5,6 +5,7 @@
 
 from contextlib import redirect_stdout
 from copy import deepcopy
+import hashlib
 import io
 from pathlib import Path, PurePosixPath
 import json
@@ -503,6 +504,78 @@ class PreparationTests(OfflineTest):
                 redirect_stdout(stdout):
             preparation.prepare(output)
         return json.loads((output / "manifest.json").read_text()), stdout.getvalue()
+
+    def test_requests_pin_the_standalone_tool_and_reruns_keep_their_source(self):
+        config = json.loads((ROOT / ".github/ci/lava-pr-validation.json").read_text(encoding="utf-8"))
+        legacy_urls = {key: value for key, value in config["media_urls"].items() if key != "stressapptest"}
+        url = f"https://github.com/{controller.REPOSITORY}/archive/{self.merge}.tar.gz"
+        payload = elf_header() + b"code"
+        build = dict(id=456, prefix="https://example.invalid/images/", url="https://example.invalid/run",
+                     images={"fixture-board": "https://example.invalid/image.tar.gz"})
+
+        def render(plans, target, context, config, **kwargs):
+            context.update(expected_device_type=target, excluded_definitions=[])
+            return {"pre-merge-basic": {"device_type": target, "actions": [{"test": {"definitions": [
+                {"name": "Example", "path": DEFINITION, "from": "url", "repository": url,
+                 "strip-components": 1}]}}], "timeouts": {"job": {"minutes": 10}}}}, []
+
+        def download(artifact, access=None, download_path=None):
+            if download_path is not None:
+                Path(download_path).write_bytes(payload)
+                return dict(sha256sum=hashlib.sha256(payload).hexdigest(), bytes=len(payload))
+
+        def stage(job, documents, resolve, token_name, standalone_tools=()):
+            # Stand in for a selected stress suite, resolving its tool source.
+            staged.append(standalone_tools)
+            for tool in standalone_tools:
+                resolve(tool)
+
+        for name, previous_urls, expected in (("new", None, ("stressapptest",)),
+                                              ("rerun", config["media_urls"], ("stressapptest",)),
+                                              ("older-rerun", legacy_urls, ())):
+            with self.subTest(name=name):
+                output = self.folder / f"standalone-{name}"
+                output.mkdir()
+                controller.save_json(output / "context.json", self.pins)
+                controller.save_json(output / "target-matrix.json", {
+                    "selected": ["fixture-board"], "plans_revision": PLAN,
+                })
+                previous = None
+                if previous_urls is not None:
+                    previous = dict(pr=42, sha=self.head, lava_url=controller.LAVA, selection_policy="direct-suites",
+                                    distro="qcom-distro", image_type="multimedia", plans_revision=PLAN,
+                                    repository="example/testkit", merge_base=self.base, changes=[],
+                                    test_names="", media_urls=previous_urls, audio_url="", build=build,
+                                    media_assets={} if name == "older-rerun" else {"stressapptest": dict(
+                                        url=STANDALONE_URL, sha256sum=hashlib.sha256(payload).hexdigest(),
+                                        bytes=len(payload))},
+                                    **{key: self.pins[key] for key in ("tested_sha", "tested_repository",
+                                                                        "base_sha", "source_mode",
+                                                                        "controller_sha")})
+                staged = []
+                gh = Mock()
+                gh.get.return_value = self.pr | {"base": {"sha": self.merge, "ref": "main"}}
+                with patch.dict(os.environ, {"PR_REVISION": self.head, "LAVA_PLANS_PATH": "/fixture-plans"}), \
+                        patch.object(preparation, "github", return_value=gh), \
+                        patch.object(preparation, "previous_request", return_value=previous), \
+                        patch.object(preparation, "artifact_token_name", return_value="fixture-token-name"), \
+                        patch.object(preparation, "validate_target_templates"), \
+                        patch.object(preparation, "select_build", return_value=build), \
+                        patch.object(preparation, "check_download", side_effect=download), \
+                        patch.object(preparation, "resolve_flash_variants", return_value={}), \
+                        patch.object(preparation, "render_baseline", side_effect=render), \
+                        patch.object(preparation, "stage_media", side_effect=stage), \
+                        redirect_stdout(io.StringIO()):
+                    preparation.prepare(output)
+                manifest = json.loads((output / "manifest.json").read_text())
+                self.assertEqual(staged, [expected])
+                self.assertEqual(manifest["media_urls"], previous_urls or config["media_urls"])
+                if expected:
+                    self.assertEqual(manifest["media_assets"]["stressapptest"], dict(
+                        sha256sum=hashlib.sha256(payload).hexdigest(), bytes=len(payload),
+                        url=config["media_urls"]["stressapptest"], tools={"stressapptest": STANDALONE_DIR}))
+                else:
+                    self.assertNotIn("stressapptest", manifest["media_assets"])
 
     def test_board_without_a_template_is_skipped_and_the_others_run(self):
         manifest, stdout = self.prepare_two_boards(["new-board"])
@@ -1405,6 +1478,8 @@ STRESS_SUITES = ("Runner/suites/Kernel/Stress/Stressapptest", "Runner/suites/Ker
 STRESS_DEFINITIONS = (f"{STRESS_SUITES[0]}/Stressapptest.yaml", f"{STRESS_SUITES[0]}/Stressapptest_Warm.yaml",
                       f"{STRESS_SUITES[1]}/Cache_Coherency_Stress.yaml")
 STAGED_TOOLS_DIR = "/home/testkit-media/tools/Lava_binaries"
+STANDALONE_URL = QLI_MEDIA + "Kernel/stressapptest"
+STANDALONE_DIR = "/home/testkit-media/tools/Kernel"
 
 
 def stress_documents(steps=None):
@@ -1423,21 +1498,24 @@ def stress_documents(steps=None):
 
 
 class StressToolStagingTests(unittest.TestCase):
-    def stage(self, documents, params=None, tools=None):
+    def stage(self, documents, params=None, tools=None, standalone=(), paths=STRESS_DEFINITIONS, resolve=None):
         job = template_jobs()["pre-merge-basic"]
         job["actions"][0]["deploy"]["rootfs_image"] = "image/rootfs.img"
         definitions = job["actions"][-1]["test"]["definitions"]
-        for path in STRESS_DEFINITIONS:
+        for path in paths:
             definitions.append({"name": PurePosixPath(path).stem, "path": path, "repository": SOURCE_URL,
                                 "from": "url", "params": dict(params or {})})
         bundles = {"test_binaries": dict(url=QLI_MEDIA + "Test_binaries.tar.gz", sha256sum="2" * 64,
                                          directory=STAGED_TOOLS_DIR,
                                          tools={"iris_v4l2_test": STAGED_TOOLS_DIR,
-                                                "stressapptest": STAGED_TOOLS_DIR} if tools is None else tools)}
-        resolve = Mock(side_effect=bundles.__getitem__)
+                                                "stressapptest": STAGED_TOOLS_DIR} if tools is None else tools),
+                   "stressapptest": dict(url=STANDALONE_URL, sha256sum="3" * 64, bytes=4096,
+                                         tools={"stressapptest": STANDALONE_DIR}),
+                   "video": dict(url=QLI_MEDIA + "test-media-assets/video_clips_iris.tar.gz", sha256sum="1" * 64)}
+        resolve = resolve or Mock(side_effect=bundles.__getitem__)
         output = io.StringIO()
         with redirect_stdout(output):
-            preparation.stage_media(job, documents, resolve, "fixture-token-name")
+            preparation.stage_media(job, documents, resolve, "fixture-token-name", standalone)
         return job, {item["name"]: item.get("params", {}) for item in definitions}, resolve, output.getvalue()
 
     def test_defaults_stage_the_tool_bundle(self):
@@ -1486,14 +1564,85 @@ class StressToolStagingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not consume APP_FALLBACK_DIR"):
             self.stage(stress_documents(steps=['./run.sh ${BINARY:+--binary "${BINARY}"}']))
 
+    def test_standalone_binary_is_staged_as_one_file(self):
+        job, params, resolve, output = self.stage(stress_documents(), standalone=("stressapptest",))
+        resolve.assert_called_once_with("stressapptest")
+        overlays = job["actions"][0]["deploy"]["qcomflash"]["overlays"]
+        self.assertNotIn("testkit-test_binaries", overlays)
+        self.assertEqual(overlays["testkit-stressapptest"], dict(
+            url=STANDALONE_URL, sha256sum="3" * 64, headers={"QLIAuthorization": "fixture-token-name"},
+            format="file", path=f"{STANDALONE_DIR}/stressapptest"))
+        for path in STRESS_DEFINITIONS:
+            self.assertEqual(params[PurePosixPath(path).stem], {"APP_FALLBACK_DIR": STANDALONE_DIR})
+            self.assertIn(f"Media staged: {PurePosixPath(path).stem} uses APP_FALLBACK_DIR={STANDALONE_DIR}", output)
+
+    def test_standalone_overrides_are_kept(self):
+        for override in ({"BINARY": "/opt/stressapptest"}, {"APP_FALLBACK_DIR": "/opt/tools"}):
+            with self.subTest(override=override):
+                job, params, resolve, output = self.stage(stress_documents(), override, standalone=("stressapptest",))
+                resolve.assert_not_called()
+                self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+
+    def test_unusable_standalone_binary_fails_preparation_with_its_url(self):
+        job = template_jobs()["pre-merge-basic"]
+        job["actions"][0]["deploy"]["rootfs_image"] = "image/rootfs.img"
+        for reason in (f"Cannot download standalone stressapptest from {STANDALONE_URL}: Artifact access denied",
+                       f"Standalone stressapptest at {STANDALONE_URL} is not an ARM64 ELF executable"):
+            with self.subTest(reason=reason):
+                resolve = Mock(side_effect=ValueError(reason))
+                with self.assertRaises(ValueError) as raised:
+                    self.stage(stress_documents(), standalone=("stressapptest",), resolve=resolve)
+                consumers = ", ".join(sorted(STRESS_DEFINITIONS))
+                self.assertEqual(str(raised.exception), f"{reason}, required by {consumers}")
+                resolve.assert_called_once_with("stressapptest")
+        # A failed check must leave the original deployment valid.
+        job["actions"][-1]["test"]["definitions"].append(
+            {"name": "Cache_Coherency_Stress", "path": STRESS_DEFINITIONS[2], "repository": SOURCE_URL, "from": "url"})
+        before = deepcopy(job)
+        with self.assertRaisesRegex(ValueError, "required by " + STRESS_DEFINITIONS[2]), \
+                redirect_stdout(io.StringIO()):
+            preparation.stage_media(job, stress_documents(), Mock(side_effect=ValueError("bad")),
+                                    "fixture-token-name", ("stressapptest",))
+        self.assertEqual(job, before)
+
+    def test_video_tool_keeps_the_bundle_beside_a_standalone_stressapptest(self):
+        documents = lifecycle_documents() | stress_documents()
+        paths = [*STRESS_DEFINITIONS, *(f"{suite}/{PurePosixPath(suite).name}.yaml" for suite in VIDEO_SUITES)]
+        job, params, resolve, output = self.stage(documents, standalone=("stressapptest",), paths=paths)
+        self.assertEqual(sorted(call.args[0] for call in resolve.call_args_list),
+                         ["stressapptest", "test_binaries", "video"])
+        overlays = job["actions"][0]["deploy"]["qcomflash"]["overlays"]
+        self.assertEqual(overlays["testkit-test_binaries"]["path"], "/home/testkit-media/tools")
+        self.assertEqual(overlays["testkit-stressapptest"]["path"], f"{STANDALONE_DIR}/stressapptest")
+        names = list(overlays)
+        self.assertLess(names.index("testkit-test_binaries"), names.index("testkit-stressapptest"))
+        for suite in VIDEO_SUITES:
+            self.assertEqual(params[PurePosixPath(suite).name]["APP_FALLBACK_DIR"], STAGED_TOOLS_DIR)
+        for path in STRESS_DEFINITIONS:
+            self.assertEqual(params[PurePosixPath(path).stem], {"APP_FALLBACK_DIR": STANDALONE_DIR})
+
+    def test_video_tool_is_not_affected_by_a_failing_standalone_stressapptest(self):
+        bundles = {"test_binaries": dict(url=QLI_MEDIA + "Test_binaries.tar.gz", sha256sum="2" * 64,
+                                         tools={"iris_v4l2_test": STAGED_TOOLS_DIR}),
+                   "video": dict(url=QLI_MEDIA + "test-media-assets/video_clips_iris.tar.gz", sha256sum="1" * 64)}
+        resolve = Mock(side_effect=bundles.__getitem__)
+        paths = [f"{suite}/{PurePosixPath(suite).name}.yaml" for suite in VIDEO_SUITES]
+        job, params, resolve, output = self.stage(lifecycle_documents(), standalone=("stressapptest",),
+                                                  paths=paths, resolve=resolve)
+        self.assertEqual(sorted(call.args[0] for call in resolve.call_args_list), ["test_binaries", "video"])
+        for suite in VIDEO_SUITES:
+            self.assertEqual(params[PurePosixPath(suite).name]["APP_FALLBACK_DIR"], STAGED_TOOLS_DIR)
+
     def test_older_yaml_without_the_fallback_parameter_is_not_staged(self):
         documents = stress_documents(steps=['./run.sh ${BINARY:+--binary "${BINARY}"}'])
         for path in STRESS_DEFINITIONS:
             del documents[path]["params"]["APP_FALLBACK_DIR"]
-        job, params, resolve, output = self.stage(documents)
-        resolve.assert_not_called()
-        self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
-        self.assertEqual(params["Stressapptest"], {})
+        for standalone in ((), ("stressapptest",)):
+            with self.subTest(standalone=standalone):
+                job, params, resolve, output = self.stage(documents, standalone=standalone)
+                resolve.assert_not_called()
+                self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+                self.assertEqual(params["Stressapptest"], {})
         self.assertIn("Media not staged: Stressapptest does not take APP_FALLBACK_DIR, "
                       "it needs stressapptest from the image", output)
 
@@ -1563,6 +1712,102 @@ class ToolBundleTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, "media changed since the original attempt"):
                 self.inspect(members, saved={"test_binaries": legacy | {key: value}})
 
+
+class StandaloneToolTests(unittest.TestCase):
+    URLS = {"test_binaries": QLI_MEDIA + "Test_binaries.tar.gz", "stressapptest": STANDALONE_URL}
+
+    def inspect(self, payload=None, saved=None, error=None, urls=None, dispatcher=None, cache=None):
+        """Resolve the standalone tool from a fake download of payload or a download error."""
+        calls = []
+
+        def download(url, access, download_path=None):
+            calls.append((url, access, download_path is not None))
+            if error:
+                raise error
+            if download_path is None:
+                return None
+            Path(download_path).write_bytes(payload)
+            return dict(sha256sum=hashlib.sha256(payload).hexdigest(), bytes=len(payload))
+        access = {}
+        output = io.StringIO()
+        with patch.object(preparation, "check_download", side_effect=download), redirect_stdout(output):
+            metadata = preparation.media_asset("stressapptest", self.URLS if urls is None else urls, saved,
+                                               {} if cache is None else cache, access,
+                                               access if dispatcher is None else dispatcher)
+        return metadata, output.getvalue(), calls
+
+    def test_arm64_executable_is_pinned_and_mapped_to_the_kernel_tools_directory(self):
+        for kind in (b"\x02\x00", b"\x03\x00"):
+            with self.subTest(kind=kind):
+                payload = elf_header(kind=kind) + b"code"
+                metadata, output, calls = self.inspect(payload)
+                self.assertEqual(metadata, dict(sha256sum=hashlib.sha256(payload).hexdigest(), bytes=len(payload),
+                                                url=STANDALONE_URL, tools={"stressapptest": STANDALONE_DIR}))
+                self.assertEqual(calls, [(STANDALONE_URL, {}, True)])
+                self.assertIn(f"Staged tool: stressapptest at {STANDALONE_URL}", output)
+                self.assertIn(f"Media verified: stressapptest, {len(payload)} bytes", output)
+
+    def test_unusable_binary_is_rejected_with_its_url(self):
+        for payload, found in (
+                (elf_header(machine=b"\x3e\x00"), "ELF class 2, data 1, type 0x0002, machine 0x003e"),
+                (b"#!/bin/sh\nexec stressapptest\n".ljust(64), "not an ELF file"),
+                (elf_header(kind=b"\x01\x00"), "type 0x0001, machine 0x00b7"),
+                (b"\x7fELF\x01\x01\x01" + bytes(9) + b"\x02\x00\xb7\x00" + bytes(44), "ELF class 1"),
+                (b"\x7fELF\x02\x01\x01", "a truncated ELF of 7 bytes")):
+            with self.subTest(found=found):
+                cache = {}
+                with self.assertRaisesRegex(ValueError, f"^Standalone stressapptest at {STANDALONE_URL} is not "
+                                                        f"an ARM64 ELF executable \\(.*{found}"):
+                    self.inspect(payload, cache=cache)
+                # One rejection serves every board and variant without another download.
+                with self.assertRaisesRegex(ValueError, "not an ARM64 ELF executable"):
+                    metadata, output, calls = self.inspect(error=AssertionError("downloaded again"), cache=cache)
+
+    def test_download_failure_names_the_url(self):
+        for error in (RuntimeError("Artifact access denied: /qli-prd-kernel-gh-artifacts/test/Kernel/stressapptest, "
+                                   "HTTP 403"),
+                      preparation.ArtifactUnavailable("Required artifact unavailable: /x, HTTP 404"),
+                      ValueError("Empty or incomplete media download: /x")):
+            with self.subTest(error=error), self.assertRaisesRegex(
+                    ValueError, f"^Cannot download standalone stressapptest from {STANDALONE_URL}: {error}"):
+                self.inspect(error=error)
+
+    def test_presigned_url_is_refused_by_the_shared_download_path(self):
+        with self.assertRaisesRegex(ValueError, "Cannot download standalone stressapptest .*not a pre-signed URL"), \
+                redirect_stdout(io.StringIO()):
+            preparation.media_asset("stressapptest", {"stressapptest": STANDALONE_URL + "?X-Amz-Signature=abc"},
+                                    None, {}, {"qli_token": "t"}, {"qli_token": "t"})
+
+    def test_dispatcher_credentials_are_checked_first(self):
+        payload = elf_header()
+        metadata, output, calls = self.inspect(payload, dispatcher={"qli_token": "dispatcher"})
+        self.assertEqual(calls, [(STANDALONE_URL, {"qli_token": "dispatcher"}, False), (STANDALONE_URL, {}, True)])
+
+    def test_reruns_reuse_the_pinned_binary(self):
+        payload = elf_header() + b"code"
+        current, _, _ = self.inspect(payload)
+        pinned = {key: current[key] for key in ("url", "sha256sum", "bytes")}
+        # The pinned URL wins over a later configuration.
+        metadata, _, calls = self.inspect(payload, saved={"stressapptest": pinned},
+                                          urls={"stressapptest": QLI_MEDIA + "Kernel/other"})
+        self.assertEqual(metadata, current)
+        self.assertEqual([call[0] for call in calls], [STANDALONE_URL])
+        with self.assertRaisesRegex(ValueError, f"Standalone stressapptest at {STANDALONE_URL} changed since "
+                                                "the original attempt"):
+            self.inspect(payload + b"rebuilt", saved={"stressapptest": pinned})
+
+    def test_rerun_without_a_pinned_url_needs_a_new_run(self):
+        with self.assertRaisesRegex(ValueError, "No stressapptest media bundle is pinned"):
+            self.inspect(elf_header(), urls={})
+
+    def test_request_media_urls_select_the_tool_source(self):
+        config = json.loads((ROOT / ".github/ci/lava-pr-validation.json").read_text(encoding="utf-8"))
+        self.assertEqual(config["media_urls"]["stressapptest"], STANDALONE_URL)
+        self.assertEqual(preparation.standalone_tool_names(config["media_urls"]), ("stressapptest",))
+        # Requests saved before the standalone URL keep the test_binaries lookup.
+        legacy = {key: value for key, value in config["media_urls"].items() if key != "stressapptest"}
+        self.assertEqual(preparation.standalone_tool_names(legacy), ())
+        self.assertEqual(preparation.standalone_tool_names({}), ())
 
 if __name__ == "__main__":
     unittest.main()
