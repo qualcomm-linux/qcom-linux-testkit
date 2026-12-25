@@ -1,0 +1,31 @@
+metadata:
+  name: Video_V4L2_Decode_10bit_HDR_Output_Concurrency
+  format: Lava-Test Test Definition 1.0
+  description: Base and overlay build. Open N decoder instances at once on one 10-bit stream and check each reaches SOURCE_CHANGE with the same 10-bit formats.
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: Multimedia/Video
+  requirements:
+    - PR03151
+    - PR03182
+    - PR29732
+    - PR30018
+    - PR41681
+    - PR41683
+    - PR50192
+params:
+  STREAMS: "/home/testkit-media/video_clips_iris.tar.gz"
+  CODEC: "hevc"
+  CLIP: null
+  NODE: null
+  TIMEOUT: "30"
+  WORKERS: "4"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_V4L2_Decode_10bit_HDR_Output_Concurrency
+    - ./run.sh ${STREAMS:+--streams "${STREAMS}"} ${CODEC:+--codec "${CODEC}"} ${CLIP:+--clip "${CLIP}"} ${NODE:+--node "${NODE}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${WORKERS:+--workers "${WORKERS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_V4L2_Decode_10bit_HDR_Output_Concurrency.res
