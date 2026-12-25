@@ -8025,3 +8025,25 @@ cpufreq_stats_monotonic() {
             printf "total %s->%s times=%d ok\n", t0, t1, nb
         }' "$1" "$2" 2>/dev/null
 }
+
+# cpufreq_level_tolerance_pct <freq-kHz> <table-kHz>...
+# Print the tolerance, in percent of <freq-kHz>, that accepts a reading one
+# table level away: the larger gap to the next lower and next higher table
+# frequency, at least 1. A frequency read back from hardware or firmware
+# can land on a neighbouring level. Returns 1 for a non-numeric frequency.
+cpufreq_level_tolerance_pct() {
+    is_unsigned_number "$1" && [ "$1" -gt 0 ] || return 1
+    cltp_f=$1
+    shift
+    printf '%s\n' "$@" | tr ' ' '\n' | awk -v f="$cltp_f" '
+        $1 ~ /^[0-9]+$/ && $1 < f && $1 > lo { lo = $1 }
+        $1 ~ /^[0-9]+$/ && $1 > f && (hi == "" || $1 < hi) { hi = $1 }
+        END {
+            gap = 0
+            if (lo != "") gap = f - lo
+            if (hi != "" && hi - f > gap) gap = hi - f
+            pct = gap * 100 / f
+            if (pct < 1) pct = 1
+            printf "%.2f\n", pct
+        }'
+}
