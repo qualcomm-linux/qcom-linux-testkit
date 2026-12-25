@@ -1,0 +1,30 @@
+metadata:
+  name: vulkan-vkcube-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate vkcube (C) and vkcubepp (C++) on the hardware Vulkan device (Adreno or Turnip, never llvmpipe or lavapipe) over the Wayland WSI under Weston and the VK_KHR_display WSI with the compositor stopped. Each run must exit 0 after rendering all frames, fifo must reach the frame-rate floor against the connector refresh, mailbox is run when listed, and no kernel fault may be logged. Base and overlay builds, a connected display is required for the display WSI, otherwise that variant SKIPs."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/Graphics
+  requirements:
+    - PR39632
+    - PR55095
+
+params:
+  VK_FRAMES: "1000"
+  VK_TIMEOUT: "120"
+  VK_BINARIES: "vkcube vkcubepp"
+  VK_WSI_LIST: "wayland display"
+  VK_FPS_FLOOR_PCT: "90"
+  VK_STARTUP_ALLOW: "2"
+  VK_VALIDATE: "auto"
+  VK_WAIT_SECS: "10"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/Vulkan_Vkcube_Validation
+    - VK_FRAMES="${VK_FRAMES}" VK_TIMEOUT="${VK_TIMEOUT}" VK_BINARIES="${VK_BINARIES}" VK_WSI_LIST="${VK_WSI_LIST}" VK_FPS_FLOOR_PCT="${VK_FPS_FLOOR_PCT}" VK_STARTUP_ALLOW="${VK_STARTUP_ALLOW}" VK_VALIDATE="${VK_VALIDATE}" VK_WAIT_SECS="${VK_WAIT_SECS}" ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Vulkan_Vkcube_Validation.res || true
