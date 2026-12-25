@@ -1,0 +1,34 @@
+metadata:
+  name: Vulkan_Vkmark_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 1/2 base or overlay. Repeats the default vkmark scene list ITERATIONS times per winsys; every run needs a score and FPS for every scene, no leftover process, device still listed, bounded compositor fd/thread/RSS, MemAvailable, Slab and process-count growth, score CV within CV_MAX and no GPU kernel fault."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Multimedia/Graphics
+  requirements:
+    - PR29830
+
+params:
+  WINSYS_LIST: "wayland,kms"
+  SIZE: "1920x1080"
+  SCENES: "vertex texture shading cube clear effect2d desktop"
+  SCENE_DURATION: "5"
+  WAIT_SECS: "10"
+  ITERATIONS: "3"
+  CV_MAX: "10"
+  FD_GROWTH_MAX: "8"
+  THREAD_GROWTH_MAX: "8"
+  RSS_GROWTH_KB: "51200"
+  MEM_DROP_KB: "204800"
+  SLAB_GROWTH_KB: "51200"
+  PROC_GROWTH_MAX: "10"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/Vulkan_Vkmark_Stability
+    - WINSYS_LIST="${WINSYS_LIST}" SIZE="${SIZE}" SCENES="${SCENES}" SCENE_DURATION="${SCENE_DURATION}" WAIT_SECS="${WAIT_SECS}" ITERATIONS="${ITERATIONS}" CV_MAX="${CV_MAX}" FD_GROWTH_MAX="${FD_GROWTH_MAX}" THREAD_GROWTH_MAX="${THREAD_GROWTH_MAX}" RSS_GROWTH_KB="${RSS_GROWTH_KB}" MEM_DROP_KB="${MEM_DROP_KB}" SLAB_GROWTH_KB="${SLAB_GROWTH_KB}" PROC_GROWTH_MAX="${PROC_GROWTH_MAX}" ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Vulkan_Vkmark_Stability.res || true
