@@ -1,0 +1,23 @@
+metadata:
+  name: VM_Compaction_Proactiveness_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Concurrent writers of vm.compaction_proactiveness: every write is accepted, every readback is a written value, kcompactd survives and the kernel log stays clean (base image)"
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: Kernel/Baseport
+  requirements:
+    - PR3205819
+
+params:
+  WORKERS: "4"  # Concurrent writers
+  ROUNDS: "200"  # Write and read rounds per worker
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/VM_Compaction_Proactiveness_Concurrency
+    - ./run.sh --workers "${WORKERS}" --rounds "${ROUNDS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh VM_Compaction_Proactiveness_Concurrency.res || true
