@@ -1,0 +1,33 @@
+metadata:
+  name: Video_V4L2_Decode_10bit_HDR_Output
+  format: Lava-Test Test Definition 1.0
+  description: Base and overlay build. Verify a V4L2 stateful decoder offers and accepts a 10-bit CAPTURE format (P010 or QC10C) after SOURCE_CHANGE for a 10-bit stream and reports the HDR colorimetry of the stream. The QC10C format needs the overlay downstream stack.
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/Video
+  requirements:
+    - PR03151
+    - PR03182
+    - PR29732
+    - PR30018
+    - PR41681
+    - PR41683
+    - PR50192
+params:
+  # Job-injected clip pack holding the 10-bit streams, no download.
+  STREAMS: "/home/testkit-media/video_clips_iris.tar.gz"
+  CODEC: "hevc"
+  CLIP: null
+  NODE: null
+  EXPECT_HDR10: "no"
+  EXPECT_QUANT: "any"
+  TIMEOUT: "30"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_V4L2_Decode_10bit_HDR_Output
+    - ./run.sh ${STREAMS:+--streams "${STREAMS}"} ${CODEC:+--codec "${CODEC}"} ${CLIP:+--clip "${CLIP}"} ${NODE:+--node "${NODE}"} ${EXPECT_HDR10:+--expect-hdr10 "${EXPECT_HDR10}"} ${EXPECT_QUANT:+--expect-quant "${EXPECT_QUANT}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_V4L2_Decode_10bit_HDR_Output.res
