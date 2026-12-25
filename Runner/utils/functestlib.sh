@@ -16161,32 +16161,85 @@ kernel_log_mark() {
     printf '%s\n' "$klm_out" | awk 'END { print NR }'
 }
 
-# kernel_log_since <mark> <output-file>
+# kernel_log_since <mark> <output-file> [snapshot] [end-mark]
 # Save kernel log lines logged after kernel_log_mark printed <mark>. For a
 # marker token, saves the lines after it, or the whole log when the marker has
 # already left the ring buffer, because every retained line is then newer.
 # For a numeric mark, saves the lines after that count, which is approximate
-# once the ring buffer has wrapped. Returns 1 when dmesg is unavailable or the
+# once the ring buffer has wrapped. A mark starting with "[" is a whole
+# kernel log line, as kernel_log_window_mark prints it, and the window starts
+# after that line. [snapshot] is a saved kernel log to read instead of
+# running dmesg. [end-mark], a later mark of the same kind, ends the window
+# before the line holding that token, after that line, or after that many
+# lines, so consecutive windows do not overlap.
+# Sets KERNEL_LOG_SINCE_STATUS to "exact" when the window start is known: the
+# marker token or line was found, or for a numeric mark the log still holds
+# the boot banner, so no line has left the ring buffer. It is "lost" when the
+# marker token or line has left the ring buffer and "approximate" for a
+# numeric mark after the ring buffer wrapped. Returns 1 when the kernel log is unavailable or the
 # output cannot be written.
-# shellcheck disable=SC2317
+# shellcheck disable=SC2317,SC2034 # KERNEL_LOG_SINCE_STATUS is read by callers.
 kernel_log_since() {
-    command -v dmesg >/dev/null 2>&1 || return 1
-    kls_out=$(dmesg 2>/dev/null) || return 1
-    printf '%s\n' "$kls_out" | awk -v m="${1:-0}" '
-        BEGIN { numeric = (m ~ /^[0-9]+$/) }
+    KERNEL_LOG_SINCE_STATUS=unavailable
+    if [ -n "${3:-}" ]; then
+        kls_out=$(cat "$3" 2>/dev/null) || return 1
+    else
+        command -v dmesg >/dev/null 2>&1 || return 1
+        kls_out=$(dmesg 2>/dev/null) || return 1
+    fi
+    printf '%s\n' "$kls_out" | awk -v m="${1:-0}" -v e="${4:-}" '
+        BEGIN {
+            numeric = (m ~ /^[0-9]+$/)
+            whole = (m ~ /^\[/)
+            end_numeric = (e ~ /^[0-9]+$/)
+            end_whole = (e ~ /^\[/)
+        }
         { line[NR] = $0 }
-        !numeric && index($0, m) { start = NR + 1 }
+        NR <= 5 && /Booting Linux on physical CPU|Linux version / { boot = 1 }
+        !numeric && (whole ? $0 == m : index($0, m)) { start = NR + 1 }
+        e != "" && !end_numeric && !stop && (end_whole ? $0 == e : index($0, e)) {
+            stop = end_whole ? NR : NR - 1
+            # An empty window: the end line is the start line.
+            if (!stop) stop = -1
+        }
         END {
+            status = 0
             if (numeric) {
                 start = (NR >= m) ? m + 1 : 1
+                if (!boot) {
+                    status = 4
+                }
             } else if (!start) {
                 start = 1
+                status = 3
             }
-            for (i = start; i <= NR; i++) {
+            last = NR
+            if (end_numeric && e + 0 < last) {
+                last = e + 0
+            } else if (stop) {
+                last = (stop < 0) ? 0 : stop
+            }
+            for (i = start; i <= last; i++) {
                 print line[i]
             }
+            exit status
         }
     ' >"$2"
+    case $? in
+        0)
+            KERNEL_LOG_SINCE_STATUS=exact
+            ;;
+        3)
+            KERNEL_LOG_SINCE_STATUS=lost
+            ;;
+        4)
+            KERNEL_LOG_SINCE_STATUS=approximate
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    return 0
 }
 
 # kernel_log_probe_error <mark> <extended-regex> <output-dir>
