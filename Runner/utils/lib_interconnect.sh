@@ -944,3 +944,21 @@ interconnect_scan_kernel_faults() {
     } >"$2"
     [ -s "$2" ]
 }
+
+# interconnect_cpu_opp_vote <summary-file> <cpu> <opp-peaks-file> <freq-kHz>
+# Compare the interconnect requests of CPU device cpu<cpu> in one
+# interconnect_summary snapshot with the opp-peak-kBps of the OPP at
+# <freq-kHz> in <opp-peaks-file> (dt_opp_table_peaks of the CPU node).
+# qcom-cpufreq-hw votes exactly those peaks with every frequency it sets
+# (qcom_cpufreq_set_bw() -> dev_pm_opp_set_opp()). Print "got=<peaks>
+# want=<peaks>", each the distinct values ascending, comma separated.
+# Returns 0 when they match, 1 when they differ, 2 when <freq-kHz> is not
+# an OPP of the table and 3 when cpu<cpu> has no request in the snapshot.
+interconnect_cpu_opp_vote() {
+    icov_got=$(interconnect_summary_consumer_rows "$1" "cpu$2" 2>/dev/null | awk '{ print $4 }' | sort -n -u | tr '\n' ',')
+    icov_want=$(awk -v hz="$(($4 * 1000))" '$1 == hz { for (i = 2; i <= NF; i++) print $i }' "$3" 2>/dev/null | sort -n -u | tr '\n' ',')
+    printf 'got=%s want=%s\n' "${icov_got%,}" "${icov_want%,}"
+    [ -n "$icov_got" ] || return 3
+    [ -n "$icov_want" ] || return 2
+    [ "$icov_got" = "$icov_want" ]
+}
