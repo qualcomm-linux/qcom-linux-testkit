@@ -1,0 +1,35 @@
+metadata:
+  name: Weston_Glmark2_Score_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Measure the glmark2-es2-wayland score (points) and per-scene FPS and frame time (ms) off-screen under Weston, reporting median, min and max over several samples after warm-up in results/Weston_Glmark2_Score_KPI/kpi.tsv. FAIL when a run is invalid or a supplied goal is missed. Base and overlay builds."
+  os:
+    - linux
+  scope:
+    - performance
+  level: kpi
+  area: Multimedia/Graphics
+  requirements:
+    - PR02823
+    - PR02836
+    - PR02932
+    - PR26260
+    - PR26366
+    - PR39480
+    - PR55095
+
+params:
+  SAMPLES: "3"
+  WARMUP: "1"
+  DURATION: "5"
+  SCENES: "auto"
+  VARIANT: "offscreen"
+  MIN_SCORE: ""
+  MIN_SCENE_FPS: ""
+  GRAPHICS_FLAG: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/Weston_Glmark2_Score_KPI
+    - ./run.sh --samples "${SAMPLES}" --warmup "${WARMUP}" --duration "${DURATION}" --scenes "${SCENES}" --variant "${VARIANT}" ${MIN_SCORE:+--min-score "${MIN_SCORE}"} ${MIN_SCENE_FPS:+--min-scene-fps "${MIN_SCENE_FPS}"} ${GRAPHICS_FLAG} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Weston_Glmark2_Score_KPI.res || true
