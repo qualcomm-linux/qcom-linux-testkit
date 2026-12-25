@@ -2148,6 +2148,17 @@ get_monotonic_seconds() {
     printf '%s\n' "$gms_value"
 }
 
+# time_budget_fits <start-s> <budget-s> <longest-step-s>
+# Run-time guard for loops that must publish a verdict before an external
+# timeout. Print the seconds used since <start-s> (a get_monotonic_seconds
+# reading) and return 0 when another step as long as <longest-step-s> still
+# ends before <budget-s> seconds of run time, 1 when it could not.
+time_budget_fits() {
+    tbf_used=$(($(get_monotonic_seconds) - $1))
+    printf '%s\n' "$tbf_used"
+    [ $((tbf_used + $3)) -lt "$2" ]
+}
+
 # get_monotonic_ms
 # Print milliseconds since boot from /proc/uptime, which has 10 ms
 # resolution, falling back to get_monotonic_seconds multiplied by 1000.
