@@ -1,0 +1,28 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: IPI_Delivery_Stability
+    description: "Repeat the pinned wakeup ping-pong over every ordered CPU pair and the membarrier(PRIVATE_EXPEDITED) Function call IPI check for ITERATIONS passes (or DURATION seconds), asserting IPI count growth on every targeted CPU in each iteration, no client process left behind and no Unknown IPI or RCU stall in the kernel log. Default build."
+    os:
+        - linux
+    scope:
+        - functional
+    level: stability
+    area: Kernel/Stress
+    requirements:
+        - PR40242
+
+params:
+    ITERATIONS: "5"  # repeated passes
+    DURATION: "0"  # keep iterating until this many seconds passed, 0 = off
+    IPI_ROUNDS: "200"  # round trips per ordered pair and iteration
+    IPI_CALLS: "200"  # membarrier calls per issuer and iteration
+    IPI_MIN_GROWTH: "10"  # least IPI count growth on a targeted CPU
+    IPI_TIMEOUT: "300"  # bound per client run, in seconds
+    IPI_CPUS: null  # Linux CPU list, default online CPUs without isolated ones
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Stress/IPI_Delivery_Stability
+        - ./run.sh ${ITERATIONS:+--iterations "${ITERATIONS}"} ${DURATION:+--duration "${DURATION}"} ${IPI_ROUNDS:+--rounds "${IPI_ROUNDS}"} ${IPI_CALLS:+--calls "${IPI_CALLS}"} ${IPI_MIN_GROWTH:+--min-growth "${IPI_MIN_GROWTH}"} ${IPI_TIMEOUT:+--timeout "${IPI_TIMEOUT}"} ${IPI_CPUS:+--cpus "${IPI_CPUS}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh IPI_Delivery_Stability.res || true
