@@ -4330,6 +4330,27 @@ managed_timeout_cancel_bounded() {
     return "$mtcb_rc"
 }
 
+# exit_status_signal_reason <status>
+# Print why a command that ended with <status> was killed by a signal (129 to
+# 192), naming the signal and its usual cause for a native test tool. Prints
+# nothing and returns 1 for any other status, which is a normal exit code.
+exit_status_signal_reason() {
+    case "$1" in
+        ''|0?*|*[!0-9]*) return 1 ;;
+    esac
+    [ "$1" -gt 128 ] && [ "$1" -le 192 ] || return 1
+    essr_sig=$(($1 - 128))
+    case "$essr_sig" in
+        4) printf '%s\n' "killed by SIGILL (illegal instruction): usually the binary uses CPU instructions this CPU does not implement, compare its build target with the Features line of /proc/cpuinfo on every CPU" ;;
+        6) printf '%s\n' "killed by SIGABRT (abort)" ;;
+        7) printf '%s\n' "killed by SIGBUS (bus error)" ;;
+        9) printf '%s\n' "killed by SIGKILL (out-of-memory kill or forced timeout)" ;;
+        11) printf '%s\n' "killed by SIGSEGV (segmentation fault)" ;;
+        *) printf '%s\n' "killed by signal $essr_sig" ;;
+    esac
+    return 0
+}
+
 # bounded_timeout_pid_running PID [group]
 # Check an owned child, or its private process group when group=1.
 # Exited Linux zombies are ready to reap and do not retain active ownership.
