@@ -1,0 +1,21 @@
+metadata:
+  name: KGSL_GPU_Memory_SVM_Validation
+  format: Lava-Test Test Definition 1.0
+  description: "Overlay image (KGSL on /dev/kgsl-3d0) required. Validate KGSL shared virtual memory (KGSL_MEMFLAGS_USE_CPU_MAP): CPU/GPU address equality, 64K/1M/2M alignment, address hints, overlap, fragmentation, out-of-range hints and remap refusal."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/Graphics
+  requirements:
+    - PR26260
+params:
+  DEVICE: "/dev/kgsl-3d0"
+  TIMEOUT: "300"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/KGSL_GPU_Memory_SVM_Validation
+    - ./run.sh ${DEVICE:+--device "${DEVICE}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KGSL_GPU_Memory_SVM_Validation.res
