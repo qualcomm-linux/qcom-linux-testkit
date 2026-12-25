@@ -1,0 +1,27 @@
+metadata:
+  name: OpenCL_Compute_Validation
+  format: Lava-Test Test Definition 1.0
+  description: Overlay image (Adreno OpenCL ICD) validation of OpenCL compute on the Adreno GPU. Builds kernels at run time and checks buffer and image matrix multiplication (fp32, fp16), radix-32 FFT, SVM and buffer copy results against pure-python references.
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/Graphics
+  requirements:
+    - PR13525
+    - PR39486
+params:
+  CASES: ""
+  SIZE: "128"
+  TIMEOUT: "300"
+  COPY_MAX: "67108864"
+  FP16_TOL: "0.001"
+  FFT_TOL: "0.001"
+  ICD: ""
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/OpenCL_Compute_Validation
+    - ./run.sh ${CASES:+--cases "${CASES}"} ${SIZE:+--size "${SIZE}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${COPY_MAX:+--copy-max "${COPY_MAX}"} ${FP16_TOL:+--fp16-tol "${FP16_TOL}"} ${FFT_TOL:+--fft-tol "${FFT_TOL}"} ${ICD:+--icd "${ICD}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh OpenCL_Compute_Validation.res
