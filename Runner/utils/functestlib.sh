@@ -7345,6 +7345,41 @@ dt_phandle_node() {
 }
 
 ###############################################################################
+# dt_reserved_memory_consumers <reserved-memory-node-dir>
+# Print the enabled runtime device-tree nodes whose memory-region property
+# lists the phandle of <reserved-memory-node-dir>, one per line. Returns 0
+# when a consumer is printed, 1 when there is none or the node has no
+# phandle, 2 when the tree cannot be searched and 3 for a missing node.
+###############################################################################
+dt_reserved_memory_consumers() {
+    [ -d "${1:-}" ] || return 3
+    dtrmc_want=$(dt_property_hex "$1" phandle) || return 1
+    [ "${#dtrmc_want}" -eq 8 ] || return 1
+    dtrmc_root=$(dt_runtime_root) || return 2
+    dtrmc_rc=0
+    dtrmc_nodes=$(DT_PROPERTY_INDEX="" dt_list_enabled_property_nodes "$dtrmc_root" memory-region) || dtrmc_rc=$?
+    if [ "$dtrmc_rc" -eq 1 ]; then
+        return 1
+    elif [ "$dtrmc_rc" -ne 0 ]; then
+        return 2
+    fi
+    dtrmc_found=1
+    while IFS= read -r dtrmc_node; do
+        [ -n "$dtrmc_node" ] || continue
+        dtrmc_cells=$(dt_property_hex "$dtrmc_node" memory-region) || continue
+        if printf '%s\n' "$dtrmc_cells" | awk -v want="$dtrmc_want" '
+            { for (i = 1; i + 7 <= length($0); i += 8) if (substr($0, i, 8) == want) hit = 1 }
+            END { exit !hit }'; then
+            printf '%s\n' "$dtrmc_node"
+            dtrmc_found=0
+        fi
+    done <<EOF
+$dtrmc_nodes
+EOF
+    return "$dtrmc_found"
+}
+
+###############################################################################
 # dt_opp_table_peaks <consumer-node>
 # Resolve the operating-points-v2 table of a device-tree node and print one
 # line per OPP that has opp-peak-kBps: "<opp-hz or 0> <peak-kBps cell>...",
