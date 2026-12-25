@@ -1,0 +1,36 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: KVM_QEMU_Guest_Sharing_Network_Validation
+    description: "Base image validation of QEMU direct-boot guest host sharing over virtio-9p, virtio-fs (QEMU and libvirt) and tap virtio-net ping both ways. Each transport records its own result; a missing virtiofsd, libvirt or tun device SKIPs only that transport."
+    maintainer:
+        - smuppand@qualcomm.com
+    os:
+        - openembedded
+    scope:
+        - functional
+    level: functional
+    area: Virtualization/KVM
+    requirements:
+        - FR99728
+    build_requirement: base
+params:
+    TRANSPORTS: "9p virtiofs libvirt network"
+    KERNEL: ""
+    BUSYBOX: ""
+    MEM: "512"
+    PAYLOAD_KB: "1024"
+    GUEST_TIMEOUT: "120"
+    TAP_IF: "tap0"
+    HOST_IP: "192.168.77.1"
+    GUEST_IP: "192.168.77.2"
+    PING_MIN_REPLIES: "1"
+run:
+    steps:
+        - REPO_PATH=$(pwd)
+        - cd "$REPO_PATH/Runner/suites/Virtualization/KVM/KVM_QEMU_Guest_Sharing_Network_Validation"
+        - |
+          set --
+          [ -z "$KERNEL" ] || set -- "$@" --kernel "$KERNEL"
+          [ -z "$BUSYBOX" ] || set -- "$@" --busybox "$BUSYBOX"
+          ./run.sh --transports "$TRANSPORTS" --mem "$MEM" --payload-kb "$PAYLOAD_KB" --guest-timeout "$GUEST_TIMEOUT" --tap-if "$TAP_IF" --host-ip "$HOST_IP" --guest-ip "$GUEST_IP" --ping-min-replies "$PING_MIN_REPLIES" "$@" || true
+        - '"$REPO_PATH/Runner/utils/send-to-lava.sh" "KVM_QEMU_Guest_Sharing_Network_Validation.res"'
