@@ -1,0 +1,54 @@
+metadata:
+  name: Video_V4L2_Encode_Error_Resilience_Stability
+  format: Lava-Test Test Definition 1.0
+  description: >
+    Stability of multi-slice V4L2 encoding: repeated AVC and HEVC encodes across resolutions, every stream checked for the expected slice count, with file descriptor, process, codec device and kernel log health checked across the run. Base and overlay builds.
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Multimedia/Video
+  requirements:
+    - PR03151
+    - PR03290
+    - PR03301
+    - PR05288
+    - PR13444
+    - PR13445
+    - PR13446
+    - PR29732
+    - PR41684
+    - PR43075
+params:
+  # Optional iris_v4l2_test path and staged fallback directory, an installed tool takes precedence.
+  APP: null
+  APP_FALLBACK_DIR: "/home/testkit-media/tools/Lava_binaries"
+  # codec filter, iterations rotate over the list
+  CODECS: "avc hevc"
+  # WxH list, iterations rotate over the list
+  RESOLUTIONS: "320x240 1280x720"
+  # frames per encode
+  FRAMES: "30"
+  # slices per frame
+  SLICES_TARGET: "4"
+  # encode iterations
+  ITERATIONS: "20"
+  # optional time bound in seconds, 0 = off
+  DURATION: "0"
+  # per-encode deadline in seconds
+  TIMEOUT: "120"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_V4L2_Encode_Error_Resilience_Stability
+    - |
+      ./run.sh ${APP:+--app "${APP}"} ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} \
+        ${CODECS:+--codecs "${CODECS}"} \
+        ${RESOLUTIONS:+--resolutions "${RESOLUTIONS}"} \
+        ${FRAMES:+--frames "${FRAMES}"} \
+        ${SLICES_TARGET:+--slices-target "${SLICES_TARGET}"} \
+        ${ITERATIONS:+--iterations "${ITERATIONS}"} \
+        ${DURATION:+--duration "${DURATION}"} \
+        ${TIMEOUT:+--timeout "${TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_V4L2_Encode_Error_Resilience_Stability.res
