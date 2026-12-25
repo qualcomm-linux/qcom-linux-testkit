@@ -1,0 +1,28 @@
+metadata:
+  name: CoreSight-Dual-ETR-Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of two TMC-ETR sinks in use at the same time: an STM and a CPU ETM/ETE (else two CPU sources), each enabled with only its own ETR activated, traced together into both ETRs with each ETR holding only its own source's trace ID (the TMC control unit trace ID filter behind a shared replicator), an opt-in TPDM route into one ETR beside a CPU source in the other, and concurrent enable_sink selection flag toggling of both ETRs with readback (sysfs state only); the CoreSight kernel log is checked"
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: Kernel/DEBUG
+  requirements:
+    - FR60359
+  build_requirement: debug
+
+params:
+  ITERATIONS: "50"
+  TPDM: "0"
+  WORKLOAD: "2000"
+  STM_MESSAGES: "200"
+  TPDM_WRITES: "50"
+  BUFFER_SIZE: "0x100000"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/CoreSight-Dual-ETR-Concurrency
+    - ./run.sh --iterations "${ITERATIONS}" --tpdm "${TPDM}" --workload "${WORKLOAD}" --stm-messages "${STM_MESSAGES}" --tpdm-writes "${TPDM_WRITES}" --buffer-size "${BUFFER_SIZE}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CoreSight-Dual-ETR-Concurrency.res || true
