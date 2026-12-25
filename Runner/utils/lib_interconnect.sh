@@ -366,6 +366,36 @@ bwmon_irq_lines() {
     ' /proc/interrupts 2>/dev/null
 }
 
+# bwmon_load_irq_delta <devices-file> <seconds> <workers> <size-MiB> <dir>
+# Run <workers> memory bandwidth load workers (memory_load_workers_start) for
+# <seconds> and set BWMON_IRQ_DELTA to the interrupts the bandwidth monitors
+# of <devices-file> raised meanwhile (bwmon_irq_total before and after), the
+# evidence that qcom-bwmon samples traffic and votes. Per interrupt line
+# (bwmon_irq_lines; monitors may share one), "irq=<n> delta=<count>
+# actions=<a,b>" lines go to <dir>/bwmon-irq-deltas.txt, and the worker logs
+# to <dir>. Call it directly, not in a command substitution, so a cleanup
+# trap can stop MEMORY_LOAD_PIDS. Returns 0 when the load ran, 1 when no
+# memory load tool is available, 2 when a worker failed (MEMORY_LOAD_FAILED)
+# and the delta does not reflect the intended load.
+# shellcheck disable=SC2034 # BWMON_IRQ_DELTA is read by the calling suite.
+bwmon_load_irq_delta() {
+    BWMON_IRQ_DELTA=""
+    mkdir -p "$5" 2>/dev/null || return 1
+    bwmon_irq_lines "$1" >"$5/bwmon-irq-before.txt" || :
+    blid_before=$(bwmon_irq_total "$1")
+    memory_load_workers_start bandwidth "$2" "$3" "$4" "$5" || return 1
+    sleep "$2"
+    blid_rc=0
+    memory_load_workers_stop || blid_rc=2
+    BWMON_IRQ_DELTA=$(($(bwmon_irq_total "$1") - blid_before))
+    bwmon_irq_lines "$1" >"$5/bwmon-irq-after.txt" || :
+    awk '
+        FNR == NR { split($2, c, "="); before[$1] = c[2]; next }
+        { split($2, c, "="); printf "%s delta=%d %s\n", $1, c[2] - before[$1], $3 }
+    ' "$5/bwmon-irq-before.txt" "$5/bwmon-irq-after.txt" >"$5/bwmon-irq-deltas.txt" 2>/dev/null || :
+    return "$blid_rc"
+}
+
 # bwmon_trace_start <name>
 # Create a private trace instance <name> recording icc_bwmon:qcom_bwmon_update
 # and switch it on, so a suite can see the bandwidth every monitor measured
