@@ -1,0 +1,25 @@
+metadata:
+  name: Video_Encode_Quality
+  format: Lava-Test Test Definition 1.0
+  description: Hardware V4L2 H.264 and HEVC encode quality across repeat rounds, the encoded stream must keep every generated frame at the luma PSNR floor and decode identically in hardware and software, through FFmpeg v4l2m2m when it has the encoders and quality filters, else GStreamer v4l2 elements with a bundled raw-frame comparator on base images.
+  os:
+  - linux
+  scope:
+  - functional
+  level: functional
+  area: Multimedia/Video
+params:
+  TIMEOUT: "60"
+  CODECS: "h264,hevc"
+  ROUNDS: "2"
+  SIZE: "320x240"
+  FRAMES: "60"
+  MIN_PSNR: "30"
+  BACKEND: null
+  FFMPEG: null
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_Encode_Quality
+    - ./run.sh --timeout "$TIMEOUT" --codecs "$CODECS" --rounds "$ROUNDS" --size "$SIZE" --frames "$FRAMES" --min-psnr "$MIN_PSNR" ${BACKEND:+--backend "${BACKEND}"} ${FFMPEG:+--ffmpeg "${FFMPEG}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_Encode_Quality.res
