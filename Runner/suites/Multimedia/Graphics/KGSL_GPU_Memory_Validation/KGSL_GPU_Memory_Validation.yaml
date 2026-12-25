@@ -1,0 +1,21 @@
+metadata:
+  name: KGSL_GPU_Memory_Validation
+  format: Lava-Test Test Definition 1.0
+  description: "Overlay image (KGSL on /dev/kgsl-3d0) required. Validate the KGSL GPU memory UAPI: legacy and object allocate/free/info with 64K/1M/2M alignment, invalid size, free and flag paths, mmap bounds and data integrity, guard page, metadata and type."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/Graphics
+  requirements:
+    - PR26260
+params:
+  DEVICE: "/dev/kgsl-3d0"
+  TIMEOUT: "300"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/KGSL_GPU_Memory_Validation
+    - ./run.sh ${DEVICE:+--device "${DEVICE}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KGSL_GPU_Memory_Validation.res
