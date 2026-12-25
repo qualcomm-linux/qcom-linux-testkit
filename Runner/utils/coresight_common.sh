@@ -1756,3 +1756,140 @@ coresight_restore_attrs() {
     : >"$1"
     return "$cra_rc"
 }
+
+# coresight_toggle_source <source-dir> <stop-file> <result-file> [max-rounds]
+# Enable and disable a CoreSight source until <stop-file> exists or
+# [max-rounds] (default 100000) is reached, as a concurrent client of the
+# shared trace route. Writes "<rounds> <enable-failures> <disable-failures>"
+# to <result-file> when it ends. Meant to run as a background subshell.
+coresight_toggle_source() {
+    cts_src=$1
+    cts_stop=$2
+    cts_res=$3
+    cts_max=${4:-100000}
+    cts_n=0
+    cts_ef=0
+    cts_df=0
+    while [ ! -e "$cts_stop" ] && [ "$cts_n" -lt "$cts_max" ]; do
+        { printf '1\n' >"$cts_src/enable_source"; } 2>/dev/null || cts_ef=$((cts_ef + 1))
+        { printf '0\n' >"$cts_src/enable_source"; } 2>/dev/null || cts_df=$((cts_df + 1))
+        cts_n=$((cts_n + 1))
+    done
+    printf '%s %s %s\n' "$cts_n" "$cts_ef" "$cts_df" >"$cts_res"
+}
+
+# coresight_trace_enabled_source <source-dir> <sink-dir> <cpu> <dev-root> <outdir>
+# For a source and sink the caller has already enabled: save the source trace
+# ID to <outdir>/traceid.txt, run a bounded instruction workload pinned to
+# <cpu>, disable the source and read the sink into <outdir>/trace.bin. The
+# caller checks the capture with coresight_source_stream_check and restores
+# the sink. Prints the failing step and returns 1 on failure.
+coresight_trace_enabled_source() {
+    ctes_src=$1
+    ctes_sink=$2
+    ctes_cpu=$3
+    ctes_devs=$4
+    ctes_out=$5
+    if [ -r "$ctes_src/mgmt/trctraceid" ]; then
+        cat "$ctes_src/mgmt/trctraceid" >"$ctes_out/traceid.txt" 2>/dev/null || : >"$ctes_out/traceid.txt"
+    else
+        : >"$ctes_out/traceid.txt"
+    fi
+    # shellcheck disable=SC2016
+    if ! run_with_managed_timeout 10 "$ctes_out" coresight-workload taskset -c "$ctes_cpu" sh -c '
+        n=0
+        while [ "$n" -lt 10000 ]; do
+            n=$((n + 1))
+        done
+    ' >/dev/null 2>&1; then
+        printf 'the workload pinned to CPU %s failed or timed out\n' "$ctes_cpu"
+        return 1
+    fi
+    if ! coresight_write "$ctes_src/enable_source" 0; then
+        printf 'disabling %s after the workload failed\n' "${ctes_src##*/}"
+        return 1
+    fi
+    if ! run_with_managed_timeout 10 "$ctes_out" coresight-read cat "$ctes_devs/${ctes_sink##*/}" >"$ctes_out/trace.bin" 2>/dev/null; then
+        printf 'reading %s failed or timed out\n' "$ctes_devs/${ctes_sink##*/}"
+        return 1
+    fi
+    if [ ! -s "$ctes_out/trace.bin" ]; then
+        printf '%s returned no data\n' "${ctes_sink##*/}"
+        return 1
+    fi
+}
+
+# coresight_stm_reachable_sinks <sysfs-root> <dev-root> <stm>
+# Print the name of every TMC sink with a character device that <stm> reaches
+# along its output connections, ETFs first, then ETRs. Return 1 when none.
+coresight_stm_reachable_sinks() {
+    csr_found=1
+    for csr_kind in etf etr; do
+        for csr_s in "$1"/*; do
+            [ -r "$csr_s/enable_sink" ] || continue
+            case "${csr_s##*/}" in
+                *tmc*"$csr_kind"*|*"$csr_kind"*) ;;
+                *) continue ;;
+            esac
+            [ -c "$2/${csr_s##*/}" ] || continue
+            # coresight_find_sink compares resolved paths and the bus entries
+            # are symlinks, so resolve the wanted sink the way
+            # coresight_find_pair does.
+            csr_real=$(CDPATH='' cd "$csr_s" && pwd -P) || continue
+            coresight_find_sink "$1/$3" "$2" "" "$csr_real" >/dev/null 2>&1 || continue
+            printf '%s\n' "${csr_s##*/}"
+            csr_found=0
+        done
+    done
+    return "$csr_found"
+}
+
+# coresight_route_path <device-dir> <sink-name> [depth]
+# Print the route from <device-dir> to the device named <sink-name> along
+# the output connections, the lowest output port first, as one line:
+# "etm3 out:0>in:3 funnel0 out:0>in:1 ... tmc_etf0", each hop with the
+# output port it leaves by and the input port it enters by ("?" when the
+# target has no in: link back). Return 1 when <sink-name> is not reachable.
+coresight_route_path() (
+    crp_dev=$(CDPATH='' cd "$1" && pwd -P) || exit 1
+    crp_name=${crp_dev##*/}
+    if [ "$crp_name" = "$2" ]; then
+        printf '%s\n' "$crp_name"
+        exit 0
+    fi
+    crp_depth=${3:-0}
+    [ "$crp_depth" -lt 16 ] || exit 1
+    crp_links=$(for crp_l in "$crp_dev"/connections/out:* "$crp_dev"/out:*; do
+                    [ -e "$crp_l" ] && printf '%s\t%s\n' "${crp_l##*out:}" "$crp_l"
+                done | sort -n | cut -f2-)
+    for crp_link in $crp_links; do
+        crp_tail=$(coresight_route_path "$crp_link" "$2" $((crp_depth + 1))) || continue
+        crp_tgt=$(CDPATH='' cd "$crp_link" && pwd -P) || continue
+        crp_in=$(coresight_in_port "$crp_tgt" "$crp_name") || crp_in='?'
+        printf '%s out:%s>in:%s %s\n' "$crp_name" "${crp_link##*out:}" "$crp_in" "$crp_tail"
+        exit 0
+    done
+    exit 1
+)
+
+# coresight_source_config <source-dir>
+# Print the sysfs trace filter of an ETM/ETE source on one line, as
+# "mode=<v> addr_idx=<v> addr_range=<v> ctxid_idx=<v> ctxid_pid=<v>
+# ns_exlevel_vinst=<v> s_exlevel_vinst=<v>". A value of several words is
+# joined by commas, and "-" stands for an absent or unreadable attribute
+# (addr_range reads EPERM unless the selected address comparator starts a
+# range). The etm4x driver keeps this configuration from one sysfs session
+# to the next, so a filter an earlier user left set changes what a capture
+# holds.
+coresight_source_config() {
+    csc_out=""
+    for csc_a in mode addr_idx addr_range ctxid_idx ctxid_pid ns_exlevel_vinst s_exlevel_vinst; do
+        csc_v=""
+        if [ -r "$1/$csc_a" ]; then
+            # addr_range prints its start and end: keep one word per value.
+            csc_v=$(sed -n '1p' "$1/$csc_a" 2>/dev/null | tr -s ' \t' ',')
+        fi
+        csc_out="$csc_out${csc_out:+ }$csc_a=${csc_v:--}"
+    done
+    printf '%s\n' "$csc_out"
+}
