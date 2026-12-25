@@ -1,0 +1,44 @@
+metadata:
+  name: Video_V4L2_Decode_Conformance_KPI
+  format: Lava-Test Test Definition 1.0
+  description: "Decode throughput in frames per second of conformance streams through iris_v4l2_test, warm-up discarded, median, min and max over the samples, each sample verified bit-exact. Streams shorter than MIN_FRAMES are skipped, the rate is end-to-end."
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Multimedia/Video
+  requirements:
+    - PR03151
+    - PR03154
+    - PR03182
+    - PR03290
+    - PR29732
+    - PR30018
+    - PR41683
+    - PR50192
+params:
+  # Clip directory (public vectors and md5 files, or the lab clip pack) or a tar archive of it.
+  CLIP_DIR: "/home/testkit-media/video_conformance"
+  CLIPS_TAR: null
+  # Manifest, default CLIP_DIR/conformance_manifest.txt, else the suite manifest.
+  MANIFEST: null
+  CODECS: "auto"
+  # Optional iris_v4l2_test path, an installed one is used when unset.
+  APP: null
+  APP_FALLBACK_DIR: "/home/testkit-media/tools/Lava_binaries"
+  TIMEOUT: "60"
+  LAST_RE: null
+  QUEUED_DRAIN_JSON: null
+  VARIANTS: "eos"
+  MAX_STREAMS: "0"
+  MIN_FRAMES: "30"
+  SAMPLES: "5"
+  WARMUP: "1"
+  FPS_GOAL: null
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_V4L2_Decode_Conformance_KPI
+    - ./run.sh ${CLIP_DIR:+--clip-dir "${CLIP_DIR}"} ${CLIPS_TAR:+--clips-tar "${CLIPS_TAR}"} ${MANIFEST:+--manifest "${MANIFEST}"} ${CODECS:+--codecs "${CODECS}"} ${APP:+--app "${APP}"} ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${LAST_RE:+--last-re "${LAST_RE}"} ${QUEUED_DRAIN_JSON:+--queued-drain-json "${QUEUED_DRAIN_JSON}"} ${VARIANTS:+--variants "${VARIANTS}"} ${MAX_STREAMS:+--max-streams "${MAX_STREAMS}"} ${SAMPLES:+--samples "${SAMPLES}"} ${WARMUP:+--warmup "${WARMUP}"} ${MIN_FRAMES:+--min-frames "${MIN_FRAMES}"} ${FPS_GOAL:+--fps-goal "${FPS_GOAL}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_V4L2_Decode_Conformance_KPI.res
