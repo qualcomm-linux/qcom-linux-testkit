@@ -1,0 +1,27 @@
+metadata:
+  name: CPUFreq_Hotplug_Policy_Race_Stress
+  format: "Lava-Test Test Definition 1.0"
+  description: "Race CPU hotplug of every CPUFreq policy's CPUs (CPU0 stays online) against governor switches, scaling_max_freq, schedutil rate_limit_us and cpufreq_stats reset writes and attribute readers, all started together for a bounded duration: every client sees success or the EBUSY of an inactive policy, no hotplug write hangs, the kernel log has no CPU hotplug, lockup or hung-task fault and no fault attributed to cpufreq or schedutil, kmemleak (when enabled) reports no cpufreq leak, and every CPU and policy ends in its initial state with consistent cpufreq_stats. Hotplugs CPUs, every CPU is brought back online on exit. Base build."
+  os:
+    - linux
+  scope:
+    - functional
+  level: stress
+  area: Kernel/DCVS
+  requirements:
+    - PR43018
+
+params:
+  RACE_DURATION: "60"  # seconds of concurrent clients
+  RACE_LOADERS: null  # busy loops kept running, default online CPUs up to 4
+  RACE_DWELL_MS: "100"  # time offline and online per hotplug cycle
+  RACE_WRITE_TIMEOUT: "20"  # a CPU online write taking longer fails
+  RACE_ROLES: "hp gov gov lim rl st rd rd"  # clients per policy
+  RACE_TIME_BUDGET: "900"  # the race and its checks must fit in this many seconds
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/CPUFreq_Hotplug_Policy_Race_Stress
+    - ./run.sh ${RACE_DURATION:+--duration "${RACE_DURATION}"} ${RACE_LOADERS:+--loaders "${RACE_LOADERS}"} ${RACE_DWELL_MS:+--dwell-ms "${RACE_DWELL_MS}"} ${RACE_WRITE_TIMEOUT:+--write-timeout "${RACE_WRITE_TIMEOUT}"} ${RACE_ROLES:+--roles "${RACE_ROLES}"} ${RACE_TIME_BUDGET:+--time-budget "${RACE_TIME_BUDGET}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CPUFreq_Hotplug_Policy_Race_Stress.res || true
