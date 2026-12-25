@@ -7980,3 +7980,48 @@ cpufreq_policy_hotplug_cpus() {
     printf '%s\n' "$cphc_out"
     return "$cphc_all"
 }
+
+# cpufreq_stats_table_total <snapshot>
+# Check a cpufreq_stats_snapshot: total_trans must equal the sum of the
+# trans_table cells, since cpufreq_stats_record_transition() counts every
+# transition in both. Print "total=<n> table_sum=<n> cells=<n>". Returns 0
+# when they are equal, 1 when they differ and 2 when the snapshot has no
+# total or no trans_table (it fails with EFBIG beyond a page).
+cpufreq_stats_table_total() {
+    awk '
+        $1 == "total" { total = $2; have = 1 }
+        $1 == "trans" && NF == 4 { sum += $4; cells++ }
+        $1 == "trans_table" && $2 == "unavailable" { gone = 1 }
+        END {
+            printf "total=%s table_sum=%d cells=%d\n", (have ? total : "none"), sum, cells
+            if (!have || gone || cells == 0) exit 2
+            exit (total + 0 != sum)
+        }' "$1" 2>/dev/null
+}
+
+# cpufreq_stats_monotonic <before-snapshot> <after-snapshot>
+# Compare two cpufreq_stats_snapshot files of one policy with no reset in
+# between: total_trans must not fall and the time_in_state of every
+# frequency of <before-snapshot> must be listed after and not fall. Print
+# "total <before>-><after> times=<n> ok" or the first regression. Returns 0
+# when nothing fell, 1 on a regression and 2 when a snapshot lacks
+# total_trans.
+cpufreq_stats_monotonic() {
+    awk '
+        FNR == NR {
+            if ($1 == "total") t0 = $2
+            if ($1 == "time") { b[$2] = $3; nb++ }
+            next
+        }
+        $1 == "total" { t1 = $2 }
+        $1 == "time" { a[$2] = $3 }
+        END {
+            if (t0 == "" || t1 == "") { print "total_trans missing"; exit 2 }
+            if (t1 + 0 < t0 + 0) { printf "total_trans fell %s->%s\n", t0, t1; exit 1 }
+            for (f in b) {
+                if (!(f in a)) { printf "time_in_state lost %s kHz (was %s)\n", f, b[f]; exit 1 }
+                if (a[f] + 0 < b[f] + 0) { printf "time_in_state of %s kHz fell %s->%s\n", f, b[f], a[f]; exit 1 }
+            }
+            printf "total %s->%s times=%d ok\n", t0, t1, nb
+        }' "$1" "$2" 2>/dev/null
+}
