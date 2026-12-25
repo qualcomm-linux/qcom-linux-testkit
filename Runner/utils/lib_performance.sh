@@ -6583,6 +6583,44 @@ cpufreq_policy_request_held() {
     printf '%s\n' "$cprh_held"
 }
 
+# cpufreq_select_policies [<policy-names>]
+# Print the CPUFreq policies to measure as one space-separated line: every
+# policy under cpufreq_cpu_root with a readable scaling_governor, or the
+# names in the space-separated <policy-names>, which must all be present.
+# Returns 0 with the list, 1 with a FAIL reason and 4 with a SKIP reason on
+# stdout: no policy while the devicetree declares DVFS, or a name that is
+# not a policy, is a FAIL; no policy and no DVFS declaration is a SKIP.
+cpufreq_select_policies() {
+    csp_root=$(cpufreq_cpu_root)
+    csp_all=""
+    for csp_dir in "$csp_root"/cpufreq/policy*; do
+        [ -r "$csp_dir/scaling_governor" ] || continue
+        csp_all="$csp_all ${csp_dir##*/}"
+    done
+    if [ -z "$csp_all" ]; then
+        if csp_dt=$(cpufreq_dt_expected_cpu); then
+            printf 'No CPUFreq policy registered, but devicetree %s declares DVFS (%s), the cpufreq driver is missing or did not probe\n' "${csp_dt%% *}" "${csp_dt#* }"
+            return 1
+        fi
+        printf 'No CPUFreq policy under %s/cpufreq and no devicetree DVFS declaration, CPUFreq is absent on this image\n' "$csp_root"
+        return 4
+    fi
+    [ -n "${1:-}" ] || {
+        printf '%s\n' "${csp_all# }"
+        return 0
+    }
+    for csp_name in $1; do
+        case " $csp_all " in
+            *" $csp_name "*) ;;
+            *)
+                printf '%s is not a CPUFreq policy here (present:%s)\n' "$csp_name" "$csp_all"
+                return 1
+                ;;
+        esac
+    done
+    printf '%s\n' "$1"
+}
+
 # cpufreq_policy_snapshot <policy-path> <evidence-directory>
 # Save the policy's governor, userspace request and limits in the variables
 # cpufreq_restore_policy_logged reads (cpufreq_policy, cpufreq_governor,
@@ -6873,6 +6911,65 @@ EOF
     return "$crrp_rc"
 }
 
+# cpufreq_measurement_cleanup
+# TEST_RESULT_CLEANUP callback for a suite that changes one policy at a time
+# and measures it under run_with_bounded_timeout: stop the bounded command,
+# restore the policy snapshot, then retry the restores that failed earlier.
+# Returns 1 when a setting could not be restored.
+cpufreq_measurement_cleanup() {
+    bounded_timeout_cancel >/dev/null 2>&1 || true
+    cmc_rc=0
+    cpufreq_restore_policy_logged || [ "$?" -eq 3 ] || cmc_rc=1
+    cpufreq_restore_retry_pending || cmc_rc=1
+    return "$cmc_rc"
+}
+
+# cpufreq_kernel_log_errors <mark> <evidence-directory>
+# Save the kernel log since <mark> (kernel_log_mark) in
+# <dir>/kernel-during-test.log, and the cpufreq faults and driver error lines
+# in it in <dir>/kernel-cpufreq-errors.log, through kernel_log_window_faults.
+# Print the first of them. Returns 0 when there is none, 1 when there are
+# errors and 2 when the kernel log is unreadable.
+cpufreq_kernel_log_errors() {
+    ckle_rc=0
+    kernel_log_window_faults "$1" "$2/kernel-during-test.log" \
+        'cpufreq|sugov|qcom_cpufreq|scmi_cpufreq|cpufreq_' \
+        '(qcom-cpufreq-hw|cpufreq|scmi-cpufreq|cpufreq-dt)[^:]*: .*([Ff]ail|[Ee]rror|[Tt]imeout|[Ii]nvalid)' ||
+        ckle_rc=$?
+    [ "$ckle_rc" -ne 2 ] || return 2
+    mv -f "$2/kernel-during-test.log.faults" "$2/kernel-cpufreq-errors.log" 2>/dev/null || return 2
+    # kernel_log_window_faults returns 1 for a clean window.
+    [ "$ckle_rc" -ne 1 ] || return 0
+    head -n 1 "$2/kernel-cpufreq-errors.log"
+    return 1
+}
+
+# cpufreq_policy_targets <policy-path>
+# Print the frequencies a request can select on the policy, in kHz, ascending
+# and unique, one per line: scaling_available_frequencies within the current
+# scaling_min_freq..scaling_max_freq limits, or cpuinfo_min_freq and
+# cpuinfo_max_freq within those limits for a driver without a frequency
+# table. Boost frequencies are not listed there, so they are not selected.
+# Returns 1 when the limits are unreadable, 2 when fewer than two
+# frequencies remain (the list is still printed).
+cpufreq_policy_targets() {
+    cpt_min=$(cpufreq_khz_attr "$1" scaling_min_freq) || return 1
+    cpt_max=$(cpufreq_khz_attr "$1" scaling_max_freq) || return 1
+    if [ -r "$1/scaling_available_frequencies" ]; then
+        cpt_list=$(cat "$1/scaling_available_frequencies" 2>/dev/null)
+    else
+        cpt_list="$(cpufreq_khz_attr "$1" cpuinfo_min_freq) $(cpufreq_khz_attr "$1" cpuinfo_max_freq)"
+    fi
+    cpt_out=$(printf '%s\n' "$cpt_list" | awk -v lo="$cpt_min" -v hi="$cpt_max" '
+        {
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^[0-9]+$/ && $i + 0 >= lo + 0 && $i + 0 <= hi + 0) print $i
+            }
+        }' | sort -n -u)
+    [ -z "$cpt_out" ] || printf '%s\n' "$cpt_out"
+    [ "$(printf '%s\n' "$cpt_out" | grep -c .)" -ge 2 ] || return 2
+}
+
 # cpufreq_policy_driver_cap_note <policy-path>
 # Print a note when the policy's scaling_driver caps policy->max through a
 # freq QoS maximum request of its own that sysfs does not show:
@@ -6917,4 +7014,161 @@ EOF
     printf 'scaling_max=%s cpuinfo_max=%s cooling=%s lmh_irq=%s boost=%s driver=%s%s\n' \
         "$(cat "$1/scaling_max_freq" 2>/dev/null)" "$(cat "$1/cpuinfo_max_freq" 2>/dev/null)" \
         "${cpce_cool:-none}" "$cpce_lmh" "$cpce_boost" "${cpce_drv:-none}" "${cpce_note:+ ($cpce_note)}"
+}
+
+# cpufreq_stats_snapshot <policy-path> <output-file>
+# Save the policy's cpufreq_stats counters: "uptime_cs <n>" (/proc/uptime in
+# 1/100 s, the time_in_state unit), "total <n>" from total_trans, then
+# "trans <from-kHz> <to-kHz> <count>" for every trans_table cell, or
+# "trans_table unavailable" when it cannot be read (it fails with EFBIG
+# once the table exceeds a page), and "time <kHz> <1/100 s>" for every
+# time_in_state line, or "time_in_state unavailable". Returns 2 when the
+# policy has no stats directory (CONFIG_CPU_FREQ_STAT unset), 1 when
+# total_trans is unreadable or the output cannot be written.
+cpufreq_stats_snapshot() {
+    [ -d "$1/stats" ] || return 2
+    css_up=$(awk '{ printf "%d", $1 * 100 }' /proc/uptime 2>/dev/null)
+    css_total=$(cat "$1/stats/total_trans" 2>/dev/null) || return 1
+    is_unsigned_number "$css_total" || return 1
+    css_table=$(cat "$1/stats/trans_table" 2>/dev/null) || css_table=""
+    css_time=$(cat "$1/stats/time_in_state" 2>/dev/null) || css_time=""
+    printf 'uptime_cs %s\ntotal %s\n' "${css_up:-unknown}" "$css_total" >"$2" || return 1
+    if [ -n "$css_table" ]; then
+        printf '%s\n' "$css_table" | awk '
+            NR == 1 { next }
+            NR == 2 {
+                sub(/^[ \t]*:/, "")
+                n = split($0, to, " ")
+                next
+            }
+            {
+                p = index($0, ":")
+                if (!p) next
+                from = substr($0, 1, p - 1) + 0
+                c = split(substr($0, p + 1), cnt, " ")
+                for (i = 1; i <= c && i <= n; i++) print "trans", from, to[i], cnt[i]
+            }
+        ' >>"$2" || return 1
+    else
+        printf 'trans_table unavailable\n' >>"$2" || return 1
+    fi
+    if [ -n "$css_time" ]; then
+        printf '%s\n' "$css_time" | awk 'NF == 2 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ { print "time", $1, $2 }' >>"$2" || return 1
+    else
+        printf 'time_in_state unavailable\n' >>"$2" || return 1
+    fi
+}
+
+# cpufreq_stats_transition_check <before> <after> <expected-file>
+# Compare two cpufreq_stats_snapshot files with the transitions a caller
+# made between them, one "<from-kHz> <to-kHz>" line per request that moved
+# the frequency between two table frequencies, which is what
+# cpufreq_stats_record_transition() counts. Nothing else may have changed
+# the frequency in between, so the comparison is exact. Prints
+# "total_delta=<n> expected=<n> cells=<checked|unavailable>
+# time=<checked|unavailable> time_delta_cs=<n> elapsed_cs=<n>", then one
+# "MISMATCH <reason>" line per inconsistency:
+# - total_trans fell (stats reset) or did not grow by exactly the number of
+#   expected transitions;
+# - with trans_table in both snapshots, a cell did not grow by exactly the
+#   number of times that transition was made (so an unrequested cell that
+#   grew is reported), a requested transition has no cell, or the cells do
+#   not add up to the total_trans growth;
+# - with time_in_state in both, a frequency outside the expected
+#   transitions gained time, a counter fell, or the time gained differs
+#   from the elapsed time by more than the per-frequency rounding.
+# Returns 0 when consistent, 1 on a mismatch, 3 for unreadable input.
+cpufreq_stats_transition_check() {
+    [ -r "$1" ] && [ -r "$2" ] && [ -r "$3" ] || return 3
+    {
+        echo '@B'
+        cat "$1"
+        echo '@A'
+        cat "$2"
+        echo '@E'
+        cat "$3"
+    } | awk '
+        $1 == "@B" { s = 1; next }
+        $1 == "@A" { s = 2; next }
+        $1 == "@E" { s = 3; next }
+        s == 1 && $1 == "uptime_cs" { ub_t = $2 }
+        s == 2 && $1 == "uptime_cs" { ua_t = $2 }
+        s == 1 && $1 == "total" { tb = $2 }
+        s == 2 && $1 == "total" { ta = $2 }
+        s == 1 && $1 == "trans_table" { nocell = 1 }
+        s == 2 && $1 == "trans_table" { nocell = 1 }
+        s == 1 && $1 == "time_in_state" { notime = 1 }
+        s == 2 && $1 == "time_in_state" { notime = 1 }
+        s == 1 && $1 == "trans" { cb[$2 " " $3] = $4; nb++ }
+        s == 2 && $1 == "trans" { ca[$2 " " $3] = $4; na++ }
+        s == 1 && $1 == "time" { tib[$2] = $3; ntb++ }
+        s == 2 && $1 == "time" { tia[$2] = $3; nta++ }
+        s == 3 && NF >= 2 { nexp++; want[$1 " " $2]++; seen[$1] = 1; seen[$2] = 1 }
+        END {
+            if (tb == "" || ta == "") exit 3
+            d = ta - tb
+            cells = (nb && na && !nocell) ? "checked" : "unavailable"
+            timed = (ntb && nta && !notime && ub_t ~ /^[0-9]+$/ && ua_t ~ /^[0-9]+$/) ? "checked" : "unavailable"
+            elapsed = ua_t - ub_t
+            tsum = 0
+            if (timed == "checked") for (f in tia) tsum += tia[f] - tib[f]
+            printf "total_delta=%d expected=%d cells=%s time=%s time_delta_cs=%d elapsed_cs=%s\n", d, nexp + 0, cells, timed, tsum, (timed == "checked") ? elapsed : "n/a"
+            bad = 0
+            if (d < 0) {
+                printf "MISMATCH total_trans fell from %d to %d, the stats were reset during the run\n", tb, ta
+                bad = 1
+            } else if (d != nexp) {
+                printf "MISMATCH total_trans grew by %d but %d transitions between table frequencies were made\n", d, nexp
+                bad = 1
+            }
+            if (cells == "checked") {
+                sum = 0
+                for (key in ca) {
+                    dc = ca[key] - cb[key]
+                    sum += dc
+                    split(key, kk, " ")
+                    if (dc < 0) {
+                        printf "MISMATCH trans_table %s->%s fell from %d to %d\n", kk[1], kk[2], cb[key], ca[key]
+                        bad = 1
+                    } else if (dc != want[key] + 0) {
+                        printf "MISMATCH trans_table %s->%s grew by %d but the transition was made %d times\n", kk[1], kk[2], dc, want[key] + 0
+                        bad = 1
+                    }
+                }
+                for (key in want) {
+                    if (!(key in ca)) {
+                        split(key, kk, " ")
+                        printf "MISMATCH no trans_table cell %s->%s, a requested frequency is not in the stats table\n", kk[1], kk[2]
+                        bad = 1
+                    }
+                }
+                if (sum != d) {
+                    printf "MISMATCH trans_table cells grew by %d in total but total_trans by %d\n", sum, d
+                    bad = 1
+                }
+            }
+            if (timed == "checked") {
+                nst = 0
+                for (f in tia) {
+                    nst++
+                    dt = tia[f] - tib[f]
+                    if (dt < 0) {
+                        printf "MISMATCH time_in_state %s fell from %d to %d\n", f, tib[f], tia[f]
+                        bad = 1
+                    } else if (dt > 0 && nexp && !(f in seen)) {
+                        printf "MISMATCH time_in_state %s gained %d (1/100 s) but the run never selected %s kHz\n", f, dt, f
+                        bad = 1
+                    }
+                }
+                # Each frequency is rounded down to 1/100 s on its own, and
+                # the two snapshots read uptime and time_in_state apart.
+                tol = nst + 3 + int(elapsed / 50)
+                if (tsum - elapsed > tol || elapsed - tsum > tol) {
+                    printf "MISMATCH time_in_state grew by %d (1/100 s) over %d elapsed, tolerance %d\n", tsum, elapsed, tol
+                    bad = 1
+                }
+            }
+            exit bad
+        }
+    '
 }
