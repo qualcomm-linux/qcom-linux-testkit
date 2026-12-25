@@ -1365,6 +1365,145 @@ gstreamer_v4l2_decoder_args() {
   esac
 }
 
+# gstreamer_codec_parser <h264|h265|hevc|vp9>
+# Prints the installed parser element of the codec's elementary stream
+# (h264parse, h265parse or vp9parse). Returns 1 when the image lacks it.
+gstreamer_codec_parser() {
+  case "$1" in
+    h264)
+      gcp_elem=h264parse
+      ;;
+    h265|hevc)
+      gcp_elem=h265parse
+      ;;
+    vp9)
+      gcp_elem=vp9parse
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  has_element "$gcp_elem" || return 1
+  printf '%s\n' "$gcp_elem"
+}
+
+# gstreamer_software_decoder_for_codec <h264|h265|hevc|vp9>
+# Prints the first installed software decoder element for the codec:
+# avdec_h264 or openh264dec, avdec_h265 or libde265dec, avdec_vp9 or vp9dec.
+# Returns 1 when none is installed, so a reference decode is unavailable.
+gstreamer_software_decoder_for_codec() {
+  case "$1" in
+    h264)
+      gsdc_list="avdec_h264 openh264dec"
+      ;;
+    h265|hevc)
+      gsdc_list="avdec_h265 libde265dec"
+      ;;
+    vp9)
+      gsdc_list="avdec_vp9 vp9dec"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  for gsdc_elem in $gsdc_list; do
+    if has_element "$gsdc_elem"; then
+      printf '%s\n' "$gsdc_elem"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# gstreamer_v4l2_element_device <element>
+# Prints the V4L2 device node a v4l2 codec element (v4l2h264enc, v4l2h264dec,
+# ...) is registered for: the default of its read-only "device" property in
+# gst-inspect-1.0, bounded by GST_PROBE_TIMEOUT. Returns 1 when the element or
+# the property cannot be inspected.
+gstreamer_v4l2_element_device() {
+  command -v "$GSTINSPECT" >/dev/null 2>&1 || return 1
+  gved_out=$(gstreamer_run_bounded "$GST_PROBE_TIMEOUT" TERM "$GSTINSPECT" "$1" 2>/dev/null) || return 1
+  printf '%s\n' "$gved_out" | awk '
+    /^[[:space:]]+device[[:space:]]+:/ { inprop = 1; next }
+    inprop && /^[[:space:]]+[a-z][a-z0-9-]*[[:space:]]+:/ { exit }
+    inprop && match($0, /Default: "\/[^"]*"/) {
+      print substr($0, RSTART + 10, RLENGTH - 11)
+      found = 1
+      exit
+    }
+    END { exit !found }
+  '
+}
+
+# gstreamer_log_video_size <gst-launch -v log> <format>
+# Prints "<width> <height>" of the last negotiated video/x-raw caps of
+# <format> (for example I420) in a gst-launch-1.0 -v log. Returns 1 when the
+# log names no such caps.
+gstreamer_log_video_size() {
+  awk -v fmt="$2" '
+    index($0, "caps = video/x-raw") && index($0, "format=(string)" fmt ",") {
+      line = $0
+      if (match(line, /width=\(int\)[0-9]+/)) w = substr(line, RSTART + 11, RLENGTH - 11)
+      if (match(line, /height=\(int\)[0-9]+/)) h = substr(line, RSTART + 12, RLENGTH - 12)
+    }
+    END {
+      if (w == "" || h == "") exit 1
+      print w, h
+    }
+  ' "$1"
+}
+
+# gstreamer_quality_prereqs <width> <height>
+# Check the GStreamer pieces of a raw-frame comparison: timeout(1) with -s
+# and -k for bounded probes, a width multiple of 8 and an even height so
+# I420 strides are tight, and the videotestsrc, tee, queue, videoconvert,
+# filesrc and filesink elements. Prints the reason and returns 1 for a
+# missing image capability, 2 for an unsupported size.
+gstreamer_quality_prereqs() {
+  if ! gstreamer_timeout_supported; then
+    printf 'GStreamer needs a timeout(1) with -s and -k to bound gst-inspect-1.0 probes, the image timeout lacks them\n'
+    return 1
+  fi
+  if ! gstreamer_verify_size_ok "$1" "$2"; then
+    printf 'size %sx%s needs a width multiple of 8 and an even height for exact raw-frame comparison\n' "$1" "$2"
+    return 2
+  fi
+  for gqp_elem in videotestsrc tee queue videoconvert filesrc filesink; do
+    if ! has_element "$gqp_elem"; then
+      printf 'GStreamer needs the image %s element (gst-plugins-base/core)\n' "$gqp_elem"
+      return 1
+    fi
+  done
+}
+
+# gstreamer_v4l2_codec_element <decoder|encoder> <codec> <codec-node-file>
+# Prints the GStreamer V4L2 decoder or encoder element of the codec when it is
+# registered for one of the runtime codec nodes listed in <codec-node-file>.
+# Returns 1 when the image has no such element, 2 when it is registered for
+# another device (the device is printed), 3 when the probe was unusable (the
+# reason is printed).
+gstreamer_v4l2_codec_element() {
+  if [ "$1" = encoder ]; then
+    gvce_elem=$(gstreamer_v4l2_encoder_for_codec "$2")
+  else
+    gvce_elem=$(gstreamer_v4l2_decoder_for_codec "$2")
+  fi
+  gvce_rc=$?
+  if [ -z "$gvce_elem" ]; then
+    if gstreamer_probe_unhealthy "$gvce_rc"; then
+      gstreamer_probe_reason "$gvce_rc"
+      return 3
+    fi
+    return 1
+  fi
+  gvce_node=$(gstreamer_v4l2_element_device "$gvce_elem")
+  if [ -z "$gvce_node" ] || ! grep -qxF "$gvce_node" "$3"; then
+    printf '%s registered for device=%s\n' "$gvce_elem" "${gvce_node:-unknown}"
+    return 2
+  fi
+  printf '%s\n' "$gvce_elem"
+}
+
 # gstreamer_container_ext_for_codec <codec>
 # Returns the default container file extension for the given video codec.
 # This standardizes container format selection across encode/decode operations:
