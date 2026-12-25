@@ -345,10 +345,8 @@ if [ "$SAFE" -eq 1 ] && [ "$THREADS" -gt 0 ]; then
         {for (i=1; i<=NF && i<=count; i++) printf "%s%s", (i>1 ? "," : ""), $i; print ""}')
 fi
 taskset -c "$CPUS" true || test_result_finish FAIL "Cannot apply CPU affinity $CPUS"
-if ! run_with_managed_timeout 10 "$RUN_DIR" tool-help "$STRESS_BIN" --help >"$RUN_DIR/help.log" 2>&1; then
-    cat "$RUN_DIR/help.log"
-    test_result_finish FAIL "Selected binary $STRESS_BIN could not report capabilities, check architecture, loader and permissions"
-fi
+perf_tool_help_probe "$RUN_DIR" "$STRESS_BIN" ||
+    test_result_finish FAIL "Selected binary $STRESS_BIN could not report capabilities, $PERF_TOOL_PROBE_REASON"
 if ! grep -q 'SAT revision' "$RUN_DIR/help.log"; then
     test_result_finish FAIL "$STRESS_BIN did not identify itself as stressapptest, see $RUN_DIR/help.log"
 fi
@@ -502,7 +500,8 @@ while [ "$ITERATION" -le "$LOOPS" ]; do
     fi
     if [ "$RET" -ne 0 ] || ! grep -q 'Status: PASS' "$LOG" ||
        grep -Eq 'Status: FAIL|Process Error:|Hardware Error:' "$LOG"; then
-        test_result_finish FAIL "Native memory stress failed or lacks completion evidence, rc=$RET log=$LOG"
+        RET_WHY=$(exit_status_signal_reason "$RET")
+        test_result_finish FAIL "Native memory stress failed or lacks completion evidence, rc=$RET${RET_WHY:+, $RET_WHY} log=$LOG"
     fi
     METRICS=""
     [ "$THREADS" -eq 0 ] || METRICS=Memory_Copy

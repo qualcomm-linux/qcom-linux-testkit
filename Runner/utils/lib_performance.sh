@@ -360,6 +360,29 @@ perf_disk_budget_bytes() {
         END {if (!found) exit 1}'
 }
 
+# perf_tool_help_probe DIRECTORY BINARY
+# Run "BINARY --help" for at most 10 s into DIRECTORY/help.log, so a caller can
+# check the options the tool offers. On failure, print the log, set
+# PERF_TOOL_PROBE_REASON to the status and its cause (a timeout, the signal
+# that killed the tool, or a likely architecture, loader or permission
+# problem) and return 1.
+# shellcheck disable=SC2034 # PERF_TOOL_PROBE_REASON is read by callers.
+perf_tool_help_probe() {
+    PERF_TOOL_PROBE_REASON=""
+    run_with_managed_timeout 10 "$1" tool-help "$2" --help >"$1/help.log" 2>&1
+    pthp_rc=$?
+    [ "$pthp_rc" -ne 0 ] || return 0
+    cat "$1/help.log"
+    if [ "$pthp_rc" -eq 124 ]; then
+        PERF_TOOL_PROBE_REASON="rc=124: --help did not finish within 10 s"
+    elif pthp_why=$(exit_status_signal_reason "$pthp_rc"); then
+        PERF_TOOL_PROBE_REASON="rc=$pthp_rc: $pthp_why"
+    else
+        PERF_TOOL_PROBE_REASON="rc=$pthp_rc: check architecture, loader and permissions"
+    fi
+    return 1
+}
+
 # perf_run_stress_load DEADLINE DIRECTORY LOG COMMAND [ARG...]
 # Combine the existing live-log/heartbeat runner with managed process-group
 # cancellation. Callers retain the shared timeout cleanup callback ownership.

@@ -282,10 +282,8 @@ esac
 CPUS=$(perf_allowed_cpus "$CPU_LIST") || test_result_finish FAIL "Cannot select allowed online CPUs"
 CPU_COUNT=$(printf '%s\n' "$CPUS" | awk -F, '{print NF}')
 taskset -c "$CPUS" true || test_result_finish FAIL "Cannot apply CPU affinity $CPUS"
-if ! run_with_managed_timeout 10 "$RUN_DIR" tool-help "$STRESS_BIN" --help >"$RUN_DIR/help.log" 2>&1; then
-    cat "$RUN_DIR/help.log"
-    test_result_finish FAIL "Selected binary $STRESS_BIN could not report capabilities, check architecture, loader and permissions"
-fi
+perf_tool_help_probe "$RUN_DIR" "$STRESS_BIN" ||
+    test_result_finish FAIL "Selected binary $STRESS_BIN could not report capabilities, $PERF_TOOL_PROBE_REASON"
 if ! grep -Eq -- '--cpu-method[[:space:]]' "$RUN_DIR/help.log" ||
    ! grep -q -- '--metrics-brief' "$RUN_DIR/help.log"; then
     test_result_finish FAIL "$STRESS_BIN did not identify itself as stress-ng, see $RUN_DIR/help.log"
@@ -453,7 +451,10 @@ while [ "$ITERATION" -le "$REPEAT" ] || [ "$END_TIME" -gt 0 ]; do
         perf_run_stress_load "$DEADLINE" "$RUN_DIR" "$LOG" \
             taskset -c "$CPUS" "$STRESS_BIN" "$@"
         RET=$?
-        [ "$RET" -eq 0 ] || test_result_finish FAIL "stress-ng exited $RET, evidence $LOG"
+        if [ "$RET" -ne 0 ]; then
+            RET_WHY=$(exit_status_signal_reason "$RET")
+            test_result_finish FAIL "stress-ng exited $RET${RET_WHY:+, $RET_WHY}, evidence $LOG"
+        fi
         if [ "$DRYRUN" -eq 0 ]; then
             if grep -Ei 'fail:|failed:[[:space:]]*[1-9]|skipped:[[:space:]]*[1-9]|out of memory|cannot allocate|no space left|I/O error' "$LOG"; then
                 test_result_finish FAIL "Selected workload failed or did not execute fully, evidence $LOG"

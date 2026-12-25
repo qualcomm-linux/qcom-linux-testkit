@@ -150,10 +150,8 @@ perf_uint_in_range "$HEADROOM" 0 2147483647 || test_result_finish FAIL "Invalid 
 if [ -n "$MEM_CAP" ]; then
     perf_uint_in_range "$MEM_CAP" 1 2147483647 || test_result_finish FAIL "Invalid memory cap"
 fi
-if ! run_with_managed_timeout 10 "$RUN_DIR" tool-help "$STRESS_BIN" --help >"$RUN_DIR/help.log" 2>&1; then
-    cat "$RUN_DIR/help.log"
-    test_result_finish FAIL "Selected binary $STRESS_BIN could not report capabilities, check architecture, loader and permissions"
-fi
+perf_tool_help_probe "$RUN_DIR" "$STRESS_BIN" ||
+    test_result_finish FAIL "Selected binary $STRESS_BIN could not report capabilities, $PERF_TOOL_PROBE_REASON"
 if ! grep -q 'SAT revision' "$RUN_DIR/help.log"; then
     test_result_finish FAIL "$STRESS_BIN did not identify itself as stressapptest, see $RUN_DIR/help.log"
 fi
@@ -174,7 +172,8 @@ while [ "$ITERATION" -le "$REPEAT" ]; do
     RET=$?
     if [ "$RET" -ne 0 ] || ! grep -q 'Status: PASS' "$LOG" ||
        grep -Eq 'Status: FAIL|Process Error:|Hardware Error:' "$LOG"; then
-        test_result_finish FAIL "Native cache coherency validation failed, rc=$RET log=$LOG"
+        RET_WHY=$(exit_status_signal_reason "$RET")
+        test_result_finish FAIL "Native cache coherency validation failed, rc=$RET${RET_WHY:+, $RET_WHY} log=$LOG"
     fi
     # Require completed counter checks, not just thread initialization.
     awk -v minimum="$CPU_COUNT" '

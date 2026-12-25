@@ -132,10 +132,8 @@ ITERATION=1
 
 WORKERS=${WORKERS:-$CPU_COUNT}
 perf_uint_in_range "$WORKERS" 1 1048576 || test_result_finish FAIL "Invalid worker count"
-if ! run_with_managed_timeout 10 "$RUN_DIR" tool-help "$STRESS_BIN" --help >"$RUN_DIR/help.log" 2>&1; then
-    cat "$RUN_DIR/help.log"
-    test_result_finish FAIL "Selected binary $STRESS_BIN could not report capabilities, check architecture, loader and permissions"
-fi
+perf_tool_help_probe "$RUN_DIR" "$STRESS_BIN" ||
+    test_result_finish FAIL "Selected binary $STRESS_BIN could not report capabilities, $PERF_TOOL_PROBE_REASON"
 if ! grep -Eq -- '--cpu-method[[:space:]]' "$RUN_DIR/help.log" ||
    ! grep -q -- '--metrics-brief' "$RUN_DIR/help.log"; then
     test_result_finish FAIL "$STRESS_BIN did not identify itself as stress-ng, see $RUN_DIR/help.log"
@@ -153,7 +151,8 @@ while [ "$ITERATION" -le "$REPEAT" ]; do
         --pipe "$WORKERS" --timeout "${DURATION}s" --verify --metrics-brief
     RET=$?
     if [ "$RET" -ne 0 ] || grep -Eq 'fail:|failed:[[:space:]]*[1-9]|skipped:[[:space:]]*[1-9]' "$LOG"; then
-        test_result_finish FAIL "IPC stress failed or skipped a selected stressor, rc=$RET log=$LOG"
+        RET_WHY=$(exit_status_signal_reason "$RET")
+        test_result_finish FAIL "IPC stress failed or skipped a selected stressor, rc=$RET${RET_WHY:+, $RET_WHY} log=$LOG"
     fi
     for stressor in switch futex pipe; do
         awk -v stressor="$stressor" '
