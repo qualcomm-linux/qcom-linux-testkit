@@ -1,0 +1,31 @@
+metadata:
+  name: Weston_Glmark2_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Run off-screen glmark2-es2-wayland beside weston-simple-egl on one Weston: both clients overlap, glmark2 scenes all report FPS with a hardware renderer, weston-simple-egl keeps reporting FPS and no msm/KGSL fault is logged. Base and overlay builds; SKIP without a connected display."
+  os:
+    - linux
+  scope:
+    - functional
+  level: concurrency
+  area: Multimedia/Graphics
+  requirements:
+    - PR02823
+    - PR02836
+    - PR02932
+    - PR26260
+    - PR26366
+    - PR39480
+    - PR55095
+
+params:
+  DURATION: "5"
+  SCENES: "build,texture,shading,bump,effect2d,pulsar"
+  MIN_OVERLAP: "90"
+  GRAPHICS_FLAG: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/Weston_Glmark2_Concurrency
+    - ./run.sh --duration "${DURATION}" --scenes "${SCENES}" --min-overlap "${MIN_OVERLAP}" ${GRAPHICS_FLAG} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Weston_Glmark2_Concurrency.res || true
