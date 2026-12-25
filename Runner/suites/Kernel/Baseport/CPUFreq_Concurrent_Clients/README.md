@@ -12,3 +12,11 @@ Usage: `./run.sh [--duration S] [--loaders N]`.
 SKIP: no policy with two switchable governors and no DT DVFS declaration.
 Kernel log lines are printed as a warning only (no baseline). Build: base.
 Test-only override: `CPUFREQ_CONC_ROLES` (default `gov gov lim rd rd`) selects the clients per policy.
+
+Default changes: the clients now start with each policy's user
+`scaling_max_freq` at `cpuinfo_max_freq`, so the `scaling_max_freq` writer
+cycles the table up to the top even where a lower user limit was set; that
+limit is restored afterwards. A saved maximum that a firmware cap held
+(`cpufreq_policy_saved_max_check`) is restored as `cpuinfo_max_freq`, and a
+policy with an active cpufreq cooling device gets no `scaling_max_freq`
+writer and only its governor restored.
