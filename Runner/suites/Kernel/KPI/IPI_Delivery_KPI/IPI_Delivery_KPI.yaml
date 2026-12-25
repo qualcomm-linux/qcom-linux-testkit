@@ -1,0 +1,28 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: IPI_Delivery_KPI
+    description: "Measure the cross-CPU wakeup round trip (pinned pipe ping-pong, two IPI-driven wakeups per round trip) over every ordered CPU pair: warm-up passes are discarded, several samples report per-pair min, median, p99 and max in microseconds in a CSV table. Goals are optional parameters. Default build."
+    os:
+        - linux
+    scope:
+        - performance
+    level: kpi
+    area: Kernel/KPI
+    requirements:
+        - PR40242
+
+params:
+    SAMPLES: "5"  # measured passes
+    WARMUP: "1"  # discarded passes
+    IPI_ROUNDS: "1000"  # round trips per ordered pair and pass
+    IPI_TIMEOUT: "300"  # bound per pass, in seconds
+    MAX_MEDIAN_US: null  # optional goal, worst pair median in microseconds
+    MAX_P99_US: null  # optional goal, worst pair p99 in microseconds
+    IPI_CPUS: null  # Linux CPU list, default online CPUs without isolated ones
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/KPI/IPI_Delivery_KPI
+        - ./run.sh ${SAMPLES:+--samples "${SAMPLES}"} ${WARMUP:+--warmup "${WARMUP}"} ${IPI_ROUNDS:+--rounds "${IPI_ROUNDS}"} ${IPI_TIMEOUT:+--timeout "${IPI_TIMEOUT}"} ${MAX_MEDIAN_US:+--max-median-us "${MAX_MEDIAN_US}"} ${MAX_P99_US:+--max-p99-us "${MAX_P99_US}"} ${IPI_CPUS:+--cpus "${IPI_CPUS}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh IPI_Delivery_KPI.res || true
