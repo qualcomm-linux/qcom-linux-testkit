@@ -1,0 +1,41 @@
+metadata:
+  name: Video_V4L2_Decode_Conformance_Stability
+  format: Lava-Test Test Definition 1.0
+  description: "ITERATIONS repeated decodes of one conformance stream per codec, each bit-exact against the same reference, with fd, driver binding and kernel health checked every iteration."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Multimedia/Video
+  requirements:
+    - PR03151
+    - PR03154
+    - PR03182
+    - PR03290
+    - PR29732
+    - PR30018
+    - PR41683
+    - PR50192
+params:
+  # Clip directory (public vectors and md5 files, or the lab clip pack) or a tar archive of it.
+  CLIP_DIR: "/home/testkit-media/video_conformance"
+  CLIPS_TAR: null
+  # Manifest, default CLIP_DIR/conformance_manifest.txt, else the suite manifest.
+  MANIFEST: null
+  CODECS: "auto"
+  # Optional iris_v4l2_test path, an installed one is used when unset.
+  APP: null
+  APP_FALLBACK_DIR: "/home/testkit-media/tools/Lava_binaries"
+  TIMEOUT: "60"
+  LAST_RE: null
+  QUEUED_DRAIN_JSON: null
+  VARIANTS: "eos"
+  MAX_STREAMS: "0"
+  ITERATIONS: "3"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_V4L2_Decode_Conformance_Stability
+    - ./run.sh ${CLIP_DIR:+--clip-dir "${CLIP_DIR}"} ${CLIPS_TAR:+--clips-tar "${CLIPS_TAR}"} ${MANIFEST:+--manifest "${MANIFEST}"} ${CODECS:+--codecs "${CODECS}"} ${APP:+--app "${APP}"} ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${LAST_RE:+--last-re "${LAST_RE}"} ${QUEUED_DRAIN_JSON:+--queued-drain-json "${QUEUED_DRAIN_JSON}"} ${VARIANTS:+--variants "${VARIANTS}"} ${MAX_STREAMS:+--max-streams "${MAX_STREAMS}"} ${ITERATIONS:+--iterations "${ITERATIONS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_V4L2_Decode_Conformance_Stability.res
