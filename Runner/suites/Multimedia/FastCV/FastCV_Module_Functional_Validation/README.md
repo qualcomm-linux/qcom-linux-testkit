@@ -313,3 +313,29 @@ results/FastCV_Module_Functional_Validation/run-<timestamp>-<pid>/
 Evidence includes binary metadata, a complete data-file listing, normalized
 target and module selections, one complete log per invocation, and one retained
 FastRPC kernel-log snapshot when target `0` or `8` is selected.
+
+## Full module table (`--modules all`)
+
+In all-module mode every `FASTCV_TEST, <MODULE>=>PASS|FAIL` marker becomes a
+per-module console line (`[FASTCV-MODULE] module=... status=...`) and the
+profile dialect (`FASTCV_PROFILE, <function> :: PASS|FAIL`) is tabulated per
+function next to the log (`*.modules`, `*.profile`). The run FAILs on a module
+FAIL marker, on an expected module with no marker (missing evidence), on a
+non-zero exit or on a timeout.
+
+- `--expected-modules LIST|table|none`: modules that must PASS, default
+  `table` (first column of `FastCVTestTable.csv`); `none` disables the list.
+  A control table that yields no module name FAILs and asks for an explicit list.
+  Names are taken from the first column, upper-cased and matched case-insensitively
+  against the `FASTCV_TEST, <MODULE>=>PASS|FAIL` markers; the derived list is
+  printed as `[FASTCV-EXPECTED]` on every run. Use an explicit list when the
+  table carries other first-column tokens. Each reported module also gets its
+  own PASS/FAIL testcase line.
+- `--require-dsp 1`: needs a DSP target (0 or 8); SKIPs when the CDSP
+  remoteproc is not running or no FastRPC device node exists.
+- `FastCV_Module_Full_Table.yaml` runs `--modules all --loops 1 --targets 6`;
+  `FastCV_Module_Full_Table_DSP.yaml` runs `--targets 8 --require-dsp 1`.
+  Set the LAVA job timeout above `FASTCV_TEST_TIMEOUT` (1800 s).
+
+Related suites: `FastCV_Module_Stability`, `FastCV_Module_KPI` and
+`FastCV_Module_Concurrency`.

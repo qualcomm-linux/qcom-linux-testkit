@@ -1,0 +1,29 @@
+metadata:
+  name: FastCV_Module_Full_Table_DSP
+  format: "Lava-Test Test Definition 1.0"
+  description: "Run the full fastcv_test module table on the DSP target (8) after checking that the CDSP remoteproc is running and a FastRPC node exists (SKIP otherwise). Sideloaded binary and data folder. Set the LAVA job timeout above FASTCV_TEST_TIMEOUT."
+  os:
+    - linux
+  scope:
+    - functional
+    - external-fixture
+  level: functional
+  area: Multimedia/FastCV
+  requirements:
+    - PR32669
+
+params:
+  FASTCV_TEST_BINARY: ""
+  FASTCV_TEST_DATA_DIR: ""
+  FASTCV_TEST_TARGETS: "8"
+  FASTCV_TEST_LOOPS: "1"
+  FASTCV_TEST_LEVEL: "10"
+  FASTCV_TEST_TIMEOUT: "1800"
+  FASTCV_TEST_EXPECTED_MODULES: "table"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastCV/FastCV_Module_Functional_Validation
+    - ./run.sh --binary "${FASTCV_TEST_BINARY}" --data-dir "${FASTCV_TEST_DATA_DIR}" --modules all --targets "${FASTCV_TEST_TARGETS}" --loops "${FASTCV_TEST_LOOPS}" --level "${FASTCV_TEST_LEVEL}" --timeout "${FASTCV_TEST_TIMEOUT}" --expected-modules "${FASTCV_TEST_EXPECTED_MODULES}" --require-dsp 1 || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastCV_Module_Functional_Validation.res
