@@ -1,0 +1,42 @@
+metadata:
+  name: Force_Reboot_Boot_Time_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base build destructive KPI: time to systemd boot readiness (FinishTimestampMonotonic, seconds since kernel start) after repeated unclean reboot -f cycles, median/min/max after warm-up, optional MAX_BOOT_SECONDS goal. Run on a fresh boot (lemans-evk fresh_boot)"
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Kernel/Baseport
+  requirements:
+    - FR84382
+
+testkit:
+  reboot:
+    mode: warm
+
+params:
+  PHASE: "verify"
+  STATE_DIR: "/var/lib/Force_Reboot_Boot_Time_KPI"
+  ITERATIONS: "5"
+  DELAY: "5"
+  BOOT_TIMEOUT: "300"
+  TRIGGER: "background"
+  REQUIRE_PREV_LOG: "0"
+  PAYLOAD_KIB: "1024"
+  FALLBACK_REBOOT: "1"
+  MAX_BOOT_SECONDS: ""
+  WARMUP: "1"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Force_Reboot_Boot_Time_KPI
+    - ./run.sh --phase "${PHASE:-verify}" --state-dir "${STATE_DIR:-/var/lib/Force_Reboot_Boot_Time_KPI}" --iterations "${ITERATIONS:-5}" --delay "${DELAY:-5}" --boot-timeout "${BOOT_TIMEOUT:-300}" --trigger "${TRIGGER:-background}" --require-prev-log "${REQUIRE_PREV_LOG:-0}" --payload-kib "${PAYLOAD_KIB:-1024}" --fallback-reboot "${FALLBACK_REBOOT:-1}" ${MAX_BOOT_SECONDS:+--max-boot-seconds "$MAX_BOOT_SECONDS"} --warmup "${WARMUP:-1}" || true
+    - |
+      case "${PHASE:-verify}" in
+        arm) RES=Force_Reboot_Boot_Time_KPI_Arm.res ;;
+        auto) RES=Force_Reboot_Boot_Time_KPI_Arm.res; [ -f "$RES" ] || RES=Force_Reboot_Boot_Time_KPI.res ;;
+        *) RES=Force_Reboot_Boot_Time_KPI.res ;;
+      esac
+      $REPO_PATH/Runner/utils/send-to-lava.sh "$RES" || true
