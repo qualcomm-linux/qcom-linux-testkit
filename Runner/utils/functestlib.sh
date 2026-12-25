@@ -21558,3 +21558,192 @@ thread_count_outside_sessions() {
         }
     '
 }
+
+# ---------- Test lifecycle and kernel log windows ----------
+# test_require_commands <command>...
+# Check image-provided commands without installing or changing packages.
+# Missing optional tools record SKIP and return 1, all available tools return 0.
+test_require_commands() {
+    local tool missing=0
+    for tool in "$@"; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            test_result_record SKIP "Image-provided utility=$tool is unavailable, provision it in the image or supply its installed path"
+            missing=1
+        fi
+    done
+    [ "$missing" -eq 0 ]
+}
+
+# test_run_command [--stdout-only] <label> <command>...
+# Bound a command and retain CWD output, optionally keep stderr out of parsed stdout.
+test_run_command() {
+    local stdout_only=0 label status
+    if [ "$1" = --stdout-only ]; then
+        stdout_only=1
+        shift
+    fi
+    label="$1"
+    shift
+    test_result_valid_name "$label" || return 3
+    log_info "[$label] command=$* timeout=${TEST_RUN_TIMEOUT}s"
+    if [ "$stdout_only" = 1 ]; then
+        run_with_managed_timeout "$TEST_RUN_TIMEOUT" "$TEST_RUN_DIR" "$label" \
+            "$@" >"$TEST_RUN_DIR/$label.log" 2>"$TEST_RUN_DIR/$label.stderr.log"
+        status=$?
+        log_file_with_label "$label-diagnostics" "$TEST_RUN_DIR/$label.stderr.log" 40
+    else
+        run_with_managed_timeout "$TEST_RUN_TIMEOUT" "$TEST_RUN_DIR" "$label" \
+            "$@" >"$TEST_RUN_DIR/$label.log" 2>&1
+        status=$?
+    fi
+    log_file_with_label "$label" "$TEST_RUN_DIR/$label.log" 40
+    return "$status"
+}
+
+# test_run_start
+# Create fresh evidence and preserve bootstrap stdout cleanup on all exits.
+test_run_start() {
+    TEST_RUN_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") || {
+        test_result_record FAIL "Cannot create results under CWD=$PWD"
+        test_result_finish
+    }
+    TEST_RUN_CLEANUP=""
+    TEST_RUN_CLEANUP_FAULT_MODULES=""
+    TEST_RUN_CLEANUP_LOG_SEQUENCE=0
+    TEST_RUN_LOAD_PIDS=""
+    TEST_RUN_FINISHED=0
+    TEST_RUN_VALIDATED=0
+    trap 'test_run_exit "$?"' EXIT
+    trap 'test_run_interrupt' INT TERM
+    log_info "Test=$TESTNAME kernel=$(uname -r) arch=$(uname -m) artifacts=$TEST_RUN_DIR"
+}
+
+# test_run_cleanup
+# Stop owned workers before restoration, retaining unfinished cleanup for retry.
+# With TEST_RUN_CLEANUP_FAULT_MODULES set, each cleanup attempt, including a
+# deferred restoration, is a kernel log window judged for those modules.
+test_run_cleanup() {
+    local pid remaining="" failed=0 evidence_failed=0 cleanup_label="" cleanup_mark=""
+    if [ -n "${TEST_RUN_CLEANUP_FAULT_MODULES:-}" ]; then
+        TEST_RUN_CLEANUP_LOG_SEQUENCE=$((${TEST_RUN_CLEANUP_LOG_SEQUENCE:-0} + 1))
+        cleanup_label="cleanup-$TEST_RUN_CLEANUP_LOG_SEQUENCE"
+        cleanup_mark=$(kernel_log_mark) || cleanup_mark=""
+    fi
+    if ! managed_timeout_cancel_bounded 2; then
+        test_result_record FAIL "Managed command cleanup incomplete, restoration deferred"
+        failed=1
+    fi
+    for pid in $TEST_RUN_LOAD_PIDS; do
+        if ! kill_process "$pid"; then
+            remaining="$remaining $pid"
+            test_result_record FAIL "Owned workload PID=$pid could not be stopped before restoration"
+            failed=1
+        fi
+    done
+    TEST_RUN_LOAD_PIDS="${remaining# }"
+    if [ "$failed" -eq 0 ] && [ -n "$TEST_RUN_CLEANUP" ]; then
+        if "$TEST_RUN_CLEANUP"; then
+            TEST_RUN_CLEANUP=""
+        else
+            test_result_record FAIL "State restoration failed, artifacts=$TEST_RUN_DIR"
+            failed=1
+        fi
+    fi
+    if [ -n "$cleanup_label" ]; then
+        test_kernel_window_check "$cleanup_mark" "$cleanup_label" "$TEST_RUN_CLEANUP_FAULT_MODULES" ||
+            evidence_failed=1
+    fi
+    [ "$failed" -eq 0 ] && [ "$evidence_failed" -eq 0 ]
+}
+
+# test_run_finish [PASS|FAIL|SKIP] [message]
+# Restore state before choosing the final shared PASS/FAIL/SKIP result.
+# shellcheck disable=SC2120 # Optional status/message are supplied by sourced runners.
+test_run_finish() {
+    if [ "$#" -gt 0 ]; then
+        test_result_record "$1" "$2"
+    fi
+    test_run_cleanup
+    TEST_RUN_FINISHED=1
+    if [ "$TEST_RESULT_FAIL_COUNT" -eq 0 ] && [ "$TEST_RUN_VALIDATED" -eq 0 ]; then
+        # The default SKIP line repeats the first recorded prerequisite reason.
+        if [ -n "${TEST_RESULT_FIRST_SKIP:-}" ]; then
+            test_result_finish SKIP
+        fi
+        test_result_finish SKIP "$TESTNAME SKIP: no selected functional validation completed, see prerequisite messages"
+    fi
+    test_result_finish
+}
+
+# test_run_interrupt
+# Mark interruptions as failures, restore owned state, and publish the result.
+test_run_interrupt() {
+    trap '' INT TERM
+    test_result_record FAIL "Test interrupted before validation completed"
+    # shellcheck disable=SC2119 # Interrupts finalize counters without CLI arguments.
+    test_run_finish
+}
+
+# test_run_exit <exit-status>
+# Preserve failed early exits and the repository's stdout capture cleanup.
+test_run_exit() {
+    local status="$1" unexpected=0
+    trap - EXIT
+    if [ "$TEST_RUN_FINISHED" -ne 1 ]; then
+        test_run_cleanup
+        test_result_record FAIL "Unexpected exit before validation completed, status=$status"
+        TEST_RUN_FINISHED=1
+        unexpected=1
+    fi
+    # Retry pending cleanup once on final exit, without clearing earlier FAIL.
+    if [ -n "$TEST_RUN_CLEANUP$TEST_RUN_LOAD_PIDS${MANAGED_TIMEOUT_CMD_PID:-}${MANAGED_TIMEOUT_WATCHER_PID:-}" ]; then
+        test_run_cleanup || true
+    fi
+    if [ "$unexpected" -eq 1 ]; then
+        # Finalization exits, keep the parent alive for stdout capture cleanup.
+        (test_result_finish)
+    fi
+    if [ "${__RUN_STDOUT_ACTIVE:-0}" = 1 ]; then
+        # Repository bootstrap API, retain its externally defined name.
+        _runner_stdout_cleanup
+    fi
+    if [ "$unexpected" -eq 1 ]; then
+        exit 0
+    fi
+}
+
+# test_kernel_window_check <mark> <label> <fault-module-regex> [error-regex]
+# Judge the kernel log logged since kernel_log_mark printed <mark>, saved as
+# $TEST_RUN_DIR/<label>.kernel.log, with kernel_log_window_faults. Fault
+# blocks attributed to <fault-module-regex> and lines matching <error-regex>
+# record FAIL. Other fault blocks belong to drivers the test does not
+# exercise, so they are logged as a warning only. Pass "." as the module
+# regex to judge every fault, for a window whose faults are the test's own
+# effect. An empty <mark> or an unreadable log records SKIP.
+# Returns 0 for a clean window, 1 for attributed faults, 2 when unavailable.
+test_kernel_window_check() {
+    local log="$TEST_RUN_DIR/$2.kernel.log" status=0
+    if [ -z "$1" ]; then
+        test_result_record SKIP "Kernel log window $2 has no start mark, the kernel log was unreadable, no fault verdict"
+        return 2
+    fi
+    log_info "[KERNEL-WINDOW] $2 attributes faults of modules matching: $3${4:+, and lines matching: $4}"
+    kernel_log_window_faults "$1" "$log" "$3" "${4:-}" || status=$?
+    case "$status" in
+        0)
+            log_file_with_label_escaped KERNEL-FAULT "$log.faults" 30
+            test_result_record FAIL "Kernel faults of the tested drivers during $2: $({ grep -m 1 -E 'WARNING:|BUG:|Oops|panic|Unable to handle|crash detected|fatal error|watchdog' "$log.faults" || head -n 1 "$log.faults"; } | cut -c1-160), artifact=$log.faults"
+            return 1
+            ;;
+        2)
+            test_result_record SKIP "Kernel log of window $2 is unreadable, no fault verdict, artifact=$log"
+            return 2
+            ;;
+    esac
+    if [ "$3" != . ] && kernel_log_filter_faults "$log" . >"$log.other" 2>/dev/null &&
+        [ -s "$log.other" ]; then
+        log_warn "Kernel faults of other drivers during $2 are not attributed to this test, artifact=$log.other"
+        log_file_with_label_escaped KERNEL-OTHER "$log.other" 10
+    fi
+    test_result_record PASS "No kernel faults of the tested drivers during $2"
+}
