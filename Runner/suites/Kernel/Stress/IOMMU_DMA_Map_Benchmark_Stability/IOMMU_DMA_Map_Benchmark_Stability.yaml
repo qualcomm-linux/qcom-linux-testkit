@@ -1,0 +1,26 @@
+metadata:
+  name: IOMMU_DMA_Map_Benchmark_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Stability validation of the kernel DMA map benchmark (CONFIG_DMA_MAP_BENCHMARK, base image with the driver built): repeated bind, multi-thread run and unbind cycles of an unbound IOMMU-attached platform device with 1, 511 and 512 page granules, checking every iteration for ioctl success, measured latency, stable file descriptors, DMA-API debug error and leak counters and IOMMU faults. The device is restored on exit."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Kernel/Stress
+  requirements:
+    - PR12900
+    - PR40190
+
+params:
+  ITERATIONS: "10"
+  SECONDS_RUN: "2"
+  SLAB_GROWTH_KB: "32768"
+  DEVICE: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Stress/IOMMU_DMA_Map_Benchmark_Stability
+    - ./run.sh --iterations "${ITERATIONS}" --seconds "${SECONDS_RUN}" --slab-growth-kb "${SLAB_GROWTH_KB}" ${DEVICE:+--device "${DEVICE}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IOMMU_DMA_Map_Benchmark_Stability.res || true
