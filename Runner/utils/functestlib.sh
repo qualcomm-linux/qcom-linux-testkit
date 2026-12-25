@@ -2178,6 +2178,18 @@ get_monotonic_seconds() {
     printf '%s\n' "$gms_value"
 }
 
+# proc_fd_count [pid]
+# Print the number of open file descriptors of [pid] (default: the calling
+# shell, $$) from /proc/<pid>/fd, or 0 when that directory is unreadable.
+# Stability suites compare it before and after their loop to find leaks.
+proc_fd_count() {
+    pfc_dir="/proc/${1:-$$}/fd"
+    [ -r "$pfc_dir" ] || { printf '0\n'; return 1; }
+    set -- "$pfc_dir"/*
+    [ -e "$1" ] || set --
+    printf '%s\n' "$#"
+}
+
 # time_budget_fits <start-s> <budget-s> <longest-step-s>
 # Run-time guard for loops that must publish a verdict before an external
 # timeout. Print the seconds used since <start-s> (a get_monotonic_seconds

@@ -189,7 +189,9 @@ coresight_restore() {
 # Optional source names restrict route selection as in coresight_find_pair,
 # and with [sink] the route must end at that sink.
 # Writes route.txt, trace.bin and, when the source exports it, traceid.txt.
-# Logs stdout. Return 0/1/4 = PASS/FAIL/SKIP. Active tracing is left untouched.
+# Logs stdout: the workload and the sink read are printed as "run: <command>"
+# lines before they start, and a failure prints its reason last.
+# Return 0/1/4 = PASS/FAIL/SKIP. Active tracing is left untouched.
 coresight_capture() (
     cs_root=$1
     cs_devs=$2
@@ -243,27 +245,50 @@ coresight_capture() (
             ;;
     esac
     cs_sink_changed=1
-    coresight_write "$cs_sink/enable_sink" 1 || exit 1
+    if ! coresight_write "$cs_sink/enable_sink" 1; then
+        echo "Cannot enable sink ${cs_sink##*/} (enable_sink reads $(cat "$cs_sink/enable_sink" 2>/dev/null || printf 'unreadable'))"
+        exit 1
+    fi
     cs_source_changed=1
-    coresight_write "$cs_source/enable_source" 1 || exit 1
+    if ! coresight_write "$cs_source/enable_source" 1; then
+        echo "Cannot enable source ${cs_source##*/} into ${cs_sink##*/} (enable_source reads $(cat "$cs_source/enable_source" 2>/dev/null || printf 'unreadable'))"
+        exit 1
+    fi
     # The trace ID read while enabled identifies this source's frames.
     if [ -r "$cs_source/mgmt/trctraceid" ]; then
         cat "$cs_source/mgmt/trctraceid" >"$cs_out/traceid.txt" 2>/dev/null || true
     fi
     # A finite instruction workload avoids leaving CPU burners after signals.
+    # shellcheck disable=SC2016 # Printed, not expanded.
+    printf '%s\n' "run: taskset -c $cs_cpu sh -c 'n=0; while [ \"\$n\" -lt 10000 ]; do n=\$((n + 1)); done'  (10 s limit)"
     # shellcheck disable=SC2016
     run_with_managed_timeout 10 "$cs_out" coresight-workload taskset -c "$cs_cpu" sh -c '
         n=0
         while [ "$n" -lt 10000 ]; do
             n=$((n + 1))
         done
-    ' || exit 1
-    coresight_write "$cs_source/enable_source" 0 || exit 1
+    '
+    cs_rc=$?
+    if [ "$cs_rc" -ne 0 ]; then
+        echo "Workload on CPU $cs_cpu failed or timed out (status $cs_rc, 124 = 10 s limit)"
+        exit 1
+    fi
+    if ! coresight_write "$cs_source/enable_source" 0; then
+        echo "Cannot disable source ${cs_source##*/} (enable_source reads $(cat "$cs_source/enable_source" 2>/dev/null || printf 'unreadable'))"
+        exit 1
+    fi
     # Reading the stopped source flushes the TMC buffer through its driver.
+    printf '%s\n' "run: cat $cs_devs/${cs_sink##*/} >$cs_out/trace.bin  (10 s limit)"
     run_with_managed_timeout 10 "$cs_out" coresight-read cat "$cs_devs/${cs_sink##*/}" >"$cs_out/trace.bin"
     cs_rc=$?
-    [ "$cs_rc" -eq 0 ] || exit 1
-    [ -s "$cs_out/trace.bin" ] || exit 1
+    if [ "$cs_rc" -ne 0 ]; then
+        echo "Reading sink ${cs_sink##*/} failed (status $cs_rc, 124 = 10 s limit), $(wc -c <"$cs_out/trace.bin" | tr -d ' ') bytes read"
+        exit 1
+    fi
+    if [ ! -s "$cs_out/trace.bin" ]; then
+        echo "Sink ${cs_sink##*/} returned an empty read from $cs_devs/${cs_sink##*/}"
+        exit 1
+    fi
     echo "Captured $(wc -c <"$cs_out/trace.bin") bytes, raw trace retained at $cs_out/trace.bin"
 )
 
@@ -973,17 +998,30 @@ coresight_active_sink_for() (
     exit 1
 )
 
-# coresight_multi_capture <sysfs-root> <dev-root> <outdir> <sinks> <sources> [workload-loops] [stm-messages]
+# coresight_multi_capture <sysfs-root> <dev-root> <outdir> <sinks> <sources> [workload-loops] [stm-messages] [tpdm-writes]
 # Trace several sources at once. Every listed sink and source must be idle.
 # Enables the space-separated sink directories <sinks>, then every source
 # named in <sources>, holding each CPU source's CPU out of power-down idle,
 # and saves "<name> <trace-id> <cpu|->" per source to <outdir>/sources.txt.
+# A <sources> entry "<name>=<sink-name>" routes that source to one of the
+# listed sinks: only that sink is activated (enable_sink) while the source is
+# enabled, because the kernel binds a sysfs source to the first activated
+# sink on its output connections when it is enabled
+# (coresight_find_activated_sysfs_sink in coresight-sysfs.c) and keeps that
+# path until the source is disabled. A plain "<name>" entry is enabled with
+# every listed sink activated. After each routed enable the TMC_CTL value
+# (mgmt/ctl, bit 0 TraceCaptEn) of every listed sink is printed and appended
+# to <outdir>/routing.txt.
 # It then starts, at the same time, one finite workload of [workload-loops]
 # (default 20000) shell iterations pinned to each CPU source's CPU and, for
 # an STM source, [stm-messages] (default 200) writes to its STM device, and
 # waits for every worker. The worker window is saved to <outdir>/window.txt
 # as "<start-ns> <end-ns> <start-uptime> <end-uptime>" for clock_ns_interval. Sources are disabled and each sink is read to
 # <outdir>/<sink-name>.bin. Owned controls are restored on every exit.
+# With [tpdm-writes] above 0, a source that has an integration_test control
+# (a TPDM) gets that many writes of 1 while the other workers run.
+# Every worker and sink read is printed as a "run: <command>" line before it
+# starts; coresight_log_reason skips those lines and [sysfs] write logs.
 # Logs stdout. Return 0 captured, 1 failed, 4 when a component is busy.
 coresight_multi_capture() (
     cm_root=$1
@@ -993,13 +1031,28 @@ coresight_multi_capture() (
     cm_sources=$5
     cm_loops=${6:-20000}
     cm_msgs=${7:-200}
+    cm_tpdm_writes=${8:-0}
     for cm_s in $cm_sinks; do
         if [ "$(cat "$cm_s/enable_sink" 2>/dev/null)" != 0 ]; then
             echo "Sink ${cm_s##*/} is not idle, leave existing tracing untouched"
             exit 4
         fi
     done
-    for cm_n in $cm_sources; do
+    cm_names=""
+    for cm_s in $cm_sinks; do
+        cm_names="$cm_names ${cm_s##*/}"
+    done
+    for cm_e in $cm_sources; do
+        cm_n=${cm_e%%=*}
+        if [ "$cm_n" != "$cm_e" ]; then
+            case "$cm_names " in
+                *" ${cm_e#*=} "*) ;;
+                *)
+                    echo "Source $cm_n is routed to ${cm_e#*=}, which is not one of the listed sinks"
+                    exit 1
+                    ;;
+            esac
+        fi
         if [ "$(cat "$cm_root/$cm_n/enable_source" 2>/dev/null)" != 0 ]; then
             echo "Source $cm_n is not idle, leave existing tracing untouched"
             exit 4
@@ -1024,15 +1077,27 @@ coresight_multi_capture() (
         exit "$cm_rc"' 0
     trap 'exit 1' HUP INT TERM
     : >"$cm_out/sources.txt" || exit 1
-    for cm_s in $cm_sinks; do
-        cm_sinks_on="$cm_s $cm_sinks_on"
-        if ! coresight_write "$cm_s/enable_sink" 1; then
-            echo "Cannot enable sink ${cm_s##*/}"
-            exit 1
-        fi
-    done
+    : >"$cm_out/routing.txt" || exit 1
+    cm_sinks_on=$cm_sinks
     cm_stm=""
-    for cm_n in $cm_sources; do
+    cm_tpdms=""
+    for cm_e in $cm_sources; do
+        cm_n=${cm_e%%=*}
+        cm_to=""
+        [ "$cm_n" = "$cm_e" ] || cm_to=${cm_e#*=}
+        for cm_s in $cm_sinks; do
+            cm_v=1
+            [ -z "$cm_to" ] || [ "${cm_s##*/}" = "$cm_to" ] || cm_v=0
+            [ "$(cat "$cm_s/enable_sink" 2>/dev/null)" != "$cm_v" ] || continue
+            if ! coresight_write "$cm_s/enable_sink" "$cm_v"; then
+                if [ "$cm_v" = 1 ]; then
+                    echo "Cannot enable sink ${cm_s##*/}"
+                else
+                    echo "Cannot deactivate sink ${cm_s##*/} before enabling $cm_n"
+                fi
+                exit 1
+            fi
+        done
         cm_cpu=-
         if [ -r "$cm_root/$cm_n/cpu" ]; then
             cm_cpu=$(cat "$cm_root/$cm_n/cpu") || exit 1
@@ -1046,6 +1111,8 @@ coresight_multi_capture() (
             esac
         elif [ -c "/dev/$cm_n" ]; then
             cm_stm=$cm_n
+        elif [ "$cm_tpdm_writes" -gt 0 ] && [ -e "$cm_root/$cm_n/integration_test" ]; then
+            cm_tpdms="$cm_tpdms $cm_n"
         fi
         cm_owned="$cm_n $cm_owned"
         if ! coresight_write "$cm_root/$cm_n/enable_source" 1; then
@@ -1054,6 +1121,14 @@ coresight_multi_capture() (
         fi
         cm_id=$(coresight_source_traceid "$cm_root/$cm_n") || cm_id=-
         printf '%s %s %s\n' "$cm_n" "$cm_id" "$cm_cpu" >>"$cm_out/sources.txt"
+        if [ -n "$cm_to" ]; then
+            cm_ctl=""
+            for cm_s in $cm_sinks; do
+                cm_ctl="$cm_ctl ${cm_s##*/}=$(cat "$cm_s/mgmt/ctl" 2>/dev/null || printf 'unreadable')"
+            done
+            printf '%s %s%s\n' "$cm_n" "$cm_to" "$cm_ctl" >>"$cm_out/routing.txt"
+            echo "Enabled $cm_n (trace ID $cm_id) with only $cm_to activated, TMC_CTL:$cm_ctl"
+        fi
     done
     echo "Tracing $(tr '\n' ';' <"$cm_out/sources.txt") into$(for cm_s in $cm_sinks; do printf ' %s' "${cm_s##*/}"; done)"
     cm_pids=""
@@ -1061,14 +1136,23 @@ coresight_multi_capture() (
     cm_c0=$(get_clock_ns) || cm_c0=""
     while read -r cm_n cm_id cm_cpu; do
         [ "$cm_cpu" = - ] && continue
+        # shellcheck disable=SC2016 # Printed, not expanded.
+        printf '%s\n' "run: taskset -c $cm_cpu sh -c 'n=0; while [ \"\$n\" -lt \"\$1\" ]; do n=\$((n + 1)); done' sh $cm_loops &  # $cm_n workload"
         # shellcheck disable=SC2016 # Expanded by the pinned shell.
         taskset -c "$cm_cpu" sh -c 'n=0; while [ "$n" -lt "$1" ]; do n=$((n + 1)); done' sh "$cm_loops" &
         cm_pids="$cm_pids $!"
     done <"$cm_out/sources.txt"
     if [ -n "$cm_stm" ]; then
+        printf '%s\n' "run: coresight_stm_write /dev/$cm_stm $cm_msgs $cm_out/stm-written.txt $cm_root/$cm_stm &  # $cm_msgs x printf 'testkit-stm-message-%011d\\n' >/dev/$cm_stm"
         coresight_stm_write "/dev/$cm_stm" "$cm_msgs" "$cm_out/stm-written.txt" "$cm_root/$cm_stm" &
         cm_pids="$cm_pids $!"
     fi
+    for cm_n in $cm_tpdms; do
+        printf '%s\n' "run: $cm_tpdm_writes x printf '1\\n' >$cm_root/$cm_n/integration_test &"
+        # shellcheck disable=SC2016 # Expanded by the writer shell.
+        sh -c 'i=0; while [ "$i" -lt "$2" ]; do printf "1\n" >"$1" || exit 1; i=$((i + 1)); done' sh "$cm_root/$cm_n/integration_test" "$cm_tpdm_writes" &
+        cm_pids="$cm_pids $!"
+    done
     # shellcheck disable=SC2086 # PID list.
     if ! wait_pids_bounded 120 "$cm_out/workers.txt" $cm_pids; then
         echo "A trace workload did not finish within 120 s, see $cm_out/workers.txt"
@@ -1089,6 +1173,7 @@ coresight_multi_capture() (
     done
     cm_owned=""
     for cm_s in $cm_sinks; do
+        printf '%s\n' "run: cat $cm_devs/${cm_s##*/} >$cm_out/${cm_s##*/}.bin  (30 s limit)"
         if ! run_with_managed_timeout 30 "$cm_out" coresight-read cat "$cm_devs/${cm_s##*/}" >"$cm_out/${cm_s##*/}.bin"; then
             echo "Reading sink ${cm_s##*/} failed"
             exit 1
@@ -1740,20 +1825,63 @@ CORESIGHT_KNOWN_FAULT_ISSUE='qualcomm-linux/kernel#1726'
 # "coresight-<driver> <dev>: "), so other drivers and module lists do not
 # match. Lines matching CORESIGHT_KNOWN_FAULT_REGEX are never saved as faults;
 # they are counted in one warning that names CORESIGHT_KNOWN_FAULT_ISSUE and,
-# with [known-file], saved there. Return 0 when fault evidence was found.
+# with [known-file], saved there.
+# The scan is annotated on stdout: its parameters (log, window, lines read,
+# rules), every line it treated as benign with the rule that dropped it,
+# every counted line with the rule that matched it (up to
+# CORESIGHT_FAULT_PRINT_MAX, default 50, per list) and a
+# "collected=N benign=B counted=C" summary. CORESIGHT_FAULT_FIRST holds the
+# first counted line. Return 0 when fault evidence was found.
 coresight_kernel_faults() {
-    {
-        kernel_log_filter_faults "$1" 'coresight|tmc_|etm4|etm_|ete_|stm_|tpdm|tpda|tnoc|ctcu|funnel|replicator' 2>/dev/null
-        grep -E '(^|[] ])coresight(-[a-z0-9-]+)? [^ :]+: .*([Ee]rror|[Ff]ail|[Tt]imeout|[Uu]nable)' "$1" 2>/dev/null |
-            grep -vE -- "$CORESIGHT_KNOWN_FAULT_REGEX"
-    } >"$2"
+    ckf_mods='coresight|tmc_|etm4|etm_|ete_|stm_|tpdm|tpda|tnoc|ctcu|funnel|replicator'
+    ckf_dev='(^|[] ])coresight(-[a-z0-9-]+)? [^ :]+: .*([Ee]rror|[Ff]ail|[Tt]imeout|[Uu]nable)'
+    ckf_max=${CORESIGHT_FAULT_PRINT_MAX:-50}
+    CORESIGHT_FAULT_FIRST=""
+    ckf_read=$(wc -l <"$1" 2>/dev/null | tr -d ' ') || ckf_read=0
+    log_info "[kernel-scan] log=$1 lines-read=${ckf_read:-0} window: first='$(head -n 1 "$1" 2>/dev/null | cut -c1-40)' last='$(tail -n 1 "$1" 2>/dev/null | cut -c1-40)'"
+    log_info "[kernel-scan] rules: fault-block = WARNING/BUG/Oops block naming /$ckf_mods/ (kernel_log_filter_faults); device-error = /$ckf_dev/; benign = /$CORESIGHT_KNOWN_FAULT_REGEX/ ($CORESIGHT_KNOWN_FAULT_ISSUE)"
+    kernel_log_filter_faults "$1" "$ckf_mods" >"$2.blocks" 2>/dev/null || : >"$2.blocks"
+    grep -E -- "$ckf_dev" "$1" >"$2.device" 2>/dev/null || : >"$2.device"
+    grep -E -- "$CORESIGHT_KNOWN_FAULT_REGEX" "$2.device" >"$2.benign" 2>/dev/null || : >"$2.benign"
+    grep -vE -- "$CORESIGHT_KNOWN_FAULT_REGEX" "$2.device" >"$2.counted" 2>/dev/null || : >"$2.counted"
+    cat "$2.blocks" "$2.counted" >"$2"
     [ -z "${3:-}" ] || { grep -E -- "$CORESIGHT_KNOWN_FAULT_REGEX" "$1" >"$3" 2>/dev/null || : >"$3"; }
-    ckf_known=$(grep -cE -- "$CORESIGHT_KNOWN_FAULT_REGEX" "$1" 2>/dev/null) || ckf_known=0
+    for ckf_set in benign blocks counted; do
+        case "$ckf_set" in
+            benign) ckf_kind=benign; ckf_rule="known $CORESIGHT_KNOWN_FAULT_ISSUE" ;;
+            blocks) ckf_kind=counted; ckf_rule=fault-block ;;
+            *) ckf_kind=counted; ckf_rule=device-error ;;
+        esac
+        ckf_n=0
+        while IFS= read -r ckf_line || [ -n "$ckf_line" ]; do
+            ckf_n=$((ckf_n + 1))
+            [ "$ckf_n" -gt "$ckf_max" ] || log_info "[kernel-scan] $ckf_kind (rule $ckf_rule): $ckf_line"
+        done <"$2.$ckf_set"
+        [ "$ckf_n" -le "$ckf_max" ] ||
+            log_info "[kernel-scan] $((ckf_n - ckf_max)) more $ckf_kind lines (rule $ckf_rule) not printed (CORESIGHT_FAULT_PRINT_MAX=$ckf_max), all in $2"
+    done
+    ckf_blocks=$(wc -l <"$2.blocks" | tr -d ' ')
+    ckf_devn=$(wc -l <"$2.device" | tr -d ' ')
+    ckf_known=$(wc -l <"$2.benign" | tr -d ' ')
+    ckf_count=$(wc -l <"$2" | tr -d ' ')
+    CORESIGHT_FAULT_FIRST=$(head -n 1 "$2" 2>/dev/null)
+    ckf_fc=""
+    [ -z "$CORESIGHT_FAULT_FIRST" ] || ckf_fc=" first-counted: $CORESIGHT_FAULT_FIRST"
+    log_info "[kernel-scan] summary: collected=$((ckf_blocks + ckf_devn)) benign=$ckf_known counted=$ckf_count$ckf_fc"
     if [ "$ckf_known" -gt 0 ]; then
-        ckf_first=$(grep -E -- "$CORESIGHT_KNOWN_FAULT_REGEX" "$1" 2>/dev/null | head -n 1)
+        ckf_first=$(head -n 1 "$2.benign")
         log_warn "Known kernel issue $CORESIGHT_KNOWN_FAULT_ISSUE, not counted as a test failure: $ckf_known 'timeout while waiting for TMC to be Ready' messages from an ETF, the end of a capture can be truncated; first: $ckf_first${3:+, see $3}"
     fi
+    rm -f "$2.blocks" "$2.device" "$2.benign" "$2.counted"
     [ -s "$2" ]
+}
+
+# coresight_log_reason <capture-log>
+# Print the last line of a capture log that is not a "run: <command>" launch
+# line or a CORESIGHT_WRITE_LOG "[sysfs]" write record, that is the reason a
+# capture helper printed before it returned.
+coresight_log_reason() {
+    grep -v -e '^run: ' -e '\[sysfs\] ' "$1" 2>/dev/null | tail -n 1
 }
 
 # coresight_tpdm_tnoc_routes <sysfs-root> <device-names>
