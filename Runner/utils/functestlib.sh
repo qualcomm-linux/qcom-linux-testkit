@@ -16518,6 +16518,32 @@ EOF
     return "$ssr_rc"
 }
 
+# sysfs_attr_wait_value <file> <value> <timeout-ms>
+# Read a sysfs attribute until it reads <value> or <timeout-ms> passed, for
+# an attribute that follows a write asynchronously, and print the last value
+# read ("unreadable" when it cannot be read). Polls every 0.1 s, or every
+# second once the shell's sleep rejects a fractional argument (BusyBox
+# without float sleep). Returns 0 when it reads <value>, 2 otherwise.
+sysfs_attr_wait_value() {
+    sawval_left=$3
+    sawval_step=100
+    while :; do
+        sawval_value=$(sysfs_attr_read "$1" || printf 'unreadable\n')
+        if [ "$sawval_value" = "$2" ]; then
+            printf '%s\n' "$sawval_value"
+            return 0
+        fi
+        [ "$sawval_left" -gt 0 ] || break
+        if [ "$sawval_step" -ne 100 ] || ! sleep 0.1 2>/dev/null; then
+            sawval_step=1000
+            sleep 1
+        fi
+        sawval_left=$((sawval_left - sawval_step))
+    done
+    printf '%s\n' "$sawval_value"
+    return 2
+}
+
 # Read the first line from a sysfs/procfs file.
 # shellcheck disable=SC2317
 read_first_line() {
