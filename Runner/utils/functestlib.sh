@@ -17691,6 +17691,68 @@ cpu_hotplug_timed_write() {
     return 1
 }
 
+# cpu_hotplug_timed_write_list <0|1> <cpu-list> <result-prefix> <timeout-seconds>
+# Write every CPU of <cpu-list> (space or comma separated) offline (0,
+# highest first) or online (1, lowest first) with cpu_hotplug_timed_write,
+# its evidence in <result-prefix>-cpuN. Print "writes=<n> busy=<n>
+# max_ms=<ms>", with " failed=<reason>" for the first failure. An offline
+# write refused with EBUSY leaves that CPU online and is counted as busy;
+# without a nanosecond clock a write is accepted when the CPU then reads the
+# requested state. Returns 0 when every write was accepted, 3 when the only
+# refusals were offline EBUSY, 1 for another refusal, 2 when the evidence
+# cannot be written and 124 when a write did not return within
+# <timeout-seconds>, which stops the list.
+# shellcheck disable=SC2317
+cpu_hotplug_timed_write_list() {
+    chtwl_list=$(printf '%s\n' "$2" | tr ',' ' ' | tr -s ' ' '\n' | grep -E '^[0-9]+$')
+    if [ "$1" = 0 ]; then
+        chtwl_list=$(printf '%s\n' "$chtwl_list" | sort -rn)
+    else
+        chtwl_list=$(printf '%s\n' "$chtwl_list" | sort -n)
+    fi
+    chtwl_n=0
+    chtwl_busy=0
+    chtwl_max=0
+    chtwl_failed=""
+    chtwl_rc=0
+    for chtwl_cpu in $chtwl_list; do
+        chtwl_n=$((chtwl_n + 1))
+        chtwl_wrc=0
+        chtwl_ns=$(cpu_hotplug_timed_write "$chtwl_cpu" "$1" "$3-cpu$chtwl_cpu" "$4" 2>"$3-cpu$chtwl_cpu.stderr") || chtwl_wrc=$?
+        case "$chtwl_wrc" in
+            0)
+                chtwl_ms=$((chtwl_ns / 1000000))
+                [ "$chtwl_ms" -le "$chtwl_max" ] || chtwl_max=$chtwl_ms
+                ;;
+            124)
+                chtwl_failed="CPU$chtwl_cpu online=$1 write did not return within $4 s"
+                chtwl_rc=124
+                break
+                ;;
+            2)
+                chtwl_failed="CPU$chtwl_cpu online=$1 write not made, evidence not writable"
+                chtwl_rc=2
+                break
+                ;;
+            *)
+                chtwl_err=$(sed -n '$s/.*: //p' "$3-cpu$chtwl_cpu.stderr" 2>/dev/null)
+                if grep -q 'no nanosecond clock' "$3-cpu$chtwl_cpu.stderr" 2>/dev/null &&
+                    [ "$(cpu_hotplug_read_state "$chtwl_cpu")" = "$1" ]; then
+                    :
+                elif [ "$1" = 0 ] && [ "$chtwl_err" = "Device or resource busy" ]; then
+                    chtwl_busy=$((chtwl_busy + 1))
+                    [ "$chtwl_rc" -ne 0 ] || chtwl_rc=3
+                else
+                    [ -n "$chtwl_failed" ] || chtwl_failed="CPU$chtwl_cpu online=$1 write rejected: ${chtwl_err:-unknown error}"
+                    chtwl_rc=1
+                fi
+                ;;
+        esac
+    done
+    printf 'writes=%s busy=%s max_ms=%s%s\n' "$chtwl_n" "$chtwl_busy" "$chtwl_max" "${chtwl_failed:+ failed=$chtwl_failed}"
+    return "$chtwl_rc"
+}
+
 # cpu_run_pinned_probe <cpu>
 # Run a short task with its affinity restricted to <cpu> and print the CPU the
 # task was running on, from field 39 of its own /proc/self/stat. Returns 0 when
