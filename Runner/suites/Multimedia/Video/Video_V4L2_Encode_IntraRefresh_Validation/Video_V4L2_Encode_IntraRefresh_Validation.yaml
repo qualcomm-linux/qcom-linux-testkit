@@ -1,0 +1,57 @@
+metadata:
+  name: Video_V4L2_Encode_IntraRefresh_Validation
+  format: Lava-Test Test Definition 1.0
+  description: >
+    Validate intra refresh (CYCLIC and RANDOM, IntraRefreshPeriod) of the V4L2 encoder: no IDR after frame 0 with a long GOP, and a decode started at frame 4 converges to the PSNR goal within one refresh period. Base and overlay builds.
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/Video
+  requirements:
+    - PR03151
+    - PR03290
+    - PR03301
+    - PR05288
+    - PR13444
+    - PR13445
+    - PR13446
+    - PR29732
+    - PR41684
+    - PR43075
+params:
+  # Optional iris_v4l2_test path and staged fallback directory, an installed tool takes precedence.
+  APP: null
+  APP_FALLBACK_DIR: "/home/testkit-media/tools/Lava_binaries"
+  # codec:profile list
+  PROFILES: "avc:BASELINE hevc:MAIN"
+  # codec filter
+  CODECS: "avc hevc"
+  # WxH list
+  RESOLUTIONS: "320x240 1280x720"
+  # frames per encode, at least 2*period+8
+  FRAMES: "30"
+  # refresh types
+  IR_TYPES: "CYCLIC RANDOM"
+  # IntraRefreshPeriod
+  IR_PERIOD: "8"
+  # luma PSNR goal in dB after the join
+  MIN_PSNR: "25"
+  # per-encode deadline in seconds
+  TIMEOUT: "120"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_V4L2_Encode_IntraRefresh_Validation
+    - |
+      ./run.sh ${APP:+--app "${APP}"} ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} \
+        ${PROFILES:+--profiles "${PROFILES}"} \
+        ${CODECS:+--codecs "${CODECS}"} \
+        ${RESOLUTIONS:+--resolutions "${RESOLUTIONS}"} \
+        ${FRAMES:+--frames "${FRAMES}"} \
+        ${IR_TYPES:+--ir-types "${IR_TYPES}"} \
+        ${IR_PERIOD:+--ir-period "${IR_PERIOD}"} \
+        ${MIN_PSNR:+--min-psnr "${MIN_PSNR}"} \
+        ${TIMEOUT:+--timeout "${TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_V4L2_Encode_IntraRefresh_Validation.res
