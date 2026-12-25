@@ -1,0 +1,31 @@
+metadata:
+  name: FastCV_Module_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Run several overlapping fastcv_test clients on different modules (or the same one) and require each to PASS with a clean kernel log (sideloaded binary and data folder)"
+  os:
+    - linux
+  scope:
+    - concurrency
+    - external-fixture
+  level: concurrency
+  area: Multimedia/FastCV
+  requirements:
+    - PR32669
+
+params:
+  FASTCV_TEST_BINARY: ""
+  FASTCV_TEST_DATA_DIR: ""
+  FASTCV_TEST_TARGET: "6"
+  FASTCV_TEST_EXPECTED_MODULES: "table"
+  FASTCV_TEST_LOOPS: "1"
+  FASTCV_TEST_WORKERS: "2"
+  FASTCV_TEST_ROUNDS: "2"
+  FASTCV_TEST_SAME_MODULE: "0"
+  FASTCV_TEST_TIMEOUT: "600"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastCV/FastCV_Module_Concurrency
+    - ./run.sh --binary "${FASTCV_TEST_BINARY}" --data-dir "${FASTCV_TEST_DATA_DIR}" --target "${FASTCV_TEST_TARGET}" --expected-modules "${FASTCV_TEST_EXPECTED_MODULES}" --loops "${FASTCV_TEST_LOOPS}" --workers "${FASTCV_TEST_WORKERS}" --rounds "${FASTCV_TEST_ROUNDS}" --same-module "${FASTCV_TEST_SAME_MODULE}" --timeout "${FASTCV_TEST_TIMEOUT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastCV_Module_Concurrency.res
