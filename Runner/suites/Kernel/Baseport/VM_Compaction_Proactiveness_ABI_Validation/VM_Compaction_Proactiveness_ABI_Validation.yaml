@@ -1,0 +1,21 @@
+metadata:
+  name: VM_Compaction_Proactiveness_ABI_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate the vm.compaction_proactiveness sysctl ABI: boundary writes, rejected out-of-range and non-numeric writes, restore of the original value (base image)"
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+  requirements:
+    - PR3205819
+
+params: {}
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/VM_Compaction_Proactiveness_ABI_Validation
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh VM_Compaction_Proactiveness_ABI_Validation.res || true
