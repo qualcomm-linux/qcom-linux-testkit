@@ -17971,12 +17971,13 @@ cpuidle_cpu_usage_total() {
     cat "$@" 2>/dev/null | awk '{ s += $1 } END { printf "%.0f\n", s }'
 }
 
-# cpu_cluster_key <cpu>
+# cpu_cluster_key <cpu> [cpu-sysfs-root]
 # Print the cluster a CPU belongs to: "cluster<id>" from a set
 # topology/cluster_id, else the CPUFreq policy name, else "package<id>", else "unknown".
+# [cpu-sysfs-root] (default /sys/devices/system/cpu) exists for host fixtures.
 # shellcheck disable=SC2317
 cpu_cluster_key() {
-    cck_dir="/sys/devices/system/cpu/cpu$1"
+    cck_dir="${2:-/sys/devices/system/cpu}/cpu$1"
     cck_id=$(read_first_line "$cck_dir/topology/cluster_id")
     # An unset cluster_id reads -1, or 65535 on kernels printing it unsigned.
     if is_unsigned_number "$cck_id" && [ "$cck_id" != 65535 ]; then
@@ -18023,6 +18024,47 @@ cpu_hotplug_scan_kernel_faults() {
         fi
     fi
     [ -s "$2" ]
+}
+
+# cpu_hotplug_bringup_failure <cpu> <kernel-log>
+# Print the first line of <kernel-log> that reports a failed bring-up of
+# <cpu>: arm64 __cpu_up() "CPU<n>: failed to come online" or "CPU<n>:
+# failed to boot: <err>", or psci_boot_secondary() "psci: failed to boot
+# CPU<n> (<err>)". Return 1 when there is none, so a caller can leave a CPU
+# whose online already failed in this boot alone instead of retrying it.
+# shellcheck disable=SC2317
+cpu_hotplug_bringup_failure() {
+    chbf_line=$(grep -E "CPU$1: failed to (boot|come online)|failed to boot CPU$1 \(" "$2" 2>/dev/null | head -n 1)
+    [ -n "$chbf_line" ] || return 1
+    printf '%s\n' "$chbf_line"
+}
+
+# cpu_hotplug_known_issue <cpu> <error-text> [kernel-log]
+# Print the known product defect that a failed online of <cpu> matches, so
+# a FAIL line can cite it, and return 0; return 1 when it matches none.
+# <error-text> is the error of the online write and [kernel-log] the kernel
+# log of the attempt. Known: the boot CPU0 does not come back online, the
+# write fails with EIO and PSCI CPU_ON returns -22 (INVALID_PARAMETERS),
+# qualcomm-linux/kernel#1744, reported on glymur.
+# shellcheck disable=SC2317
+cpu_hotplug_known_issue() {
+    [ "$1" = 0 ] || return 1
+    chki_psci=0
+    if [ -n "${3:-}" ] &&
+       grep -qE 'psci: failed to boot CPU0 \(-22\)|CPU0: failed to boot: -22' "$3" 2>/dev/null; then
+        chki_psci=1
+    fi
+    case "$2" in
+        *'Input/output error'*) chki_eio=1 ;;
+        *) chki_eio=0 ;;
+    esac
+    if [ "$chki_psci" -eq 1 ]; then
+        printf 'qualcomm-linux/kernel#1744 (CPU0 does not come back online, PSCI CPU_ON returns -22)\n'
+    elif [ "$chki_eio" -eq 1 ]; then
+        printf 'possibly qualcomm-linux/kernel#1744 (CPU0 online returned EIO, but the kernel log of the attempt has no PSCI -22 line)\n'
+    else
+        return 1
+    fi
 }
 
 # numeric_min_median_max <file>
