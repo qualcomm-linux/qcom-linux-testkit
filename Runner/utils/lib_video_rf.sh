@@ -1,0 +1,317 @@
+#!/bin/sh
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+# shellcheck disable=SC2034 # VRF_* outputs are read by the suites.
+
+# Shared helpers of the V4L2 encoder rotation and flip suites. Bitstream and
+# control work is done by video_rf_client.py, the encode by iris_v4l2_test.
+# Needs functestlib.sh and OUT_DIR, TIMEOUT, MIN_PSNR set by the suite.
+
+# iris_v4l2_test failure markers and the hardware decode come from lib_video.sh.
+# shellcheck disable=SC1091
+. "$TOOLS/lib_video.sh"
+
+VRF_CID_ROTATE=0x980922
+VRF_CID_HFLIP=0x980914
+VRF_CID_VFLIP=0x980915
+# iris_v4l2_test control names (its gV4l2KeyCIDMap keys: Rotate, HFlip, VFlip),
+# overridable for tool builds that spell them differently.
+VRF_NAME_ROTATE=${VRF_NAME_ROTATE:-Rotate}
+VRF_NAME_HFLIP=${VRF_NAME_HFLIP:-HFlip}
+VRF_NAME_VFLIP=${VRF_NAME_VFLIP:-VFlip}
+
+# vrf_prepare <app-or-empty> <app-dir-or-empty>
+vrf_prepare() {
+    VRF_WHY=""
+    VRF_PY=$(command -v python3 2>/dev/null || true)
+    VRF_CLIENT="$TOOLS/video_rf_client.py"
+    if [ -z "$VRF_PY" ] || [ ! -r "$VRF_CLIENT" ]; then
+        VRF_WHY="python3 or $VRF_CLIENT is not available"
+        return 1
+    fi
+    vrp_st=0
+    if [ -n "$1" ]; then
+        VRF_APP=$(test_resolve_executable iris_v4l2_test "$1") || vrp_st=$?
+    else
+        VRF_APP=$(test_resolve_executable iris_v4l2_test) || vrp_st=$?
+        if [ "$vrp_st" -eq 1 ] && [ -n "$2" ] && [ -f "$2/iris_v4l2_test" ]; then
+            vrp_st=0
+            VRF_APP=$(test_resolve_executable iris_v4l2_test "$2/iris_v4l2_test") || vrp_st=$?
+        fi
+    fi
+    if [ -z "$1" ] && [ "$vrp_st" -eq 1 ] && [ -f /data/vendor/iris_test_app/iris_v4l2_test ]; then
+        vrp_st=0
+        VRF_APP=$(test_resolve_executable iris_v4l2_test /data/vendor/iris_test_app/iris_v4l2_test) || vrp_st=$?
+    fi
+    if [ "$vrp_st" -ne 0 ]; then
+        if [ -n "$2" ]; then
+            if [ -d "$2" ]; then
+                vrp_have="directory exists, iris_v4l2_test missing"
+            else
+                vrp_have="directory missing"
+            fi
+            log_info "iris_v4l2_test lookup: PATH none, $2 ($vrp_have), /data/vendor/iris_test_app none"
+        fi
+        VRF_WHY="iris_v4l2_test is not installed and no usable --app or --app-dir was given"
+        return 1
+    fi
+    VRF_FFMPEG=$(command -v ffmpeg 2>/dev/null || true)
+    if [ -n "$VRF_FFMPEG" ]; then
+        VRF_DECODER="FFmpeg ($VRF_FFMPEG)"
+    else
+        VRF_DECODER="iris_v4l2_test hardware decode (no FFmpeg)"
+    fi
+    return 0
+}
+
+# vrf_find_node: first encoder node exposing rotate, hflip and vflip.
+vrf_find_node() {
+    "$VRF_PY" "$VRF_CLIENT" ctrl-nodes "$VRF_CID_ROTATE" "$VRF_CID_HFLIP" "$VRF_CID_VFLIP" 2>/dev/null | head -n 1
+}
+
+# vrf_check_num <name> <value> <regex>: print the reason and return 1 when it does not match.
+vrf_check_num() {
+    if ! printf '%s\n' "$2" | grep -Eq "$3"; then
+        echo "$1 must match $3, got '$2'"
+        return 1
+    fi
+    return 0
+}
+
+# vrf_input <w> <h> <frames>: print the path of the (cached) NV12 input.
+vrf_input() {
+    vi_f="$OUT_DIR/in_$1x$2_$3.yuv"
+    if [ ! -s "$vi_f" ]; then
+        "$VRF_PY" "$VRF_CLIENT" yuv "$vi_f" "$1" "$2" "$3" || return 1
+    fi
+    printf '%s\n' "$vi_f"
+}
+
+# vrf_write_cfg <cfg> <codec> <profile> <w> <h> <frames> <input> <out> <rot> <hflip> <vflip> [<dyn-name> <dyn-frame>]
+# Non-default rotate/flip are static controls; the optional dynamic control
+# sets <dyn-name>=1 from frame <dyn-frame>.
+vrf_write_cfg() {
+    vw_codec=AVC
+    if [ "$2" = hevc ]; then vw_codec=HEVC; fi
+    {
+        printf '{\n  "ExecutionMode": "Sequential",\n  "TestCases": [{\n'
+        printf '    "Name": "Rotate flip %s",\n    "TestConfigs": {\n' "$vw_codec"
+        printf '      "VideoDevice": "%s",\n      "Domain": "Encoder",\n' "$VRF_NODE"
+        printf '      "InputPath": "%s",\n      "NumFrames": %s,\n' "$7" "$6"
+        printf '      "CodecName": "%s",\n      "PixelFormat": "NV12",\n' "$vw_codec"
+        printf '      "Width": %s,\n      "Height": %s,\n' "$4" "$5"
+        printf '      "Outputpath": "%s",\n' "$8"
+        printf '      "InputBufferCount": 32,\n      "OutputBufferCount": 32,\n'
+        printf '      "OperatingRate": 30,\n      "FrameRate": 30,\n'
+        printf '      "StaticControls": [\n'
+        printf '                    {"Id": "Profile", "Vtype": "String", "Value": "%s"},\n' "$3"
+        printf '                    {"Id": "Level", "Vtype": "String", "Value": "5.1"},\n'
+        printf '                    {"Id": "FrameRC", "Vtype": "Int", "Value": 1},\n'
+        printf '                    {"Id": "BitRate", "Vtype": "Int", "Value": 20000000},\n'
+        printf '                    {"Id": "BitRateMode", "Vtype": "String", "Value": "CBR"},\n'
+        printf '                    {"Id": "PrefixHeaderMode", "Vtype": "String", "Value": "JOINED"},\n'
+        if [ "$9" -ne 0 ]; then
+            printf '                    {"Id": "%s", "Vtype": "Int", "Value": %s},\n' "$VRF_NAME_ROTATE" "$9"
+        fi
+        if [ "${10}" -ne 0 ]; then
+            printf '                    {"Id": "%s", "Vtype": "Int", "Value": 1},\n' "$VRF_NAME_HFLIP"
+        fi
+        if [ "${11}" -ne 0 ]; then
+            printf '                    {"Id": "%s", "Vtype": "Int", "Value": 1},\n' "$VRF_NAME_VFLIP"
+        fi
+        printf '                    {"Id": "GOPSize", "Vtype": "Int", "Value": %s}\n' $(($6 * 4))
+        printf '      ],\n      "DynamicControls": [\n'
+        if [ -n "${12:-}" ]; then
+            printf '                    {"Id": "%s", "Vtype": "Int", "Value": 1, "Fnum": %s}\n' "${12}" "${13}"
+        fi
+        printf '      ],\n      "MemoryType": "MMAP"\n    }\n  }]\n}\n'
+    } >"$1"
+}
+
+# vrf_encode <cfg> <log>: 0 ok, 3 the tool rejects a control, 1 otherwise.
+vrf_encode() {
+    echo "CMD: $VRF_APP --config $1 --loglevel 15" >"$2"
+    ve_rc=0
+    run_with_timeout "$TIMEOUT" "$VRF_APP" --config "$1" --loglevel 15 >>"$2" 2>&1 || ve_rc=$?
+    echo "END rc=$ve_rc" >>"$2"
+    # iris_v4l2_test can exit 0 after printing a failure marker, so the exit
+    # status alone is not a verdict.
+    ve_marker=0
+    if video_iris_output_has_failure "$2"; then
+        ve_marker=1
+    fi
+    if [ "$ve_rc" -eq 0 ] && [ "$ve_marker" -eq 0 ]; then
+        return 0
+    fi
+    # Only a rejection line that names one of the rotate/flip controls is a
+    # SKIP; an unrelated control (Profile, GOPSize) rejection stays a failure.
+    if grep -Ei 'unknown (control|id)|control .*(not (supported|found|exposed)|unsupported)|invalid (control|id)|unsupported control|not a valid control' "$2" |
+        grep -Fqi -e "$VRF_NAME_ROTATE" -e "$VRF_NAME_HFLIP" -e "$VRF_NAME_VFLIP"; then
+        return 3
+    fi
+    return 1
+}
+
+# vrf_decode <codec> <bitstream> <w> <h> <frames> <out-nv12>: decode the stream
+# into <frames> w x h NV12 frames with FFmpeg when installed, otherwise with
+# iris_v4l2_test on the hardware decoder (video_iris_decode_output), whose
+# output the client crops from the decoder's aligned size. The log is
+# <out-nv12>.decode.log; 0 when <out-nv12> was written, 1 otherwise.
+vrf_decode() {
+    vd_log="$6.decode.log"
+    rm -f "$6" "$6.raw"
+    if [ -n "$VRF_FFMPEG" ]; then
+        "$VRF_FFMPEG" -nostdin -hide_banner -v error -y -f "$(vrf_codec_fmt "$1")" -i "$2" \
+            -pix_fmt nv12 -f rawvideo "$6" >"$vd_log" 2>&1 && [ -s "$6" ]
+        return
+    fi
+    vd_codec=AVC
+    if [ "$1" = hevc ]; then vd_codec=HEVC; fi
+    {
+        printf '{\n  "ExecutionMode": "Sequential",\n  "TestCases": [{\n'
+        printf '    "Name": "Rotate flip %s decode",\n    "TestConfigs": {\n' "$vd_codec"
+        printf '      "Domain": "Decoder",\n      "InputPath": "./%s",\n' "${2##*/}"
+        printf '      "NumFrames": -1,\n      "CodecName": "%s",\n' "$vd_codec"
+        printf '      "PixelFormat": "NV12",\n      "Width": %s,\n      "Height": %s,\n' "$3" "$4"
+        printf '      "Outputpath": "",\n'
+        printf '      "InputBufferCount": 16,\n      "OutputBufferCount": 16,\n'
+        printf '      "MemoryType": "MMAP"\n    }\n  }]\n}\n'
+    } >"$6.in.json"
+    VIDEO_APP=$VRF_APP
+    if ! video_iris_decode_output "$6.in.json" "$(dirname "$2")" "$6.raw" "$vd_log" "$TIMEOUT"; then
+        rm -f "$6.raw"
+        return 1
+    fi
+    vd_st=0
+    "$VRF_PY" "$VRF_CLIENT" nv12-crop "$6.raw" "$6" "$3" "$4" "$5" >>"$vd_log" 2>&1 || vd_st=$?
+    rm -f "$6.raw"
+    [ "$vd_st" -eq 0 ] && [ -s "$6" ]
+}
+
+# vrf_stat <file> <key>
+vrf_stat() {
+    sed -n "s/^$2=//p" "$1" | head -n 1
+}
+
+# vrf_codec_fmt <avc|hevc>: FFmpeg demuxer name.
+vrf_codec_fmt() {
+    if [ "$1" = avc ]; then echo h264; else echo hevc; fi
+}
+
+# vrf_verdict <tag> <STATUS> <reason> [encode-cs] [psnr] [dir]
+vrf_verdict() {
+    printf '%s|%s|%s|%s|%s\n' "$2" "$3" "${4:-}" "${5:-}" "${6:-}" >"$OUT_DIR/$1.verdict"
+}
+
+# vrf_vfield <tag> <1..5>: field of the verdict file.
+vrf_vfield() {
+    [ -r "$OUT_DIR/$1.verdict" ] || return 1
+    awk -F'|' -v n="$2" 'NR == 1 { print $n }' "$OUT_DIR/$1.verdict"
+}
+
+vrf_uptime_cs() {
+    awk '{ printf "%d\n", $1 * 100 }' /proc/uptime
+}
+
+# vrf_case <tag> <codec> <profile> <w> <h> <frames> <rot> <hflip> <vflip> <check-pixels 0|1>
+# One encode and its checks. Needs VRF_NODE, OUT_DIR, TIMEOUT, MIN_PSNR. Always
+# writes $OUT_DIR/<tag>.verdict and prints the evidence; safe in a subshell.
+vrf_case() {
+    vc_tag=${1:?} vc_codec=$2 vc_w=$4 vc_h=$5 vc_n=$6 vc_rot=$7 vc_hf=$8 vc_vf=$9
+    vc_px=${10}
+    vc_bit="$OUT_DIR/$vc_tag.bit"
+    rm -f "$vc_bit" "${OUT_DIR:?}/$vc_tag.nv12"
+    if ! vc_in=$(vrf_input "$vc_w" "$vc_h" "$vc_n"); then
+        vrf_verdict "$vc_tag" FAIL "cannot generate the ${vc_w}x${vc_h} input"
+        return 1
+    fi
+    vrf_write_cfg "$OUT_DIR/$vc_tag.json" "$vc_codec" "$3" "$vc_w" "$vc_h" "$vc_n" "$vc_in" "$vc_bit" "$vc_rot" "$vc_hf" "$vc_vf"
+    vc_mark=$(kernel_log_mark) || vc_mark=""
+    vc_t0=$(vrf_uptime_cs)
+    vc_rc=0
+    vrf_encode "$OUT_DIR/$vc_tag.json" "$OUT_DIR/$vc_tag.log" || vc_rc=$?
+    vc_cs=$(($(vrf_uptime_cs) - vc_t0))
+    if [ "$vc_rc" -eq 3 ]; then
+        log_file_tail_with_label "ENC-$vc_tag" "$OUT_DIR/$vc_tag.log" 15
+        vrf_verdict "$vc_tag" SKIP "iris_v4l2_test does not accept $VRF_NAME_ROTATE/$VRF_NAME_HFLIP/$VRF_NAME_VFLIP, map them with VRF_NAME_* (see README)"
+        return 3
+    fi
+    if [ "$vc_rc" -ne 0 ]; then
+        log_file_tail_with_label "ENC-$vc_tag" "$OUT_DIR/$vc_tag.log" 30
+        vrf_verdict "$vc_tag" FAIL "encode failed (rotate=$vc_rot hflip=$vc_hf vflip=$vc_vf ${vc_w}x${vc_h} $vc_codec) on $VRF_NODE, see $OUT_DIR/$vc_tag.log" "$vc_cs"
+        return 1
+    fi
+    if [ ! -s "$vc_bit" ] || ! "$VRF_PY" "$VRF_CLIENT" sps "$vc_bit" "$vc_codec" >"$OUT_DIR/$vc_tag.sps" 2>&1; then
+        log_file_with_label "SPS-$vc_tag" "$OUT_DIR/$vc_tag.sps" 10
+        log_file_tail_with_label "ENC-$vc_tag" "$OUT_DIR/$vc_tag.log" 40
+        vrf_verdict "$vc_tag" FAIL "$vc_bit is missing, empty or has no parsable $vc_codec SPS" "$vc_cs"
+        return 1
+    fi
+    log_file_with_label "SPS-$vc_tag" "$OUT_DIR/$vc_tag.sps" 10
+    vc_ew=$vc_w
+    vc_eh=$vc_h
+    if [ "$vc_rot" -eq 90 ] || [ "$vc_rot" -eq 270 ]; then
+        vc_ew=$vc_h
+        vc_eh=$vc_w
+    fi
+    vc_gw=$(vrf_stat "$OUT_DIR/$vc_tag.sps" width)
+    vc_gh=$(vrf_stat "$OUT_DIR/$vc_tag.sps" height)
+    vc_gn=$(vrf_stat "$OUT_DIR/$vc_tag.sps" frames)
+    if [ "$vc_gw" != "$vc_ew" ] || [ "$vc_gh" != "$vc_eh" ]; then
+        vrf_verdict "$vc_tag" FAIL "SPS size ${vc_gw}x${vc_gh}, expected ${vc_ew}x${vc_eh} for rotate=$vc_rot input ${vc_w}x${vc_h}" "$vc_cs"
+        return 1
+    fi
+    if [ "$vc_gn" != "$vc_n" ]; then
+        vrf_verdict "$vc_tag" FAIL "stream holds $vc_gn frames, expected $vc_n" "$vc_cs"
+        return 1
+    fi
+    vc_psnr=""
+    vc_dir=""
+    vc_note="geometry ${vc_ew}x${vc_eh} frames=$vc_n"
+    if [ "$vc_px" -eq 1 ]; then
+        vc_dec="$OUT_DIR/$vc_tag.nv12"
+        if ! vrf_decode "$vc_codec" "$vc_bit" "$vc_ew" "$vc_eh" "$vc_n" "$vc_dec"; then
+            log_file_tail_with_label "DECODE-$vc_tag" "$vc_dec.decode.log" 30
+            vrf_verdict "$vc_tag" FAIL "$VRF_DECODER could not decode the ${vc_ew}x${vc_eh} $vc_codec stream (see $vc_dec.decode.log)" "$vc_cs"
+            return 1
+        fi
+        vc_pr=0
+        "$VRF_PY" "$VRF_CLIENT" psnr-xform "$vc_in" "$vc_dec" "$vc_w" "$vc_h" "$vc_rot" "$vc_hf" "$vc_vf" "$vc_n" "$OUT_DIR/rf_conv" \
+            >"$OUT_DIR/$vc_tag.psnr" 2>&1 || vc_pr=$?
+        log_file_with_label "PSNR-$vc_tag" "$OUT_DIR/$vc_tag.psnr" 20
+        vc_psnr=$(vrf_stat "$OUT_DIR/$vc_tag.psnr" psnr_min)
+        vc_dir=$(vrf_stat "$OUT_DIR/$vc_tag.psnr" psnr_dir)
+        if [ "$vc_pr" -ne 0 ] || [ -z "$vc_psnr" ]; then
+            vrf_verdict "$vc_tag" FAIL "decoded output has no comparable frames against the transformed input (see $OUT_DIR/$vc_tag.psnr)" "$vc_cs"
+            return 1
+        fi
+        if ! awk -v v="$vc_psnr" -v m="$MIN_PSNR" 'BEGIN { exit !(v + 0 >= m + 0) }'; then
+            vrf_verdict "$vc_tag" FAIL "luma PSNR min=$vc_psnr dB below $MIN_PSNR dB against the input transformed with rotate=$vc_rot hflip=$vc_hf vflip=$vc_vf (best direction $vc_dir)" "$vc_cs" "$vc_psnr" "$vc_dir"
+            return 1
+        fi
+        vc_note="$vc_note, PSNR min=$vc_psnr dB >= $MIN_PSNR dB dir=$vc_dir"
+    fi
+    if [ -n "$vc_mark" ]; then
+        vc_k=0
+        kernel_log_window_faults "$vc_mark" "$OUT_DIR/$vc_tag.kernel.log" 'iris|venus|vidc|v4l2|videobuf|vb2' || vc_k=$?
+        if [ "$vc_k" -eq 0 ]; then
+            log_file_with_label_escaped KERNEL-FAULT "$OUT_DIR/$vc_tag.kernel.log.faults" 20
+            vrf_verdict "$vc_tag" FAIL "codec stack logged kernel faults during the encode" "$vc_cs" "$vc_psnr" "$vc_dir"
+            return 1
+        fi
+    fi
+    vrf_verdict "$vc_tag" PASS "$vc_note" "$vc_cs" "$vc_psnr" "$vc_dir"
+    return 0
+}
+
+# vrf_record <tag>: record the verdict of a case with its reason.
+vrf_record() {
+    vr_s=$(vrf_vfield "$1" 1) || vr_s=FAIL
+    vr_r=$(vrf_vfield "$1" 2) || vr_r="no verdict file written"
+    case "$vr_s" in
+        PASS) test_result_record PASS "$1 $vr_r" ;;
+        SKIP) test_result_record SKIP "$1 $vr_r" ;;
+        *) test_result_record FAIL "$1 ${vr_r:-case did not complete}" ;;
+    esac
+}
