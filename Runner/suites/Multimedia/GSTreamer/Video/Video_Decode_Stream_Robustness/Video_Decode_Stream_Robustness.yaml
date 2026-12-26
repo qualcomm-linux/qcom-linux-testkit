@@ -1,0 +1,41 @@
+metadata:
+  name: gstreamer-video-decode-stream-robustness
+  format: "Lava-Test Test Definition 1.0"
+  description: >
+    Base and overlay build. Functional robustness of the V4L2 hardware decoders
+    (v4l2h264dec, v4l2h265dec, v4l2vp9dec) on non-standard streams generated on the
+    target: MPEG-TS HEVC and H.264, WebM VP9 with Vorbis audio, MP4 with an edit list,
+    odd frame sizes (352x576, 1024x768, 322x242), variable frame rate, a stream cut
+    before its parameter sets, a truncated last frame and byte-damaged streams.
+    Clean streams must play to EOS with every parsed frame decoded and no GStreamer
+    error; damaged streams must not hang or crash; no kernel fault may be attributed
+    to the codec modules. Clean container rows also get VIDEO_SEEK_COUNT flush seeks
+    through python3-gi. Lab clips can be added with VIDEO_CLIP_PATH.
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/GSTreamer/Video
+  requirements:
+    - PR77441
+
+params:
+  VIDEO_CODECS: "h264,h265,vp9"
+  VIDEO_CASES: ""
+  VIDEO_FRAMES: "60"
+  VIDEO_FRAMERATE: "30"
+  VIDEO_ROW_TIMEOUT: "60"
+  VIDEO_SEEK_COUNT: "10"
+  VIDEO_SEEK_SEED: "1955"
+  VIDEO_DECODER_ARGS: "auto"
+  VIDEO_CLIP_PATH: ""
+  VIDEO_KEEP_WORK: "0"
+  VIDEO_GST_DEBUG: "2"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/Video/Video_Decode_Stream_Robustness
+    - ./run.sh --codecs "${VIDEO_CODECS}" --cases "${VIDEO_CASES}" --frames "${VIDEO_FRAMES}" --framerate "${VIDEO_FRAMERATE}" --timeout "${VIDEO_ROW_TIMEOUT}" --seek-count "${VIDEO_SEEK_COUNT}" --seek-seed "${VIDEO_SEEK_SEED}" --decoder-args "${VIDEO_DECODER_ARGS}" --clip-path "${VIDEO_CLIP_PATH}" --keep-work "${VIDEO_KEEP_WORK}" --gst-debug "${VIDEO_GST_DEBUG}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_Decode_Stream_Robustness.res
