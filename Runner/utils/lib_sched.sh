@@ -508,15 +508,16 @@ sched_schedstat_lb_totals() {
         }' "$1"
 }
 
-# sched_samples_compact <client-output> <phase> <every-ms>
+# sched_samples_compact <client-output> <phase> <every-ms> [until-ms]
 # Print the sched_load_client.py "SAMPLE phase=<phase>" lines of a file as
 # "t_ms cpu util est" rows, keeping the first and last sample, every sample
 # whose CPU differs from the previous one and one sample per <every-ms>, so a
-# phase of hundreds of samples stays readable on the console. Returns 1 when
-# the phase has no sample.
+# phase of hundreds of samples stays readable on the console. With
+# [until-ms], samples after it are left out (the last kept sample is the
+# last one up to it). Returns 1 when the phase has no sample.
 # shellcheck disable=SC2317
 sched_samples_compact() {
-    awk -v ph="$2" -v every="${3:-100}" '
+    awk -v ph="$2" -v every="${3:-100}" -v until="${4:-}" '
         $1 == "SAMPLE" {
             p = ""; t = ""; c = ""; u = ""; e = ""
             for (i = 2; i <= NF; i++) {
@@ -527,7 +528,7 @@ sched_samples_compact() {
                 else if (kv[1] == "util") u = kv[2]
                 else if (kv[1] == "est") e = kv[2]
             }
-            if (p != ph) next
+            if (p != ph || (until != "" && t + 0 > until + 0)) next
             n++
             row = sprintf("%8s %4s %5s %5s", t, c, u, e)
             if (n == 1 || c != last_cpu || t + 0 >= next_t) {
@@ -542,6 +543,279 @@ sched_samples_compact() {
             if (n == 0) exit 1
             if (printed != n) print last_row
         }' "$1"
+}
+
+# sched_samples_first_cross <client-output> <phase> <util|est> <ge|le> <value> [from-ms]
+# Print "t_ms=<ms> value=<v> cpu=<cpu>" for the first sched_load_client.py
+# "SAMPLE phase=<phase>" line, at or after [from-ms] (default 0), whose util
+# (se.avg.util_avg) or est (se.avg.util_est) is at least (ge) or at most (le)
+# <value>. Prints nothing when no sample crosses. Returns 1 when the phase
+# has no sample with that reading (-1 marks an unavailable reading).
+# shellcheck disable=SC2317
+sched_samples_first_cross() {
+    awk -v ph="$2" -v key="$3" -v op="$4" -v ref="$5" -v from="${6:-0}" '
+        $1 == "SAMPLE" {
+            p = ""; t = ""; c = ""; v = ""
+            for (i = 2; i <= NF; i++) {
+                split($i, kv, "=")
+                if (kv[1] == "phase") p = kv[2]
+                else if (kv[1] == "t_ms") t = kv[2]
+                else if (kv[1] == "cpu") c = kv[2]
+                else if (kv[1] == key) v = kv[2]
+            }
+            if (p != ph || v !~ /^[0-9]+(\.[0-9]+)?$/ || t + 0 < from + 0) next
+            seen = 1
+            if ((op == "ge" && v + 0 >= ref + 0) || (op == "le" && v + 0 <= ref + 0)) {
+                printf "t_ms=%s value=%s cpu=%s\n", t, v, c
+                exit
+            }
+        }
+        END { exit !seen }' "$1"
+}
+
+# sched_samples_lost_ms <client-output> <phase> <until-ms> <step-ms> [from-ms]
+# For a phase in which the task takes a sample every <step-ms> while it runs
+# (the busy phase of sched_load_client.py), print "lost_ms=<ms> gaps=<n>
+# longest_ms=<ms>" for the intervals that end from [from-ms] (default 0) to
+# <until-ms>, the last one running from the last sample to <until-ms>.
+# gaps counts the intervals longer than twice <step-ms>, lost_ms sums what
+# each exceeds <step-ms> by (time the task did not run: other tasks,
+# interrupts), longest_ms is the longest such interval. Returns 1 when the
+# phase has fewer than two samples up to <until-ms>.
+# shellcheck disable=SC2317
+sched_samples_lost_ms() {
+    awk -v ph="$2" -v until="$3" -v step="$4" -v from="${5:-0}" '
+        function gap(d) {
+            if (d > 2 * step) {
+                gaps++
+                lost += d - step
+                if (d > longest) longest = d
+            }
+        }
+        $1 == "SAMPLE" {
+            p = ""; t = ""
+            for (i = 2; i <= NF; i++) {
+                split($i, kv, "=")
+                if (kv[1] == "phase") p = kv[2]
+                else if (kv[1] == "t_ms") t = kv[2]
+            }
+            if (p != ph || t !~ /^[0-9]+(\.[0-9]+)?$/ || t + 0 > until + 0) next
+            n++
+            if (n > 1 && t + 0 >= from + 0) gap(t - prev)
+            prev = t
+        }
+        END {
+            if (n < 2) exit 1
+            gap(until - prev)
+            printf "lost_ms=%.1f gaps=%d longest_ms=%.1f\n", lost, gaps + 0, longest
+        }' "$1"
+}
+
+# sched_samples_est_below_util <client-output> <phase> <from-ms> <margin> [until-ms]
+# Over the sched_load_client.py "SAMPLE phase=<phase>" lines from <from-ms>
+# to [until-ms] (default the end) that carry both util and est, print "checked=<n> below=<n>
+# worst_t_ms=<ms> worst_util=<u> worst_est=<e>": below counts the samples
+# whose est is lower than util by more than <margin>, worst is the largest
+# such shortfall ("-" when there is none). Returns 1 when no sample was
+# checked.
+# shellcheck disable=SC2317
+sched_samples_est_below_util() {
+    awk -v ph="$2" -v from="$3" -v margin="$4" -v until="${5:-}" '
+        $1 == "SAMPLE" {
+            p = ""; t = ""; u = ""; e = ""
+            for (i = 2; i <= NF; i++) {
+                split($i, kv, "=")
+                if (kv[1] == "phase") p = kv[2]
+                else if (kv[1] == "t_ms") t = kv[2]
+                else if (kv[1] == "util") u = kv[2]
+                else if (kv[1] == "est") e = kv[2]
+            }
+            if (p != ph || t + 0 < from + 0 || (until != "" && t + 0 > until + 0)) next
+            if (u !~ /^[0-9]+$/ || e !~ /^[0-9]+$/) next
+            n++
+            if (u - e > margin + 0) {
+                below++
+                if (u - e > worst) { worst = u - e; wt = t; wu = u; we = e }
+            }
+        }
+        END {
+            if (n == 0) exit 1
+            if (below == 0) { wt = "-"; wu = "-"; we = "-" }
+            printf "checked=%d below=%d worst_t_ms=%s worst_util=%s worst_est=%s\n", n, below + 0, wt, wu, we
+        }' "$1"
+}
+
+# sched_samples_est_reset <client-output> <phase> <margin> <max-activation>
+# Find where util_est_update() (kernel/sched/fair.c) reset util_est up to
+# util_avg in a sched_load_client.py light phase, which samples at the start
+# of each activation: the first sample i (1 to <max-activation>) whose est
+# is at least the util of sample i-1 minus <margin>. A reset copies the
+# util_avg of the dequeue, which is at least the util_avg the activation
+# started with. Print "t_ms=<ms> value=<est> util_before=<u> activation=<i>",
+# nothing when no sample qualifies. Returns 1 when the phase has no sample
+# with both readings.
+# shellcheck disable=SC2317
+sched_samples_est_reset() {
+    awk -v ph="$2" -v margin="$3" -v maxi="$4" '
+        $1 == "SAMPLE" {
+            p = ""; t = ""; u = ""; e = ""
+            for (i = 2; i <= NF; i++) {
+                split($i, kv, "=")
+                if (kv[1] == "phase") p = kv[2]
+                else if (kv[1] == "t_ms") t = kv[2]
+                else if (kv[1] == "util") u = kv[2]
+                else if (kv[1] == "est") e = kv[2]
+            }
+            if (p != ph || u !~ /^[0-9]+$/ || e !~ /^[0-9]+$/) next
+            seen = 1
+            if (n >= 1 && n <= maxi + 0 && e + margin >= prev + 0) {
+                printf "t_ms=%s value=%s util_before=%s activation=%d\n", t, e, prev, n
+                exit
+            }
+            prev = u
+            n++
+        }
+        END { exit !seen }' "$1"
+}
+
+# sched_samples_util_est_held <client-output> <phase> <from-ms> <until-ms> <margin>
+# Over the sched_load_client.py "SAMPLE phase=<phase>" lines from <from-ms>
+# to <until-ms> that carry util, est and run (se.avg.runnable_avg), count
+# those at which util_est_update() (kernel/sched/fair.c) would hold a
+# decreasing EWMA: est is at least <margin> above util, yet runnable_avg is
+# more than <margin> above util ("skip updates of EWMA if we cannot grant
+# that thread got all CPU time it wanted"). Print "checked=<n> held=<n>
+# first_t_ms=<ms> first_util=<u> first_run=<r> first_est=<e>" ("-" when
+# none is held). Returns 1 when no sample carries all three readings.
+# shellcheck disable=SC2317
+sched_samples_util_est_held() {
+    awk -v ph="$2" -v from="$3" -v until="$4" -v margin="$5" '
+        $1 == "SAMPLE" {
+            p = ""; t = ""; u = ""; e = ""; r = ""
+            for (i = 2; i <= NF; i++) {
+                split($i, kv, "=")
+                if (kv[1] == "phase") p = kv[2]
+                else if (kv[1] == "t_ms") t = kv[2]
+                else if (kv[1] == "util") u = kv[2]
+                else if (kv[1] == "est") e = kv[2]
+                else if (kv[1] == "run") r = kv[2]
+            }
+            if (p != ph || t + 0 < from + 0 || t + 0 > until + 0) next
+            if (u !~ /^[0-9]+$/ || e !~ /^[0-9]+$/ || r !~ /^[0-9]+$/) next
+            n++
+            if (e - u >= margin + 0 && u + margin < r + 0) {
+                if (!held) { ft = t; fu = u; fr = r; fe = e }
+                held++
+            }
+        }
+        END {
+            if (n == 0) exit 1
+            if (!held) { ft = "-"; fu = "-"; fr = "-"; fe = "-" }
+            printf "checked=%d held=%d first_t_ms=%s first_util=%s first_run=%s first_est=%s\n", n, held + 0, ft, fu, fr, fe
+        }' "$1"
+}
+
+# PELT time response. util_avg of a scheduling entity is a geometric series
+# over 1024 us PELT periods with y^32 = 1/2 (LOAD_AVG_PERIOD, decay_load()
+# and accumulate_sum() in kernel/sched/pelt.c): while it runs it climbs
+# toward 1024, while it does not it decays toward 0, with a half-life of
+# 32 periods (32.768 ms) of PELT time. A running rq's PELT clock advances by
+# the wall time scaled by arch_scale_cpu_capacity() / 1024 and
+# arch_scale_freq_capacity() / 1024 (update_rq_clock_pelt() in
+# kernel/sched/pelt.h, applied through update_load_avg()); an idle rq syncs
+# it back to the task clock, so idle time decays at wall-clock rate.
+# The helpers below step that series in 0.1 ms of PELT time with the factor
+# 2^(-0.1 / 32.768) = 0.99788691838, so they need no awk math library
+# (busybox awk may be built without one).
+
+# sched_pelt_ramp_ms <from> <to> <rate>
+# Print, in ms with one decimal, the wall time util_avg of an always-running
+# entity needs to climb from <from> to <to> when its rq's PELT clock runs at
+# <rate> (0 < rate <= 1) of wall time: 32.768 * log2((1024 - from) /
+# (1024 - to)) / rate. Returns 1 for from >= to, to >= 1024 or a rate
+# outside (0, 1].
+# shellcheck disable=SC2317
+sched_pelt_ramp_ms() {
+    awk -v a="$1" -v b="$2" -v r="$3" 'BEGIN {
+        if (a !~ /^[0-9]+(\.[0-9]+)?$/ || b !~ /^[0-9]+(\.[0-9]+)?$/ || r !~ /^[0-9]*\.?[0-9]+$/) exit 1
+        a += 0; b += 0; r += 0
+        if (a >= b || b >= 1024 || r <= 0 || r > 1) exit 1
+        gap = 1024 - a
+        for (n = 0; gap > 1024 - b && n < 200000; n++) gap *= 0.99788691838
+        if (gap > 1024 - b) exit 1
+        printf "%.1f\n", n * 0.1 / r
+    }'
+}
+
+# sched_pelt_decay_ms <from> <to> [floor]
+# Print, in ms with one decimal, the time util_avg needs to decay from
+# <from> to <to> toward a steady value [floor] (default 0, the average a
+# periodic light load keeps), at wall-clock PELT rate: 32.768 *
+# log2((from - floor) / (to - floor)). Returns 1 unless floor < to < from.
+# shellcheck disable=SC2317
+sched_pelt_decay_ms() {
+    awk -v a="$1" -v b="$2" -v f="${3:-0}" 'BEGIN {
+        if (a !~ /^[0-9]+(\.[0-9]+)?$/ || b !~ /^[0-9]+(\.[0-9]+)?$/ || f !~ /^[0-9]+(\.[0-9]+)?$/) exit 1
+        a += 0; b += 0; f += 0
+        if (!(f < b && b < a)) exit 1
+        gap = a - f
+        for (n = 0; gap > b - f && n < 200000; n++) gap *= 0.99788691838
+        if (gap > b - f) exit 1
+        printf "%.1f\n", n * 0.1
+    }'
+}
+
+# sched_util_est_decay_ms <from> <to> <floor> <period-ms>
+# Print the time, a multiple of <period-ms>, at which util_est of a task
+# that wakes every <period-ms> falls from <from> to at most <to>, while its
+# util_avg decays from <from> toward <floor> (sched_pelt_decay_ms). Replays
+# util_est_update() (kernel/sched/fair.c) at every sleeping dequeue: the
+# first one after the busy phase resets the EWMA to util_avg, each later one
+# moves it a quarter of the way down (UTIL_EST_WEIGHT_SHIFT 2) unless it is
+# within UTIL_EST_MARGIN (1024 / 100) of util_avg. A sample at the start of
+# an activation shows the value of the previous dequeue. Returns 1 for
+# invalid input or when util_est does not get there in 1000 periods.
+# shellcheck disable=SC2317
+sched_util_est_decay_ms() {
+    awk -v a="$1" -v b="$2" -v f="$3" -v p="$4" 'BEGIN {
+        if (a !~ /^[0-9]+(\.[0-9]+)?$/ || b !~ /^[0-9]+(\.[0-9]+)?$/ || f !~ /^[0-9]+(\.[0-9]+)?$/ || p !~ /^[0-9]+(\.[0-9]+)?$/) exit 1
+        a += 0; b += 0; f += 0; p += 0
+        if (!(f < b && b < a) || p <= 0) exit 1
+        step = 1
+        for (i = 0; i < int(p * 10 + 0.5); i++) step *= 0.99788691838
+        est = a
+        gap = a - f
+        for (k = 1; k <= 1000; k++) {
+            if (est <= b) { printf "%.1f\n", k * p; exit 0 }
+            gap *= step
+            d = int(f + gap)
+            if (est - d >= 10) est = int((est * 4 - (est - d)) / 4)
+        }
+        exit 1
+    }'
+}
+
+# sched_feature_state <name> [debugfs-root]
+# Print "enabled", "disabled" or "unknown" for a scheduler feature in
+# <debugfs-root>/sched/features (default root /sys/kernel/debug), which
+# lists NO_<name> for a disabled feature (sched_feat_show(),
+# kernel/sched/debug.c). Returns 0 when enabled, 1 when disabled, 2 when the
+# file is unreadable (debugfs not mounted, not root) or lacks the name.
+# shellcheck disable=SC2317
+sched_feature_state() {
+    sfs_list=$(cat "${2:-/sys/kernel/debug}/sched/features" 2>/dev/null) || sfs_list=""
+    for sfs_f in $sfs_list; do
+        if [ "$sfs_f" = "$1" ]; then
+            printf 'enabled\n'
+            return 0
+        fi
+        if [ "$sfs_f" = "NO_$1" ]; then
+            printf 'disabled\n'
+            return 1
+        fi
+    done
+    printf 'unknown\n'
+    return 2
 }
 
 # sched_kpi_summary <kpi-file> <key>...
