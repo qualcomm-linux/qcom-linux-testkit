@@ -2029,37 +2029,57 @@ perf_path_fstype() {
     path_fs_type "$ppf_dir" 2>/dev/null || echo "unknown"
 }
 
+# perf_is_tmpfs_path <path>
+# Return 0 when <path> is not on a file system backed by a storage device:
+# tmpfs or ramfs (RAM), overlay, squashfs, or a type that cannot be read.
+# These are the types storage_target_describe rejects for storage I/O.
 perf_is_tmpfs_path() {
-    p=$1
-    fs=$(perf_path_fstype "$p")
-    case "$fs" in
-        tmpfs|ramfs) return 0 ;;
+    case "$(perf_path_fstype "$1")" in
+        tmpfs|ramfs|overlay|squashfs|unknown) return 0 ;;
     esac
     return 1
 }
 
-# Choose a writable directory that is NOT on tmpfs/ramfs.
-# Echoes chosen dir (creates it).
-perf_pick_fileio_dir() {
-    # Candidates (prefer real disk)
-    for d in \
-        "/var/tmp/sysbench_fileio" \
-        "/root/sysbench_fileio" \
-        "/home/root/sysbench_fileio" \
-        "/sysbench_fileio"
-    do
-        mkdir -p "$d" 2>/dev/null || continue
-        if ! perf_is_tmpfs_path "$d"; then
-            echo "$d"
+# perf_storage_dir_pick NEED-KB DIR...
+# Pick the first DIR that is on a storage file system (not one that
+# perf_is_tmpfs_path rejects; symlinks are followed, a relative DIR is taken
+# from the current directory) and whose nearest existing directory is writable
+# with at least NEED-KB free (dir_free_kb; a DIR whose free space df cannot
+# report is accepted). DIR need not exist and is not created. Sets
+# PERF_STORAGE_DIR to it and returns 0. Returns 1 when no DIR qualifies;
+# PERF_STORAGE_DIR_WHY then lists each DIR with the reason it was passed
+# over, for the caller's log or SKIP line.
+# shellcheck disable=SC2034 # PERF_STORAGE_DIR is read by callers.
+perf_storage_dir_pick() {
+    psdp_need=$1
+    shift
+    PERF_STORAGE_DIR=""
+    PERF_STORAGE_DIR_WHY=""
+    for psdp_dir in "$@"; do
+        [ -n "$psdp_dir" ] || continue
+        psdp_fs=$(perf_path_fstype "$psdp_dir")
+        psdp_why=""
+        perf_is_tmpfs_path "$psdp_dir" && psdp_why="on $psdp_fs"
+        if [ -z "$psdp_why" ]; then
+            psdp_base=$psdp_dir
+            while [ ! -d "$psdp_base" ]; do
+                psdp_next=${psdp_base%/*}
+                [ "$psdp_next" != "$psdp_base" ] || psdp_next=.
+                psdp_base=${psdp_next:-/}
+            done
+            if [ ! -w "$psdp_base" ]; then
+                psdp_why="$psdp_base is not writable"
+            elif psdp_free=$(dir_free_kb "$psdp_base") && [ "$psdp_free" -lt "$psdp_need" ]; then
+                psdp_why="$psdp_fs with $((psdp_free / 1024)) MiB free"
+            fi
+        fi
+        if [ -z "$psdp_why" ]; then
+            PERF_STORAGE_DIR=$psdp_dir
             return 0
         fi
+        PERF_STORAGE_DIR_WHY="${PERF_STORAGE_DIR_WHY:+$PERF_STORAGE_DIR_WHY; }$psdp_dir: $psdp_why"
     done
-
-    # Last resort (will be tmpfs on many systems)
-    d="/tmp/sysbench_fileio"
-    mkdir -p "$d" 2>/dev/null || true
-    echo "$d"
-    return 0
+    return 1
 }
 
 # Sysbench default threads is 1. Only pass --threads for non-1 to keep behavior consistent.
