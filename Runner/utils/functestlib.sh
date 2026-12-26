@@ -12086,6 +12086,15 @@ systemd_service_exists() {
     systemctl cat "$svc" >/dev/null 2>&1
 }
 
+# unix_socket_listening <path>
+# Returns 0 when a Unix stream socket bound to <path> is in the listening
+# state in /proc/net/unix, 1 when it is not, 2 when /proc/net/unix is not
+# readable. A socket file alone can be stale, so the listen state is checked.
+unix_socket_listening() {
+    [ -r /proc/net/unix ] || return 2
+    awk -v path="$1" '$4 == "00010000" && $8 == path { found = 1 } END { exit !found }' /proc/net/unix
+}
+
 # Print the first existing systemd service/unit from the supplied candidates.
 systemd_service_first_existing() {
     for svc in "$@"; do
@@ -21601,6 +21610,43 @@ process_saved_alive() {
     done)
     [ -z "$psa_list" ] || psa_n=$(printf '%s\n' "$psa_list" | awk 'END { print NR }')
     printf '%s\n' "$psa_n"
+}
+
+# process_stop_saved <saved-list> <grace-seconds>
+# Send TERM to every live "<pid> <starttime>" line of <saved-list> (from
+# process_descendants), wait up to <grace-seconds> for them to exit, then
+# send KILL to the ones left and wait up to one more second. Sets
+# PROCESS_STOP_LEFTOVER to the number still running after TERM and the
+# grace time. Returns 1 when one is still running after KILL.
+process_stop_saved() {
+    PROCESS_STOP_LEFTOVER=0
+    [ -n "$1" ] || return 0
+    process_kill_saved TERM "$1"
+    # Poll every 0.05 s, or every second when sleep takes no fractions
+    # (some BusyBox builds), so the waits keep their length either way.
+    pss_step=0.05
+    pss_per_second=20
+    if ! sleep 0.05 2>/dev/null; then
+        pss_step=1
+        pss_per_second=1
+    fi
+    pss_deadline=$(( ${2:-5} * pss_per_second ))
+    pss_i=0
+    while :; do
+        PROCESS_STOP_LEFTOVER=$(process_saved_alive "$1")
+        [ "$PROCESS_STOP_LEFTOVER" -gt 0 ] || return 0
+        [ "$pss_i" -lt "$pss_deadline" ] || break
+        sleep "$pss_step"
+        pss_i=$((pss_i + 1))
+    done
+    process_kill_saved KILL "$1"
+    pss_i=0
+    while :; do
+        [ "$(process_saved_alive "$1")" -gt 0 ] || return 0
+        [ "$pss_i" -lt "$pss_per_second" ] || return 1
+        sleep "$pss_step"
+        pss_i=$((pss_i + 1))
+    done
 }
 
 # memory_load_workers_start <bandwidth|latency|chase> <seconds> <workers> <size-MiB> <dir> [cpu-list]

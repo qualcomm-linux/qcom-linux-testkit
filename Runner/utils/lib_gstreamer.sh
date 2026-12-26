@@ -4243,6 +4243,14 @@ gstreamer_imsdk_gpu_state() {
 
 # ==================== Pipeline log parsing and raw frame checks ====================
 
+# gstreamer_log_first_error <log>
+# Prints the first bus error, negotiation failure or crash that a
+# gst-launch-1.0 log reports, empty when there is none. GL and EGL loader
+# warnings are not matched because they do not stop a pipeline.
+gstreamer_log_first_error() {
+  grep -m 1 -E '^ERROR:|^WARNING: erroneous pipeline|ERROR: from element|not-negotiated|Segmentation fault|Caught SIG' "$1" 2>/dev/null
+}
+
 # gstreamer_run_finite_pipeline <timeout> <log> <pipeline>
 # Runs a pipeline that ends by itself (num-buffers) with gst-launch-1.0
 # GSTLAUNCHFLAGS, bounded by <timeout> seconds, and writes its output to
@@ -4255,7 +4263,7 @@ gstreamer_run_finite_pipeline() {
   GSTREAMER_RUN_REASON=""
   gstreamer_run_gstlaunch_timeout "$1" "$3" >"$2" 2>&1
   grfp_rc=$?
-  grfp_err=$(grep -m 1 -E '^ERROR:|^WARNING: erroneous pipeline|ERROR: from element|not-negotiated|Segmentation fault|Caught SIG' "$2" 2>/dev/null)
+  grfp_err=$(gstreamer_log_first_error "$2")
   if gstreamer_bounded_timed_out "$grfp_rc"; then
     GSTREAMER_RUN_REASON="did not finish within $1s (hung or too slow)${grfp_err:+, $grfp_err}"
     return 1
@@ -4499,12 +4507,13 @@ gstreamer_vtransform_operation() {
   return 0
 }
 
-# gstreamer_kernel_window_faults <mark> <out-dir> <what>
+# gstreamer_kernel_window_faults <mark> <out-dir> <what> [module-ere]
 # Checks the kernel log written since kernel_log_mark printed <mark> for
-# faults of the GPU and dma-buf paths that GStreamer hardware elements use:
+# faults of the GPU and dma-buf paths that GStreamer hardware elements use,
+# or of the drivers matched by [module-ere] when it is given:
 # msm/KGSL GPU fault, page-fault and hang reports (gpu_kernel_log_faults from
 # lib_display.sh, when sourced) and oops, BUG and WARNING blocks attributed to
-# the GPU, GEM or dma-buf code (kernel_fault_report, which logs faults of
+# the GPU, GEM or dma-buf code or [module-ere] (kernel_fault_report, which logs faults of
 # other drivers as a warning without counting them). The window is saved as
 # <out-dir>/kernel_window.log. Returns 0 when a fault was found, with
 # GSTREAMER_FAULT_REASON set to the first fault line, 1 when the window is
@@ -4525,12 +4534,600 @@ gstreamer_kernel_window_faults() {
     GSTREAMER_FAULT_REASON="GPU fault logged during $3: $(printf '%s\n' "$gkwf_gpu" | head -n 1 | cut -c1-200)"
     return 0
   fi
-  kernel_fault_report "$gkwf_window" 'msm_gpu|adreno|a[2-8]xx_|msm_gem|kgsl|dma_buf|dma-buf|dma_heap' "$2" "$3"
+  gkwf_ere=${4:-'msm_gpu|adreno|a[2-8]xx_|msm_gem|kgsl|dma_buf|dma-buf|dma_heap'}
+  kernel_fault_report "$gkwf_window" "$gkwf_ere" "$2" "$3"
   gkwf_rc=$?
   if [ "$gkwf_rc" -eq 0 ]; then
-    GSTREAMER_FAULT_REASON="kernel fault in the GPU or dma-buf path during $3: $(grep -m 1 -E "$KERNEL_FAULT_HEADER_ERE" "$2/kernel-faults.log" 2>/dev/null | cut -c1-200)"
+    GSTREAMER_FAULT_REASON="kernel fault in the exercised driver path during $3: $(grep -m 1 -E "$KERNEL_FAULT_HEADER_ERE" "$2/kernel-faults.log" 2>/dev/null | cut -c1-200)"
     return 0
   fi
   [ "$gkwf_rc" -eq 2 ] && return 2
   return 1
+}
+
+# gstreamer_run_live_pipeline <seconds> <log> <pipeline>
+# Runs a live pipeline (one that never ends by itself, such as a camera
+# source) for <seconds>, then interrupts it so that gst-launch-1.0 -e drains
+# it to EOS. Returns 0 when the pipeline ran for the whole time, stopped on
+# the interrupt, reached EOS and logged no error. Sets GSTREAMER_RUN_REASON.
+# shellcheck disable=SC2034 # GSTREAMER_RUN_REASON is read by the caller.
+gstreamer_run_live_pipeline() {
+  GSTREAMER_RUN_REASON=""
+  gstreamer_run_gstlaunch_timeout "$1" "$3" >"$2" 2>&1
+  grlp_rc=$?
+  grlp_err=$(gstreamer_log_first_error "$2")
+  if ! gstreamer_bounded_timed_out "$grlp_rc"; then
+    GSTREAMER_RUN_REASON="gst-launch-1.0 stopped by itself with exit $grlp_rc before the ${1}s run ended${grlp_err:+, $grlp_err}"
+    return 1
+  fi
+  if [ "${GST_BOUNDED_RAW_RC:-}" != "124" ]; then
+    GSTREAMER_RUN_REASON="did not stop within ${GST_KILL_GRACE}s of the interrupt and was killed (exit ${GST_BOUNDED_RAW_RC:-unknown})${grlp_err:+, $grlp_err}"
+    return 1
+  fi
+  if [ -n "$grlp_err" ]; then
+    GSTREAMER_RUN_REASON="logged: $grlp_err"
+    return 1
+  fi
+  if ! grep -q 'Got EOS from element' "$2" 2>/dev/null; then
+    GSTREAMER_RUN_REASON="did not drain to EOS after the interrupt"
+    return 1
+  fi
+  return 0
+}
+
+# gstreamer_log_stream_stats <log> <element-name>
+# Reads the buffers that "identity name=<element-name> silent=false" reported
+# in a gst-launch-1.0 -v log. Sets GSTREAMER_STREAM_FRAMES (buffers seen),
+# GSTREAMER_STREAM_FPS (rate from the first and last buffer timestamps),
+# GSTREAMER_STREAM_MAX_GAP_MS (largest step between consecutive timestamps)
+# and GSTREAMER_STREAM_MIN_BYTES (smallest buffer). Returns 1 when fewer than
+# two timestamped buffers were seen, the rate is then 0.
+# shellcheck disable=SC2034 # The GSTREAMER_STREAM_* values are read by the caller.
+gstreamer_log_stream_stats() {
+  glss_out=$(grep -E "[:/][A-Za-z0-9_]+:$2: last-message = chain" "$1" 2>/dev/null | awk '
+    {
+      n++
+      if (match($0, /\([0-9]+ bytes/)) {
+        b = substr($0, RSTART + 1, RLENGTH - 7) + 0
+        if (minb == "" || b < minb) minb = b
+      }
+      if (match($0, /pts: [0-9]+:[0-9]+:[0-9.]+/)) {
+        split(substr($0, RSTART + 5, RLENGTH - 5), t, ":")
+        p = t[1] * 3600 + t[2] * 60 + t[3]
+        if (np > 0) { g = p - last; if (g > maxg) maxg = g } else first = p
+        last = p
+        np++
+      }
+    }
+    END {
+      fps = (np > 1 && last > first) ? (np - 1) / (last - first) : 0
+      printf "%d %.3f %.1f %d %d\n", n, fps, maxg * 1000, minb, np
+    }')
+  # shellcheck disable=SC2086 # glss_out is five numbers produced above.
+  set -- $glss_out
+  GSTREAMER_STREAM_FRAMES=${1:-0}
+  GSTREAMER_STREAM_FPS=${2:-0}
+  GSTREAMER_STREAM_MAX_GAP_MS=${3:-0}
+  GSTREAMER_STREAM_MIN_BYTES=${4:-0}
+  [ "${5:-0}" -ge 2 ]
+}
+
+# CAMX request manager device that the camera service unit requires.
+GSTREAMER_QMMF_DEVICE=/dev/cam_req_mgr
+
+# gstreamer_qmmf_server_identity <scratch-file>
+# Sets GSTREAMER_QMMF_IDENTITY to "MainPID=<pid> NRestarts=<n>" of the camera
+# service unit GSTREAMER_QMMF_SERVER, read with a bounded systemctl show into
+# <scratch-file>, so a crash that systemd restarts can be detected.
+# Returns 1 when the main PID could not be read (show failed or timed out,
+# or no main process), the value is then not an identity.
+# shellcheck disable=SC2034 # GSTREAMER_QMMF_IDENTITY is read by the caller.
+gstreamer_qmmf_server_identity() {
+  systemd_service_show "$GSTREAMER_QMMF_SERVER" "$1" 10 --property=MainPID --property=NRestarts >/dev/null 2>&1
+  gqsi_pid=$(sed -n 's/^MainPID=//p' "$1" 2>/dev/null | head -n 1)
+  GSTREAMER_QMMF_IDENTITY="MainPID=$gqsi_pid NRestarts=$(sed -n 's/^NRestarts=//p' "$1" 2>/dev/null | head -n 1)"
+  case "$gqsi_pid" in
+    ''|0) return 1 ;;
+  esac
+  return 0
+}
+
+# gstreamer_qmmf_server_healthy <server-socket>
+# Checks after a test run that the camera service is still the process
+# gstreamer_qmmf_camera_ready found (same main PID and restart count, not
+# checked with a warning when systemctl show fails) and that
+# <server-socket> is still listening. Sets GSTREAMER_SERVER_REASON.
+# Returns 0 when healthy, 1 when it restarted or stopped listening.
+# shellcheck disable=SC2034 # GSTREAMER_SERVER_REASON is read by the caller.
+gstreamer_qmmf_server_healthy() {
+  GSTREAMER_SERVER_REASON=""
+  gqsh_now=""
+  if [ -z "$GSTREAMER_QMMF_SERVER_IDENTITY" ]; then
+    log_warn "The main PID of $GSTREAMER_QMMF_SERVER was not readable before the run, a restart during the run is not checked"
+  elif gstreamer_qmmf_server_identity "$GSTREAMER_QMMF_IDENTITY_FILE"; then
+    gqsh_now=$GSTREAMER_QMMF_IDENTITY
+    log_info "Camera service after the run: $gqsh_now (before: $GSTREAMER_QMMF_SERVER_IDENTITY)"
+  elif [ "${SYSTEMD_SERVICE_SHOW_STATUS:-1}" -eq 0 ]; then
+    GSTREAMER_SERVER_REASON="$GSTREAMER_QMMF_SERVER has no main process after the run ($GSTREAMER_QMMF_SERVER_IDENTITY before, $GSTREAMER_QMMF_IDENTITY after), see 'journalctl -u $GSTREAMER_QMMF_SERVER'"
+    return 1
+  else
+    log_warn "The main PID of $GSTREAMER_QMMF_SERVER is not readable after the run (systemctl show status ${SYSTEMD_SERVICE_SHOW_STATUS:-?}, timed out ${SYSTEMD_SERVICE_SHOW_TIMED_OUT:-?}), checking only its socket"
+  fi
+  if [ -n "$gqsh_now" ] && [ "$gqsh_now" != "$GSTREAMER_QMMF_SERVER_IDENTITY" ]; then
+    GSTREAMER_SERVER_REASON="$GSTREAMER_QMMF_SERVER restarted or stopped during the run ($GSTREAMER_QMMF_SERVER_IDENTITY before, $gqsh_now after), see 'journalctl -u $GSTREAMER_QMMF_SERVER'"
+    return 1
+  fi
+  unix_socket_listening "$1"
+  case $? in
+    0) log_info "Camera service is still listening on $1" ;;
+    2) log_warn "/proc/net/unix is not readable, the listening state of $1 after the run is not checked" ;;
+    *) GSTREAMER_SERVER_REASON="$GSTREAMER_QMMF_SERVER stopped listening on $1 during the run, see 'journalctl -u $GSTREAMER_QMMF_SERVER'"
+       return 1 ;;
+  esac
+  return 0
+}
+
+# gstreamer_qmmf_camera_declared
+# Returns 0 when the device tree declares an enabled CAMX request manager
+# (compatible qcom,cam-req-mgr), so this board is meant to have a camera.
+# Sets GSTREAMER_QMMF_DT_NODE to the first such node and GSTREAMER_QMMF_MODULES
+# to the loaded CAMX kernel modules (names starting with camera, camx or
+# cam_, or "none"), the evidence for a FAIL when the camera stack is then
+# not usable.
+# shellcheck disable=SC2034 # The GSTREAMER_QMMF_* values are read by the caller.
+gstreamer_qmmf_camera_declared() {
+  GSTREAMER_QMMF_DT_NODE=$(dt_list_compatible_nodes qcom,cam-req-mgr 2>/dev/null | head -n 1)
+  # CAMX modules (camera, camx, cam_*), not camera clock controllers (camcc_*).
+  GSTREAMER_QMMF_MODULES=$(awk '$1 ~ /^(camera|camx|cam_)/ { printf "%s%s", sep, $1; sep = " " }' /proc/modules 2>/dev/null)
+  [ -n "$GSTREAMER_QMMF_MODULES" ] || GSTREAMER_QMMF_MODULES=none
+  [ -n "$GSTREAMER_QMMF_DT_NODE" ]
+}
+
+# gstreamer_qmmf_need_camera <require 0|1> <install 0|1> <inspect-file> <server-socket> <wait-seconds> <format>...
+# Readiness gate of the qtiqmmfsrc suites: runs gstreamer_qmmf_camera_ready
+# and finishes the test when the camera is not usable. A missing element,
+# service unit or camera (no qcom,cam-req-mgr device tree node) is SKIP (FAIL
+# with <require> 1). A declared camera whose kernel stack is not usable, a
+# service that cannot be started, a hanging probe or a broken install is FAIL. Every
+# <format> must be in the qtiqmmfsrc source pad template, else FAIL.
+gstreamer_qmmf_need_camera() {
+  gqnc_require=$1
+  shift
+  gstreamer_qmmf_camera_ready "$1" "$2" "$3" "$4"
+  case $? in
+    0) ;;
+    1|3|7) test_result_finish_unavailable "$gqnc_require" "$GSTREAMER_READY_REASON" ;;
+    *) test_result_finish FAIL "$GSTREAMER_READY_REASON" ;;
+  esac
+  shift 4
+  for gqnc_fmt in "$@"; do
+    case "$GSTREAMER_QMMF_FORMATS" in
+      *" $gqnc_fmt "*) ;;
+      *) test_result_finish FAIL "$gqnc_fmt is not in the qtiqmmfsrc source pad template (offers:$GSTREAMER_QMMF_FORMATS)" ;;
+    esac
+  done
+}
+
+# gstreamer_qmmf_camera_ready <install 0|1> <inspect-file> <server-socket> <wait-seconds>
+# Checks that qtiqmmfsrc can reach the camera service. The qti-cam-server or
+# cam-server unit must exist and be active and <server-socket> must be
+# listening within <wait-seconds>. An inactive server is started only when
+# the CAMX request manager device (GSTREAMER_QMMF_DEVICE) exists, it must
+# then become active, and GSTREAMER_QMMF_SERVER_STARTED is set to its unit
+# name so the caller can stop it again. GSTREAMER_QMMF_SERVER_IDENTITY
+# records its main PID and restart count for gstreamer_qmmf_server_healthy. Then qtiqmmfsrc must be installed (installed from the full
+# IMSDK package set on desktop distributions when <install> is 1) and its
+# source pad formats are read with gst-inspect-1.0 into <inspect-file>. Sets GSTREAMER_QMMF_FORMATS (those formats),
+# GSTREAMER_QMMF_SERVER and GSTREAMER_READY_REASON.
+# Returns 0 ready, 1 qtiqmmfsrc not installed, 2 install failed, 3 camera
+# service not installed, 4 the service could not be started or never
+# listened, 5 gst-inspect-1.0 qtiqmmfsrc failed, 6 the qtiqmmfsrc probe hangs,
+# 7 the camera stack does not apply to this board (no request manager
+# device, or systemd skipped the unit by its start condition, and the device
+# tree declares no enabled qcom,cam-req-mgr node), 8 the device tree declares
+# the CAMX request manager but its device is missing or systemd skipped the
+# unit by its start condition (a broken camera kernel stack).
+# shellcheck disable=SC2034 # The GSTREAMER_QMMF_* values are read by the caller.
+gstreamer_qmmf_camera_ready() {
+  GSTREAMER_READY_REASON=""
+  GSTREAMER_QMMF_SERVER=""
+  GSTREAMER_QMMF_SERVER_STARTED=""
+  GSTREAMER_QMMF_FORMATS=""
+  GSTREAMER_QMMF_SERVER_IDENTITY=""
+  GSTREAMER_QMMF_SERVER=$(systemd_service_first_existing qti-cam-server.service cam-server.service 2>/dev/null)
+  if [ -z "$GSTREAMER_QMMF_SERVER" ]; then
+    GSTREAMER_READY_REASON="camera service unit (qti-cam-server.service or cam-server.service) is not installed, use the Config 2/overlay image with camera-service"
+    return 3
+  fi
+  if ! systemd_service_is_active "$GSTREAMER_QMMF_SERVER"; then
+    # The unit requires the CAMX request manager device and has a start
+    # condition that a video node is bound to a camera driver. Without them
+    # the camera stack does not apply to this board, and starting the unit
+    # would only wait for the device job to time out.
+    if [ ! -e "$GSTREAMER_QMMF_DEVICE" ]; then
+      if gstreamer_qmmf_camera_declared; then
+        GSTREAMER_READY_REASON="$GSTREAMER_QMMF_DEVICE does not exist although the device tree declares the CAMX request manager ($GSTREAMER_QMMF_DT_NODE), the CAMX camera kernel module did not load or bind (camera modules loaded: $GSTREAMER_QMMF_MODULES), check 'dmesg | grep -i cam' and that the camx kernel module matches the running kernel"
+        return 8
+      fi
+      GSTREAMER_READY_REASON="$GSTREAMER_QMMF_SERVER is installed but $GSTREAMER_QMMF_DEVICE does not exist and the device tree declares no enabled qcom,cam-req-mgr node, this board has no CAMX camera"
+      return 7
+    fi
+    log_info "$GSTREAMER_QMMF_SERVER is not active, starting it"
+    systemd_service_start_safe "$GSTREAMER_QMMF_SERVER"
+    gqcr_start=$?
+    if [ "$gqcr_start" -ne 0 ] || ! systemd_service_is_active "$GSTREAMER_QMMF_SERVER"; then
+      systemd_service_show "$GSTREAMER_QMMF_SERVER" "$2.server.txt" 10 --property=ActiveState --property=SubState --property=Result --property=ConditionResult >/dev/null 2>&1
+      gqcr_result=$(sed -n 's/^Result=//p' "$2.server.txt" 2>/dev/null | head -n 1)
+      gqcr_state="ActiveState=${SYSTEMD_SERVICE_ACTIVE_STATE:-?} SubState=${SYSTEMD_SERVICE_SUB_STATE:-?} Result=${gqcr_result:-?} ConditionResult=${SYSTEMD_SERVICE_CONDITION_RESULT:-?}"
+      log_info "$GSTREAMER_QMMF_SERVER after start (systemctl start status $gqcr_start): $gqcr_state"
+      if [ "$gqcr_result" = exec-condition ] || [ "$SYSTEMD_SERVICE_CONDITION_RESULT" = no ]; then
+        if gstreamer_qmmf_camera_declared; then
+          GSTREAMER_READY_REASON="$GSTREAMER_QMMF_SERVER was skipped by its start condition ($gqcr_state) although the device tree declares the CAMX request manager ($GSTREAMER_QMMF_DT_NODE) and $GSTREAMER_QMMF_DEVICE exists, no video node is bound to the CAMX driver (camera modules loaded: $GSTREAMER_QMMF_MODULES), check 'dmesg | grep -i cam' and the camera sensor DT nodes"
+          return 8
+        fi
+        GSTREAMER_READY_REASON="$GSTREAMER_QMMF_SERVER was skipped by its start condition ($gqcr_state) and the device tree declares no enabled qcom,cam-req-mgr node, this board has no CAMX camera"
+        return 7
+      fi
+      systemd_service_status_log "$GSTREAMER_QMMF_SERVER status" "$2.server.txt" "$GSTREAMER_QMMF_SERVER" >/dev/null 2>&1
+      sed -n '1,25p' "$2.server.txt" 2>/dev/null | sed 's/^/[cam-server] /'
+      GSTREAMER_READY_REASON="$GSTREAMER_QMMF_SERVER did not become active after 'systemctl start' (status $gqcr_start, $gqcr_state), see $2.server.txt and 'journalctl -u $GSTREAMER_QMMF_SERVER'"
+      return 4
+    fi
+    GSTREAMER_QMMF_SERVER_STARTED="$GSTREAMER_QMMF_SERVER"
+  fi
+  gqcr_waited=0
+  while :; do
+    unix_socket_listening "$3"
+    gqcr_listen=$?
+    [ "$gqcr_listen" -eq 0 ] && break
+    if [ "$gqcr_listen" -eq 2 ]; then
+      log_warn "/proc/net/unix is not readable, accepting $GSTREAMER_QMMF_SERVER as active without checking $3"
+      break
+    fi
+    if [ "$gqcr_waited" -ge "$4" ]; then
+      GSTREAMER_READY_REASON="$GSTREAMER_QMMF_SERVER is active but $3 was not listening after ${4}s, see 'journalctl -u $GSTREAMER_QMMF_SERVER'"
+      return 4
+    fi
+    sleep 1
+    gqcr_waited=$((gqcr_waited + 1))
+  done
+  GSTREAMER_QMMF_IDENTITY_FILE="$2.identity.txt"
+  if gstreamer_qmmf_server_identity "$GSTREAMER_QMMF_IDENTITY_FILE"; then
+    GSTREAMER_QMMF_SERVER_IDENTITY=$GSTREAMER_QMMF_IDENTITY
+  else
+    log_warn "The main PID of $GSTREAMER_QMMF_SERVER is not readable ($GSTREAMER_QMMF_IDENTITY, systemctl show status ${SYSTEMD_SERVICE_SHOW_STATUS:-?}), a restart during the run cannot be detected"
+  fi
+  log_info "Camera service $GSTREAMER_QMMF_SERVER is active (${GSTREAMER_QMMF_SERVER_IDENTITY:-main PID unknown}), $3 is listening"
+  # qtiqmmfsrc builds its plugin and pad templates from the capabilities the camera
+  # service reports, so the element is looked up only once the service is up.
+  gstreamer_imsdk_ensure_elements "$1" imsdk-plugins qtiqmmfsrc
+  case $? in
+    0) ;;
+    1) GSTREAMER_READY_REASON="GStreamer element qtiqmmfsrc is not installed, it needs the Config 2/overlay image with camera support (gst-plugins-imsdk-prop) or the full IMSDK package set (imsdk-plugins) on Debian or Ubuntu"
+       return 1 ;;
+    3) GSTREAMER_READY_REASON="$GSTREAMER_ELEMENTS_REASON"
+       return 6 ;;
+    *) GSTREAMER_READY_REASON="$GSTREAMER_ELEMENTS_REASON"
+       return 2 ;;
+  esac
+  gstreamer_inspect_to_file qtiqmmfsrc "$2"
+  gqcr_rc=$?
+  if [ "$gqcr_rc" -ne "$GST_ELEM_OK" ]; then
+    if [ "$gqcr_rc" -eq "$GST_ELEM_TIMEOUT" ]; then
+      GSTREAMER_READY_REASON="gst-inspect-1.0 qtiqmmfsrc did not complete within ${GST_PROBE_TIMEOUT}s"
+    else
+      GSTREAMER_READY_REASON="gst-inspect-1.0 qtiqmmfsrc failed: $(gstreamer_inspect_reason "$2" || echo "no message, see $2")"
+    fi
+    return 5
+  fi
+  GSTREAMER_QMMF_FORMATS=" $(gstreamer_inspect_formats "$2" SRC | tr '\n' ' ') "
+  log_info "qtiqmmfsrc SRC formats:$GSTREAMER_QMMF_FORMATS"
+  # The camera service reports the sizes and the frame rate of the cameras it
+  # enumerated, and qtiqmmfsrc writes them into its video_%u template, the only
+  # caps its pads accept. A request outside them cannot link.
+  GSTREAMER_QMMF_MIN_W=""; GSTREAMER_QMMF_MAX_W=""
+  GSTREAMER_QMMF_MIN_H=""; GSTREAMER_QMMF_MAX_H=""
+  GSTREAMER_QMMF_MAX_FPS=""
+  gqcr_range=$(gstreamer_inspect_caps_range "$2" 'video_%u' video/x-raw width)
+  [ -n "$gqcr_range" ] && GSTREAMER_QMMF_MIN_W=${gqcr_range% *} && GSTREAMER_QMMF_MAX_W=${gqcr_range#* }
+  gqcr_range=$(gstreamer_inspect_caps_range "$2" 'video_%u' video/x-raw height)
+  [ -n "$gqcr_range" ] && GSTREAMER_QMMF_MIN_H=${gqcr_range% *} && GSTREAMER_QMMF_MAX_H=${gqcr_range#* }
+  gqcr_range=$(gstreamer_inspect_caps_range "$2" 'video_%u' video/x-raw framerate)
+  [ -n "$gqcr_range" ] && GSTREAMER_QMMF_MAX_FPS=${gqcr_range#* }
+  if [ -n "$GSTREAMER_QMMF_MAX_W" ] && [ -n "$GSTREAMER_QMMF_MAX_H" ]; then
+    log_info "qtiqmmfsrc video range: ${GSTREAMER_QMMF_MIN_W}x${GSTREAMER_QMMF_MIN_H}..${GSTREAMER_QMMF_MAX_W}x${GSTREAMER_QMMF_MAX_H} @<=${GSTREAMER_QMMF_MAX_FPS:-?} fps"
+  else
+    log_info "qtiqmmfsrc video range: not found in the video_%u template of $2, stream sizes are not checked against it"
+  fi
+  if command -v journalctl >/dev/null 2>&1; then
+    gstreamer_run_bounded 10 TERM journalctl --no-pager -b -u "$GSTREAMER_QMMF_SERVER" 2>/dev/null |
+      grep -E 'RAW range|Max FPS|Bayer range|JPEG range' | tail -n 8 | sed 's/^/[camera-caps] /'
+  fi
+  return 0
+}
+
+# gstreamer_qmmf_stream_in_range <width> <height> <fps>
+# True when the stream fits the qtiqmmfsrc video range that
+# gstreamer_qmmf_camera_ready read (GSTREAMER_QMMF_MIN_W .. MAX_FPS). A bound
+# the template did not report is not checked.
+gstreamer_qmmf_stream_in_range() {
+  [ -z "${GSTREAMER_QMMF_MIN_W:-}" ] || [ "$1" -ge "$GSTREAMER_QMMF_MIN_W" ] || return 1
+  [ -z "${GSTREAMER_QMMF_MAX_W:-}" ] || [ "$1" -le "$GSTREAMER_QMMF_MAX_W" ] || return 1
+  [ -z "${GSTREAMER_QMMF_MIN_H:-}" ] || [ "$2" -ge "$GSTREAMER_QMMF_MIN_H" ] || return 1
+  [ -z "${GSTREAMER_QMMF_MAX_H:-}" ] || [ "$2" -le "$GSTREAMER_QMMF_MAX_H" ] || return 1
+  [ -z "${GSTREAMER_QMMF_MAX_FPS:-}" ] || [ "$GSTREAMER_QMMF_MAX_FPS" -le 0 ] || [ "$3" -le "$GSTREAMER_QMMF_MAX_FPS" ] || return 1
+  return 0
+}
+
+# gstreamer_qmmf_fit_streams <auto|explicit> <distinct 0|1> <list>
+# Checks or fits a list of [PREFIX:]WIDTHxHEIGHT@FPS streams (PREFIX is kept,
+# for example a camera id or a format) against the qtiqmmfsrc video range.
+# explicit: every stream must fit, otherwise returns 1 with
+# GSTREAMER_QMMF_FIT_REASON naming the stream and the range.
+# auto: a stream that fits is kept. Otherwise it takes the largest standard
+# size (3840x2160, 1920x1080, 1280x720, 640x480, 320x240) no larger than
+# requested that fits, then any standard size that fits, at the requested
+# rate capped to the maximum rate. With <distinct> 1 no size is used twice,
+# so several streams of one camera keep different sizes. Returns 1 when no
+# size fits. Sets GSTREAMER_QMMF_STREAMS to the resulting list.
+# shellcheck disable=SC2034 # GSTREAMER_QMMF_STREAMS and _FIT_REASON are read by the caller.
+gstreamer_qmmf_fit_streams() {
+  GSTREAMER_QMMF_STREAMS=""
+  GSTREAMER_QMMF_FIT_REASON=""
+  gqfs_range="${GSTREAMER_QMMF_MIN_W:-?}x${GSTREAMER_QMMF_MIN_H:-?}..${GSTREAMER_QMMF_MAX_W:-?}x${GSTREAMER_QMMF_MAX_H:-?} @<=${GSTREAMER_QMMF_MAX_FPS:-?} fps"
+  gqfs_used=" "
+  for gqfs_item in $3; do
+    gqfs_prefix=""
+    case "$gqfs_item" in
+      *:*) gqfs_prefix="${gqfs_item%%:*}:" ;;
+    esac
+    gqfs_spec=${gqfs_item#*:}
+    if ! gstreamer_parse_stream_spec "$gqfs_spec"; then
+      GSTREAMER_QMMF_FIT_REASON="'$gqfs_item' is not [PREFIX:]WIDTHxHEIGHT@FPS"
+      return 1
+    fi
+    gqfs_w=$GSTREAMER_SPEC_W
+    gqfs_h=$GSTREAMER_SPEC_H
+    gqfs_fps=$GSTREAMER_SPEC_FPS
+    gqfs_size="${gqfs_w}x${gqfs_h}"
+    gqfs_free=1
+    if [ "$2" = 1 ]; then
+      case "$gqfs_used" in
+        *" $gqfs_size "*) gqfs_free=0 ;;
+      esac
+    fi
+    if [ "$1" = explicit ]; then
+      if ! gstreamer_qmmf_stream_in_range "$gqfs_w" "$gqfs_h" "$gqfs_fps"; then
+        GSTREAMER_QMMF_FIT_REASON="the camera service offers no $gqfs_spec stream: qtiqmmfsrc video range is $gqfs_range"
+        return 1
+      fi
+    else
+      if [ -n "${GSTREAMER_QMMF_MAX_FPS:-}" ] && [ "$GSTREAMER_QMMF_MAX_FPS" -gt 0 ] && [ "$gqfs_fps" -gt "$GSTREAMER_QMMF_MAX_FPS" ]; then
+        gqfs_fps=$GSTREAMER_QMMF_MAX_FPS
+      fi
+      if [ "$gqfs_free" -eq 0 ] || ! gstreamer_qmmf_stream_in_range "$gqfs_w" "$gqfs_h" "$gqfs_fps"; then
+        gqfs_pick=""
+        for gqfs_pass in smaller any; do
+          for gqfs_std in 3840x2160 1920x1080 1280x720 640x480 320x240; do
+            gqfs_sw=${gqfs_std%x*}
+            gqfs_sh=${gqfs_std#*x}
+            if [ "$gqfs_pass" = smaller ] && { [ "$gqfs_sw" -gt "$gqfs_w" ] || [ "$gqfs_sh" -gt "$gqfs_h" ]; }; then
+              continue
+            fi
+            if [ "$2" = 1 ]; then
+              case "$gqfs_used" in
+                *" $gqfs_std "*) continue ;;
+              esac
+            fi
+            if gstreamer_qmmf_stream_in_range "$gqfs_sw" "$gqfs_sh" "$gqfs_fps"; then
+              gqfs_pick=$gqfs_std
+              break
+            fi
+          done
+          [ -n "$gqfs_pick" ] && break
+        done
+        if [ -z "$gqfs_pick" ]; then
+          GSTREAMER_QMMF_FIT_REASON="no standard stream size fits the qtiqmmfsrc video range $gqfs_range for '$gqfs_item'"
+          return 1
+        fi
+        gqfs_size=$gqfs_pick
+      fi
+    fi
+    gqfs_used="$gqfs_used$gqfs_size "
+    GSTREAMER_QMMF_STREAMS="${GSTREAMER_QMMF_STREAMS:+$GSTREAMER_QMMF_STREAMS }$gqfs_prefix$gqfs_size@$gqfs_fps"
+  done
+  return 0
+}
+
+# gstreamer_qmmf_open_evidence <file>
+# Logs the evidence for a qtiqmmfsrc pipeline that failed, once per suite.
+# Writes the camera driver errors, warnings, sensor and CCI lines of the
+# current boot to <file>, prints every sensor probe result (cam_sensor
+# "Probe failed for" / "Probe success for", logged at INFO level) and the
+# last 20 lines, then prints and appends the last 30 journal lines of the
+# camera service GSTREAMER_QMMF_SERVER from this boot, read with a bounded
+# journalctl. Sets GSTREAMER_QMMF_OPEN_EVIDENCE to a summary for the FAIL
+# reason: the sensors that did not answer when no sensor probe of the boot
+# succeeded (the service then has no camera to open), otherwise the last
+# camera driver error of the boot, or that the kernel log has none.
+# Always returns 0.
+# shellcheck disable=SC2034 # GSTREAMER_QMMF_OPEN_EVIDENCE is read by the caller.
+gstreamer_qmmf_open_evidence() {
+  if [ -n "${GSTREAMER_QMMF_OPEN_EVIDENCE:-}" ]; then
+    return 0
+  fi
+  get_kernel_log 2>/dev/null | grep -E 'CAM_(ERR|WARN)|CAM-SENSOR|CAM-CCI' >"$1"
+  gqoe_err=$(grep 'CAM_ERR' "$1" 2>/dev/null | tail -n 1 | sed 's/^.*CAM_ERR: *//')
+  gqoe_ok=$(grep -c 'Probe success for' "$1" 2>/dev/null)
+  gqoe_bad=$(grep -c 'Probe failed for' "$1" 2>/dev/null)
+  log_info "Camera sensor probes of the current boot: ${gqoe_ok:-0} succeeded, ${gqoe_bad:-0} failed"
+  grep -E 'Probe (failed|success) for|NACK ERROR|ERROR with Slave' "$1" 2>/dev/null | head -n 24 |
+    sed 's/^/[camera-probe] /'
+  log_info "Camera driver lines of the current boot (last 20 of $(wc -l <"$1" | tr -d ' ')):"
+  tail -n 20 "$1" | sed 's/^/[camera-open] /'
+  if [ -n "${GSTREAMER_QMMF_SERVER:-}" ] && command -v journalctl >/dev/null 2>&1; then
+    log_info "journalctl -b -u $GSTREAMER_QMMF_SERVER (last 30):"
+    gstreamer_run_bounded 10 TERM journalctl --no-pager -b -u "$GSTREAMER_QMMF_SERVER" -n 30 2>&1 |
+      tee -a "$1" | sed 's/^/[camera-open] /'
+  fi
+  if [ "${gqoe_ok:-0}" -eq 0 ] && [ "${gqoe_bad:-0}" -gt 0 ]; then
+    # "Probe failed for cmk_imx577 slot:0, slave_addr:0x34, sensor_id:0x577"
+    gqoe_list=$(grep 'Probe failed for' "$1" | sed -n 's/^.*Probe failed for \([^,]*, slave_addr:[^, ]*\).*$/\1/p' |
+      sort -u | head -n 8 | tr '\n' ';' | sed 's/;$//; s/;/; /g')
+    [ -n "$gqoe_list" ] || gqoe_list="$gqoe_bad failed probes"
+    GSTREAMER_QMMF_OPEN_EVIDENCE="no camera sensor answered at probe ($gqoe_list), the camera service has no camera to open: check that a camera module is fitted and powered (see $1)"
+  elif [ -n "$gqoe_err" ]; then
+    GSTREAMER_QMMF_OPEN_EVIDENCE="last camera driver error: $gqoe_err (see $1)"
+  else
+    GSTREAMER_QMMF_OPEN_EVIDENCE="the kernel log has no camera driver error (see $1)"
+  fi
+  return 0
+}
+
+# gstreamer_qmmf_camera_restore
+# Stops the camera service again when gstreamer_qmmf_camera_ready started it
+# (GSTREAMER_QMMF_SERVER_STARTED), so the test leaves the unit as it found
+# it. Returns 1 when the stop fails. Usable as a TEST_RESULT_CLEANUP callback.
+gstreamer_qmmf_camera_restore() {
+  [ -n "${GSTREAMER_QMMF_SERVER_STARTED:-}" ] || return 0
+  log_info "Stopping $GSTREAMER_QMMF_SERVER_STARTED, it was inactive before the test"
+  if ! systemd_service_stop_safe "$GSTREAMER_QMMF_SERVER_STARTED"; then
+    log_fail "Could not stop $GSTREAMER_QMMF_SERVER_STARTED again"
+    return 1
+  fi
+  GSTREAMER_QMMF_SERVER_STARTED=""
+  return 0
+}
+
+# gstreamer_inspect_caps_range <inspect-file> <pad-template> <media-type> <field>
+# Prints "MIN MAX" of an integer or fraction field (width, height, framerate)
+# of the first <media-type> structure (with or without caps features) of a pad
+# template in saved gst-inspect-1.0 output. A range "[ 64, 4096 ]", a list
+# "{ 640, 1280 }" and a single value are read; a fraction is rounded down.
+# Prints nothing when the template or the field is absent.
+gstreamer_inspect_caps_range() {
+  awk -v tmpl="$2" -v media="$3" -v field="$4" -v q="'" '
+    function num(x, p) {
+      if (index(x, "/") > 0) {
+        split(x, p, "/")
+        return (p[2] + 0 > 0) ? int(p[1] / p[2]) : 0
+      }
+      return int(x)
+    }
+    /^Pad Templates:/ { inpads = 1; next }
+    inpads && /^[A-Za-z]/ { inpads = 0 }
+    !inpads { next }
+    /^[ \t]+(SRC|SINK) template:/ { intmpl = (index($0, q tmpl q) > 0); instruct = 0; next }
+    !intmpl { next }
+    /^[ \t]+[a-z]+\/[a-zA-Z0-9.+-]+/ {
+      if (seen) exit
+      s = $1
+      sub(/\(.*$/, "", s)
+      instruct = (s == media)
+      if (instruct) seen = 1
+      next
+    }
+    instruct && $1 == field ":" {
+      v = $0
+      sub(/^[^:]*:[ \t]*/, "", v)
+      gsub(/\([a-z]+\)/, "", v)
+      gsub(/[][{} \t]/, "", v)
+      n = split(v, b, ",")
+      lo = ""; hi = ""
+      for (i = 1; i <= n; i++) {
+        if (b[i] == "") continue
+        x = num(b[i])
+        if (lo == "" || x < lo) lo = x
+        if (hi == "" || x > hi) hi = x
+      }
+      if (lo != "") print lo, hi
+      exit
+    }
+  ' "$1" 2>/dev/null
+}
+
+# gstreamer_qmmf_stream_caps <format> <width> <height> <fps>
+# Prints the caps for one qtiqmmfsrc video stream. For the UBWC format
+# NV12_Q08C it adds progressive interlace mode and BT.601 colorimetry, the
+# values the existing camera pipeline builders above use and the values the
+# camera source defaults to when the caps leave them out.
+gstreamer_qmmf_stream_caps() {
+  case "$1" in
+    NV12_Q08C) printf 'video/x-raw,format=%s,width=%s,height=%s,framerate=%s/1,interlace-mode=progressive,colorimetry=bt601\n' "$1" "$2" "$3" "$4" ;;
+    *) printf 'video/x-raw,format=%s,width=%s,height=%s,framerate=%s/1\n' "$1" "$2" "$3" "$4" ;;
+  esac
+}
+
+# gstreamer_parse_stream_spec <WIDTHxHEIGHT@FPS>
+# Splits a stream specification such as 1920x1080@30 into GSTREAMER_SPEC_W,
+# GSTREAMER_SPEC_H and GSTREAMER_SPEC_FPS. Returns 1 when it is malformed or
+# outside 16..16384 pixels and 1..480 fps.
+# shellcheck disable=SC2034 # The GSTREAMER_SPEC_* values are read by the caller.
+gstreamer_parse_stream_spec() {
+  GSTREAMER_SPEC_W=""
+  GSTREAMER_SPEC_H=""
+  GSTREAMER_SPEC_FPS=""
+  case "$1" in
+    *x*@*) ;;
+    *) return 1 ;;
+  esac
+  gpss_rest=${1#*x}
+  is_decimal_in_range "${1%%x*}" 16 16384 || return 1
+  is_decimal_in_range "${gpss_rest%%@*}" 16 16384 || return 1
+  is_decimal_in_range "${gpss_rest#*@}" 1 480 || return 1
+  GSTREAMER_SPEC_W=${1%%x*}
+  GSTREAMER_SPEC_H=${gpss_rest%%@*}
+  GSTREAMER_SPEC_FPS=${gpss_rest#*@}
+  return 0
+}
+
+# gstreamer_check_stream <log> <identity-name> <format> <width> <height> <fps> <seconds> <fps-tolerance-pct> <max-gap-ms>
+# Checks one live stream that "identity name=<identity-name> silent=false"
+# recorded in a gst-launch-1.0 -v log, <seconds> being how long it should
+# have streamed. Its caps must be <format> <width>x<height> at <fps>/1, the
+# rate measured from the buffer timestamps must be within
+# <fps-tolerance-pct> percent of <fps>, at least half of the frames expected
+# in <seconds> must have arrived, no gap between
+# buffers may exceed <max-gap-ms> and NV12 buffers must hold a whole frame
+# (width*height*3/2 bytes). Sets GSTREAMER_STREAM_SUMMARY with the evidence
+# and GSTREAMER_STREAM_REASON with the first failed check, plus the
+# GSTREAMER_STREAM_* values of gstreamer_log_stream_stats.
+# Returns 0 when every check holds, 1 otherwise.
+# shellcheck disable=SC2034 # GSTREAMER_STREAM_SUMMARY and _REASON are read by the caller.
+gstreamer_check_stream() {
+  GSTREAMER_STREAM_REASON=""
+  gcs_caps=$(gstreamer_log_pad_caps "$1" "$2" sink)
+  gcs_f=$(gstreamer_caps_field "$gcs_caps" format)
+  gcs_w=$(gstreamer_caps_field "$gcs_caps" width)
+  gcs_h=$(gstreamer_caps_field "$gcs_caps" height)
+  gcs_r=$(gstreamer_caps_field "$gcs_caps" framerate)
+  gstreamer_log_stream_stats "$1" "$2"
+  GSTREAMER_STREAM_SUMMARY="caps ${gcs_w:-?}x${gcs_h:-?} ${gcs_f:-?} ${gcs_r:-?}, $GSTREAMER_STREAM_FRAMES frames, $GSTREAMER_STREAM_FPS fps from timestamps, largest gap $GSTREAMER_STREAM_MAX_GAP_MS ms, smallest buffer $GSTREAMER_STREAM_MIN_BYTES bytes"
+  if [ -z "$gcs_caps" ]; then
+    GSTREAMER_STREAM_REASON="the stream never negotiated caps"
+    return 1
+  fi
+  if [ "$gcs_f" != "$3" ] || [ "$gcs_w" != "$4" ] || [ "$gcs_h" != "$5" ] || [ "$gcs_r" != "$6/1" ]; then
+    GSTREAMER_STREAM_REASON="negotiated ${gcs_w:-?}x${gcs_h:-?} ${gcs_f:-?} at ${gcs_r:-?}, requested ${4}x${5} $3 at $6/1"
+    return 1
+  fi
+  gcs_min_frames=$(( $6 * $7 / 2 ))
+  [ "$gcs_min_frames" -ge 2 ] || gcs_min_frames=2
+  if [ "$GSTREAMER_STREAM_FRAMES" -lt "$gcs_min_frames" ]; then
+    GSTREAMER_STREAM_REASON="only $GSTREAMER_STREAM_FRAMES frames in ${7}s, at least $gcs_min_frames expected at $6 fps"
+    return 1
+  fi
+  if ! awk -v m="$GSTREAMER_STREAM_FPS" -v r="$6" -v t="$8" 'BEGIN { d = m - r; if (d < 0) d = -d; exit !(d <= r * t / 100) }'; then
+    GSTREAMER_STREAM_REASON="measured $GSTREAMER_STREAM_FPS fps, requested $6 fps (tolerance ${8}%)"
+    return 1
+  fi
+  if numeric_compare "$GSTREAMER_STREAM_MAX_GAP_MS" gt "$9"; then
+    GSTREAMER_STREAM_REASON="the stream stalled for $GSTREAMER_STREAM_MAX_GAP_MS ms between two frames (limit $9 ms)"
+    return 1
+  fi
+  if [ "$3" = NV12 ] && [ "$GSTREAMER_STREAM_MIN_BYTES" -lt $(( $4 * $5 * 3 / 2 )) ]; then
+    GSTREAMER_STREAM_REASON="a buffer held $GSTREAMER_STREAM_MIN_BYTES bytes, an NV12 ${4}x${5} frame needs $(( $4 * $5 * 3 / 2 ))"
+    return 1
+  fi
+  return 0
 }
