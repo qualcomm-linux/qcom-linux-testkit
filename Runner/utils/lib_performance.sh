@@ -2143,39 +2143,35 @@ tiotest_extract_iops() {
   ' "$logf" 2>/dev/null
 }
 
+# tiotest_extract_latency_block <log> <item>
+# Print "avg<TAB>max<TAB>pct>2s<TAB>pct>10s" for the <item> row ("Write",
+# "Read", "Random Write" or "Random Read") of the "Tiotest latency results"
+# table. The row name must match exactly, so "Write" does not pick up the
+# "Random Write" or "Total" row. Fields are empty when the table or the row
+# is missing (for example with -L).
 tiotest_extract_latency_block() {
-  logf=$1
-  item=$2   # "Write" / "Read" / "Random Write" / "Random Read"
- 
-  awk -v item="$item" '
-    BEGIN { inblk=0; la=""; lm=""; p2=""; p10="" }
- 
-    /^Tiotest latency results/ { inblk=1; next }
-    inblk==1 && /^`/ { inblk=0 }                  # end of ascii table (best-effort)
- 
-    # Match the latency row for the requested item
-    inblk==1 && $0 ~ /^\|/ && $0 ~ ("|[[:space:]]*" item "[[:space:]]*\\|") {
-      # Extract numbers that appear *after* the item label.
-      # Latency rows look like:
-      # | Write | 0.002 ms | 0.022 ms | 0.00000 | 0.00000 |
-      # We collect numeric tokens only, ignoring "ms" and pipes.
-      n=0
-      for (i=1; i<=NF; i++) {
+  awk -v item="$2" '
+    BEGIN { inblk = 0; la = ""; lm = ""; p2 = ""; p10 = "" }
+    /^Tiotest latency results/ { inblk = 1; next }
+    inblk == 1 && /^`/ { inblk = 0 }
+    inblk == 1 && /^\|/ {
+      split($0, col, "|")
+      name = col[2]
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", name)
+      if (name != item) next
+      n = 0
+      for (i = 1; i <= NF; i++) {
         if ($i ~ /^[0-9]+(\.[0-9]+)?$/) {
           n++
-          if (n==1) la=$i
-          else if (n==2) lm=$i
-          else if (n==3) p2=$i
-          else if (n==4) p10=$i
+          if (n == 1) la = $i
+          else if (n == 2) lm = $i
+          else if (n == 3) p2 = $i
+          else if (n == 4) p10 = $i
         }
       }
     }
- 
-    END {
-      # Print only numeric fields; empty means "not found"
-      printf "%s\t%s\t%s\t%s\n", la, lm, p2, p10
-    }
-  ' "$logf" 2>/dev/null
+    END { printf "%s\t%s\t%s\t%s\n", la, lm, p2, p10 }
+  ' "$1" 2>/dev/null
 }
 
 tiotest_metrics_append() {
@@ -2275,70 +2271,25 @@ perf_tiotest_run_seq_pair() {
   fi
  
   # ---------------- Latency (best-effort) ----------------
-  # Strictly parse numeric columns from:
-  # | Write | <avg> ms | <max> ms | <pct2> | <pct10> |
-  # | Read  | <avg> ms | <max> ms | <pct2> | <pct10> |
-  # Ensures we never output "Write"/"|" into metrics.tsv.
+  # From the "| Write |" and "| Read |" rows of the latency table, if shown.
   seqwr_latavg=""; seqwr_latmax=""; seqwr_pct2=""; seqwr_pct10=""
   seqrd_latavg=""; seqrd_latmax=""; seqrd_pct2=""; seqrd_pct10=""
- 
-  row=$(awk '
-    BEGIN { inlat=0; la=""; lm=""; p2=""; p10="" }
-    /^Tiotest latency results/ { inlat=1; next }
-    inlat==1 && $0 ~ /^\|/ && $0 ~ /|[[:space:]]*Write[[:space:]]*\|/ {
-      n=0
-      for (i=1;i<=NF;i++){
-        if ($i ~ /^[0-9]+(\.[0-9]+)?$/) {
-          n++
-          if (n==1) la=$i
-          else if (n==2) lm=$i
-          else if (n==3) p2=$i
-          else if (n==4) p10=$i
-        }
-      }
-    }
-    END {
-      if (la=="") exit 1
-      printf "%s\t%s\t%s\t%s\n", la, lm, p2, p10
-    }
-  ' "$logf" 2>/dev/null || true)
- 
+
+  row=$(tiotest_extract_latency_block "$logf" "Write")
   if [ -n "$row" ]; then
-    # split by tabs
     seqwr_latavg=$(printf '%s' "$row" | awk -F'\t' '{print $1}')
     seqwr_latmax=$(printf '%s' "$row" | awk -F'\t' '{print $2}')
     seqwr_pct2=$(printf '%s' "$row" | awk -F'\t' '{print $3}')
     seqwr_pct10=$(printf '%s' "$row" | awk -F'\t' '{print $4}')
   fi
- 
-  row=$(awk '
-    BEGIN { inlat=0; la=""; lm=""; p2=""; p10="" }
-    /^Tiotest latency results/ { inlat=1; next }
-    inlat==1 && $0 ~ /^\|/ && $0 ~ /|[[:space:]]*Read[[:space:]]*\|/ {
-      n=0
-      for (i=1;i<=NF;i++){
-        if ($i ~ /^[0-9]+(\.[0-9]+)?$/) {
-          n++
-          if (n==1) la=$i
-          else if (n==2) lm=$i
-          else if (n==3) p2=$i
-          else if (n==4) p10=$i
-        }
-      }
-    }
-    END {
-      if (la=="") exit 1
-      printf "%s\t%s\t%s\t%s\n", la, lm, p2, p10
-    }
-  ' "$logf" 2>/dev/null || true)
- 
+  row=$(tiotest_extract_latency_block "$logf" "Read")
   if [ -n "$row" ]; then
     seqrd_latavg=$(printf '%s' "$row" | awk -F'\t' '{print $1}')
     seqrd_latmax=$(printf '%s' "$row" | awk -F'\t' '{print $2}')
     seqrd_pct2=$(printf '%s' "$row" | awk -F'\t' '{print $3}')
     seqrd_pct10=$(printf '%s' "$row" | awk -F'\t' '{print $4}')
   fi
- 
+
   # ---------------- Emit metrics (8 columns) ----------------
   tiotest_metrics_append "$metrics" "seqwr" "$tt" "$seqwr_mbps" "$seqwr_iops" \
     "$seqwr_latavg" "$seqwr_latmax" "$seqwr_pct2" "$seqwr_pct10"
