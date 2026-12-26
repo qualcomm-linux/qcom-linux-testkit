@@ -89,9 +89,9 @@ TEST_RESULT_CLEANUP=cleanup
 trap cleanup 0
 trap 'test_result_finish FAIL "Shadow call stack validation interrupted"' HUP INT TERM
 
-scs_cfg=$(hardening_config_state CONFIG_SHADOW_CALL_STACK)
-dyn_cfg=$(hardening_config_state CONFIG_DYNAMIC_SCS)
-log_info "CONFIG_SHADOW_CALL_STACK=$scs_cfg CONFIG_DYNAMIC_SCS=$dyn_cfg CONFIG_UNWIND_PATCH_PAC_INTO_SCS=$(hardening_config_state CONFIG_UNWIND_PATCH_PAC_INTO_SCS)"
+scs_cfg=$(kernel_config_state_text CONFIG_SHADOW_CALL_STACK)
+dyn_cfg=$(kernel_config_state_text CONFIG_DYNAMIC_SCS)
+log_info "CONFIG_SHADOW_CALL_STACK=$scs_cfg CONFIG_DYNAMIC_SCS=$dyn_cfg CONFIG_UNWIND_PATCH_PAC_INTO_SCS=$(kernel_config_state_text CONFIG_UNWIND_PATCH_PAC_INTO_SCS)"
 case "$scs_cfg" in
     y)
         test_result_record PASS "CONFIG_SHADOW_CALL_STACK=y"
@@ -129,7 +129,7 @@ case "$scs_kb" in
         hardening_cpu_feature_state "$boot_log" 'Branch Target Identification' bti
         bti_hw=$HARDENING_FEATURE_STATE
         bti_src=$HARDENING_FEATURE_SOURCE
-        bti_cfg=$(hardening_config_state CONFIG_ARM64_BTI_KERNEL)
+        bti_cfg=$(kernel_config_state_text CONFIG_ARM64_BTI_KERNEL)
         log_info "Pointer authentication: $pac_hw ($pac_src). BTI: $bti_hw ($bti_src), CONFIG_ARM64_BTI_KERNEL=$bti_cfg"
         if [ -n "$boot_log" ] && grep -q 'Enabling dynamic shadow call stack' "$boot_log"; then
             test_result_record FAIL "The kernel enabled dynamic shadow call stack at boot, yet no shadow stacks are allocated (ShadowCallStack: 0 kB)"

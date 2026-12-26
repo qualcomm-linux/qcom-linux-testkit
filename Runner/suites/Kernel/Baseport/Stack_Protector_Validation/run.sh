@@ -78,7 +78,7 @@ trap 'test_result_finish FAIL "Stack protector validation interrupted"' HUP INT 
 hint="enable it through kernel/configs/hardening.config"
 hardening_require_config CONFIG_STACKPROTECTOR "$hint"
 hardening_require_config CONFIG_STACKPROTECTOR_STRONG "$hint"
-per_task=$(hardening_config_state CONFIG_STACKPROTECTOR_PER_TASK)
+per_task=$(kernel_config_state_text CONFIG_STACKPROTECTOR_PER_TASK)
 log_info "CONFIG_STACKPROTECTOR_PER_TASK=$per_task"
 
 if ! lkdtm_prepare; then

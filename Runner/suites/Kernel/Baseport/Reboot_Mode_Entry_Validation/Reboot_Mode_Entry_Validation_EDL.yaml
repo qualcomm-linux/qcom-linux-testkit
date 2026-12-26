@@ -1,0 +1,27 @@
+metadata:
+  name: Reboot_Mode_Entry_Validation_EDL
+  format: "Lava-Test Test Definition 1.0"
+  description: "Resets the target: request 'reboot edl' through the bound reboot-mode provider and require the target to stay out of Linux until the lab power-cycles it, then boot Linux again"
+  os:
+    - linux
+  scope:
+    - functional
+
+testkit:
+  reboot:
+    mode: power-cycle
+    minutes: 10
+
+params:
+  MODE: "edl"
+  PHASE: "arm"
+  STATE_DIR: null
+  FALLBACK_REBOOT: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Reboot_Mode_Entry_Validation
+    - ./run.sh --mode "${MODE}" --phase "${PHASE}" ${STATE_DIR:+--state-dir "${STATE_DIR}"} --fallback-reboot "${FALLBACK_REBOOT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Reboot_Mode_Entry_Validation_EDL.res || true
+    - ./run.sh --mode "${MODE}" --phase trigger ${STATE_DIR:+--state-dir "${STATE_DIR}"} || true

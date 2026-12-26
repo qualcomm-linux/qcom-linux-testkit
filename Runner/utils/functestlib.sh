@@ -1540,6 +1540,24 @@ kernel_config_value() {
     return 1
 }
 
+# kernel_config_state_text <CONFIG_NAME>
+# Print y, m, n or another configured value; "absent" when the readable
+# configuration does not mention the symbol (it does not exist in this kernel
+# or its dependencies are not met); "unavailable" when no kernel configuration
+# can be read. For log and result messages and for callers that must tell the
+# three cases apart.
+kernel_config_state_text() {
+    if ! kernel_config_source >/dev/null 2>&1; then
+        printf '%s\n' unavailable
+        return 0
+    fi
+    if kcst_line=$(kernel_config_value "$1" 2>/dev/null); then
+        printf '%s\n' "${kcst_line#*=}"
+    else
+        printf '%s\n' absent
+    fi
+}
+
 # kaslr_check_runtime <evidence-directory>
 # Check current-boot KASLR activation using shared config and kernel-log capture.
 # Emits diagnostic logs and sets KASLR_REASON for the caller. Do not use command
@@ -5833,6 +5851,32 @@ device_driver_availability() {
         return 2
     fi
     printf '%s\n' "$dda_alias"
+    return 1
+}
+
+# device_driver_control_device [bus]
+# Print a device on [bus] (default platform) that is bound to a driver and
+# whose modalias resolves through the image's alias database, for use as the
+# <control-device-dir> of device_driver_availability and device_unbound_reason.
+# At most 32 candidates are resolved. Returns 1 when no device qualifies or
+# modprobe -R is unavailable.
+device_driver_control_device() {
+    ddcd_tries=0
+    for ddcd_dev in /sys/bus/"${1:-platform}"/devices/*; do
+        [ -L "$ddcd_dev/driver" ] || continue
+        ddcd_alias=$(cat "$ddcd_dev/modalias" 2>/dev/null) || continue
+        [ -n "$ddcd_alias" ] || continue
+        ddcd_tries=$((ddcd_tries + 1))
+        [ "$ddcd_tries" -le 32 ] || return 1
+        kernel_modules_for_modalias "$ddcd_alias" >/dev/null 2>&1
+        case $? in
+            0)
+                readlink -f "$ddcd_dev"
+                return 0
+                ;;
+            2) return 1 ;;
+        esac
+    done
     return 1
 }
 
@@ -14816,6 +14860,33 @@ mountpointfor() {
   ' /proc/mounts 2>/dev/null
 }
 
+# path_fs_type <path> [mounts-file]
+# Print the type of the filesystem that holds <path>, after resolving
+# symbolic links in its existing directories, such as tmpfs for a /var/log
+# that links into a RAM-backed /var/volatile. The last [mounts-file] (default
+# /proc/mounts) entry of the longest matching mount point wins, so a mount
+# stacked over another one is reported. Returns 1 when the path or the mount
+# table cannot be read.
+path_fs_type() {
+    [ -n "$1" ] || return 1
+    if [ -d "$1" ]; then
+        pft_path=$(CDPATH='' cd "$1" 2>/dev/null && pwd -P) || return 1
+    else
+        pft_dir=$(CDPATH='' cd "$(dirname "$1")" 2>/dev/null && pwd -P) || return 1
+        pft_path="${pft_dir%/}/${1##*/}"
+    fi
+    awk -v p="$pft_path" '
+        {
+            mp = $2
+            gsub(/\\040/, " ", mp)
+            if (mp == "/" || p == mp || index(p, mp "/") == 1) {
+                if (length(mp) >= best) { best = length(mp); fs = $3 }
+            }
+        }
+        END { if (fs == "") exit 1; print fs }
+    ' "${2:-/proc/mounts}" 2>/dev/null
+}
+
 tryremountrw() {
   path="$1"
   mp="$(mountpointfor "$path")"
@@ -15865,17 +15936,19 @@ count_interrupt_cpu_counts() {
 # Partition / mount validation helpers
 # ---------------------------------------------------------------------------
 
-# Check whether a mountpoint exists in /proc/mounts.
+# partition_mount_exists <mountpoint> [mounts-file]
+# Check whether a mountpoint exists in [mounts-file] (default /proc/mounts).
 partition_mount_exists() {
     part_path="$1"
+    part_mounts="${2:-/proc/mounts}"
 
     [ -n "$part_path" ] || return 1
-    [ -r /proc/mounts ] || return 1
+    [ -r "$part_mounts" ] || return 1
 
     awk -v p="$part_path" '
         $2 == p { found=1; exit }
         END { exit(found ? 0 : 1) }
-    ' /proc/mounts 2>/dev/null
+    ' "$part_mounts" 2>/dev/null
 }
 
 # Print the mount source for a mountpoint.
