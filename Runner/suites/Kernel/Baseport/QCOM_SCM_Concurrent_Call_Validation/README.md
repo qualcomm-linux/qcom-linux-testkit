@@ -85,13 +85,17 @@ FAIL is reported when:
   QTEE status;
 - a request never completed or a waitqueue sleep was never resumed;
 - the calls came from a single CPU although several workers were pinned;
-- the kernel logged an SCM error, a fault or a hung task;
+- the kernel logged an SCM error, or a fault, lockup, RCU stall or hung task
+  whose header or call trace is in the SCM, QSEECOM, uefisecapp or QTEE
+  drivers. Other kernel faults in the window are printed as a warning and
+  saved in `kernel-other-faults.log`, but do not fail the test;
 - the run is interrupted (INT, TERM or HUP).
 
 Evidence is stored under `results/QCOM_SCM_Concurrent_Call_Validation/run-*/`
 in the invocation directory: per-worker and per-reader logs, pinning results,
 the output of the first failed `smcinvoke_client` run, `trace.txt`,
-the parsed `calls.txt` and the kernel log for the test window.
+the parsed `calls.txt`, the kernel log for the test window and its fault
+blocks (`kernel-faults.log`, `kernel-other-faults.log`).
 
 Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 SPDX-License-Identifier: BSD-3-Clause
