@@ -18,7 +18,16 @@ cat CPU_Hotplug_Latency_KPI.res
 Each write runs in a bounded child shell that reads `date +%s%N` right before
 and after it, so the timeout helper's polling is not measured. The same
 timed write to a regular file is repeated 7 times first and its median (the
-clock reads and shell overhead) is subtracted from every sample. After
+clock reads and shell overhead) is subtracted from every sample. Where
+`sh` does not name the kernel's errno for a refused write (dash, BusyBox
+ash), the write goes through `dd` so that an EBUSY is recognised; `dd` is
+started before the clock and waits on a FIFO, and the clock starts once
+`dd` holds the control open (GNU coreutils, BusyBox and uutils `dd`), so
+only its write, exit and reaping are timed. If `dd` has not opened the
+control after about 1 s, the shell's write is used. On an x86 host the
+median calibration overhead with `/bin/sh` as dash is 1.7 ms (p10-p90
+1.5-2.9 ms) against 1.5 ms (1.3-1.9 ms) with the shell's own write; where
+`/bin/sh` is bash the shell's write is kept (1.9 ms). After
 `--warmup` unmeasured cycles, `--samples` cycles are measured per CPU; every
 cycle also checks the CPU left and rejoined the online mask and that a pinned
 task runs on it again.

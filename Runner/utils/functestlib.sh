@@ -16472,14 +16472,72 @@ sysfs_attr_read_error() {
 # sysfs_attr_write <file> <value> <error-file>
 # Write one value to a sysfs attribute. Returns the write status. On failure
 # <error-file> holds the kernel's errno string (such as "Invalid argument")
-# without the shell's script, line and printf prefix; it is empty on success.
+# without the writer's prefix; it is empty on success. The write goes through
+# dd (sysfs_errno_write), so the errno string does not depend on /bin/sh:
+# dash reports only "I/O error" or "Directory nonexistent" for a refused
+# redirection and BusyBox sh often nothing.
 sysfs_attr_write() {
-    if saw_err=$( (printf '%s\n' "$2" >"$1") 2>&1); then
+    if saw_err=$(sysfs_errno_write "$1" "$2"); then
         : >"$3"
         return 0
     fi
     printf '%s\n' "$saw_err" | sed '$!d; s/.*: //' >"$3"
     return 1
+}
+
+# sysfs_errno_write <file> <value>
+# Write "<value>\n" to <file> through dd, which names the kernel's errno in
+# its message under GNU coreutils, BusyBox and uutils. dd opens the file as
+# the shell's ">" does (O_WRONLY|O_CREAT|O_TRUNC) and, with bs=, writes each
+# read as it came: printf's single short write into the pipe arrives in
+# one read, so the file gets one write(). Only bs= is used, which every
+# BusyBox build accepts; ibs= and obs= need FEATURE_DD_IBS_OBS, which
+# OE-core's BusyBox lacks. uutils dd (/usr/bin/dd on Ubuntu 26.04) spells
+# some errnos by their Rust error kind; dd_strerror_sed maps them back.
+# When dd is missing, or exits 1 without a "dd: " line (it rejected its
+# operands before opening <file>), the shell's redirection makes the
+# write, so a write is never dropped. Stdout: nothing on success, the
+# writer's last error line on failure (such as "dd: error writing
+# '<file>': Device or resource busy"), for a caller to keep the text after
+# its last ": ". Returns the write status.
+sysfs_errno_write() {
+    if command -v dd >/dev/null 2>&1; then
+        sew_out=$(printf '%s\n' "$2" | dd of="$1" bs=4096 2>&1)
+        sew_rc=$?
+        [ "$sew_rc" -ne 0 ] || return 0
+        sew_line=$(printf '%s\n' "$sew_out" | grep '^dd: ' | sed -e "$(dd_strerror_sed)" -e '$!d')
+        if [ "$sew_rc" -ne 1 ] || [ -n "$sew_line" ]; then
+            printf '%s\n' "${sew_line:-dd exited with status $sew_rc}"
+            return 1
+        fi
+    fi
+    sew_out=$( (printf '%s\n' "$2" >"$1") 2>&1) && return 0
+    printf '%s\n' "$sew_out" | sed '$!d'
+    return 1
+}
+
+# dd_strerror_sed
+# Print a sed program that rewrites, on "dd: " lines, the errno names of
+# uutils dd to the C library's strerror text that callers compare. uucore
+# prints a raw OS error by its Rust ErrorKind (UIoError's Display in
+# src/uucore/src/lib/mods/error.rs, uutils 0.8.0), so EINVAL reads
+# "Invalid input" instead of "Invalid argument", EAGAIN "Would block",
+# ETIMEDOUT "Timed out", EINTR "Interrupted", EADDRINUSE "Address in use",
+# EADDRNOTAVAIL "Address not available", ECONNRESET "Connection reset",
+# ECONNABORTED "Connection aborted" and ENOTCONN "Not connected". Its
+# other kinds already read as strerror, and GNU and BusyBox dd print
+# strerror, so the program changes nothing for them.
+dd_strerror_sed() {
+    printf '%s\n' \
+        '/^dd: /s/: Invalid input$/: Invalid argument/' \
+        '/^dd: /s/: Would block$/: Resource temporarily unavailable/' \
+        '/^dd: /s/: Timed out$/: Connection timed out/' \
+        '/^dd: /s/: Interrupted$/: Interrupted system call/' \
+        '/^dd: /s/: Address in use$/: Address already in use/' \
+        '/^dd: /s/: Address not available$/: Cannot assign requested address/' \
+        '/^dd: /s/: Connection reset$/: Connection reset by peer/' \
+        '/^dd: /s/: Connection aborted$/: Software caused connection abort/' \
+        '/^dd: /s/: Not connected$/: Transport endpoint is not connected/'
 }
 
 # sysfs_attr_write_logged <file> <value> <error-file>
@@ -17486,34 +17544,133 @@ cpu_hotplug_boot_cpu_offline_note() {
 # right before and after the write, so the 1 s polling of the timeout helper
 # does not enter the measurement. [control-file] replaces cpuN/online, used to
 # calibrate the clock and shell overhead against a regular file.
-# Stdout: elapsed nanoseconds. Stderr: the write error text.
+# The error text must name the kernel's errno. When sh reports it for a
+# refused redirection (bash; probed on every call with a write to the
+# /dev/full character device), the shell's redirection makes the write, as
+# it always did. Otherwise (dash, BusyBox ash) the write goes through dd,
+# started outside the timed window: it reads a FIFO (<result-file>.fifo),
+# and the clock starts only once dd has opened the control and waits in
+# read(). The open is seen by file identity, as any descriptor of dd that
+# is the control: GNU coreutils and BusyBox dd move of= onto stdout,
+# uutils dd (Ubuntu 26.04) keeps it on its own descriptor. The window then
+# holds the shell's write of the value into the FIFO, dd's one write() to
+# the control, its exit and the wait for it. Without dd, mkfifo or /proc,
+# when dd rejects its operands before opening the control, or when dd has
+# not opened it after about 1 s (dd is then killed and reaped), the
+# shell's redirection makes the write, with sh's own text. dd's error text
+# goes through dd_strerror_sed.
+# Stdout: elapsed nanoseconds. Stderr: the write error text, ending in the
+# kernel's errno string (such as "Device or resource busy").
 # Returns: 0 for an accepted write, 1 for a rejected write or a missing
 # nanosecond clock, 2 when <result-file>.err cannot be created (the
 # evidence directory is not writable) and the write was not made, 124 when
-# the write did not return within the timeout.
-# Side effects: replaces <result-file> and <result-file>.err/.process.
+# the write did not return within the timeout, after which the writer's
+# wait state is logged.
+# Side effects: replaces <result-file> and <result-file>.err/.process/.dd;
+# <result-file>.fifo exists only during the write and <result-file>.ddpid
+# only while dd runs unreaped.
 # shellcheck disable=SC2317
 cpu_hotplug_timed_write() {
     chtw_file="${5:-$(cpu_hotplug_control_file "$1")}"
     chtw_result="$3"
-    rm -f "$chtw_result" "$chtw_result.err"
+    rm -f "$chtw_result" "$chtw_result.err" "$chtw_result.dd" "$chtw_result.ddpid" "$chtw_result.fifo"
     if ! chtw_evid=$(file_create_error "$chtw_result.err"); then
         printf 'the evidence directory %s is not writable (%s), the write of %s to %s was not made\n' "$(dirname "$chtw_result")" "${chtw_evid:-unknown error}" "$2" "$chtw_file" >&2
         return 2
     fi
+    chtw_sh_errno=0
+    if [ -c /dev/full ]; then
+        case "$(sh -c 'printf "x\n" >/dev/full' 2>&1)" in
+            *"No space left on device"*) chtw_sh_errno=1 ;;
+        esac
+    fi
     # shellcheck disable=SC2016 # Positional arguments belong to the child shell.
     run_with_bounded_timeout_capture "$4" "$chtw_result.process" sh -c '
+        s=""
+        if [ "$4" != 1 ] && [ -d "/proc/$$/fd" ] && command -v dd >/dev/null 2>&1 &&
+            mkfifo "$3.fifo" 2>/dev/null; then
+            dd of="$1" bs=4096 >/dev/null 2>"$3.dd" <"$3.fifo" &
+            p=$!
+            printf "%s\n" "$p" >"$3.ddpid"
+            exec 3>"$3.fifo"
+            rm -f "$3.fifo"
+            trap "" PIPE
+            # Wait until a descriptor of dd is the control, dd has exited,
+            # or about 1 s has passed.
+            n=%N
+            d=$(date +%s%N)
+            case "$d" in
+                ""|*[!0-9]*) n=""; d=$(($(date +%s) + 2)) ;;
+                *) d=$((d + 1000000000)) ;;
+            esac
+            s=late
+            while :; do
+                if ! read -r t 2>/dev/null <"/proc/$p/stat"; then
+                    s=gone
+                    break
+                fi
+                case "$t" in
+                    *") Z "*|*") X "*) s=gone; break ;;
+                esac
+                for f in /proc/"$p"/fd/*; do
+                    if [ "$f" -ef "$1" ]; then
+                        s=open
+                        break 2
+                    fi
+                done
+                [ "$(date +%s$n)" -lt "$d" ] || break
+            done
+            if [ "$s" = gone ]; then
+                exec 3>&-
+                wait "$p"
+                rc=$?
+                rm -f "$3.ddpid"
+                l=$(grep "^dd: " "$3.dd" 2>/dev/null | sed -e "$5" -e "\$!d")
+                if [ "$rc" -ne 1 ] || [ -n "$l" ]; then
+                    printf "%s\n" "${l:-dd exited with status $rc before the write was made}" >&2
+                    [ "$rc" -ne 0 ] || rc=1
+                    printf "%s 0 0\n" "$rc" >"$3"
+                    exit 0
+                fi
+            elif [ "$s" = late ]; then
+                kill -KILL "$p" 2>/dev/null
+                exec 3>&-
+                wait "$p" 2>/dev/null
+                rm -f "$3.ddpid"
+                printf "dd did not open %s within 1 s, the shell writes it\n" "$1" >>"$3.dd"
+            fi
+        fi
         t0=$(date +%s%N)
-        printf "%s\n" "$2" >"$1"
-        rc=$?
-        t1=$(date +%s%N)
+        if [ "$s" = open ]; then
+            printf "%s\n" "$2" >&3
+            exec 3>&-
+            wait "$p"
+            rc=$?
+            t1=$(date +%s%N)
+            rm -f "$3.ddpid"
+            if [ "$rc" -ne 0 ]; then
+                l=$(grep "^dd: " "$3.dd" 2>/dev/null | sed -e "$5" -e "\$!d")
+                printf "%s\n" "${l:-dd exited with status $rc}" >&2
+            fi
+        else
+            printf "%s\n" "$2" >"$1"
+            rc=$?
+            t1=$(date +%s%N)
+        fi
         printf "%s %s %s\n" "$rc" "$t0" "$t1" >"$3"
-    ' sh "$chtw_file" "$2" "$chtw_result" 2>"$chtw_result.err"
+    ' sh "$chtw_file" "$2" "$chtw_result" "$chtw_sh_errno" "$(dd_strerror_sed)" 2>"$chtw_result.err"
     chtw_status=$?
+    rm -f "$chtw_result.fifo"
     if [ "$chtw_status" -eq 124 ]; then
         {
             printf 'the write of %s to %s did not return within %s s\n' "$2" "$chtw_file" "$4"
             bounded_timeout_log_wait_state "CPU$1-online-write" "$chtw_result.process"
+            chtw_ddpid=$(cat "$chtw_result.ddpid" 2>/dev/null)
+            if [ -n "$chtw_ddpid" ] && [ -d "/proc/$chtw_ddpid" ] &&
+                bounded_timeout_capture_process_state "$chtw_ddpid" "$chtw_result.process.dd"; then
+                bounded_timeout_log_wait_state "CPU$1-online-write-dd" "$chtw_result.process.dd"
+                kill -KILL "$chtw_ddpid" 2>/dev/null
+            fi
         } >&2
         return 124
     fi
