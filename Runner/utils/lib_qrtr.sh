@@ -438,6 +438,147 @@ qrtr_watch_events() {
     ' "$qwe_file"
 }
 
+# qrtr_watch_event_nodes <event-file> <new|del>
+# Print every node named by an EVENT of that kind, sorted, for example the
+# node of a remote processor whose servers the name service deleted when it
+# stopped. Returns 1 when no such event was received.
+qrtr_watch_event_nodes() {
+    [ -r "$1" ] || return 1
+    awk -v kind="$2" '$1 == "EVENT" && $3 == kind { print $7 }' "$1" | sort -un | grep .
+}
+
+# qrtr_watch_rows_back_ms <event-file> <rows-file> <node> <after-uptime-ms>
+# For each "service version instance" row of <rows-file>, find the first
+# "new" EVENT on <node> that the watch received at or after <after-uptime-ms>
+# of /proc/uptime, and print the largest delay from <after-uptime-ms> in
+# milliseconds: the time until the last of those servers was registered
+# again. Event times come from the uptime_ms of the WATCH begin line. The
+# rows without such an event are written to <rows-file>.pending. Returns 0
+# when every row came back, 1 when a row is pending and 2 when the watch has
+# no begin time.
+qrtr_watch_rows_back_ms() {
+    qwrb_begin=$(qrtr_watch_begin_ms "$1") || return 2
+    awk -v node="$3" -v after="$4" -v begin="$qwrb_begin" -v pending="$2.pending" '
+        FILENAME == ARGV[1] {
+            if (NF >= 3) { want[$1 " " $2 " " $3] = 1 }
+            next
+        }
+        $1 == "EVENT" && $3 == "new" && $7 == node {
+            key = $4 " " $5 " " $6
+            at = begin + $2
+            if ((key in want) && !(key in back) && at >= after + 0) back[key] = at - after
+        }
+        END {
+            printf "" >pending
+            max = 0
+            missing = 0
+            for (key in want) {
+                if (key in back) {
+                    if (back[key] > max) max = back[key]
+                } else {
+                    print key >pending
+                    missing = 1
+                }
+            }
+            if (missing) exit 1
+            print max
+        }
+    ' "$2" "$1"
+}
+
+# qrtr_watch_wait_rows_back <event-file> <rows-file> <node> <after-uptime-ms> <timeout-seconds>
+# Poll qrtr_watch_rows_back_ms every 200 ms until every row of <rows-file> is
+# registered again on <node>, or <timeout-seconds> after <after-uptime-ms>.
+# Prints the delay in milliseconds. Returns 0 when back, 1 at the deadline,
+# with the missing rows in <rows-file>.pending, and 2 without a watch begin time.
+qrtr_watch_wait_rows_back() {
+    qwwr_deadline=$(($4 + $5 * 1000))
+    while :; do
+        qwwr_ms=$(qrtr_watch_rows_back_ms "$1" "$2" "$3" "$4")
+        qwwr_rc=$?
+        if [ "$qwwr_rc" -eq 0 ]; then
+            printf '%s\n' "$qwwr_ms"
+            return 0
+        fi
+        [ "$qwwr_rc" -eq 1 ] || return 2
+        [ "$(get_monotonic_ms)" -lt "$qwwr_deadline" ] || return 1
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+}
+
+# qrtr_presence_loop <rows-file> <stop-file> <log-file> [lookup-timeout]
+# A QRTR client loop meant to run in the background while another processor
+# restarts: list the name service until <stop-file> exists and append one
+# line per listing to <log-file>, with the get_monotonic_ms times at which
+# the listing began and ended:
+#   "<begin> <end> ok", "<begin> <end> missing <service>:<version>:<instance>@<node>..."
+#   for the "service version instance node" rows of <rows-file> that were not
+#   listed, or "<begin> <end> lookup-failed <status>". An empty <rows-file>
+#   makes the loop a plain name-service client whose listings are all "ok".
+# Returns 0.
+qrtr_presence_loop() {
+    qpl_tmp="$3.topology"
+    : >>"$3"
+    while [ ! -e "$2" ]; do
+        qpl_begin=$(get_monotonic_ms)
+        if qrtr_capture_topology "$qpl_tmp" "${4:-5}" >/dev/null 2>&1; then
+            qpl_missing=$(awk '
+                FILENAME == ARGV[1] { if (NF >= 4) want[$1 " " $2 " " $3 " " $4] = 1; next }
+                FNR > 1 && $1 ~ /^[0-9]+$/ { have[$1 " " $2 " " $3 " " $4] = 1 }
+                END {
+                    for (key in want) if (!(key in have)) {
+                        split(key, f, " ")
+                        printf " %s:%s:%s@%s", f[1], f[2], f[3], f[4]
+                    }
+                }' "$1" "$qpl_tmp")
+            if [ -n "$qpl_missing" ]; then
+                printf '%s %s missing%s\n' "$qpl_begin" "$(get_monotonic_ms)" "$qpl_missing" >>"$3"
+            else
+                printf '%s %s ok\n' "$qpl_begin" "$(get_monotonic_ms)" >>"$3"
+            fi
+        else
+            qpl_rc=$?
+            printf '%s %s lookup-failed %s\n' "$qpl_begin" "$(get_monotonic_ms)" "$qpl_rc" >>"$3"
+            sleep 1
+        fi
+    done
+    return 0
+}
+
+# qrtr_presence_log_check <log-file> <from-ms> <to-ms> [exclude-node]
+# Summarise a qrtr_presence_loop log as "listings=<n> in_window=<n>
+# failures=<n>", counting the listings that were in progress at some time
+# from <from-ms> to <to-ms> as in the window. Missing rows on [exclude-node],
+# the processor that was restarted on purpose, are not failures. Writes every
+# failed line to <log-file>.failures. Returns 0 without a failure, 1
+# otherwise, and 2 when the log has no listing.
+qrtr_presence_log_check() {
+    [ -s "$1" ] || return 2
+    awk -v from="$2" -v to="$3" -v skip="${4:-}" -v failures="$1.failures" '
+        $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {
+            n++
+            if ($1 <= to + 0 && $2 >= from + 0) w++
+            bad = 0
+            if ($3 == "missing") {
+                for (i = 4; i <= NF; i++) {
+                    node = $i
+                    sub(/.*@/, "", node)
+                    if (skip == "" || node != skip) bad = 1
+                }
+            } else if ($3 != "ok") {
+                bad = 1
+            }
+            if (bad) { f++; print >failures }
+        }
+        END {
+            if (!f) printf "" >failures
+            printf "listings=%d in_window=%d failures=%d\n", n, w, f
+            if (!n) exit 2
+            exit (f ? 1 : 0)
+        }
+    ' "$1"
+}
+
 # qrtr_validate_expected_services <topology-file> <selectors> <report-file>
 # Validates comma-separated service[:version[:instance]] selectors and records
 # one stable report row per requested selector.

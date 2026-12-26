@@ -1,0 +1,23 @@
+metadata:
+  name: Remoteproc_SSR_Simultaneous_Restart_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Stop and start two remote processors at the same moment, the first two running processors other than modem by default, and check that their restarts overlap, both reach running, every QRTR server and RPMsg channel returns and no sysmon error or kernel fault is logged"
+  os:
+    - linux
+  scope:
+    - functional
+    - stress
+
+params:
+  SSR_SIM_PROCESSORS: null
+  SSR_SIM_MODE: "stop-start"
+  SSR_SIM_ROUNDS: "3"
+  SSR_SIM_TIMEOUT: "60"
+  SSR_SIM_RES_SUFFIX: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Remoteproc_SSR_Simultaneous_Restart_Validation
+    - ./run.sh ${SSR_SIM_PROCESSORS:+--processors "${SSR_SIM_PROCESSORS}"} ${SSR_SIM_MODE:+--mode "${SSR_SIM_MODE}"} ${SSR_SIM_ROUNDS:+--rounds "${SSR_SIM_ROUNDS}"} ${SSR_SIM_TIMEOUT:+--timeout "${SSR_SIM_TIMEOUT}"} ${SSR_SIM_RES_SUFFIX:+--res-suffix "${SSR_SIM_RES_SUFFIX}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Remoteproc_SSR_Simultaneous_Restart_Validation${SSR_SIM_RES_SUFFIX:+_${SSR_SIM_RES_SUFFIX}}.res

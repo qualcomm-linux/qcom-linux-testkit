@@ -1519,3 +1519,122 @@ fastrpc_domain_endpoint_available() {
     [ -n "$label" ] || return 1
     [ -c "/dev/fastrpc-${label}" ] || [ -c "/dev/fastrpc-${label}-secure" ]
 }
+
+# fastrpc_transaction_loop BIN_DIR STOP_FILE LOG_FILE LOG_DIR TIMEOUT ARG...
+# A FastRPC client loop meant to run in the background while another remote
+# processor restarts: run fastrpc_run_transaction with ARG... until STOP_FILE
+# exists, appending "<begin-ms> <end-ms> <pass|fail|timeout> <exit-status>
+# <log>" per transaction to LOG_FILE, stamped with get_monotonic_ms. Keeps the
+# fastrpc_test output of failed transactions in LOG_DIR and removes the others.
+# Needs the runtime environment of fastrpc_setup_runtime_layout().
+# Returns: 0. Side effects: writes LOG_FILE and LOG_DIR.
+fastrpc_transaction_loop() {
+    ftl_bin_dir="$1"
+    ftl_stop="$2"
+    ftl_log="$3"
+    ftl_dir="$4"
+    ftl_timeout="$5"
+    shift 5
+    ftl_n=0
+    mkdir -p "$ftl_dir" || return 0
+    while [ ! -e "$ftl_stop" ]; do
+        ftl_n=$((ftl_n + 1))
+        ftl_out="$ftl_dir/transaction$ftl_n.log"
+        ftl_begin=$(get_monotonic_ms)
+        if fastrpc_run_transaction "$ftl_bin_dir" "$ftl_timeout" "$ftl_out" "$@"; then
+            ftl_result=pass
+            rm -f "$ftl_out"
+        elif [ "$FASTRPC_TRANSACTION_RC" -eq 124 ]; then
+            ftl_result=timeout
+        else
+            ftl_result=fail
+        fi
+        printf '%s %s %s %s %s\n' "$ftl_begin" "$(get_monotonic_ms)" "$ftl_result" \
+            "$FASTRPC_TRANSACTION_RC" "$ftl_out" >>"$ftl_log"
+    done
+    return 0
+}
+
+# fastrpc_loop_log_check LOG_FILE FROM_MS TO_MS
+# Summarise a fastrpc_transaction_loop log as "transactions=<n>
+# in_window=<n> failures=<n>", counting the transactions that overlapped
+# FROM_MS to TO_MS as in the window. Writes the failed lines to
+# LOG_FILE.failures. Returns: 0 without a failure, 1 otherwise, 2 when no
+# transaction completed.
+fastrpc_loop_log_check() {
+    [ -s "$1" ] || return 2
+    awk -v from="$2" -v to="$3" -v failures="$1.failures" '
+        $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {
+            n++
+            if ($1 <= to + 0 && $2 >= from + 0) w++
+            if ($3 != "pass") { f++; print >failures }
+        }
+        END {
+            if (!f) printf "" >failures
+            printf "transactions=%d in_window=%d failures=%d\n", n, w, f
+            if (!n) exit 2
+            exit (f ? 1 : 0)
+        }
+    ' "$1"
+}
+
+# fastrpc_wait_transaction BIN_DIR DOMAIN_ID DEADLINE LOG_DIR TIMEOUT ARG...
+# After a DSP restart, poll every second for the FastRPC device node of
+# DOMAIN_ID and run fastrpc_test with ARG... until a transaction succeeds or
+# DEADLINE seconds passed; each attempt is bounded by TIMEOUT and by the time
+# left. Logs every attempt to LOG_DIR/attempts.log.
+# Returns: 0 on success, 1 otherwise. Side effects: sets
+# FASTRPC_WAIT_END_MS (get_monotonic_ms after the successful transaction),
+# FASTRPC_WAIT_ATTEMPTS and FASTRPC_WAIT_LAST_LOG.
+# shellcheck disable=SC2034 # The variables set here are read by the caller.
+fastrpc_wait_transaction() {
+    fwt_bin_dir="$1"
+    fwt_domain="$2"
+    fwt_deadline=$(($(get_monotonic_ms) + $3 * 1000))
+    fwt_dir="$4"
+    fwt_timeout="$5"
+    shift 5
+    FASTRPC_WAIT_END_MS=""
+    FASTRPC_WAIT_ATTEMPTS=0
+    FASTRPC_WAIT_LAST_LOG=""
+    mkdir -p "$fwt_dir" || return 1
+    : >"$fwt_dir/attempts.log"
+    while :; do
+        fwt_left=$(((fwt_deadline - $(get_monotonic_ms)) / 1000))
+        [ "$fwt_left" -gt 0 ] || return 1
+        if fastrpc_domain_endpoint_available "$fwt_domain"; then
+            [ "$fwt_left" -lt "$fwt_timeout" ] && fwt_timeout=$fwt_left
+            FASTRPC_WAIT_ATTEMPTS=$((FASTRPC_WAIT_ATTEMPTS + 1))
+            FASTRPC_WAIT_LAST_LOG="$fwt_dir/transaction$FASTRPC_WAIT_ATTEMPTS.log"
+            if fastrpc_run_transaction "$fwt_bin_dir" "$fwt_timeout" "$FASTRPC_WAIT_LAST_LOG" "$@"; then
+                FASTRPC_WAIT_END_MS=$(get_monotonic_ms)
+                printf 'attempt=%s result=pass\n' "$FASTRPC_WAIT_ATTEMPTS" >>"$fwt_dir/attempts.log"
+                return 0
+            fi
+            printf 'attempt=%s result=fail exit=%s log=%s\n' "$FASTRPC_WAIT_ATTEMPTS" \
+                "$FASTRPC_TRANSACTION_RC" "$FASTRPC_WAIT_LAST_LOG" >>"$fwt_dir/attempts.log"
+        fi
+        sleep 1
+    done
+}
+
+# fastrpc_running_peer <remoteproc-inventory> <exclude-name>
+# Print the first running remote processor of a list_remoteproc_instances
+# inventory ("path|name|firmware|state" lines), other than <exclude-name>,
+# whose FastRPC domain has a device node: a FastRPC client that keeps working
+# while <exclude-name> restarts. Returns 0 when one was found, 1 otherwise.
+fastrpc_running_peer() {
+    [ -r "$1" ] || return 1
+    while IFS='|' read -r _ frp_name _ frp_state; do
+        if [ -z "$frp_name" ] || [ "$frp_name" = "$2" ] || [ "$frp_state" != running ]; then
+            continue
+        fi
+        frp_domain=$(name_to_domain "$frp_name")
+        [ -n "$frp_domain" ] || continue
+        if fastrpc_domain_endpoint_available "$frp_domain"; then
+            printf '%s\n' "$frp_name"
+            return 0
+        fi
+    done <"$1"
+    return 1
+}

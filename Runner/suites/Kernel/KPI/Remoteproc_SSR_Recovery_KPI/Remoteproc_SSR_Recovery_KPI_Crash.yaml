@@ -1,0 +1,26 @@
+metadata:
+  name: Remoteproc_SSR_Recovery_KPI_Crash
+  format: "Lava-Test Test Definition 1.0"
+  description: "Measure the recovery time of every running remote processor except modem after a watchdog crash reported through debugfs: crash to running, firmware boot from the kernel log, and the time until its QRTR servers, PDR notifiers and RPMsg channels are back; needs a fresh boot of its own"
+  os:
+    - linux
+  scope:
+    - functional
+    - performance
+
+params:
+  SSR_KPI_MODE: "crash"
+  SSR_KPI_PROCESSORS: null
+  SSR_KPI_SAMPLES: "3"
+  SSR_KPI_WARMUP: "1"
+  SSR_KPI_TIMEOUT: "60"
+  SSR_KPI_FASTRPC: "0"
+  SSR_KPI_MAX_RECOVERY_MS: null
+  SSR_KPI_RES_SUFFIX: "Crash"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/KPI/Remoteproc_SSR_Recovery_KPI
+    - ./run.sh ${SSR_KPI_MODE:+--mode "${SSR_KPI_MODE}"} ${SSR_KPI_PROCESSORS:+--processors "${SSR_KPI_PROCESSORS}"} ${SSR_KPI_SAMPLES:+--samples "${SSR_KPI_SAMPLES}"} ${SSR_KPI_WARMUP:+--warmup "${SSR_KPI_WARMUP}"} ${SSR_KPI_TIMEOUT:+--timeout "${SSR_KPI_TIMEOUT}"} ${SSR_KPI_FASTRPC:+--fastrpc "${SSR_KPI_FASTRPC}"} ${SSR_KPI_MAX_RECOVERY_MS:+--max-recovery-ms "${SSR_KPI_MAX_RECOVERY_MS}"} ${SSR_KPI_RES_SUFFIX:+--res-suffix "${SSR_KPI_RES_SUFFIX}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Remoteproc_SSR_Recovery_KPI${SSR_KPI_RES_SUFFIX:+_${SSR_KPI_RES_SUFFIX}}.res
