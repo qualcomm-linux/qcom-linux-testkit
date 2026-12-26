@@ -14816,6 +14816,33 @@ mountpointfor() {
   ' /proc/mounts 2>/dev/null
 }
 
+# path_fs_type <path> [mounts-file]
+# Print the type of the filesystem that holds <path>, after resolving
+# symbolic links in its existing directories, such as tmpfs for a /var/log
+# that links into a RAM-backed /var/volatile. The last [mounts-file] (default
+# /proc/mounts) entry of the longest matching mount point wins, so a mount
+# stacked over another one is reported. Returns 1 when the path or the mount
+# table cannot be read.
+path_fs_type() {
+    [ -n "$1" ] || return 1
+    if [ -d "$1" ]; then
+        pft_path=$(CDPATH='' cd "$1" 2>/dev/null && pwd -P) || return 1
+    else
+        pft_dir=$(CDPATH='' cd "$(dirname "$1")" 2>/dev/null && pwd -P) || return 1
+        pft_path="${pft_dir%/}/${1##*/}"
+    fi
+    awk -v p="$pft_path" '
+        {
+            mp = $2
+            gsub(/\\040/, " ", mp)
+            if (mp == "/" || p == mp || index(p, mp "/") == 1) {
+                if (length(mp) >= best) { best = length(mp); fs = $3 }
+            }
+        }
+        END { if (fs == "") exit 1; print fs }
+    ' "${2:-/proc/mounts}" 2>/dev/null
+}
+
 tryremountrw() {
   path="$1"
   mp="$(mountpointfor "$path")"
@@ -21557,4 +21584,34 @@ thread_count_outside_sessions() {
             print total + 0
         }
     '
+}
+
+# path_block_device <path>
+# Print the kernel name of the block device holding <path> (for example
+# sda9 or mmcblk0p5), the name ext4 and other filesystems use in their
+# kernel messages ("EXT4-fs (sda9): ..."). Uses the longest mount point of
+# /proc/self/mountinfo that holds the resolved path and its major:minor in
+# /sys/dev/block. Returns 1 when the path or its device cannot be resolved,
+# for example on tmpfs or overlay mounts, which have no block device.
+# shellcheck disable=SC2317
+path_block_device() {
+    pbd_path=$(CDPATH='' cd "$1" 2>/dev/null && pwd -P) || return 1
+    pbd_majmin=$(awk -v target="$pbd_path" '
+        function decode(s) {
+            gsub(/\\040/, " ", s)
+            gsub(/\\011/, "\t", s)
+            gsub(/\\134/, "\\", s)
+            return s
+        }
+        {
+            mp = decode($5)
+            if (mp == "/" || target == mp || index(target, mp "/") == 1) {
+                if (length(mp) >= longest) { longest = length(mp); dev = $3 }
+            }
+        }
+        END { if (dev == "") exit 1; print dev }
+    ' /proc/self/mountinfo 2>/dev/null) || return 1
+    pbd_sys=$(readlink -f "/sys/dev/block/$pbd_majmin" 2>/dev/null) || return 1
+    [ -n "$pbd_sys" ] && [ -e "$pbd_sys" ] || return 1
+    printf '%s\n' "${pbd_sys##*/}"
 }
