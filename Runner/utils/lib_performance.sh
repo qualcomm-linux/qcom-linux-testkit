@@ -1990,34 +1990,43 @@ perf_sysbench_parse_fileio_mibps() {
     printf '%s' "$v"
 }
 
+# perf_size_to_bytes <size>
+# Print <size> in bytes. <size> is a whole number of bytes or a number with
+# a K, M, G or T suffix (binary, upper or lower case, an optional trailing
+# "B" or "iB"), as sysbench and tiotest options take them. Returns 1 when
+# <size> is not in that form.
+perf_size_to_bytes() {
+    printf '%s\n' "${1:-}" | awk '
+        {
+            v = toupper($0)
+            sub(/I?B$/, "", v)
+            if (v !~ /^[0-9]+(\.[0-9]+)?[KMGT]?$/) exit 1
+            u = substr(v, length(v), 1)
+            n = v + 0
+            if (u == "K") n *= 1024
+            else if (u == "M") n *= 1048576
+            else if (u == "G") n *= 1073741824
+            else if (u == "T") n *= 1099511627776
+            printf "%.0f\n", n
+        }'
+}
+
 # Return filesystem type of the mount backing a path (best-effort)
+# path_fs_type (functestlib) resolves symlinks, matches /proc/mounts with
+# \040 escapes and takes the last of stacked mounts; it needs an existing
+# directory, so a path that does not exist yet is looked up through its
+# deepest existing directory (a missing tail cannot be a mount point).
+# Relative paths are taken from the current directory. Prints "unknown"
+# when the type cannot be read.
 perf_path_fstype() {
-    p=$1
-    [ -n "$p" ] || { echo "unknown"; return 0; }
-
-    # Normalize path
-    case "$p" in
-        /*) : ;;
-        *) p="/$p" ;;
-    esac
-
-    # Pick the longest mountpoint prefix match from /proc/mounts
-    awk -v P="$p" '
-      function is_prefix(mp, path) {
-        if (mp == "/") return 1
-        return (index(path, mp "/") == 1 || path == mp)
-      }
-      {
-        mp=$2; fs=$3
-        if (is_prefix(mp, P)) {
-          if (length(mp) > bestlen) { bestlen=length(mp); bestfs=fs; bestmp=mp }
-        }
-      }
-      END {
-        if (bestfs == "") bestfs="unknown"
-        print bestfs
-      }
-    ' /proc/mounts 2>/dev/null
+    ppf_dir=${1:-}
+    [ -n "$ppf_dir" ] || { echo "unknown"; return 0; }
+    while [ ! -d "$ppf_dir" ]; do
+        ppf_next=${ppf_dir%/*}
+        [ "$ppf_next" != "$ppf_dir" ] || ppf_next=.
+        ppf_dir=${ppf_next:-/}
+    done
+    path_fs_type "$ppf_dir" 2>/dev/null || echo "unknown"
 }
 
 perf_is_tmpfs_path() {
