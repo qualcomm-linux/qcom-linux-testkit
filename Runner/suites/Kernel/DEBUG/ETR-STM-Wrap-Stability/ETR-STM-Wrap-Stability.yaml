@@ -1,0 +1,25 @@
+metadata:
+  name: ETR-STM-Wrap-Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of repeated STM-fed CoreSight TMC-ETR buffer wraps: every iteration must read exactly the buffer size with the STM trace ID, and file descriptors, driver binding and the kernel log must stay healthy across the run, with a TIME_BUDGET guard that publishes the verdict"
+  os:
+    - linux
+  scope:
+    - stability
+
+params:
+  BUFFER_SIZES: "0x100000"  # comma-separated ETR buffer sizes
+  MODES: "flat,tmc-sg"  # buffer modes
+  ITERATIONS: "8"  # iterations per ETR, size and mode
+  DURATION: "0"  # stop starting iterations after this many seconds, 0 for none
+  MEM_DRIFT_KB: "0"  # FAIL above this MemAvailable fall in KiB, 0 reports only
+  OVERSHOOT: "2"  # bytes written as a multiple of the buffer size
+  SINK: ""  # test only this ETR, empty for all reachable
+  TIME_BUDGET: "840"  # do not start an iteration that could end past this many seconds
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/ETR-STM-Wrap-Stability
+    - ./run.sh --buffer-sizes "${BUFFER_SIZES}" --modes "${MODES}" --iterations "${ITERATIONS}" --duration "${DURATION}" --mem-drift-kb "${MEM_DRIFT_KB}" --overshoot "${OVERSHOOT}" --time-budget "${TIME_BUDGET}" ${SINK:+--sink "${SINK}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ETR-STM-Wrap-Stability.res || true

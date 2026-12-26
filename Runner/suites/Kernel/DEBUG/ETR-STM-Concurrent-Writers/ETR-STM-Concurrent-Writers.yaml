@@ -1,0 +1,23 @@
+metadata:
+  name: ETR-STM-Concurrent-Writers
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of overlapping STM writers into one CoreSight TMC-ETR: several processes write through /dev/stm at the same time, more than the buffer size in total, in flat and scatter-gather modes, and the wrapped ETR read must equal the buffer size, carry the STM trace ID and raise no SMMU context fault"
+  os:
+    - linux
+  scope:
+    - concurrency
+
+params:
+  BUFFER_SIZES: "0x100000,0x400000"  # comma-separated ETR buffer sizes
+  MODES: "flat,tmc-sg"  # buffer modes
+  WRITERS: "4"  # overlapping writer processes
+  ITERATIONS: "1"  # repeat each size and mode
+  OVERSHOOT: "2"  # total bytes written as a multiple of the buffer size
+  SINK: ""  # test only this ETR, empty for all reachable
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/ETR-STM-Concurrent-Writers
+    - ./run.sh --buffer-sizes "${BUFFER_SIZES}" --modes "${MODES}" --writers "${WRITERS}" --iterations "${ITERATIONS}" --overshoot "${OVERSHOOT}" ${SINK:+--sink "${SINK}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ETR-STM-Concurrent-Writers.res || true

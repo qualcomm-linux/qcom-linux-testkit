@@ -1,0 +1,22 @@
+metadata:
+  name: ETR-STM-Buffer-Wrap
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of CoreSight TMC-ETR buffer wrap with the STM as source: for each buffer size in flat and scatter-gather modes, more than the buffer size is written through /dev/stm and the ETR read must equal the buffer size, carry the STM trace ID and raise no SMMU context fault"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  BUFFER_SIZES: "0x10000,0x100000,0x400000"  # comma-separated ETR buffer sizes
+  MODES: "flat,tmc-sg"  # buffer modes
+  ITERATIONS: "1"  # repeat each size and mode
+  OVERSHOOT: "2"  # write this many times the buffer size
+  SINK: ""  # test only this ETR, empty for all reachable
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/ETR-STM-Buffer-Wrap
+    - ./run.sh --buffer-sizes "${BUFFER_SIZES}" --modes "${MODES}" --iterations "${ITERATIONS}" --overshoot "${OVERSHOOT}" ${SINK:+--sink "${SINK}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ETR-STM-Buffer-Wrap.res || true
