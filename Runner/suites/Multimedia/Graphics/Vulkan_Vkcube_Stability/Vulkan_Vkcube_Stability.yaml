@@ -1,0 +1,28 @@
+metadata:
+  name: vulkan-vkcube-stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Stability of vkcube and vkcubepp on the hardware Vulkan device (Adreno or Turnip) under Weston: ITERATIONS launches per client, each must render all frames and leave no process or /dev/kgsl-3d0 holder behind, and no kernel fault may be logged. Base and overlay builds."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Multimedia/Graphics
+  requirements:
+    - PR39632
+    - PR55095
+
+params:
+  VK_ITERATIONS: "5"
+  VK_FRAMES: "300"
+  VK_TIMEOUT: "120"
+  VK_BINARIES: "vkcube vkcubepp"
+  VK_PRESENT: "fifo"
+  VK_WAIT_SECS: "10"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/Vulkan_Vkcube_Stability
+    - VK_ITERATIONS="${VK_ITERATIONS}" VK_FRAMES="${VK_FRAMES}" VK_TIMEOUT="${VK_TIMEOUT}" VK_BINARIES="${VK_BINARIES}" VK_PRESENT="${VK_PRESENT}" VK_WAIT_SECS="${VK_WAIT_SECS}" ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Vulkan_Vkcube_Stability.res || true

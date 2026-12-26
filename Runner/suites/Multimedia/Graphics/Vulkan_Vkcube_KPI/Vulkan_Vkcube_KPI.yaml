@@ -1,0 +1,29 @@
+metadata:
+  name: vulkan-vkcube-kpi
+  format: "Lava-Test Test Definition 1.0"
+  description: "Frame-rate KPI of vkcube and vkcubepp on the hardware Vulkan device (Adreno or Turnip) under Weston: one warm-up launch then SAMPLES launches, median/min/max fps in results/Vulkan_Vkcube_KPI/kpi.tsv. Optional goal VK_MIN_FPS (0 = report only). Base and overlay builds."
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Multimedia/Graphics
+  requirements:
+    - PR39632
+    - PR55095
+
+params:
+  VK_SAMPLES: "5"
+  VK_MIN_FPS: "0"
+  VK_FRAMES: "1000"
+  VK_TIMEOUT: "120"
+  VK_BINARIES: "vkcube vkcubepp"
+  VK_PRESENT: "fifo"
+  VK_WAIT_SECS: "10"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/Vulkan_Vkcube_KPI
+    - VK_SAMPLES="${VK_SAMPLES}" VK_MIN_FPS="${VK_MIN_FPS}" VK_FRAMES="${VK_FRAMES}" VK_TIMEOUT="${VK_TIMEOUT}" VK_BINARIES="${VK_BINARIES}" VK_PRESENT="${VK_PRESENT}" VK_WAIT_SECS="${VK_WAIT_SECS}" ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Vulkan_Vkcube_KPI.res || true
