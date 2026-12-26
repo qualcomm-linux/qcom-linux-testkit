@@ -12588,7 +12588,7 @@ kernel_log_is_module_list() (
     [ "$klml_seen" -eq 1 ] && { [ "$klml_state" = module ] || [ "$klml_state" = last_done ]; }
 )
 
-# kernel_log_filter_faults SNAPSHOT MODULE_REGEX [EXCLUDE_REGEX] [OTHER_OUT]
+# kernel_log_filter_faults SNAPSHOT MODULE_REGEX [EXCLUDE_REGEX] [OTHER_OUT] [TASK_REGEX]
 # Print retained kernel fault blocks attributed to the selected module through
 # their header, stack symbols or Workqueue work function. Ignore unrelated
 # module lists and later logs. A block starts at an oops, BUG, WARNING, panic,
@@ -12601,6 +12601,13 @@ kernel_log_is_module_list() (
 # never attribute it. When OTHER_OUT is given, every other fault block that
 # EXCLUDE_REGEX does not drop is appended to it, block by block, so callers can
 # report unrelated faults without counting them.
+# When TASK_REGEX is given, a block is also attributed when the task that
+# raised it matches TASK_REGEX as a whole, so a caller can count the faults of
+# its own processes: <name> of a hung task header "INFO: task <name>:<pid>
+# blocked", or the "Comm: <name>" of the block's CPU line when no stack frame
+# shows interrupt or softirq context. A CPU stall or lockup report, which the
+# timer interrupt prints, still counts through hard interrupt frames, but not
+# through softirq frames.
 # Accept optional timestamp/thread prefixes, preserving the original evidence.
 # Use image-provided shell and grep, without reading the kernel or changing state.
 kernel_log_filter_faults() (
@@ -12608,9 +12615,12 @@ kernel_log_filter_faults() (
     kff_module="$2"
     kff_exclude="${3:-}"
     kff_other="${4:-}"
+    kff_task="${5:-}"
     [ -r "$kff_snapshot" ] || exit 1
     kff_block=""
     kff_matched=0
+    kff_taskhit=0
+    kff_irq=0
     kff_thread=""
     kff_count=0
     kff_kind=""
@@ -12768,6 +12778,9 @@ kernel_log_filter_faults() (
         if [ -n "$kff_block" ] &&
            { [ "$kff_header" -eq 1 ] ||
              { [ "$kff_frame" -eq 0 ] && [ "$kff_context" -eq 0 ]; }; }; then
+            if [ "$kff_taskhit" -eq 1 ] && [ "$kff_irq" -eq 0 ]; then
+                kff_matched=1
+            fi
             if [ "$kff_matched" -eq 1 ]; then
                 printf '%s\n' "$kff_block"
             elif [ -n "$kff_other" ]; then
@@ -12775,6 +12788,8 @@ kernel_log_filter_faults() (
             fi
             kff_block=""
             kff_matched=0
+            kff_taskhit=0
+            kff_irq=0
             kff_thread=""
             kff_count=0
             kff_kind=""
@@ -12790,6 +12805,17 @@ kernel_log_filter_faults() (
             if printf '%s\n' "$kff_raw" | grep -qiE -- "$kff_module"; then
                 kff_matched=1
             fi
+            if [ -n "$kff_task" ] && [ "$kff_matched" -eq 0 ]; then
+                case "$kff_text" in
+                    INFO:\ task\ *:*\ blocked\ for\ more\ than*)
+                        kff_comm=${kff_text#INFO: task }
+                        kff_comm=${kff_comm%% blocked for more than*}
+                        if printf '%s\n' "${kff_comm%:*}" | grep -qE -- "^($kff_task)\$"; then
+                            kff_matched=1
+                        fi
+                        ;;
+                esac
+            fi
             kff_thread="$kff_line_thread"
             kff_count=1
             kff_kind="$kff_text"
@@ -12803,6 +12829,36 @@ kernel_log_filter_faults() (
                 kff_matched=1
                 kff_keep=1
             fi
+            # The task on the block's own CPU line, never on the CPU lines
+            # of lock lists or other CPUs' backtraces. A fault raised in
+            # interrupt context names the task it interrupted, so a block
+            # with an interrupt or softirq frame is not attributed this way.
+            # A CPU stall or lockup report keeps it through hard interrupt
+            # frames only: the timer interrupt prints those by design, about
+            # the task that held the CPU. A softirq frame in such a report
+            # means the CPU was stuck in softirq work, not in the task.
+            if [ -n "$kff_task" ] && [ "$kff_matched" -eq 0 ]; then
+                case "$kff_text" in
+                    CPU:*\ Comm:\ *)
+                        kff_comm=${kff_text#* Comm: }
+                        if [ "$kff_noattr" -eq 0 ] &&
+                           printf '%s\n' "${kff_comm%% *}" | grep -qE -- "^($kff_task)\$"; then
+                            kff_taskhit=1
+                            kff_keep=1
+                        fi
+                        ;;
+                    *handle_softirqs+0x*|*__do_softirq+0x*|'<SOFTIRQ>')
+                        kff_irq=1
+                        ;;
+                    *_64_irq+0x*|*_64_fiq+0x*|*irq_exit*+0x*|*handle_irq*+0x*|\
+                    *call_on_irq_stack+0x*|*do_interrupt_handler+0x*|'<IRQ>'|'<NMI>')
+                        case "$kff_kind" in
+                            rcu:*|INFO:\ rcu_*|watchdog:\ BUG:*|*LOCKUP*) ;;
+                            *) kff_irq=1 ;;
+                        esac
+                        ;;
+                esac
+            fi
             # Bound retained context, still inspect every later stack symbol
             # and retain the one that proves attribution. Full input is saved.
             if [ "$kff_keep" -eq 1 ]; then
@@ -12812,6 +12868,9 @@ $kff_raw"
             kff_count=$((kff_count + 1))
         fi
     done <"$kff_snapshot"
+    if [ "$kff_taskhit" -eq 1 ] && [ "$kff_irq" -eq 0 ]; then
+        kff_matched=1
+    fi
     if [ -n "$kff_block" ] && [ "$kff_matched" -eq 1 ]; then
         printf '%s\n' "$kff_block"
     elif [ -n "$kff_block" ] && [ -n "$kff_other" ]; then
@@ -12820,10 +12879,11 @@ $kff_raw"
     exit 0
 )
 
-# kernel_log_split_faults <kernel-log> <module-regex> <attributed-out> <other-out> [exclude-regex]
+# kernel_log_split_faults <kernel-log> <module-regex> <attributed-out> <other-out> [exclude-regex] [task-regex]
 # Split the fault blocks of <kernel-log> (kernel_log_filter_faults) block by
 # block: those attributed to <module-regex> through their header, stack symbols
-# or work function go to <attributed-out>, every other fault block to
+# or work function, or to [task-regex] through the task that raised them, go
+# to <attributed-out>, every other fault block to
 # <other-out>. A suite fails on faults in the paths it exercises and reports the
 # rest without counting them. Both outputs are truncated first. Returns 0 when
 # an attributed fault was found, 1 when none was, 2 when the log is unreadable
@@ -12834,14 +12894,15 @@ kernel_log_split_faults() {
     printf '' 2>/dev/null >"$3" || return 2
     printf '' 2>/dev/null >"$4" || return 2
     [ -r "$1" ] || return 2
-    kernel_log_filter_faults "$1" "$2" "${5:-}" "$4" >"$3" 2>/dev/null || return 2
+    kernel_log_filter_faults "$1" "$2" "${5:-}" "$4" "${6:-}" >"$3" 2>/dev/null || return 2
     [ -s "$3" ] && return 0
     return 1
 }
 
-# kernel_fault_report <kernel-log> <module-regex> <out-dir> [what] [exclude-regex]
+# kernel_fault_report <kernel-log> <module-regex> <out-dir> [what] [exclude-regex] [task-regex]
 # Split the fault blocks of <kernel-log> into <out-dir>/kernel-faults.log
-# (attributed to <module-regex>) and <out-dir>/kernel-other-faults.log with
+# (attributed to <module-regex>, or raised by a [task-regex] task) and
+# <out-dir>/kernel-other-faults.log with
 # kernel_log_split_faults, and log both: attributed blocks as KERNEL-FAULT lines
 # for the caller's FAIL, other blocks as a warning with their fault-line count
 # and first header, never counted. [what] names the exercised path in the messages.
@@ -12850,7 +12911,7 @@ kernel_log_split_faults() {
 # shellcheck disable=SC2317
 kernel_fault_report() {
     kfr_what=${4:-the test}
-    kernel_log_split_faults "$1" "$2" "$3/kernel-faults.log" "$3/kernel-other-faults.log" "${5:-}"
+    kernel_log_split_faults "$1" "$2" "$3/kernel-faults.log" "$3/kernel-other-faults.log" "${5:-}" "${6:-}"
     kfr_rc=$?
     if [ "$kfr_rc" -eq 2 ]; then
         log_warn "Kernel fault blocks during $kfr_what could not be checked: $1 is unreadable"
