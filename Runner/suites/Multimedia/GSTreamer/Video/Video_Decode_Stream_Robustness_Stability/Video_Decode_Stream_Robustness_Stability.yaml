@@ -1,0 +1,36 @@
+metadata:
+  name: gstreamer-video-decode-stream-robustness-stability
+  format: "Lava-Test Test Definition 1.0"
+  description: >
+    Base and overlay build. Repeats a clean and a byte-damaged stream per codec through
+    the V4L2 decoders for VIDEO_ITERATIONS passes (or VIDEO_DURATION seconds), asserting
+    the verdict of every pipeline on every pass, no leftover gst-launch process, stable
+    open file descriptors, the decoder elements still available and no steady growth of
+    kernel-held memory. The first failing iteration is reported with its evidence.
+  os:
+    - linux
+  scope:
+    - functional
+  level: stability
+  area: Multimedia/GSTreamer/Video
+  requirements:
+    - PR77441
+
+params:
+  VIDEO_CODECS: "h264,h265,vp9"
+  VIDEO_ITERATIONS: "10"
+  VIDEO_DURATION: "0"
+  VIDEO_FRAMES: "60"
+  VIDEO_FRAMERATE: "30"
+  VIDEO_ROW_TIMEOUT: "60"
+  VIDEO_MAX_KERNEL_GROWTH_KB: "32768"
+  VIDEO_MAX_FD_GROWTH: "0"
+  VIDEO_DECODER_ARGS: "auto"
+  VIDEO_KEEP_WORK: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/Video/Video_Decode_Stream_Robustness_Stability
+    - ./run.sh --codecs "${VIDEO_CODECS}" --iterations "${VIDEO_ITERATIONS}" --duration "${VIDEO_DURATION}" --frames "${VIDEO_FRAMES}" --framerate "${VIDEO_FRAMERATE}" --timeout "${VIDEO_ROW_TIMEOUT}" --max-kernel-growth-kb "${VIDEO_MAX_KERNEL_GROWTH_KB}" --max-fd-growth "${VIDEO_MAX_FD_GROWTH}" --decoder-args "${VIDEO_DECODER_ARGS}" --keep-work "${VIDEO_KEEP_WORK}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_Decode_Stream_Robustness_Stability.res
