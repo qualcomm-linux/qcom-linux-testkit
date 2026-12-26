@@ -1,0 +1,35 @@
+metadata:
+  name: OpenCV_Module_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base image with opencv_test_* installed. Repeat the accuracy gtests of selected modules with gtest_repeat, shuffle and a fixed seed for several iterations; default modules need no opencv_extra data and keep the definition under the CI budget (core and imgproc stay selectable); every iteration must pass with identical test counts and leave no stray opencv_test process."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Multimedia
+  requirements:
+    - PR78020
+
+params:
+  BIN_LIST: "flann img_hash rapid saliency videostab phase_unwrapping"
+  BUILD_DIR: "."
+  CWD: "."
+  TESTDATA_PATH: ""
+  DATA_MODULES: ""
+  GTEST_FILTER: "-tracking_GOTURN.GOTURN/*"
+  TIMEOUT_SECS: "900"
+  REPEAT: "2"
+  SHUFFLE: "1"
+  SEED: "12345"
+  EXTRA_ARGS: ""
+  ITERATIONS: "3"
+  MAX_SECS: "840"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/OpenCV_Module_Stability
+    - ./run.sh --iterations "${ITERATIONS}" --max-secs "${MAX_SECS}" --bin-list "${BIN_LIST}" --build-dir "${BUILD_DIR}" --cwd "${CWD}" --testdata "${TESTDATA_PATH}" --data-modules "${DATA_MODULES}" --filter "${GTEST_FILTER}" --timeout "${TIMEOUT_SECS}" --repeat "${REPEAT}" --shuffle "${SHUFFLE}" --seed "${SEED}" --args "${EXTRA_ARGS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh OpenCV_Module_Stability_modules.res || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh OpenCV_Module_Stability.res
