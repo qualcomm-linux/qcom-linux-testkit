@@ -1,0 +1,30 @@
+metadata:
+  name: FastRPC_Concurrent_Session_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay build required (FastRPC/DSP). Runs several fastrpc_test sessions at once on one DSP domain (signed then unsigned PD), on every runnable domain together, and beyond the compute context-bank count, checking every in-limit session, leaked /dev/fastrpc-* holders, the kernel log window and the remoteproc state."
+  os:
+    - linux
+  scope:
+    - concurrency
+  build_requirement: overlay
+  level: concurrency
+  area: Multimedia
+  requirements:
+    - PR54670
+    - PR54672
+
+params:
+  MODE: "all"
+  SESSIONS: "4"
+  ITERATIONS: "3"
+  DOMAIN_NAME: ""
+  DEADLINE: "600"
+  TIMEOUT: "60"
+  BIN_DIR: "/usr/bin"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_Concurrent_Session_Concurrency
+    - ./run.sh --mode "${MODE}" --sessions "${SESSIONS}" --iterations "${ITERATIONS}" ${DOMAIN_NAME:+--domain-name "${DOMAIN_NAME}"} --deadline "${DEADLINE}" --timeout "${TIMEOUT}" --bin-dir "${BIN_DIR}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_Concurrent_Session_Concurrency.res || true
