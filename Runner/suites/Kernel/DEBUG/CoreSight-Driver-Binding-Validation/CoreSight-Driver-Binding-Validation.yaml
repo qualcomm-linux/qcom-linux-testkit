@@ -1,0 +1,21 @@
+metadata:
+  name: CoreSight-Driver-Binding-Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of CoreSight driver binding: every enabled arm,coresight-*/qcom,coresight-*/tpdm/tpda/tnoc/tgu/ctcu devicetree node must have a platform or AMBA device, a bound driver and a coresight-bus device with the same fwnode, and the kernel log must show no CoreSight probe failure. Debug build (distro=debug) required."
+  os:
+    - linux
+  scope:
+    - functional
+    - coresight
+
+params:
+  EXCLUDE_CSDEV: "^arm,coresight-cpu-debug$"
+  LOAD_MODULES: "1"
+  REQUIRED: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/CoreSight-Driver-Binding-Validation
+    - ./run.sh ${EXCLUDE_CSDEV:+--exclude-csdev "${EXCLUDE_CSDEV}"} ${LOAD_MODULES:+--load-modules "${LOAD_MODULES}"} ${REQUIRED:+--required "${REQUIRED}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CoreSight-Driver-Binding-Validation.res || true
