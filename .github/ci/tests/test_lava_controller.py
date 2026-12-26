@@ -1186,8 +1186,10 @@ class MediaStagingTests(unittest.TestCase):
                                          directory="/home/testkit-media/tools/bin",
                                          tools={"iris_v4l2_test": "/home/testkit-media/tools/bin"})}
         resolve = Mock(side_effect=bundles.__getitem__)
-        with redirect_stdout(io.StringIO()):
+        output = io.StringIO()
+        with redirect_stdout(output):
             preparation.stage_media(job, documents, resolve, "fixture-token-name")
+        self.output = output.getvalue()
         return job, {item["name"]: item.get("params", {}) for item in definitions}, resolve
 
     def test_lifecycle_defaults_stage_clips_and_tool_fallback(self):
@@ -1251,6 +1253,169 @@ class MediaStagingTests(unittest.TestCase):
         resolve.assert_not_called()
         self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
         self.assertEqual(params, {"Baseline": {}})
+
+    def test_listed_suites_keep_their_table_rules(self):
+        # Listed suites do not depend on what their YAML declares.
+        for suite, use in preparation.STAGED_TOOL_SUITES.items():
+            with self.subTest(suite=suite):
+                self.assertIs(preparation.staged_tool_use(suite, {"run": {"steps": []}}), use)
+                self.assertEqual(preparation.video_opt_ins(suite, video_suite_documents(suite)[
+                    f"{suite}/{PurePosixPath(suite).name}.yaml"]), {})
+        self.assertEqual(preparation.staged_tool_use(VIDEO_SUITES[0], {})["override"], "APP")
+        self.assertEqual(preparation.staged_tool_use(
+            "Runner/suites/Multimedia/Video/Video_V4L2_Runner", {})["override"], "APP_PATH")
+        self.assertEqual(preparation.STAGED_TOOLS, ("iris_v4l2_test", "stressapptest"))
+
+    def test_declared_video_suite_stages_the_tool_bundle(self):
+        job, params, resolve = self.stage(video_suite_documents())
+        resolve.assert_called_once_with("test_binaries")
+        overlays = job["actions"][0]["deploy"]["qcomflash"]["overlays"]
+        self.assertEqual(overlays["testkit-test_binaries"], dict(
+            url=QLI_MEDIA + "Test_binaries.tar.gz", sha256sum="2" * 64,
+            headers={"QLIAuthorization": "fixture-token-name"},
+            format="tar", compression="gz", path="/home/testkit-media/tools"))
+        self.assertNotIn("testkit-video", overlays)
+        self.assertEqual(params[VIDEO_ENCODE_NAME], {"APP_FALLBACK_DIR": "/home/testkit-media/tools/bin"})
+        self.assertEqual(params["Baseline"], {})
+
+    def test_video_suite_without_the_tool_opt_in_is_not_staged(self):
+        # Both APP and an APP_FALLBACK_DIR default naming Lava_binaries opt in.
+        for change in ({"remove": "APP_FALLBACK_DIR"}, {"remove": "APP"}, {"APP_FALLBACK_DIR": None},
+                       {"APP_FALLBACK_DIR": ""}, {"APP_FALLBACK_DIR": "/home/testkit-media/tools/Kernel"}):
+            with self.subTest(change=change):
+                documents = video_suite_documents()
+                declared = documents[VIDEO_ENCODE_DEFINITION]["params"]
+                if "remove" in change:
+                    del declared[change["remove"]]
+                else:
+                    declared.update(change)
+                job, params, resolve = self.stage(documents)
+                resolve.assert_not_called()
+                self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+                self.assertEqual(params[VIDEO_ENCODE_NAME], {})
+
+    def test_tool_opt_in_accepts_a_trailing_slash(self):
+        documents = video_suite_documents()
+        documents[VIDEO_ENCODE_DEFINITION]["params"]["APP_FALLBACK_DIR"] = "/home/testkit-media/tools/Lava_binaries/"
+        job, params, resolve = self.stage(documents)
+        self.assertEqual(params[VIDEO_ENCODE_NAME], {"APP_FALLBACK_DIR": "/home/testkit-media/tools/bin"})
+
+    def test_declared_fallback_outside_video_suites_is_not_staged(self):
+        # APP_FALLBACK_DIR alone does not name the tool such a suite needs.
+        for suite in ("Runner/suites/Multimedia/GSTreamer/Video/Video_Encode_RateControl",
+                      "Runner/suites/Kernel/Baseport/Example_Tool"):
+            with self.subTest(suite=suite):
+                job, params, resolve = self.stage(video_suite_documents(suite))
+                resolve.assert_not_called()
+                self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+
+    def test_declared_video_suite_keeps_an_explicit_app_or_directory(self):
+        for override in ({"APP": "/usr/bin/iris_v4l2_test"}, {"APP": "/opt/iris_v4l2_test"},
+                         {"APP_FALLBACK_DIR": "/opt/tools"}):
+            with self.subTest(override=override):
+                job, params, resolve = self.stage(video_suite_documents(), override)
+                resolve.assert_not_called()
+                self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+                self.assertEqual(params[VIDEO_ENCODE_NAME], override)
+
+    def test_declared_video_suite_needs_the_tool_in_the_bundle(self):
+        job = template_jobs()["pre-merge-basic"]
+        job["actions"][0]["deploy"]["rootfs_image"] = "image/rootfs.img"
+        job["actions"][-1]["test"]["definitions"].append(
+            {"name": VIDEO_ENCODE_NAME, "path": VIDEO_ENCODE_DEFINITION, "repository": SOURCE_URL, "from": "url"})
+        before = deepcopy(job)
+        bundle = dict(url=QLI_MEDIA + "Test_binaries.tar.gz", sha256sum="2" * 64,
+                      tools={"stressapptest": "/home/testkit-media/tools/bin"})
+        with self.assertRaisesRegex(ValueError, "must contain one ARM64 iris_v4l2_test at an unambiguous path, "
+                                                f"required by {VIDEO_ENCODE_DEFINITION}"), \
+                redirect_stdout(io.StringIO()):
+            preparation.stage_media(job, video_suite_documents(), Mock(return_value=bundle), "fixture-token-name")
+        self.assertEqual(job, before)
+
+    def test_unconsumed_video_opt_ins_are_reported_and_not_staged(self):
+        # LAVA does not export params to run.sh, so the declaration is inert.
+        for clips, key in (({}, "APP_FALLBACK_DIR"), ({"STREAMS": VIDEO_CLIPS}, "STREAMS")):
+            with self.subTest(key=key):
+                documents = video_suite_documents(clips=clips, tool=not clips, steps=["./run.sh"])
+                job, params, resolve = self.stage(documents)
+                resolve.assert_not_called()
+                self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+                self.assertIn(f"Media not staged: {VIDEO_ENCODE_NAME} declares {key} with the staged default "
+                              f"but run.steps never passes it, pass ${{{key}}} or drop the declaration", self.output)
+
+    def test_clip_parameters_defaulting_to_the_staged_clips_receive_them(self):
+        for clips, expected in (({"STREAMS": VIDEO_CLIPS}, "STREAMS"), ({"CLIPS_TAR": VIDEO_CLIPS}, "CLIPS_TAR"),
+                                ({"STREAMS": VIDEO_CLIPS, "CLIPS_TAR": None}, "STREAMS"),
+                                ({"STREAMS": None, "CLIPS_TAR": VIDEO_CLIPS}, "CLIPS_TAR")):
+            with self.subTest(clips=clips):
+                job, params, resolve = self.stage(video_suite_documents(clips=clips, tool=False))
+                resolve.assert_called_once_with("video")
+                overlays = job["actions"][0]["deploy"]["qcomflash"]["overlays"]
+                self.assertEqual(overlays["testkit-video"], dict(
+                    url=QLI_MEDIA + "test-media-assets/video_clips_iris.tar.gz", sha256sum="1" * 64,
+                    headers={"QLIAuthorization": "fixture-token-name"}, format="file", path=VIDEO_CLIPS))
+                self.assertEqual(params[VIDEO_ENCODE_NAME], {expected: VIDEO_CLIPS})
+        # A selection that clears the parameter still takes the staged clips.
+        job, params, resolve = self.stage(video_suite_documents(clips={"STREAMS": VIDEO_CLIPS}, tool=False),
+                                          {"STREAMS": ""})
+        self.assertEqual(params[VIDEO_ENCODE_NAME], {"STREAMS": VIDEO_CLIPS})
+
+    def test_staged_clips_and_tool_for_one_suite(self):
+        job, params, resolve = self.stage(video_suite_documents(clips={"STREAMS": VIDEO_CLIPS}))
+        self.assertEqual(sorted(call.args[0] for call in resolve.call_args_list), ["test_binaries", "video"])
+        self.assertEqual(params[VIDEO_ENCODE_NAME],
+                         {"APP_FALLBACK_DIR": "/home/testkit-media/tools/bin", "STREAMS": VIDEO_CLIPS})
+
+    def test_suite_with_its_own_clip_directory_gets_only_the_tool(self):
+        # The decode conformance shape: CLIP_DIR names its pack, CLIPS_TAR is an
+        # optional archive of that pack, not of the iris clips.
+        clips = {"CLIP_DIR": "/home/testkit-media/video_conformance", "CLIPS_TAR": None, "MANIFEST": None}
+        job, params, resolve = self.stage(video_suite_documents(clips=clips))
+        resolve.assert_called_once_with("test_binaries")
+        self.assertNotIn("testkit-video", job["actions"][0]["deploy"]["qcomflash"]["overlays"])
+        self.assertEqual(params[VIDEO_ENCODE_NAME], {"APP_FALLBACK_DIR": "/home/testkit-media/tools/bin"})
+
+    def test_declared_clip_parameters_keep_explicit_paths(self):
+        for clips, override in (({"STREAMS": VIDEO_CLIPS}, {"STREAMS": "/data/clips"}),
+                                ({"CLIPS_TAR": VIDEO_CLIPS}, {"CLIPS_TAR": "/data/clips.tar.gz"}),
+                                # An explicit source in one parameter keeps the other unstaged.
+                                ({"STREAMS": VIDEO_CLIPS, "CLIPS_TAR": VIDEO_CLIPS}, {"STREAMS": "/data/clips"}),
+                                ({"STREAMS": VIDEO_CLIPS, "CLIPS_TAR": VIDEO_CLIPS},
+                                 {"CLIPS_TAR": "/data/clips.tar.gz"})):
+            with self.subTest(clips=clips, override=override):
+                job, params, resolve = self.stage(video_suite_documents(clips=clips, tool=False), override)
+                resolve.assert_not_called()
+                self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+                self.assertEqual(params[VIDEO_ENCODE_NAME], override)
+
+    def test_clip_parameters_without_the_staged_default_are_not_staged(self):
+        for suite, clips in ((VIDEO_ENCODE_SUITE, {"STREAMS": None}), (VIDEO_ENCODE_SUITE, {"CLIPS_TAR": None}),
+                             (VIDEO_ENCODE_SUITE, {"STREAMS": "/data/clips", "CLIPS_TAR": None}),
+                             (VIDEO_ENCODE_SUITE, {"CLIP": None, "CLIP_DIR": "/home/testkit-media/video_conformance"}),
+                             ("Runner/suites/Multimedia/GSTreamer/Video/Video_Decode_DRC", {"STREAMS": VIDEO_CLIPS}),
+                             ("Runner/suites/Multimedia/GSTreamer/Video/Video_Decode_DRC", {"VIDEO_CLIP_PATH": ""})):
+            with self.subTest(suite=suite, clips=clips):
+                job, params, resolve = self.stage(video_suite_documents(suite, clips=clips, tool=False))
+                resolve.assert_not_called()
+                self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+
+
+VIDEO_ENCODE_SUITE = "Runner/suites/Multimedia/Video/Video_V4L2_Encode_Temporal_Layers"
+VIDEO_ENCODE_NAME = PurePosixPath(VIDEO_ENCODE_SUITE).name
+VIDEO_ENCODE_DEFINITION = f"{VIDEO_ENCODE_SUITE}/{VIDEO_ENCODE_NAME}.yaml"
+
+
+def video_suite_documents(suite=VIDEO_ENCODE_SUITE, clips=None, tool=True, steps=None):
+    """A video suite YAML that is not listed in STAGED_TOOL_SUITES, keyed by definition path."""
+    name = PurePosixPath(suite).name
+    params = {"CODECS": "avc hevc", **(clips or {})}
+    if tool:
+        params.update(APP=None, APP_FALLBACK_DIR="/home/testkit-media/tools/Lava_binaries")
+    options = " ".join(f'${{{key}:+--{key.lower().replace("_", "-")} "${{{key}}}"}}' for key in params)
+    document = {"metadata": {"name": name, "format": "Lava-Test Test Definition 1.0"}, "params": params,
+                "run": {"steps": steps or [f"cd {suite}", f"./run.sh {options} || true"]}}
+    return {f"{suite}/{name}.yaml": document,
+            DEFINITION: {"metadata": {"name": "Example"}, "run": {"steps": ["./run.sh"]}}}
 
 
 def qdl_job(root, stages=("",)):
