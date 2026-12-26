@@ -1,0 +1,26 @@
+metadata:
+  name: OpenCL_Compute_Stability
+  format: Lava-Test Test Definition 1.0
+  description: Overlay image (Adreno OpenCL ICD) stability of repeated OpenCL client runs, every iteration matches the reference and KGSL page allocation returns to its baseline, inside a TIME_BUDGET guard so a hung client still publishes a verdict.
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Multimedia/Graphics
+  requirements:
+    - PR13525
+    - PR39486
+params:
+  ITERATIONS: "10"
+  SIZE: "128"
+  TIMEOUT: "300"
+  GROWTH_KB: "4096"
+  TIME_BUDGET: "840"
+  ICD: ""
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/OpenCL_Compute_Stability
+    - ./run.sh ${ITERATIONS:+--iterations "${ITERATIONS}"} ${SIZE:+--size "${SIZE}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${GROWTH_KB:+--growth-kb "${GROWTH_KB}"} ${TIME_BUDGET:+--time-budget "${TIME_BUDGET}"} ${ICD:+--icd "${ICD}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh OpenCL_Compute_Stability.res

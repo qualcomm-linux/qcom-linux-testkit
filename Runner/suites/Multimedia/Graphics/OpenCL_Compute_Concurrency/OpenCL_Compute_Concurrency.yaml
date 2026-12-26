@@ -1,0 +1,26 @@
+metadata:
+  name: OpenCL_Compute_Concurrency
+  format: Lava-Test Test Definition 1.0
+  description: Overlay image (Adreno OpenCL ICD) validation of overlapping OpenCL clients, several processes with several command queues each, plus a buffer-copy process, all results exact and the GPU kernel log clean.
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: Multimedia/Graphics
+  requirements:
+    - PR13525
+    - PR39486
+params:
+  PROCS: "2"
+  QUEUES: "4"
+  REPS: "16"
+  SIZE: "128"
+  TIMEOUT: "300"
+  ICD: ""
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/OpenCL_Compute_Concurrency
+    - ./run.sh ${PROCS:+--procs "${PROCS}"} ${QUEUES:+--queues "${QUEUES}"} ${REPS:+--reps "${REPS}"} ${SIZE:+--size "${SIZE}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${ICD:+--icd "${ICD}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh OpenCL_Compute_Concurrency.res
