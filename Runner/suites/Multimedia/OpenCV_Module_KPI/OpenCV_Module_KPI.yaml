@@ -1,0 +1,37 @@
+metadata:
+  name: OpenCV_Module_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base image with opencv_test_* installed. Measure per-module accuracy gtest test count and wall time (warm-up, samples, min/median/max, tests per second) on the default build. Optional goal GOAL_SECS."
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Multimedia
+  requirements:
+    - PR78020
+
+params:
+  BIN_LIST: "flann img_hash rapid saliency videostab phase_unwrapping"
+  MAX_SECS: "840"
+  BUILD_DIR: "."
+  CWD: "."
+  TESTDATA_PATH: ""
+  DATA_MODULES: ""
+  GTEST_FILTER: "-tracking_GOTURN.GOTURN/*"
+  TIMEOUT_SECS: "600"
+  REPEAT: ""
+  SHUFFLE: "0"
+  SEED: ""
+  EXTRA_ARGS: ""
+  SAMPLES: "3"
+  WARMUP: "1"
+  GOAL_SECS: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/OpenCV_Module_KPI
+    - ./run.sh --max-secs "${MAX_SECS}" --samples "${SAMPLES}" --warmup "${WARMUP}" --goal-secs "${GOAL_SECS}" --bin-list "${BIN_LIST}" --build-dir "${BUILD_DIR}" --cwd "${CWD}" --testdata "${TESTDATA_PATH}" --data-modules "${DATA_MODULES}" --filter "${GTEST_FILTER}" --timeout "${TIMEOUT_SECS}" --repeat "${REPEAT}" --shuffle "${SHUFFLE}" --seed "${SEED}" --args "${EXTRA_ARGS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh OpenCV_Module_KPI_modules.res || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh OpenCV_Module_KPI.res
