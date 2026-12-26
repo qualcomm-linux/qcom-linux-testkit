@@ -1,7 +1,7 @@
 metadata:
     format: Lava-Test Test Definition 1.0
     name: Sched_PELT_Load_Change_Migration
-    description: "Check that a CFS task migrates with its PELT utilization on an asymmetric CPU capacity SoC: started light on the minimum-capacity CPUs and then made 100% busy, its util_avg must pass the fits_capacity() margin and misfit load balancing must move it to a higher-capacity CPU within a timeout; light again, util_avg must decay. Where the light task then runs is reported, not judged. Repeated cycles, sched_migrate_task trace cross-check, upmigration time KPI. SKIP on symmetric-capacity SoCs. Default build."
+    description: "Check that a CFS task migrates with its PELT utilization on an asymmetric CPU capacity SoC: started light on the minimum-capacity CPUs and then made 100% busy, its util_avg must pass the fits_capacity() margin and misfit load balancing must move it to a higher-capacity CPU within a timeout; light again, util_avg must decay. Where the light task then runs is reported, not judged. Repeated cycles, sched_migrate_task trace cross-check, upmigration time KPI. SKIP on symmetric SoCs; FAIL when the CPUs differ in max frequency or core type but the DT gives every CPU capacity 1024 (no capacity-dmips-mhz). Default build."
     os:
         - linux
     scope:
