@@ -1,0 +1,30 @@
+metadata:
+  name: Camera_Encode_RateControl_Libcamera
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base image functional validation of camera-sourced encode rate control: libcamerasrc to v4l2h264enc/v4l2h265enc in CBR, VBR and MBR, judging average bitrate, delivered frame count and rate, camera frame gaps and stream profile. Needs a libcamera camera (cam -l), libcamerasrc and v4l2h264enc/v4l2h265enc; SKIPs when one is absent."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/GSTreamer/Video
+  requirements:
+    - PR77440
+
+params:
+  LCR_CASES: "h264:cbr:vga:1000000:high h264:vbr:720p:3000000:high h265:cbr:720p:3000000:main h265:vbr:1080p:6000000:main h264:mbr:720p:3000000:high"
+  LCR_DURATION: "20"
+  LCR_FPS: "30"
+  LCR_CBR_TOL_PCT: "25"
+  LCR_VBR_TOL_PCT: "30"
+  LCR_MBR_TOL_PCT: "10"
+  LCR_FPS_TOL_PCT: "15"
+  LCR_MIN_FRAME_PCT: "80"
+  LCR_GAP_FACTOR: "3"
+
+run:
+  steps:
+    - REPO_PATH="$PWD"
+    - cd Runner/suites/Multimedia/GSTreamer/Video/Camera_Encode_RateControl_Libcamera
+    - ./run.sh --cases "${LCR_CASES}" --duration "${LCR_DURATION}" --fps "${LCR_FPS}" --cbr-tol "${LCR_CBR_TOL_PCT}" --vbr-tol "${LCR_VBR_TOL_PCT}" --mbr-tol "${LCR_MBR_TOL_PCT}" --fps-tol "${LCR_FPS_TOL_PCT}" --min-frame-pct "${LCR_MIN_FRAME_PCT}" --gap-factor "${LCR_GAP_FACTOR}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Camera_Encode_RateControl_Libcamera.res
