@@ -17888,6 +17888,25 @@ cpufreq_policy_spread_freqs() {
         '
 }
 
+# cpufreq_policy_of_cpu <cpu>
+# Print the CPUFreq policy directory whose related_cpus (affected_cpus when
+# absent) contain <cpu>, under CPUFREQ_SYS_CPU_ROOT when set. Returns 1 when
+# no policy covers it.
+# shellcheck disable=SC2317
+cpufreq_policy_of_cpu() {
+    for cpoc_p in "${CPUFREQ_SYS_CPU_ROOT:-/sys/devices/system/cpu}"/cpufreq/policy[0-9]*; do
+        cpoc_rel=$(read_first_line "$cpoc_p/related_cpus" 2>/dev/null)
+        [ -n "$cpoc_rel" ] || cpoc_rel=$(read_first_line "$cpoc_p/affected_cpus" 2>/dev/null)
+        case " $cpoc_rel " in
+            *" $1 "*)
+                printf '%s\n' "$cpoc_p"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
 # cpufreq_limit_churn_start <state-file> <period-ms> <seconds> <log-file>
 # Start one background process that alternates cpufreq_policies_cap_min and
 # cpufreq_policies_restore_max on every CPUFreq policy each <period-ms> until a
