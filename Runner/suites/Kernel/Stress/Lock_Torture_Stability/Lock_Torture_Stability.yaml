@@ -1,0 +1,24 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: lock-torture-stability
+    description: "Repeated locktorture load, run and unload cycles rotating over the lock types: every cycle must end SUCCESS, the module must unload, torture kthreads must not leak and the kernel memory trend must stay flat. Default build; SKIP when CONFIG_LOCK_TORTURE_TEST is not built as a module."
+    os:
+        - linux
+    scope:
+        - functional
+
+params:
+    ITERATIONS: "6"
+    ITER_SECONDS: "10"
+    STAT_INTERVAL: "3"
+    TYPES: "spin_lock spin_lock_irq rw_lock mutex_lock"
+    WRITERS: "auto"
+    MEM_GROWTH_KB: "10240"
+    TASK_GROWTH: "64"
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Stress/Lock_Torture_Stability
+        - ./run.sh --iterations "${ITERATIONS}" --iter-seconds "${ITER_SECONDS}" --stat-interval "${STAT_INTERVAL}" --types "${TYPES}" --writers "${WRITERS}" --mem-growth-kb "${MEM_GROWTH_KB}" --task-growth "${TASK_GROWTH}" || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Lock_Torture_Stability.res || true
