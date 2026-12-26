@@ -73,6 +73,10 @@ perf_allowed_cpus() (
 # perf_available_memory_kb
 # Print MemAvailable bounded by remaining memory in the current cgroup and its
 # mounted ancestors. Read both v1 and v2 without changing controller state.
+# Under vm.overcommit_memory=2 also bound it by CommitLimit - Committed_AS:
+# __vm_enough_memory() (mm/util.c) then refuses a private writable mapping,
+# and the copy a fork charges for it, beyond the commit limit, and a tmpfs or
+# memfd page beyond it through shmem_acct_blocks() (mm/shmem.c).
 perf_available_memory_kb() (
     available=$(awk '
         /^MemAvailable:/ {available=$2; found=1}
@@ -149,6 +153,17 @@ perf_available_memory_kb() (
     done <<EOF
 $locations
 EOF
+    if [ "$(cat /proc/sys/vm/overcommit_memory 2>/dev/null)" = 2 ]; then
+        available=$(awk -v available="$available" '
+            $1=="CommitLimit:" {limit=$2}
+            $1=="Committed_AS:" {committed=$2}
+            END {
+                if (limit=="" || committed=="") exit 1
+                headroom=limit-committed
+                if (headroom<0) headroom=0
+                printf "%.0f\n", (headroom<available ? headroom : available)
+            }' /proc/meminfo) || return 1
+    fi
     printf '%s\n' "$available"
 )
 
