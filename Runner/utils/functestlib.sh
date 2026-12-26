@@ -19397,6 +19397,43 @@ kernel_list_all_cpus() {
     done
 }
 
+# file_written_this_boot <path>
+# Return success when a file was written during the current boot.
+# A "# boot_id=<id>" line in the file is authoritative when the kernel boot
+# ID is available, otherwise the file modification time is compared with the
+# boot time from /proc/stat.
+# Return: 0 when written during this boot, 1 when it predates this boot or
+# cannot be dated.
+file_written_this_boot() {
+    fwtb_path="$1"
+    fwtb_boot_id=""
+    fwtb_file_boot_id=""
+
+    [ -f "$fwtb_path" ] || return 1
+
+    if [ -r /proc/sys/kernel/random/boot_id ]; then
+        fwtb_boot_id="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
+    fi
+
+    fwtb_file_boot_id="$(sed -n 's/^#[[:space:]]*boot_id=//p' "$fwtb_path" 2>/dev/null | sed -n '1p')"
+
+    if [ -n "$fwtb_boot_id" ] && [ -n "$fwtb_file_boot_id" ]; then
+        [ "$fwtb_boot_id" = "$fwtb_file_boot_id" ]
+        return $?
+    fi
+
+    fwtb_btime="$(awk '$1 == "btime" { print $2 }' /proc/stat 2>/dev/null || true)"
+    fwtb_mtime="$(stat -c %Y "$fwtb_path" 2>/dev/null || true)"
+
+    case "$fwtb_btime:$fwtb_mtime" in
+        *[!0-9:]*|:*|*:)
+            return 1
+            ;;
+    esac
+
+    [ "$fwtb_mtime" -ge "$fwtb_btime" ]
+}
+
 # kernel_cmdline_param <name>
 # Print the value of the last <name>=<value> on the kernel command line, or an
 # empty line for a bare <name> flag. Returns 0 when the parameter is present,
