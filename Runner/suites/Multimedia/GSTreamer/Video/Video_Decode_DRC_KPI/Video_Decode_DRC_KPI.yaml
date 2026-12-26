@@ -1,0 +1,27 @@
+metadata:
+  name: video-decode-drc-kpi
+  format: "Lava-Test Test Definition 1.0"
+  description: "KPI of dynamic resolution change decoding: decode frames per second of a built H.264 or HEVC DRC stream with sync=true, one warm-up decode, median, min and max over the samples. DRC_MIN_FPS is an optional goal. Base and overlay build."
+  os:
+    - linux
+  scope:
+    - performance
+  level: kpi
+  area: Multimedia/GSTreamer/Video
+  requirements:
+    - FR82787
+
+params:
+  DRC_SEQUENCE: "1080p_720p"
+  DRC_SAMPLES: "5"
+  DRC_FRAMES: "60"
+  DRC_FPS: "30"
+  VIDEO_STACK: "auto"
+  DRC_MIN_FPS: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/Video/Video_Decode_DRC_KPI
+    - ./run.sh --sequence "${DRC_SEQUENCE}" --samples "${DRC_SAMPLES}" --frames "${DRC_FRAMES}" --fps "${DRC_FPS}" --stack "${VIDEO_STACK}" ${DRC_MIN_FPS:+--min-fps "${DRC_MIN_FPS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_Decode_DRC_KPI.res || true
