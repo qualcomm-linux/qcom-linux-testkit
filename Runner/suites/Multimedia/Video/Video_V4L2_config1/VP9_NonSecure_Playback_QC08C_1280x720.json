@@ -1,0 +1,22 @@
+{
+  "ExecutionMode": "Sequential",
+  "TestCases": [
+    {
+      "Name": "Test 1",
+      "TestConfigs": {
+        "Domain": "Decoder",
+        "InputPath": "/usr/v4l2/input/case_15943_stream_vp9.ivf",
+        "NumFrames": -1,
+        "CodecName": "VP9",
+        "PixelFormat": "QC08C",
+        "Width": 1280,
+        "Height": 720,
+        "Outputpath": "",
+        "InputBufferCount": 16,
+        "OutputBufferCount": 16,
+        "UseMinBufferCtrl": false,
+        "MemoryType": "MMAP"
+      }
+    }
+  ]
+}

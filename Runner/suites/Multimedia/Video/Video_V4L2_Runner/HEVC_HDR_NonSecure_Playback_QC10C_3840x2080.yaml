@@ -1,0 +1,61 @@
+metadata:
+  name: hevc-hdr-nonsecure-playback-qc10c-3840x2080
+  format: "Lava-Test Test Definition 1.0"
+  description: >
+    HEVC HDR decoder test using QC10C pixel format at 3840x2080 resolution,
+    non-secure playback, all frames (-1), MMAP memory type,
+    on Qualcomm Linux platforms using iris_v4l2_test.
+    HDR10 content validated via ITU-T T.35 user data SEI metadata.
+    Input clip must be pre-staged to /usr/v4l2/input/ on the device.
+    Clip: 07_manchester_2.h265 (HEVC HDR10, 3840x2080).
+    Note:  HDR decode are supported only on select SoPs;
+    test will SKIP on unsupported platforms via --missing-media-skip.
+    Covers: PR03182 (H.265 Non-secure Playback), PR41683 (Output Pixel Formats (Decoder)).
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  # path to iris_v4l2_test binary
+  APP_PATH: "/usr/bin/iris_v4l2_test"
+  # Optional: directory of a staged iris_v4l2_test binary; PATH is extended when set.
+  APP_FALLBACK_DIR: ""
+  # Optional local media archive and extraction directory.
+  CLIPS_TAR: ""
+  CLIPS_DEST: ""
+  # JSON config is in the same Video_V4L2_config1/ directory as this YAML.
+  # run.steps cd into Video_V4L2_Runner/ so path is relative to that dir.
+  CONFIG_PATH: "../Video_V4L2_config1/HEVC_HDR_NonSecure_Playback_QC10C_3840x2080.json"
+  # platform is autodetected by the test script (lemans|monaco|kodiak|shikra)
+  PLATFORM: ""
+  # stack selection: auto|upstream|downstream|base|overlay|both
+  VIDEO_STACK: "auto"
+  # "all" ensures Shikra Level 4.0 policy is applied to this custom config.
+  VIDEO_POLICY_SCOPE: "all"
+  # output check against an FFmpeg software decode: off (default) | on
+  VIDEO_VERIFY: "off"
+  VIDEO_MIN_PSNR: 25
+  LOGLEVEL: 15
+  RETRY_ON_FAIL: 5
+  POST_TEST_SLEEP: 10
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_V4L2_Runner/
+    - |
+      if [ -n "${APP_FALLBACK_DIR}" ]; then
+          test -f "${APP_FALLBACK_DIR}/iris_v4l2_test" || exit 1
+          chmod u+x "${APP_FALLBACK_DIR}/iris_v4l2_test" || exit 1
+          export PATH="${PATH}:/data/vendor/iris_test_app:${APP_FALLBACK_DIR}"
+      fi
+    # Clear any stale result file so an early-exit run cannot reuse a previous
+    # PASS verdict.
+    - rm -f HEVC_HDR_NonSecure_Playback_QC10C_3840x2080.res || true
+    # HEVC HDR (QC10C/HDR10) is not supported on all SoPs (e.g. Agatti/Shikra/Kodiak).
+    # Check SoC family and skip gracefully on unsupported platforms.
+    # --missing-media-skip: missing clips -> SKIP instead of FAIL on images that
+    # never pre-staged these opt-in clips, without weakening genuine codec FAILures.
+    - VIDEO_POLICY_SCOPE="${VIDEO_POLICY_SCOPE}" VIDEO_VERIFY="${VIDEO_VERIFY}" VIDEO_MIN_PSNR="${VIDEO_MIN_PSNR}" ./run.sh --app "${APP_PATH}" --config "${CONFIG_PATH}" ${CLIPS_TAR:+--clips-tar "${CLIPS_TAR}"} ${CLIPS_DEST:+--clips-dest "${CLIPS_DEST}"} --platform "${PLATFORM}" --stack "${VIDEO_STACK}" --loglevel "${LOGLEVEL}" --retry-on-fail "${RETRY_ON_FAIL}" --post-test-sleep "${POST_TEST_SLEEP}" --testname "HEVC_HDR_NonSecure_Playback_QC10C_3840x2080" --missing-media-skip || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh HEVC_HDR_NonSecure_Playback_QC10C_3840x2080.res --expected-testcase-id HEVC_HDR_NonSecure_Playback_QC10C_3840x2080

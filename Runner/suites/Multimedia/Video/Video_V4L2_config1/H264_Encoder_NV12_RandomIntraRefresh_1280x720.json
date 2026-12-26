@@ -1,0 +1,78 @@
+{
+  "ExecutionMode": "Sequential",
+  "TestCases": [
+    {
+      "Name": "Test 1",
+      "TestConfigs": {
+        "VideoDevice": "/dev/video1",
+        "Domain": "Encoder",
+        "InputPath": "/usr/v4l2/input/spincalendar_720p_30000_nv12.yuv",
+        "NumFrames": 300,
+        "CodecName": "AVC",
+        "PixelFormat": "NV12",
+        "Width": 1280,
+        "Height": 720,
+        "Outputpath": "../Video_V4L2_config1/H264_Encoder_NV12_RandomIntraRefresh_1280x720.264",
+        "UseMinBufferCtrl": false,
+        "InputBufferCount": 32,
+        "OutputBufferCount": 32,
+        "OperatingRate": 30,
+        "FrameRate": 30,
+        "StaticControls": [
+          {
+            "Id": "Profile",
+            "Vtype": "String",
+            "Value": "HIGH"
+          },
+          {
+            "Id": "Level",
+            "Vtype": "String",
+            "Value": "5.0"
+          },
+          {
+            "Id": "FrameRC",
+            "Vtype": "Int",
+            "Value": 1
+          },
+          {
+            "Id": "BitRate",
+            "Vtype": "Int",
+            "Value": 1000000
+          },
+          {
+            "Id": "BitRateMode",
+            "Vtype": "String",
+            "Value": "VBR"
+          },
+          {
+            "Id": "PrefixHeaderMode",
+            "Vtype": "String",
+            "Value": "JOINED"
+          },
+          {
+            "Id": "EntropyCoding",
+            "Vtype": "String",
+            "Value": "CABAC"
+          },
+          {
+            "Id": "IntraRefreshPeriod",
+            "Vtype": "Int",
+            "Value": 37
+          },
+          {
+            "Id": "IntraRefreshType",
+            "Vtype": "String",
+            "Value": "RANDOM"
+          },
+          {
+            "Id": "GOPSize",
+            "Vtype": "Int",
+            "Value": 29
+          }
+        ],
+        "DynamicControls": [],
+        "MemoryType": "MMAP"
+      }
+    }
+  ]
+}
