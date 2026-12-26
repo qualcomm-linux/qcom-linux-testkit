@@ -1,0 +1,21 @@
+metadata:
+  name: CPUFreq_Governor_Bus_Vote_Latency_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Measure the time from a userspace-governor frequency request to the matching opp-peak-kBps vote in interconnect_summary, min<->max toggling per CPUFreq policy, with warm-up and median/min/max. Base build, debugfs required."
+  os:
+    - linux
+  scope:
+    - performance
+
+params:
+  SAMPLES: "7"
+  WARMUP: "2"
+  TIMEOUT_MS: "2000"
+  GOAL_MS: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/CPUFreq_Governor_Bus_Vote_Latency_KPI
+    - ./run.sh --samples "${SAMPLES}" --warmup "${WARMUP}" --timeout-ms "${TIMEOUT_MS}" ${GOAL_MS:+--goal-ms "${GOAL_MS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CPUFreq_Governor_Bus_Vote_Latency_KPI.res || true
