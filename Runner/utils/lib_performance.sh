@@ -2136,14 +2136,31 @@ tiotest_drop_caches_best_effort() {
   return 1
 }
 
+# tiotest_terse_key <row>
+# Print the -T (terse) line key of a result row: write, rwrite, read or
+# rread for "Write", "Random Write", "Read" or "Random Read".
+tiotest_terse_key() {
+  case "$1" in
+    "Write") echo write ;;
+    "Random Write") echo rwrite ;;
+    "Read") echo read ;;
+    "Random Read") echo rread ;;
+    *) return 1 ;;
+  esac
+}
+
 tiotest_extract_mbps() {
   # Extract MB/s rate from tiotest tables; returns the LAST matching row.
   # Args: <logfile> <label_regex>   (ex: "Write" or "Read")
+  # With -T (terse), tiotest prints "<key>:MB,seconds,..." lines instead of
+  # the table (tiotest.c print_results()); the rate is then MB / seconds,
+  # for the row named exactly <label>.
   logf=$1
   lbl=$2
- 
-  awk -v lbl="$lbl" '
-    BEGIN{v=""}
+  tkey=$(tiotest_terse_key "$lbl" 2>/dev/null || true)
+
+  awk -v lbl="$lbl" -v tkey="$tkey" '
+    BEGIN{v=""; t=""}
     /^[[:space:]]*\|/ && $0 ~ lbl {
       if (match($0, /[0-9]+(\.[0-9]+)?[[:space:]]*MB\/s/)) {
         s=substr($0, RSTART, RLENGTH)
@@ -2151,7 +2168,12 @@ tiotest_extract_mbps() {
         v=s
       }
     }
+    tkey != "" && index($0, tkey ":") == 1 {
+      split(substr($0, length(tkey) + 2), f, ",")
+      if (f[1] + 0 > 0 && f[2] + 0 > 0) t = sprintf("%.3f", f[1] / f[2]); else t = ""
+    }
     END{
+      if (v=="") v=t
       if (v=="") exit 1
       print v
     }
@@ -2188,11 +2210,17 @@ tiotest_extract_iops() {
 # Print "avg<TAB>max<TAB>pct>2s<TAB>pct>10s" for the <item> row ("Write",
 # "Read", "Random Write" or "Random Read") of the "Tiotest latency results"
 # table. The row name must match exactly, so "Write" does not pick up the
-# "Random Write" or "Total" row. Fields are empty when the table or the row
-# is missing (for example with -L).
+# "Random Write" or "Total" row. With -T (terse) the values come from fields
+# 5 to 8 of the "<key>:" line when that test ran. Fields are empty when the
+# table or the row is missing (for example with -L).
 tiotest_extract_latency_block() {
-  awk -v item="$2" '
+  awk -v item="$2" -v tkey="$(tiotest_terse_key "$2" 2>/dev/null || true)" '
     BEGIN { inblk = 0; la = ""; lm = ""; p2 = ""; p10 = "" }
+    tkey != "" && index($0, tkey ":") == 1 {
+      split(substr($0, length(tkey) + 2), f, ",")
+      if (f[1] + 0 > 0) { la = f[5]; lm = f[6]; p2 = f[7]; p10 = f[8] }
+      next
+    }
     /^Tiotest latency results/ { inblk = 1; next }
     inblk == 1 && /^`/ { inblk = 0 }
     inblk == 1 && /^\|/ {
@@ -2292,7 +2320,9 @@ tiotest_build_common_args() {
 # 0; tiobench 0.3.3 exits 10 or 11 after a crc mismatch or a timer error.
 # [rows] lists the result rows the run must print with a nonzero MB/s rate,
 # space separated, with "_" for a space: "Write Read" for -k 1 -k 3, or
-# "Random_Write Random_Read". Without it, rows are not checked.
+# "Random_Write Random_Read". Without it, rows are not checked. With -T
+# (terse) the rows are the "write:", "rwrite:", "read:" and "rread:" lines,
+# whose MB and seconds fields give the rate.
 # Prints a "tiotest verify:" line and sets PERF_TIOTEST_VERIFY_REASON. Returns 0 when the run
 # is clean, 1 when tiotest reported a failure or a required row is missing or
 # zero, 3 when <log> cannot be read.
@@ -2329,6 +2359,16 @@ perf_tiotest_verify_result() {
             p = index($0, ": " path)
             if (p > 1 && substr($0, 1, p - 1) !~ /[:|]/) { note("io"); next }
         }
+        /^(write|rwrite|read|rread):[0-9]/ {
+            k = substr($0, 1, index($0, ":") - 1)
+            split(substr($0, length(k) + 2), f, ",")
+            for (i in want) {
+                if (tk[i] != k) continue
+                seen[i] = 1
+                if (f[1] + 0 > 0 && f[2] + 0 > 0) good[i] = 1; else zero[i] = (f[2] + 0 > 0 ? sprintf("%.3f", f[1] / f[2]) : "0")
+            }
+            next
+        }
         /^\|/ {
             for (i in want) {
                 if ($0 ~ ("^\\|[[:space:]]*" want[i] "[[:space:]]+[0-9]")) {
@@ -2344,7 +2384,14 @@ perf_tiotest_verify_result() {
         }
         BEGIN {
             n = split(rows, want, " ")
-            for (i = 1; i <= n; i++) gsub(/_/, " ", want[i])
+            for (i = 1; i <= n; i++) {
+                gsub(/_/, " ", want[i])
+                tk[i] = ""
+                if (want[i] == "Write") tk[i] = "write"
+                else if (want[i] == "Random Write") tk[i] = "rwrite"
+                else if (want[i] == "Read") tk[i] = "read"
+                else if (want[i] == "Random Read") tk[i] = "rread"
+            }
         }
         END {
             bad = ""
