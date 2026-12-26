@@ -1,0 +1,57 @@
+metadata:
+  name: Video_V4L2_Encode_MultiSlice_Validation
+  format: Lava-Test Test Definition 1.0
+  description: >
+    Validate multi-slice encoding of the V4L2 encoder (MAX_MB gives ceil(MBs/N) slices per frame, MAX_BYTES keeps every slice NAL within the limit plus header slack) from the Annex B bitstream, AVC and HEVC, at several resolutions. Base and overlay builds.
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/Video
+  requirements:
+    - PR03151
+    - PR03290
+    - PR03301
+    - PR05288
+    - PR13444
+    - PR13445
+    - PR13446
+    - PR29732
+    - PR41684
+    - PR43075
+params:
+  # Optional iris_v4l2_test path and staged fallback directory, an installed tool takes precedence.
+  APP: null
+  APP_FALLBACK_DIR: "/home/testkit-media/tools/Lava_binaries"
+  # codec:profile list
+  PROFILES: "avc:BASELINE avc:HIGH hevc:MAIN"
+  # codec filter
+  CODECS: "avc hevc"
+  # WxH list, add 640x480 and 1920x1080 for the full matrix
+  RESOLUTIONS: "320x240 1280x720"
+  # frames per encode
+  FRAMES: "30"
+  # target slices per frame
+  SLICES_TARGET: "4"
+  # MaxBytesPerSlice
+  SLICE_BYTES: "1200"
+  # slice header slack in bytes
+  SLICE_BYTES_SLACK: "100"
+  # per-encode deadline in seconds
+  TIMEOUT: "120"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_V4L2_Encode_MultiSlice_Validation
+    - |
+      ./run.sh ${APP:+--app "${APP}"} ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} \
+        ${PROFILES:+--profiles "${PROFILES}"} \
+        ${CODECS:+--codecs "${CODECS}"} \
+        ${RESOLUTIONS:+--resolutions "${RESOLUTIONS}"} \
+        ${FRAMES:+--frames "${FRAMES}"} \
+        ${SLICES_TARGET:+--slices-target "${SLICES_TARGET}"} \
+        ${SLICE_BYTES:+--slice-bytes "${SLICE_BYTES}"} \
+        ${SLICE_BYTES_SLACK:+--slice-bytes-slack "${SLICE_BYTES_SLACK}"} \
+        ${TIMEOUT:+--timeout "${TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_V4L2_Encode_MultiSlice_Validation.res
