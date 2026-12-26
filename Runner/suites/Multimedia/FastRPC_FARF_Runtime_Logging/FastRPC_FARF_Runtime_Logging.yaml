@@ -1,0 +1,30 @@
+metadata:
+  name: FastRPC_FARF_Runtime_Logging
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay build required (FastRPC and DSP). Per runnable DSP domain and PD, a fastrpc_test run without a .farf file is compared with a run with fastrpc_test.farf (mask 0x1f) in a temporary directory prepended to the DSP library paths. DSP FARF lines must appear only with the file, every run must pass, and the messages must stop after the file is removed. SKIP when the FastRPC runtime library has no runtime FARF config support or no domain is runnable."
+  os:
+    - linux
+  scope:
+    - functional
+  build_requirement: overlay
+  level: functional
+  area: Multimedia
+  requirements:
+    - PR54670
+    - PR54672
+    - PR54674
+
+params:
+  DOMAIN_NAME: ""
+  PD_MODE: "both"
+  BIN_DIR: "/usr/bin"
+  TIMEOUT: "120"
+  SETTLE: "2"
+  FARF_NAME: "fastrpc_test.farf"
+  FARF_CONTENT: "0x1f"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_FARF_Runtime_Logging
+    - if ./run.sh ${DOMAIN_NAME:+--domain-name "${DOMAIN_NAME}"} --pd-mode "${PD_MODE}" --bin-dir "${BIN_DIR}" --timeout "${TIMEOUT}" --settle "${SETTLE}" --farf-name "${FARF_NAME}" --farf-content "${FARF_CONTENT}"; then $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_FARF_Runtime_Logging.res || true; else echo "[ERROR] FastRPC_FARF_Runtime_Logging aborted before writing a result, nothing published"; fi
