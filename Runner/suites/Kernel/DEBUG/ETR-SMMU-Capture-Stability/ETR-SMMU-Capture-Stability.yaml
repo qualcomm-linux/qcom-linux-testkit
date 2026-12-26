@@ -1,0 +1,22 @@
+metadata:
+  name: ETR-SMMU-Capture-Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of repeated CoreSight TMC-ETR trace captures behind the SMMU: each iteration in flat and scatter-gather modes must hold decodable source trace in the oldest and newest DECODE_BYTES of the capture and no SMMU context fault, with kernel-held memory, slab, process count and IOMMU group stable across the run; a TIME_BUDGET guard publishes the verdict"
+  os:
+    - linux
+  scope:
+    - stability
+
+params:
+  ITERATIONS: "5"
+  BUFFER_SIZE: "0x400000"
+  KERNEL_GROWTH_KB: "32768"
+  DECODE_BYTES: "0x40000"
+  TIME_BUDGET: "840"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/ETR-SMMU-Capture-Stability
+    - ./run.sh --iterations "${ITERATIONS}" --buffer-size "${BUFFER_SIZE}" --kernel-growth-kb "${KERNEL_GROWTH_KB}" --decode-bytes "${DECODE_BYTES}" --time-budget "${TIME_BUDGET}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ETR-SMMU-Capture-Stability.res || true
