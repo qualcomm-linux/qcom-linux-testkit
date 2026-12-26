@@ -7,7 +7,11 @@
           --start-cpus, is then allowed on --cpus, runs busy for --heavy-ms
           and light again for --light-ms. On every activation (every
           --sample-ms while busy) it records its CPU and its PELT signals
-          from /proc/self/sched (se.avg.util_avg, se.avg.util_est).
+          from /proc/self/sched (se.avg.util_avg, se.avg.util_est,
+          se.avg.runnable_avg). The share of each phase the task ran
+          (se.sum_exec_runtime) shows how much other tasks on its CPU
+          took; for the first --light-window-ms of the light phase the
+          /proc/stat busy share of --cpus is reported next to it.
   spread  --tasks busy tasks are pinned to --start-cpu, then allowed on
           --cpus. Records where each task runs, the time to reach distinct
           CPUs, the longest wait for one more distinct CPU before that, each
@@ -148,13 +152,25 @@ def sched_fields(pid, keys):
     return out
 
 
-UTIL_KEYS = ("se.avg.util_avg", "se.avg.util_est", "se.nr_migrations")
+# se.avg.util_est is one value since v6.9; older kernels print its EWMA as
+# se.avg.util_est.ewma.
+UTIL_KEYS = ("se.avg.util_avg", "se.avg.util_est", "se.avg.util_est.ewma",
+             "se.avg.runnable_avg", "se.nr_migrations")
 
 
 def pelt(pid="self"):
     f = sched_fields(pid, UTIL_KEYS)
-    return (f.get("se.avg.util_avg", -1), f.get("se.avg.util_est", -1),
+    return (f.get("se.avg.util_avg", -1),
+            f.get("se.avg.util_est", f.get("se.avg.util_est.ewma", -1)),
             f.get("se.nr_migrations", -1))
+
+
+def pelt_sample(pid="self"):
+    """util_avg, util_est and runnable_avg of a task, -1 when not shown."""
+    f = sched_fields(pid, UTIL_KEYS)
+    return (f.get("se.avg.util_avg", -1),
+            f.get("se.avg.util_est", f.get("se.avg.util_est.ewma", -1)),
+            f.get("se.avg.runnable_avg", -1))
 
 
 def task_cgroup(pid):
@@ -173,8 +189,25 @@ def allowed_cpus(pid):
 
 
 def runtime_ns(pid):
+    """se.sum_exec_runtime in ns: /proc/<pid>/schedstat (CONFIG_SCHED_INFO),
+    else the ms value of /proc/<pid>/sched; -1 when neither is readable."""
     data = read_text("/proc/%s/schedstat" % pid).split()
-    return int(data[0]) if data else -1
+    if data:
+        return int(data[0])
+    for line in read_text("/proc/%s/sched" % pid).splitlines():
+        if line.startswith("se.sum_exec_runtime") and ":" in line:
+            try:
+                return int(float(line.rsplit(":", 1)[1]) * 1e6)
+            except ValueError:
+                break
+    return -1
+
+
+def run_share(r0, r1, t0, t1):
+    """Share of the wall time t0..t1 (ns) the task ran, -1 when unknown."""
+    if r0 < 0 or r1 < 0 or t1 <= t0:
+        return -1.0
+    return (r1 - r0) / float(t1 - t0)
 
 
 def proc_stat():
@@ -234,14 +267,18 @@ def median(values):
 
 
 # ---------------------------------------------------------------- phase
-def light_phase(duration_ms, run_us, period_us, tag, samples, t0):
+def light_phase(duration_ms, run_us, period_us, tag, samples, t0, mark_ms=0, marks=None):
+    """Run light; at the first activation from mark_ms on, append
+    (proc_stat(), own runtime, time) to marks."""
     end = now_ns() + duration_ms * 1000000
     period = period_us * 1000
     nxt = now_ns()
     while nxt < end:
         start = now_ns()
-        util, est, _ = pelt()
-        samples.append((tag, (start - t0) / 1e6, getcpu(), util, est))
+        if marks is not None and not marks and start - t0 >= mark_ms * 1000000:
+            marks.append((proc_stat(), runtime_ns("self"), now_ns()))
+        util, est, run = pelt_sample()
+        samples.append((tag, (start - t0) / 1e6, getcpu(), util, est, run))
         spin_until(start + run_us * 1000)
         nxt += period
         delay = nxt - now_ns()
@@ -260,8 +297,8 @@ def heavy_phase(duration_ms, sample_ms, samples, t0):
         if cur >= end:
             break
         if cur >= nxt:
-            util, est, _ = pelt()
-            samples.append(("heavy", (cur - t0) / 1e6, getcpu(), util, est))
+            util, est, run = pelt_sample()
+            samples.append(("heavy", (cur - t0) / 1e6, getcpu(), util, est, run))
             nxt = cur + step
         spin_until(min(nxt, end))
 
@@ -281,8 +318,11 @@ def cmd_phase(args):
     except OSError as err:
         die(2, "sched_setaffinity(%s): %s" % (cpulist(start_cpus), os.strerror(err.errno)))
     samples = []
+    r_warm = runtime_ns("self")
     t_warm = now_ns()
     light_phase(args.warm_ms, args.run_us, args.period_us, "warm", samples, t_warm)
+    r_warm_end = runtime_ns("self")
+    t_warm_end = now_ns()
     warm_cpu = getcpu()
     try:
         os.sched_setaffinity(0, cpus)
@@ -292,18 +332,29 @@ def cmd_phase(args):
     _, _, mig0 = pelt()
     write_text(args.trace_on, "1\n")
     s0 = proc_stat()
+    r_heavy = runtime_ns("self")
     t_heavy = now_ns()
     heavy_phase(args.heavy_ms, args.sample_ms, samples, t_heavy)
     s1 = proc_stat()
+    r_light = runtime_ns("self")
     t_light = now_ns()
-    light_phase(args.light_ms, args.run_us, args.period_us, "light", samples, t_light)
+    win_ms = min(args.light_window_ms, args.light_ms)
+    marks = []
+    light_phase(args.light_ms, args.run_us, args.period_us, "light", samples, t_light,
+                win_ms, marks)
+    r_end = runtime_ns("self")
+    t_end = now_ns()
     s2 = proc_stat()
+    if not marks:
+        marks.append((s2, r_end, t_end))
+    s_win, r_win, t_win = marks[0]
+    win_busy = busy_pct(s1, s_win, set(cpus))
     write_text(args.trace_on, "0\n")
     _, _, mig1 = pelt()
 
-    for tag, t_ms, cpu, util, est in samples:
+    for tag, t_ms, cpu, util, est, run in samples:
         if tag != "warm":
-            emit("SAMPLE", phase=tag, t_ms="%.1f" % t_ms, cpu=cpu, util=util, est=est)
+            emit("SAMPLE", phase=tag, t_ms="%.1f" % t_ms, cpu=cpu, util=util, est=est, run=run)
     busy_heavy = busy_pct(s0, s1, set(cpus))
     busy_light = busy_pct(s1, s2, set(cpus))
     emit("BUSY", phase="heavy", cpus=busy_line(busy_heavy))
@@ -326,7 +377,7 @@ def cmd_phase(args):
     light_busiest = max(busy_light.items(), key=lambda kv: kv[1]) if busy_light else (-1, -1.0)
     up_ms, up_cpu, up_util = -1, -1, -1
     prev_util = warm[-1][3] if warm else -1
-    for _, t_ms, cpu, util, _ in heavy:
+    for _, t_ms, cpu, util, _, _ in heavy:
         if cap_of(cpu) > start_cap:
             up_ms, up_cpu, up_util = t_ms, cpu, prev_util
             break
@@ -338,7 +389,7 @@ def cmd_phase(args):
     # than the one the busy phase ended on.
     end_cap = cap_of(heavy[-1][2]) if heavy else -1
     down_ms, down_cpu, down_util, down_est, down_min_ms = -1, -1, -1, -1, -1
-    for _, t_ms, cpu, util, est in light:
+    for _, t_ms, cpu, util, est, _ in light:
         if down_ms < 0 and cap_of(cpu) < end_cap:
             down_ms, down_cpu, down_util, down_est = t_ms, cpu, util, est
         if down_min_ms < 0 and cap_of(cpu) == min_cap:
@@ -360,7 +411,13 @@ def cmd_phase(args):
          light_end_est=median([s[4] for s in light[-10:]]),
          light_tail_low_ratio="%.2f" % light_tail_low,
          migrations=(mig1 - mig0 if mig0 >= 0 and mig1 >= 0 else -1),
-         bigger_free=cpulist(bigger_free), light_busiest="%d:%.0f" % light_busiest)
+         bigger_free=cpulist(bigger_free), light_busiest="%d:%.0f" % light_busiest,
+         heavy_share="%.3f" % run_share(r_heavy, r_light, t_heavy, t_light),
+         light_share="%.3f" % run_share(r_light, r_end, t_light, t_end),
+         warm_share="%.3f" % run_share(r_warm, r_warm_end, t_warm, t_warm_end),
+         light_win_ms="%.0f" % ((t_win - t_light) / 1e6),
+         light_win_busy="%.1f" % (max(win_busy.values()) if win_busy else -1),
+         light_win_share="%.3f" % run_share(r_light, r_win, t_light, t_win))
     return 0
 
 
@@ -532,6 +589,8 @@ def main():
     p.add_argument("--run-us", type=int, default=800)
     p.add_argument("--period-us", type=int, default=16000)
     p.add_argument("--sample-ms", type=int, default=4)
+    p.add_argument("--light-window-ms", type=int, default=480,
+                   help="report the CPU busy share of the first part of the light phase")
     p.add_argument("--busy-max", type=float, default=50.0,
                    help="a bigger CPU counts as free when its busy share from other tasks is at most this")
 
