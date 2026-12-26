@@ -1,0 +1,29 @@
+metadata:
+  name: Hexagon_SDK_QPrintf_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Concurrency of the Hexagon SDK qprintf example: overlapping clients on every runnable FastRPC domain and PD, each verified independently for exit 0, success line and qprintf lines, with a clean kernel log. Config 2/overlay build required; needs the Hexagon SDK example payload (SKIP when absent)."
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: Multimedia
+  requirements:
+    - PR54670
+
+params:
+  SDK_EXAMPLES_DIR: "/opt/hexagon-sdk-examples"
+  SDK_EXAMPLES_URL: ""
+  SDK_EXAMPLE: "qprintf"
+  DOMAIN_NAME: ""
+  PD_MODE: "both"
+  FARF_MASK: "0x1f"
+  TIMEOUT: "60"
+  MAX_CLIENTS: "8"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Hexagon_SDK_QPrintf_Concurrency
+    - ./run.sh --examples-dir "${SDK_EXAMPLES_DIR}" ${SDK_EXAMPLES_URL:+--examples-url "$SDK_EXAMPLES_URL"} --example "${SDK_EXAMPLE}" ${DOMAIN_NAME:+--domain-name "$DOMAIN_NAME"} --pd-mode "${PD_MODE}" --farf-mask "${FARF_MASK}" --timeout "${TIMEOUT}" --max-clients "${MAX_CLIENTS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Hexagon_SDK_QPrintf_Concurrency.res
