@@ -14782,6 +14782,39 @@ platform_identity_matches() {
     esac
 }
 
+# -----------------------------------------------------------------------------
+# platform_soc_codename
+#
+# Prints the Qualcomm SoC codename used by distro package names (kodiak,
+# lemans, monaco, talos, hamoa, purwa, glymur), derived from the runtime
+# platform identity (root DT model/compatible and soc0 machine). Prints
+# "unknown" and returns 1 when the identity matches none of them.
+# -----------------------------------------------------------------------------
+platform_soc_codename() {
+    psc_identity="$(platform_runtime_identity)"
+
+    # Each entry is the codename followed by the SoC and board tokens that
+    # identify it. X1P64100 is a Hamoa part, only X1P42100 is Purwa.
+    for psc_entry in \
+        'lemans|qcs9100|qcs9075|sa8775p|iq-9075' \
+        'monaco|qcs8300|qcs8275|iq-8275' \
+        'kodiak|qcs6490|qcm6490|rb3gen2' \
+        'talos|qcs615|sm6150|iq-615' \
+        'purwa|x1p42100|iq-x5121' \
+        'hamoa|x1e80100|x1e78100|x1e001de|x1p64100|iq-x7181' \
+        'glymur'
+    do
+        psc_name="${psc_entry%%|*}"
+        if printf '%s\n' "$psc_identity" | grep -Eq "$psc_entry"; then
+            printf '%s\n' "$psc_name"
+            return 0
+        fi
+    done
+
+    printf '%s\n' "unknown"
+    return 1
+}
+
 # ---------- minimal root / FS helpers (Yocto-safe, no underscores) ----------
 isroot() { uid="$(id -u 2>/dev/null || echo 1)"; [ "$uid" -eq 0 ]; }
 
