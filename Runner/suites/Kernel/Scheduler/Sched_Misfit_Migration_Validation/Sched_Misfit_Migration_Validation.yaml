@@ -1,0 +1,27 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: sched-misfit-migration-validation
+    description: "Functional validation of misfit migration on asymmetric CPU capacity: a 100% busy task does not fit a smaller CPU (task_fits_cpu()), so update_misfit_status() and misfit load balancing must put it on the maximum-capacity CPUs. Judged with sched_energy_aware 1 and 0 when the tunable exists, for a task started unpinned and for one started pinned to the minimum-capacity CPUs and then allowed everywhere: big-CPU ratio after RAMP at least HEAVY_GOAL. Every judged iteration must hold, each heavy run starts from an idle window. SKIP on symmetric capacities or when the maximum capacity is not more than 5% above the next one. Default build."
+    os:
+        - linux
+    scope:
+        - functional
+    level: functional
+    area: Kernel/Scheduler
+    requirements:
+        - PR54687
+
+params:
+    ITERATIONS: "3"
+    DURATION: "6"
+    RAMP: "2"
+    PIN_MS: "500"
+    HEAVY_GOAL: "0.80"
+    BUSY_MAX: "0.80"
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Scheduler/Sched_Misfit_Migration_Validation
+        - ./run.sh --iterations "${ITERATIONS}" --duration "${DURATION}" --ramp "${RAMP}" --pin-ms "${PIN_MS}" --heavy-goal "${HEAVY_GOAL}" --busy-max "${BUSY_MAX}" || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Sched_Misfit_Migration_Validation.res || true
