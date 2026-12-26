@@ -331,6 +331,31 @@ run_stressor() {
         return 1
     fi
 
+    # The report of the run itself: fail: lines (data verification), failed
+    # or untrustworthy instances and 0 bogo-ops for the stressor.
+    stress_ng_verify_result "$stressor_log" "$stressor_name" >"$stressor_log.verify"
+    verify_rc=$?
+    log_file_with_label "$stressor_name-verify" "$stressor_log.verify"
+    case "$verify_rc" in
+        0) ;;
+        1)
+            test_result_record "FAIL" \
+                "$stressor_label stress-ng reported a failure: $STRESS_NG_VERIFY_REASON, mode=$MODE artifact=$stressor_log"
+            return 1
+            ;;
+        2)
+            if stress_ng_has_option --metrics-brief; then
+                test_result_record "FAIL" \
+                    "$stressor_label stress-ng report is incomplete: $STRESS_NG_VERIFY_REASON, mode=$MODE artifact=$stressor_log"
+                return 1
+            fi
+            log_warn "$stressor_label: this stress-ng has no --metrics-brief, the bogo-ops check is not possible: $STRESS_NG_VERIFY_REASON"
+            ;;
+        *)
+            log_warn "$stressor_label: $STRESS_NG_VERIFY_REASON"
+            ;;
+    esac
+
     test_result_record "PASS" \
         "$stressor_label stress completed, mode=$MODE workers=$WORKERS operations=$OPERATIONS artifact=$stressor_log"
     return 0
