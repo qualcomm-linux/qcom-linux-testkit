@@ -61,6 +61,182 @@ sched_capacity_summary() {
         }'
 }
 
+# sched_cpu_dt_capacity <cpu>
+# Print "node=<path> dmips=<value|present|absent>" for the devicetree node of
+# a CPU: the resolved cpu<N>/of_node link under the CPU sysfs root, shown
+# below /proc/device-tree when it is in the runtime tree. That is the node
+# topology_parse_cpu_capacity() (drivers/base/arch_topology.c) reads
+# capacity-dmips-mhz from. "present" means the property exists but its value
+# could not be decoded. Prints "node=none dmips=unknown" and returns 1 when
+# the CPU has no of_node link (no DT CPU node, or ACPI).
+# shellcheck disable=SC2317
+sched_cpu_dt_capacity() {
+    scdc_link="${CPUFREQ_SYS_CPU_ROOT:-/sys/devices/system/cpu}/cpu$1/of_node"
+    if [ ! -d "$scdc_link" ]; then
+        printf 'node=none dmips=unknown\n'
+        return 1
+    fi
+    scdc_node=$(readlink -f "$scdc_link" 2>/dev/null) || scdc_node=""
+    [ -n "$scdc_node" ] || scdc_node=$scdc_link
+    if [ -e "$scdc_node/capacity-dmips-mhz" ]; then
+        scdc_val=$(dt_property_number "$scdc_node" capacity-dmips-mhz 2>/dev/null) || scdc_val=""
+        is_unsigned_number "$scdc_val" || scdc_val=present
+    else
+        scdc_val=absent
+    fi
+    case "$scdc_node" in
+        */devicetree/base/*) scdc_node="/proc/device-tree/${scdc_node#*/devicetree/base/}" ;;
+    esac
+    printf 'node=%s dmips=%s\n' "$scdc_node" "$scdc_val"
+}
+
+# sched_cpu_core_type <cpu>
+# Print "<implementer>:<part>" (for example 0x41:0xd05) for a CPU: the MIDR
+# implementer and part number from cpu_midr_el1, else the "CPU implementer"
+# and "CPU part" lines of its /proc/cpuinfo block (SCHED_CPUINFO overrides
+# the file). This is the core type independent of the DT capacity. Returns 1
+# when neither source names the CPU.
+# shellcheck disable=SC2317
+sched_cpu_core_type() {
+    if scct_midr=$(cpu_midr_el1 "$1" 2>/dev/null); then
+        printf '0x%02x:0x%03x\n' $(((scct_midr >> 24) & 0xff)) $(((scct_midr >> 4) & 0xfff))
+        return 0
+    fi
+    awk -F: -v cpu="$1" '
+        /^processor/ { gsub(/[ \t]/, "", $2); c = $2; impl = "" }
+        /^CPU implementer/ { gsub(/[ \t]/, "", $2); impl = $2 }
+        /^CPU part/ && c == cpu && impl != "" { gsub(/[ \t]/, "", $2); printf "%s:%s\n", impl, $2; found = 1; exit }
+        END { exit !found }' "${SCHED_CPUINFO:-/proc/cpuinfo}" 2>/dev/null
+}
+
+# sched_policy_capacity_table <cpu>...
+# Print one line per CPUFreq policy of the given CPUs (cpufreq_policy_of_cpu),
+# in the order the CPUs are given, CPUs without a policy sharing a "none"
+# line:
+#   policy=<name|none> cpus=<a,b,...> capacity=<c[/c2...]>
+#   max_khz=<cpuinfo_max_freq|-> dmips=<v[/v2...]> dmips_cpus=<n>/<m>
+#   unlinked=<k> parts=<p[/p2...]> dt_node=<node of the first CPU>
+# capacity is cpuN/cpu_capacity ("-" when unreadable), dmips the distinct
+# sched_cpu_dt_capacity values of the policy's CPUs, dmips_cpus how many of
+# its m CPUs have the property, unlinked how many have no cpuN/of_node and
+# parts their distinct sched_cpu_core_type values ("-" when unknown).
+# Returns 1 when no CPU is given.
+# shellcheck disable=SC2317
+sched_policy_capacity_table() {
+    [ "$#" -gt 0 ] || return 1
+    spct_root="${CPUFREQ_SYS_CPU_ROOT:-/sys/devices/system/cpu}"
+    for spct_cpu in "$@"; do
+        spct_max=-
+        if spct_pol=$(cpufreq_policy_of_cpu "$spct_cpu"); then
+            spct_max=$(read_first_line "$spct_pol/cpuinfo_max_freq")
+            spct_pol=${spct_pol##*/}
+        else
+            spct_pol=none
+        fi
+        is_unsigned_number "$spct_max" || spct_max=-
+        spct_cap=$(read_first_line "$spct_root/cpu$spct_cpu/cpu_capacity")
+        is_unsigned_number "$spct_cap" || spct_cap=-
+        spct_dt=$(sched_cpu_dt_capacity "$spct_cpu")
+        spct_part=$(sched_cpu_core_type "$spct_cpu") || spct_part=-
+        printf '%s %s %s %s %s %s %s\n' "$spct_pol" "$spct_cpu" "$spct_cap" "$spct_max" \
+            "$(system_resource_field "$spct_dt" dmips)" "$(system_resource_field "$spct_dt" node)" "$spct_part"
+    done | awk '
+        function add(list, v,   n, i, a) {
+            n = split(list, a, "/")
+            for (i = 1; i <= n; i++) if (a[i] == v) return list
+            return list == "" ? v : list "/" v
+        }
+        {
+            p = $1
+            if (!(p in cpus)) { order[++np] = p; cpus[p] = $2; max[p] = $4; node[p] = $6 }
+            else cpus[p] = cpus[p] "," $2
+            cap[p] = add(cap[p], $3)
+            dm[p] = add(dm[p], $5)
+            pt[p] = add(pt[p], $7)
+            m[p]++
+            if ($5 == "unknown") nolink[p]++
+            else if ($5 != "absent") have[p]++
+        }
+        END {
+            for (i = 1; i <= np; i++) {
+                p = order[i]
+                printf "policy=%s cpus=%s capacity=%s max_khz=%s dmips=%s dmips_cpus=%d/%d unlinked=%d parts=%s dt_node=%s\n",
+                    p, cpus[p], cap[p], max[p], dm[p], have[p] + 0, m[p], nolink[p] + 0, pt[p], node[p]
+            }
+        }'
+}
+
+# sched_capacity_symmetry_reason <policy-table>
+# For a sched_policy_capacity_table whose CPUs all report one capacity, print
+# why the scheduler sees no capacity asymmetry. The CPUs differ in hardware
+# when the policies differ in cpuinfo_max_freq or the CPUs in core type
+# (MIDR part, sched_cpu_core_type): data independent of the DT capacity.
+# Returns:
+#   0  symmetric SoC: one max frequency and one core type;
+#   1  the table lists more than one capacity (prints nothing);
+#   2  the CPUs differ but the linked CPU nodes carry no capacity-dmips-mhz,
+#      or only some do (topology_parse_cpu_capacity() then falls back to
+#      1024 for every CPU): a DT defect; the reason ends with the missing
+#      prerequisite;
+#   3  the CPUs differ for another reason: no CPU has a DT node to check, or
+#      every node carries capacity-dmips-mhz yet the capacities are equal.
+# shellcheck disable=SC2317
+sched_capacity_symmetry_reason() {
+    printf '%s\n' "$1" | tr ' ' '\n' | awk '
+        function val(s) { sub(/^[^=]*=/, "", s); return s }
+        /^policy=/ { np++ }
+        /^capacity=/ {
+            n = split(val($0), a, "/")
+            for (i = 1; i <= n; i++) if (!(a[i] in caps)) { caps[a[i]] = 1; ncap++; cap = a[i] }
+        }
+        /^max_khz=/ { v = val($0); if (v ~ /^[0-9]+$/ && !(v in fr)) { fr[v] = 1; f[++nf] = v + 0 } }
+        /^dmips_cpus=/ { split(val($0), d, "/"); have += d[1]; total += d[2] }
+        /^unlinked=/ { nolink += val($0) }
+        /^parts=/ {
+            n = split(val($0), a, "/")
+            for (i = 1; i <= n; i++) if (a[i] != "-" && !(a[i] in pts)) { pts[a[i]] = 1; pl[++npt] = a[i] }
+        }
+        END {
+            if (ncap != 1) exit 1
+            for (i = 1; i <= nf; i++)
+                for (j = i + 1; j <= nf; j++)
+                    if (f[j] < f[i]) { t = f[i]; f[i] = f[j]; f[j] = t }
+            freqs = ""; sep = ""
+            for (i = 1; i <= nf; i++) { freqs = freqs sep f[i]; sep = " vs " }
+            parts = ""; sep = ""
+            for (i = 1; i <= npt; i++) { parts = parts sep pl[i]; sep = " vs " }
+            diff = ""
+            if (nf >= 2) diff = "clusters differ in max frequency " freqs " kHz"
+            if (npt >= 2) {
+                sep = ""
+                if (diff != "") sep = " and "
+                diff = diff sep "cores differ in MIDR part " parts
+            }
+            if (diff != "") {
+                fix = "; without it arch_topology keeps capacity 1024 on every CPU, so misfit/upmigration stays inactive; add capacity-dmips-mhz to the CPU nodes"
+                if (have == 0 && nolink == total) {
+                    printf "no CPU devicetree node is linked (cpuN/of_node), so capacity-dmips-mhz cannot be checked; %s%s\n", diff, fix
+                    exit 3
+                }
+                if (have == 0 && nolink > 0)
+                    printf "capacity not described in DT (no capacity-dmips-mhz on the %d linked CPU nodes; %d CPUs have no cpuN/of_node); %s%s\n", total - nolink, nolink, diff, fix
+                else if (have == 0)
+                    printf "capacity not described in DT (no capacity-dmips-mhz); %s%s\n", diff, fix
+                else if (have < total)
+                    printf "capacity-dmips-mhz on only %d of %d CPU nodes, so arch_topology falls back to capacity 1024 for every CPU; %s; misfit/upmigration stays inactive; add capacity-dmips-mhz to every CPU node\n", have, total, diff
+                else {
+                    printf "capacity-dmips-mhz on all %d CPU nodes, yet every CPU reports capacity %s although %s (topology_normalize_cpu_scale() scales capacity-dmips-mhz by capacity_freq_ref); misfit/upmigration stays inactive\n", total, cap, diff
+                    exit 3
+                }
+                exit 2
+            }
+            if (nf == 1)
+                printf "symmetric SoC: every CPU has capacity %s and max frequency %s kHz (%d CPUFreq policies)\n", cap, f[1], np
+            else
+                printf "symmetric SoC: every CPU has capacity %s (no CPUFreq max frequency to compare)\n", cap
+        }'
+}
+
 # sched_scan_kernel_faults <kernel-log> <output-file> [other-faults-file]
 # Save to <output-file> the BUG/WARNING/Oops/panic blocks
 # (kernel_log_filter_faults) whose header or stack names a kernel/sched/
