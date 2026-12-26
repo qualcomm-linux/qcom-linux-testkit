@@ -86,6 +86,52 @@ Options:
 
 > Caution: Raw mode can stress the device. Ensure you are using the correct target block device.
 
+In raw mode, thread i of a run writes at i x (offset + file size) on the
+device. The integrity pass (see below) uses at most `--seq-file-mb` per
+thread there, so it stays inside the region the sequential KPI runs use.
+
+---
+
+## Tool failures and data integrity
+
+Each tiotest log is checked after its run. A `consistency check failed`
+line, an I/O error line (`Error pread()ing to file`, `Tried to read|write N
+bytes ... but only ...`), a data file open failure (`<error>: <file>`),
+`Unable to start N threads` or `Specified file size too large` makes the
+suite FAIL, with the run, the first such line and the log path in the
+console. The sequential runs must also print the Write and Read rows with a
+nonzero rate.
+
+After the KPI runs, one sequential write+read pass runs with `-c`. tiotest
+fills each thread's block with random bytes once and keeps its CRC, then
+compares the CRC of every block it reads back. The pass FAILs if tiotest
+reports a mismatch or an error, exits nonzero, or does not print both the
+Write and Read rows with a nonzero rate. The KPI runs do not use `-c`, so their numbers are
+unchanged. When `--consistency 1` is set the KPI runs already check, and the
+pass is not run.
+
+As root, when `/proc/sys/vm/drop_caches` is writable and `tiotest -h` lists
+it, the pass adds `-F`, so tiotest drops the page cache before each test and
+the read-back check reads from the device. tiotest stops a test before any
+I/O when that flush fails, so `-F` is left out with a read-only
+`/proc/sys`. tiobench 0.3.3, which meta-oe ships, has no `-F`. Without `-F`
+the reads may come from the page cache, and the log says why.
+
+With `--terse 1`, tiotest prints `write:`, `rwrite:`, `read:` and `rread:`
+lines (MB, seconds, CPU, latency) instead of the result table. The rates and
+the row checks then come from those lines: MB / seconds must be nonzero.
+
+Each run also fails on a nonzero tiotest exit status. tiobench 0.3.3 exits 10
+or 11 after a `-c` mismatch (`io error: crc read error`); its
+`Error writing to file` and `Error read from file` lines are I/O errors.
+
+- `--integrity-check 0|1` (default `1`) - run the integrity pass
+- `--integrity-file-mb MB` (default `64`) - file size per thread; the pass
+  uses the last entry of `--threads-list` and `--seq-block`
+
+Its log is `$OUT_DIR/tiotest_integrity.log` (`./tiotest_out` by default,
+`./logs_Tiotest` under the YAML).
+
 ---
 
 ## Running Only a Subset of Modes
@@ -270,3 +316,27 @@ Typical steps:
 - Use a disk-backed directory (e.g., `/var/tmp/...` or your storage mount), not tmpfs.
 - Keep device idle; run 2–3 iterations and compare variance.
 - Consider performance governor (`--set-perf-gov 1`) if supported on your platform.
+
+## Image applicability
+
+Traced at meta-qcom 57fe715f and meta-qcom-distro 6e214da. Every image runs
+the linux-qcom 6.18 kernel (`recipes-kernel/linux/linux-qcom_6.18.bb`, SRCREV
+76cf458b). It is configured from `defconfig`, `kernel/configs/hardening.config`,
+`arch/arm64/configs/prune.config` and `arch/arm64/configs/qcom.config`. Two
+builds add fragments:
+
+- debug (`ci/debug.yml`, `DEBUG_BUILD = "1"`): `kernel/configs/debug.config`
+  and `arch/arm64/configs/qcom_debug.config`;
+- RT (`linux-qcom-rt_6.18.bb`): `arch/arm64/configs/rt.config`.
+
+The base image is `qcom-multimedia-image`. The overlay image is
+`qcom-multimedia-proprietary-image`, which does `require
+qcom-multimedia-image.bb`, so userspace is the same on both. The distro sets
+`INIT_MANAGER = "systemd"` in `conf/distro/include/qcom-base.inc`.
+
+| Image | Verdict | Packaging |
+|---|---|---|
+| base | runs | `tiotest` from `tiobench` (`packagegroup-qcom-utilities-profile-utils`, `qcom-console-image.bb`) |
+| overlay | runs | as base |
+| debug | runs | as base |
+| RT | runs | as base |
