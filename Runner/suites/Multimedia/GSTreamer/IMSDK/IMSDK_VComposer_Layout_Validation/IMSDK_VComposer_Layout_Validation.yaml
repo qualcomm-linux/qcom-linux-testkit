@@ -1,0 +1,31 @@
+metadata:
+  name: imsdk-vcomposer-layout-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional test of qtivcomposer layout. Two to four inputs with different static patterns are scaled with the dimensions pad property and placed in a 2x2 grid offset from the top-left corner with the position pad property. The output size must be extrapolated from the layout, which differs from the input size, and every frame must match a software reference whose inputs are scaled with a bilinear filter, with the first two inputs swapped as the negative control. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - FR62320
+    - FR62399
+
+params:
+  IMSDK_VC_INPUTS: "4" # inputs to compose, 2 to 4
+  IMSDK_VC_FORMATS: "RGBA NV12" # raw formats in and out of qtivcomposer
+  IMSDK_VC_WIDTH: "320" # frame width, multiple of 16
+  IMSDK_VC_HEIGHT: "256" # frame height, multiple of 16
+  IMSDK_VC_FRAMES: "10" # frames per pipeline
+  IMSDK_VC_MAX_MAD: "8" # largest mean absolute byte difference to the reference
+  IMSDK_VC_TIMEOUT: "60" # seconds per pipeline
+  IMSDK_VC_REQUIRE: "0" # 1 = FAIL instead of SKIP when qtivcomposer is not installed
+  IMSDK_VC_ENGINE: null # optional qtivcomposer engine, null keeps the element default
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_VComposer_Layout_Validation
+    - ./run.sh --inputs "${IMSDK_VC_INPUTS:-4}" --formats "${IMSDK_VC_FORMATS:-RGBA NV12}" --width "${IMSDK_VC_WIDTH:-320}" --height "${IMSDK_VC_HEIGHT:-256}" --frames "${IMSDK_VC_FRAMES:-10}" --max-mad "${IMSDK_VC_MAX_MAD:-8}" --timeout "${IMSDK_VC_TIMEOUT:-60}" --require "${IMSDK_VC_REQUIRE:-0}" ${IMSDK_VC_ENGINE:+--engine "$IMSDK_VC_ENGINE"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_VComposer_Layout_Validation.res || true
