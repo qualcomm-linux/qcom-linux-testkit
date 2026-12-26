@@ -1,0 +1,28 @@
+metadata:
+  name: KGSL_Cache_Ops_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay build required (kgsl module, /dev/kgsl-3d0). KPI: latency of IOCTL_KGSL_GPUMEM_SYNC_CACHE (clean, invalidate, flush of the whole buffer) per cache mode and buffer size on a mapped gpumem_id buffer, with warm-up, several samples and median/min/max in microseconds, written to results/<run>/kgsl_cache_sync_kpi.csv and the log. Workload: idle GPU, single thread. An optional MAX_US goal applies to cached non-coherent buffers only. SKIPs when /dev/kgsl-3d0 is absent."
+  os:
+    - linux
+  scope:
+    - performance
+  level: kpi
+  area: Multimedia/Graphics
+  requirements:
+    - PR26260
+
+params:
+  SAMPLES: "9"
+  WARMUP: "2"
+  LOOPS: "50"
+  SIZES_KIB: "4 64 1024"
+  MAX_US: ""
+  DEVICE: "/dev/kgsl-3d0"
+  TIMEOUT: "900"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/KGSL_Cache_Ops_KPI
+    - ./run.sh --device "${DEVICE}" --timeout "${TIMEOUT}" --samples "${SAMPLES}" --warmup "${WARMUP}" --loops "${LOOPS}" --sizes-kib "${SIZES_KIB}" ${MAX_US:+--max-us "${MAX_US}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KGSL_Cache_Ops_KPI.res || true
