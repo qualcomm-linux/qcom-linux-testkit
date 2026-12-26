@@ -1,0 +1,53 @@
+# Video_V4L2_Encode_Temporal_Layers
+
+Functional validation of hierarchical-P (temporal layer) encoding on the V4L2
+codec encoder (iris or venus), driven with `iris_v4l2_test`
+(<https://github.com/quic/v4l-video-test-app>, which maps `HierarchicalCodingType`,
+`HierarchicalLayerCount` and `IntraRefreshType` to V4L2 controls and applies
+`DynamicControls` at a frame number).
+
+## What is validated, per codec and size
+
+| Case | Assertion |
+|------|-----------|
+| `L<n>` for each `--layers` | every frame carries the dyadic temporal id `0, L-1, ..` of an n-layer cycle; the base layer (TId 0) holds `FRAMES/2^(n-1)` frames, decodes with the hardware decoder and, with ffmpeg present, with a software decode |
+| `flat` | without hierarchical controls every frame is TId 0 (analyser baseline) |
+| `refresh` | the cycle is unchanged with random intra refresh |
+| `dyn-down`, `dyn-up` | the layer count is changed at frame `FRAMES/2` through DynamicControls, the new cycle must hold from that frame |
+
+HEVC temporal ids come from `nuh_temporal_id_plus1` of each slice NAL. AVC uses
+the temporal_id of the SVC prefix NAL (type 14) when the encoder emits it, and
+otherwise the `nal_ref_idc` pattern (only the top layer is non-reference) with
+the cycle derived from the verified pattern. The mode is printed as `tid_source`.
+An IDR restarts the cycle. Input is a generated NV12 moving pattern, so no
+media bundle is required.
+
+## Standalone usage
+
+```
+./run.sh [--app /usr/bin/iris_v4l2_test] [--codecs "avc hevc"] [--sizes "1280x720 1920x1080"]
+         [--frames 48] [--layers "2 3 4"] [--refresh-period 10] [--timeout 300] [--fps 30]
+```
+
+YAML params map one to one (`APP`, `APP_FALLBACK_DIR`, `CODECS`, `SIZES`, `FRAMES`,
+`LAYERS`, `REFRESH_PERIOD`, `TIMEOUT`, `FPS`). Evidence is under `results/`.
+The 3840x2160 and 4096x2160 sizes are selectable with `--sizes` and need about
+`12.4 MB x FRAMES` of free space for the generated input.
+
+## SKIP conditions
+
+AVC layer-count proof: when the encoder emits no SVC prefix NAL (type 14), the
+layer count of an AVC stream with 3 or more layers cannot be shown by the
+`nal_ref_idc` pattern alone, and the case SKIPs with an `UNVERIFIED` reason
+printed on the console. On such an image the AVC 3/4-layer cases are SKIP-only
+and the HEVC cases (nuh_temporal_id_plus1) remain the layer-count proof. Whether
+iris emits prefix NALs is confirmed on the first hardware run.
+
+
+- python3 or `iris_v4l2_test` absent, no driver-bound codec device.
+- No node of the codec device exposes the hierarchical type and layer controls
+  for the codec (VIDIOC_QUERYCTRL), or the layer count or size exceeds the
+  reported range.
+
+A FAIL is a wrong temporal-id cycle, a wrong frame count, a base layer decode
+error, an ignored dynamic layer change, an encoder error, or a codec kernel fault.

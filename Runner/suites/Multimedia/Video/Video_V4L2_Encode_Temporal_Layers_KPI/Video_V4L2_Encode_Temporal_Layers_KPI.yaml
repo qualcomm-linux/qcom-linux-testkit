@@ -1,0 +1,35 @@
+metadata:
+  name: Video_V4L2_Encode_Temporal_Layers_KPI
+  format: Lava-Test Test Definition 1.0
+  description: "Measure hierarchical-P encoder throughput (frames per second of the iris_v4l2_test session) and output bitrate for 1 to 4 temporal layers, with warm-up and several samples, and report median, minimum and maximum. Optional goal MIN_FPS. Image base and overlay builds."
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Multimedia/Video
+  requirements:
+    - PR03290
+    - PR03301
+    - PR05288
+    - PR13446
+    - PR29732
+    - PR41684
+    - PR43075
+params:
+  APP: null
+  APP_FALLBACK_DIR: "/home/testkit-media/tools/Lava_binaries"
+  CODECS: "avc hevc"
+  SIZES: "1280x720"
+  FRAMES: "48"
+  TIMEOUT: "300"
+  FPS: "30"
+  SAMPLES: "5"
+  WARMUP: "1"
+  MIN_FPS: "0"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_V4L2_Encode_Temporal_Layers_KPI
+    - ./run.sh ${APP:+--app "${APP}"} ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} --codecs "${CODECS}" --sizes "${SIZES}" --frames "${FRAMES}" --timeout "${TIMEOUT}" --fps "${FPS}" --samples "${SAMPLES}" --warmup "${WARMUP}" --min-fps "${MIN_FPS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_V4L2_Encode_Temporal_Layers_KPI.res
