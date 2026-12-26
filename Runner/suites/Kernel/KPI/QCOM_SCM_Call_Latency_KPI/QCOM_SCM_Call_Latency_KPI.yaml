@@ -1,0 +1,20 @@
+metadata:
+  name: QCOM_SCM_Call_Latency_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Report qcom_scm SCM call latency per call type from the scm_smc_request and scm_smc_done tracepoints, as median, minimum and maximum in microseconds, for download_mode and QSEECOM calls"
+  os:
+    - linux
+  scope:
+    - performance
+
+params:
+  SCM_KPI_SAMPLES: "50"  # Measured operations per path, 10 to 1000
+  SCM_KPI_WARMUP: "5"  # Untraced operations before them, 0 to 100
+  MAX_MEDIAN_US: null  # Optional goal for the median latency of every call type in microseconds
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/KPI/QCOM_SCM_Call_Latency_KPI
+    - ./run.sh --samples "${SCM_KPI_SAMPLES}" --warmup "${SCM_KPI_WARMUP}" ${MAX_MEDIAN_US:+--max-median-us "${MAX_MEDIAN_US}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh QCOM_SCM_Call_Latency_KPI.res
