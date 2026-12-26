@@ -137,25 +137,34 @@ coresight_find_pair() (
 )
 
 # coresight_write <attribute> <value>
-# Write/read back an enable flag. No stdout, return nonzero on failure.
+# Write/read back an enable flag. No stdout, return nonzero on failure. With
+# CORESIGHT_WRITE_LOG=1 each write is logged to stderr with its status, the
+# kernel's error and the value read back, so a console log shows every step.
 coresight_write() (
     cs_attribute="$1"
     cs_setting="$2"
+    cs_status=0
+    cs_err=""
     case "$cs_attribute" in
         */enable_sink)
             cs_component=${cs_attribute%/*}
             CS_BASE=${cs_component%/*}
             if [ "$cs_setting" = 1 ]; then
-                cs_enable_sink "${cs_component##*/}" || exit 1
+                cs_err=$(cs_enable_sink "${cs_component##*/}" 2>&1) || cs_status=1
             else
-                cs_disable_sink "${cs_component##*/}" || exit 1
+                cs_err=$(cs_disable_sink "${cs_component##*/}" 2>&1) || cs_status=1
             fi
             ;;
         *)
-            printf '%s\n' "$cs_setting" >"$cs_attribute" || exit 1
+            cs_err=$( (printf '%s\n' "$cs_setting" >"$cs_attribute") 2>&1) || cs_status=1
             ;;
     esac
-    [ "$(cat "$cs_attribute")" = "$cs_setting" ]
+    cs_read=$(cat "$cs_attribute" 2>/dev/null) || cs_read=unreadable
+    if [ "${CORESIGHT_WRITE_LOG:-0}" = 1 ]; then
+        cs_err=$(printf '%s\n' "$cs_err" | sed '$!d; s/.*: //')
+        log_info "[sysfs] ${cs_attribute#/sys/bus/coresight/devices/} <- $cs_setting: status $cs_status${cs_err:+ ($cs_err)}, reads back $cs_read" >&2
+    fi
+    [ "$cs_status" -eq 0 ] && [ "$cs_read" = "$cs_setting" ]
 )
 
 # coresight_restore
@@ -887,6 +896,243 @@ coresight_tmc_full() {
         *) return 2 ;;
     esac
     [ $((ctf_sts & 1)) -eq 1 ]
+}
+
+# coresight_tmc_state <sink-dir>
+# Print "<capture> <mode>" from a TMC's control and mode registers
+# (mgmt/ctl bit 0 TraceCaptEn, mgmt/mode 0 circular buffer, 1 software
+# FIFO, 2 hardware FIFO, the mode of an ETF acting as a link). Return 1 when
+# a register is unreadable or not a number.
+coresight_tmc_state() {
+    cts_ctl=""
+    cts_mode=""
+    read -r cts_ctl 2>/dev/null <"$1/mgmt/ctl" || return 1
+    read -r cts_mode 2>/dev/null <"$1/mgmt/mode" || return 1
+    for cts_v in "$cts_ctl" "$cts_mode"; do
+        case "$cts_v" in
+            0x[0-9a-fA-F]*|[0-9]*) ;;
+            *) return 1 ;;
+        esac
+    done
+    printf '%s %s\n' "$((cts_ctl & 1))" "$((cts_mode & 3))"
+}
+
+# coresight_reset_sysfs <sysfs-root>
+# Disable every enabled CoreSight source, then deselect every activated
+# sink, as a user resets sysfs tracing, and check that each control reads
+# back 0. Print the names of the controls that were set. Return 1 when a
+# control still reads nonzero or cannot be read.
+coresight_reset_sysfs() {
+    crs_rc=0
+    crs_set=""
+    for crs_attr in "$1"/*/enable_source "$1"/*/enable_sink; do
+        [ -e "$crs_attr" ] || continue
+        crs_v=$(cat "$crs_attr" 2>/dev/null) || { crs_rc=1; continue; }
+        [ "$crs_v" = 0 ] && continue
+        crs_dev=${crs_attr%/*}
+        crs_set="$crs_set ${crs_dev##*/}"
+        coresight_write "$crs_attr" 0 || crs_rc=1
+    done
+    printf '%s\n' "${crs_set# }"
+    return "$crs_rc"
+}
+
+# coresight_stm_stream <dev-node> <stop-file> <output-file>
+# Write 32-byte messages to an STM class device through one open file until
+# <stop-file> exists or a write fails, as a logging client streams. Run it
+# in the background. <output-file>.started appears after the first message
+# is written. At exit, <output-file> holds "<bytes-written> ok" or
+# "<bytes-written> error <message>". Keeping one open file matters: closing
+# the STM device disables a sysfs-enabled source (stm_char_release unlinks
+# it), which would end the session early.
+coresight_stm_stream() (
+    css_err="$3.err"
+    css_n=0
+    rm -f "$3.started"
+    if ! exec 3>"$1"; then
+        printf '0 error failed to open %s\n' "$1" >"$3"
+        exit 1
+    fi
+    while [ ! -e "$2" ]; do
+        if ! printf 'testkit-stm-stream-%012d\n' "$css_n" 2>"$css_err" >&3; then
+            printf '%s error message %s: %s\n' "$((css_n * 32))" "$((css_n + 1))" "$(tr '\n' ' ' <"$css_err")" >"$3"
+            exec 3>&-
+            exit 1
+        fi
+        css_n=$((css_n + 1))
+        [ "$css_n" -eq 1 ] && : >"$3.started"
+    done
+    exec 3>&-
+    rm -f "$css_err"
+    printf '%s ok\n' "$((css_n * 32))" >"$3"
+)
+
+# coresight_pick_source <sysfs-root> <stm-state-file> <requested> <work-dir>
+# Choose a source that can be kept producing trace: the STM when it accepts
+# writes (coresight_stm_prepare records its setup in <stm-state-file>), else
+# the first CPU trace source on a schedulable CPU. A nonempty <requested>
+# name must be one of them. Writes <work-dir>/cpu-sources.txt and, when the
+# STM exists but cannot be written, <work-dir>/stm-error.txt. Print
+# "<name> <cpu>", with "-" as the CPU of the STM. Return 0 on success, 2
+# when <requested> is not usable (reason on stderr), 4 when no source is.
+coresight_pick_source() {
+    cps_root=$1
+    cps_state=$2
+    cps_want=$3
+    cps_dir=$4
+    coresight_cpu_sources "$cps_root" >"$cps_dir/cpu-sources.txt"
+    rm -f "$cps_dir/stm-error.txt"
+    if cps_stm=$(coresight_stm_device "$cps_root"); then
+        if [ -z "$cps_want" ] || [ "$cps_want" = "$cps_stm" ]; then
+            coresight_stm_prepare "$cps_stm" "$cps_state" 2>"$cps_dir/stm-prepare.err"
+            case $? in
+                0)
+                    printf '%s -\n' "$cps_stm"
+                    return 0
+                    ;;
+                4) ;;
+                *) cp "$cps_dir/stm-prepare.err" "$cps_dir/stm-error.txt" 2>/dev/null ;;
+            esac
+            if [ "$cps_want" = "$cps_stm" ]; then
+                echo "STM $cps_stm cannot be written: $(cat "$cps_dir/stm-prepare.err" 2>/dev/null)" >&2
+                return 2
+            fi
+        fi
+    fi
+    if [ -n "$cps_want" ]; then
+        cps_cpu=$(awk -v want="$cps_want" '$1 == want { print $2 }' "$cps_dir/cpu-sources.txt")
+        if [ -z "$cps_cpu" ]; then
+            echo "$cps_want is neither a writable STM nor a CPU trace source on a schedulable CPU" >&2
+            return 2
+        fi
+        printf '%s %s\n' "$cps_want" "$cps_cpu"
+        return 0
+    fi
+    awk 'NR == 1 { print $1, $2; found = 1 } END { exit !found }' "$cps_dir/cpu-sources.txt" || return 4
+}
+
+# coresight_activity_start <source-name> <cpu|-> <work-dir>
+# Keep a source producing trace: for the STM (CPU "-") stream messages to
+# /dev/<source-name> with coresight_stm_stream until coresight_activity_stop,
+# waiting up to 5 s for the first message; for a CPU trace source start a
+# busy loop pinned to <cpu> with cpu_load_start. The STM writer's result is
+# saved to <work-dir>/stream.txt. Return 1 with the reason in
+# <work-dir>/reason.txt when the activity does not start.
+coresight_activity_start() {
+    if [ "$2" = - ]; then
+        CORESIGHT_ACTIVITY_STOP="$3/stream.stop"
+        rm -f "$CORESIGHT_ACTIVITY_STOP"
+        coresight_stm_stream "/dev/$1" "$CORESIGHT_ACTIVITY_STOP" "$3/stream.txt" &
+        CORESIGHT_ACTIVITY_PID=$!
+        cas_wait=0
+        while [ ! -e "$3/stream.txt.started" ] && [ "$cas_wait" -lt 50 ]; do
+            kill -0 "$CORESIGHT_ACTIVITY_PID" 2>/dev/null || break
+            sleep 0.1 2>/dev/null || sleep 1
+            cas_wait=$((cas_wait + 1))
+        done
+        if [ ! -e "$3/stream.txt.started" ]; then
+            coresight_activity_stop
+            printf 'the STM writer did not write to /dev/%s: %s\n' "$1" "$(cat "$3/stream.txt" 2>/dev/null)" >"$3/reason.txt"
+            return 1
+        fi
+        return 0
+    fi
+    if ! cpu_load_start "$2"; then
+        cpu_load_stop
+        printf 'the busy load on CPU %s could not be started\n' "$2" >"$3/reason.txt"
+        return 1
+    fi
+    return 0
+}
+
+# coresight_activity_stop
+# Stop and wait for the activity coresight_activity_start started, if any.
+coresight_activity_stop() {
+    if [ -n "${CORESIGHT_ACTIVITY_PID:-}" ]; then
+        : >"$CORESIGHT_ACTIVITY_STOP"
+        wait "$CORESIGHT_ACTIVITY_PID" 2>/dev/null || true
+        CORESIGHT_ACTIVITY_PID=""
+    fi
+    cpu_load_stop
+}
+
+# coresight_log_environment
+# Log the kernel release, board and SoC identity, OS build and CoreSight
+# kernel configuration at the start of a run.
+coresight_log_environment() {
+    log_info "[env] kernel $(uname -r 2>/dev/null || printf 'unknown')"
+    cle_model=$( (tr -d '\000' </proc/device-tree/model) 2>/dev/null) || cle_model=unknown
+    log_info "[env] board $cle_model"
+    log_soc_info
+    cle_os=$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null | tr -d '"')
+    log_info "[env] os ${cle_os:-unknown}"
+    cle_cfg=""
+    for cle_sym in CORESIGHT CORESIGHT_LINK_AND_SINK_TMC CORESIGHT_STM CORESIGHT_SOURCE_ETM4X CORESIGHT_TPDM CORESIGHT_TPDA CORESIGHT_TNOC CORESIGHT_CTCU; do
+        cle_cfg="$cle_cfg $cle_sym=$(kernel_config_state "CONFIG_$cle_sym" 2>/dev/null || printf '?')"
+    done
+    log_info "[env] config$cle_cfg"
+}
+
+# coresight_log_device <sysfs-root> <device-name>
+# Log a CoreSight device with its device-tree node, driver and output
+# targets, so the console shows which instance a test selected.
+coresight_log_device() {
+    cld_dev="$1/$2"
+    cld_node=$(coresight_dt_node "$cld_dev" 2>/dev/null || printf 'none')
+    cld_drv=$(readlink -f "$cld_dev/../driver" 2>/dev/null || printf 'unbound')
+    log_info "[device] $2: dt=${cld_node#/sys/firmware/devicetree/base} driver=${cld_drv##*/} outputs=$(coresight_out_targets "$cld_dev" | tr '\n' ' ')"
+}
+
+# coresight_log_tmc <sysfs-root> <label>
+# Log the raw management registers of every TMC (ctl, mode, sts, rwp, rrp,
+# ffsr), one line per TMC.
+coresight_log_tmc() {
+    for clt_dev in "$1"/*; do
+        [ -r "$clt_dev/mgmt/ctl" ] || continue
+        clt_line=""
+        for clt_reg in ctl mode sts rwp rrp ffsr; do
+            clt_v=$(cat "$clt_dev/mgmt/$clt_reg" 2>/dev/null || printf '?')
+            clt_line="$clt_line $clt_reg=$clt_v"
+        done
+        log_info "[$2] ${clt_dev##*/}:$clt_line enable_sink=$(cat "$clt_dev/enable_sink" 2>/dev/null || printf '-')"
+    done
+}
+
+# coresight_log_ids <label> <trace-ids-file>
+# Log a coresight_frame_id_bytes or coresight_frame_id_summary file, one
+# trace ID per line, at most 32 lines.
+coresight_log_ids() {
+    if [ -s "$2" ]; then
+        log_file_with_label "$1" "$2" 32
+    else
+        log_info "[$1] no framed trace data"
+    fi
+}
+
+# coresight_log_hex <label> <file> [max-bytes]
+# Log a bounded hexdump of a trace file (default the first 128 bytes) with
+# a truncation note naming the full size and file.
+coresight_log_hex() {
+    clh_max=${3:-128}
+    clh_total=$(wc -c <"$2" 2>/dev/null | tr -d ' ')
+    case "$clh_total" in ''|*[!0-9]*) clh_total=0 ;; esac
+    if [ "$clh_total" -eq 0 ]; then
+        log_info "[$1] empty, 0 bytes"
+        return 0
+    fi
+    od -A x -t x1 -v -N "$clh_max" "$2" 2>/dev/null >"$2.hex" || return 0
+    log_file_with_label "$1" "$2.hex" 16
+    rm -f "$2.hex"
+    [ "$clh_total" -le "$clh_max" ] ||
+        log_info "[$1] first $clh_max of $clh_total bytes shown, full trace at $2"
+}
+
+# coresight_log_faults <fault-file> [label]
+# Log the kernel fault block found by coresight_kernel_faults, at most 40
+# lines, escaped so LAVA does not act on records inside it.
+coresight_log_faults() {
+    [ -s "$1" ] || return 0
+    log_file_with_label_escaped "${2:-kernel-faults}" "$1" 40
 }
 
 # coresight_sink_capacity <sink-dir>

@@ -1,0 +1,23 @@
+metadata:
+  name: CoreSight-Multi-Sink-Reset
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of CoreSight sysfs sink selection and reset with two sinks selected: for every pair of readable TMC sinks reachable from the source (the STM streamed through one open /dev/stm file, else a busy CPU trace source), ROUNDS rounds in sequential or seeded random ORDER select both sinks and enable the source; only the sink the driver picks depth-first may capture, the other must be idle or a hardware FIFO link, and a reset mid-stream must clear every control and stop every TMC. A final capture per pair must put the source trace in the picked sink and none in the other, with file handle, slab and task health and a clean CoreSight kernel log"
+  os:
+    - linux
+  scope:
+    - functional
+    - stress
+
+params:
+  ROUNDS: "10"
+  ORDER: "sequential"
+  SEED: null
+  SOURCE: null
+  STM_MESSAGES: "200"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/CoreSight-Multi-Sink-Reset
+    - ./run.sh --rounds "${ROUNDS}" --order "${ORDER}" --stm-messages "${STM_MESSAGES}" ${SEED:+--seed "$SEED"} ${SOURCE:+--source "$SOURCE"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CoreSight-Multi-Sink-Reset.res || true
