@@ -1,0 +1,28 @@
+metadata:
+  name: OpenCV_FastCV_HAL_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Image overlay build required. Repeat the FastCV HAL gtests for ITERATIONS passes, requiring identical PASS sets, no leftover processes and bounded MemAvailable/SUnreclaim change."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Multimedia
+  requirements:
+    - PR78020
+
+params:
+  BUILD_DIR: "."
+  TESTDATA_PATH: ""
+  TIMEOUT_SECS: "600"
+  ITERATIONS: "5"
+  MEM_DROP_KB: "65536"
+  DEADLINE_SECS: "720"
+  FUNCTIONS: "arithm convertTo resize warpAffine GaussianBlur Sobel threshold remap"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/OpenCV_FastCV_HAL_Stability
+    - ./run.sh --build-dir "${BUILD_DIR}" --testdata "${TESTDATA_PATH}" --timeout "${TIMEOUT_SECS}" --iterations "${ITERATIONS}" --mem-drop-kb "${MEM_DROP_KB}" --deadline "${DEADLINE_SECS}" --functions "${FUNCTIONS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh OpenCV_FastCV_HAL_Stability.res || true
