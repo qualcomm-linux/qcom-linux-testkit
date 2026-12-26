@@ -2550,7 +2550,7 @@ rt_workload_start() {
         return 1
     }
     mkdir -p "$rws_dir" || return 1
-    rm -f "$rws_dir/ready" "$rws_dir/status" "$rws_dir/progress"
+    rm -f "$rws_dir/ready" "$rws_dir/status" "$rws_dir/progress" "$rws_root/stopping"
     # shellcheck disable=SC2016
     setsid sh -c '
         state=$1
@@ -2634,12 +2634,17 @@ rt_workload_progress() {
 
 # rt_workload_stop <state-root>
 # Terminate every component session with TERM, then KILL, each with a
-# bounded wait, and reap it. Removes test-owned scratch files. Returns 1
-# and keeps the component list when a session survives.
+# bounded wait, and reap it, in reverse start order so that a client stops
+# before the server it talks to. <state-root>/stopping is created before the
+# first TERM; rt_load_cmd_loop does not count failures once it exists.
+# Removes test-owned scratch files. Returns 1 and keeps the component list
+# when a session survives.
 rt_workload_stop() {
     rwst_rc=0
     [ -r "$1/components" ] || return 0
-    while IFS= read -r rwst_name; do
+    : >"$1/stopping"
+    rwst_list=$(awk '{ a[NR] = $0 } END { for (i = NR; i > 0; i--) print a[i] }' "$1/components")
+    for rwst_name in $rwst_list; do
         rwst_pid=$(cat "$1/$rwst_name/pid" 2>/dev/null)
         case "$rwst_pid" in
             ''|*[!0-9]*|0|1) continue ;;
@@ -2663,7 +2668,7 @@ rt_workload_stop() {
             wait "$rwst_pid" 2>/dev/null || true
         fi
         rm -f "$1/$rwst_name/io.bin"
-    done <"$1/components"
+    done
     [ "$rwst_rc" -eq 0 ] && rm -f "$1/components"
     return "$rwst_rc"
 }
@@ -2721,19 +2726,40 @@ rt_load_io_loop() {
 
 # rt_load_cmd_loop <end-uptime> <progress-file> <command> [args...]
 # Until <end-uptime>, run <command> repeatedly and count its successful runs
-# in <progress-file>. A failed run is retried after one second.
+# in <progress-file>. A failed run is retried after one second. The output of
+# the last run is kept in run.log next to <progress-file>. A run that exits
+# 1 to 128 is a tool failure: it is counted in "failures", and one line with
+# its exit status and last output lines is appended to "failures.log" in the
+# same directory.
+# iperf3 refusing a client with "the server is busy" (the loopback server
+# runs one test at a time), runs ended by a signal and runs that fail once
+# rt_workload_stop has created <state-root>/stopping (for example an iperf3
+# client whose server was stopped first: "the server has terminated") are
+# not counted.
 rt_load_cmd_loop() {
     rlcm_end=$1
     rlcm_progress=$2
+    rlcm_dir=${rlcm_progress%/*}
     shift 2
     rlcm_n=0
+    rlcm_bad=0
+    rm -f "$rlcm_dir/failures" "$rlcm_dir/failures.log"
     while ! rt_load_deadline_reached "$rlcm_end"; do
-        if "$@" >/dev/null 2>&1; then
+        "$@" >"$rlcm_dir/run.log" 2>&1
+        rlcm_rc=$?
+        if [ "$rlcm_rc" -eq 0 ]; then
             rlcm_n=$((rlcm_n + 1))
             printf '%s\n' "$rlcm_n" >"$rlcm_progress"
-        else
-            sleep 1
+            continue
         fi
+        if [ "$rlcm_rc" -le 128 ] && [ ! -e "${rlcm_dir%/*}/stopping" ] &&
+            ! grep -q -e 'the server is busy' -e 'interrupt - ' "$rlcm_dir/run.log"; then
+            rlcm_bad=$((rlcm_bad + 1))
+            printf '%s\n' "$rlcm_bad" >"$rlcm_dir/failures"
+            printf '%s exited %s after %s successful run(s): %s\n' "$1" "$rlcm_rc" "$rlcm_n" \
+                "$(tail -n 3 "$rlcm_dir/run.log" | tr '\n' ' ')" >>"$rlcm_dir/failures.log"
+        fi
+        sleep 1
     done
 }
 
@@ -2772,13 +2798,15 @@ rt_mixed_load_start() {
     rmls_secs=$((rmls_end - $(get_monotonic_seconds)))
     if command -v stress-ng >/dev/null 2>&1; then
         # shellcheck disable=SC2016
-        rt_workload_start "$rmls_root" mem 'exec stress-ng --vm 1 --vm-bytes "$1"M --timeout "$2"s' \
+        rt_workload_start "$rmls_root" mem 'exec stress-ng --vm 1 --vm-bytes "$1"M --timeout "$2"s --verify --metrics-brief' \
             "$4" "$rmls_secs" || return 1
-        printf 'mem: stress-ng --vm 1 --vm-bytes %sM\n' "$4"
+        printf 'stress-ng\n' >"$rmls_root/mem/tool"
+        printf 'mem: stress-ng --vm 1 --vm-bytes %sM --verify\n' "$4"
     else
         # shellcheck disable=SC2016
         rt_workload_start "$rmls_root" mem '. "$1" && rt_load_mem_loop "$2" "$3" "$4"' \
             "$rmls_lib" "$rmls_end" "$4" "$rmls_root/mem/progress" || return 1
+        printf 'dd\n' >"$rmls_root/mem/tool"
         printf 'mem\n' >>"$rmls_root/progress-components"
         printf 'mem: dd passes over a %s MiB buffer (no stress-ng)\n' "$4"
     fi
@@ -2814,6 +2842,47 @@ rt_mixed_load_start() {
         RT_LOAD_SKIPPED="${RT_LOAD_SKIPPED:+$RT_LOAD_SKIPPED, }scheduler messaging (hackbench not installed)"
     fi
     rt_workload_confirm "$rmls_root"
+}
+
+# rt_mixed_load_verify <state-root>
+# After rt_workload_stop, check what the load tools of rt_mixed_load_start
+# reported. The stress-ng --vm log goes through stress_ng_verify_result: a
+# "fail:" line (stress-vm.c reports bit errors with pr_fail) is a failure;
+# when the session was stopped before stress-ng ended, the summary of that
+# cut-short run is not judged. The iperf3 and hackbench loops report their
+# counted failures (rt_load_cmd_loop). Prints one line per component, sets
+# RT_LOAD_VERIFY_REASON and returns 1 when a tool reported a failure.
+rt_mixed_load_verify() {
+    RT_LOAD_VERIFY_REASON=""
+    rmlv_rc=0
+    if [ "$(cat "$1/mem/tool" 2>/dev/null)" = stress-ng ]; then
+        rmlv_mode=""
+        [ -s "$1/mem/status" ] || rmlv_mode=--stopped
+        stress_ng_verify_result $rmlv_mode "$1/mem/log" vm >"$1/mem/verify"
+        rmlv_vrc=$?
+        while IFS= read -r rmlv_line; do
+            printf 'mem: %s\n' "$rmlv_line"
+        done <"$1/mem/verify"
+        if [ "$rmlv_vrc" -eq 1 ]; then
+            RT_LOAD_VERIFY_REASON="mem: stress-ng --vm reported a failure: $STRESS_NG_VERIFY_REASON, see $1/mem/log"
+            rmlv_rc=1
+        fi
+    fi
+    for rmlv_name in net-client sched; do
+        [ -d "$1/$rmlv_name" ] || continue
+        rmlv_bad=$(cat "$1/$rmlv_name/failures" 2>/dev/null)
+        case "$rmlv_bad" in
+            ''|*[!0-9]*) rmlv_bad=0 ;;
+        esac
+        printf '%s: %s successful run(s), %s failed run(s)\n' "$rmlv_name" \
+            "$(rt_workload_progress "$1" "$rmlv_name")" "$rmlv_bad"
+        [ "$rmlv_bad" -gt 0 ] || continue
+        rmlv_first=$(sed -n '1p' "$1/$rmlv_name/failures.log")
+        printf '%s: first failure: %s\n' "$rmlv_name" "$rmlv_first"
+        RT_LOAD_VERIFY_REASON="${RT_LOAD_VERIFY_REASON:+$RT_LOAD_VERIFY_REASON; }$rmlv_name: $rmlv_bad failed run(s), first: ${rmlv_first% }, see $1/$rmlv_name/failures.log"
+        rmlv_rc=1
+    done
+    return "$rmlv_rc"
 }
 
 # rt_mixed_load_progress <state-root>
