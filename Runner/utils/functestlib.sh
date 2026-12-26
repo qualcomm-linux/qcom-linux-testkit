@@ -10972,12 +10972,15 @@ get_remoteproc_path_by_firmware() {
 }
 
 # Get remoteproc state
+# get_remoteproc_state <remoteproc-sysfs-path|instance>
+# An absolute path is read as given, an instance name below
+# /sys/class/remoteproc.
 get_remoteproc_state() {
     rp="$1"
     [ -z "$rp" ] && { printf '\n'; return 1; }
  
     case "$rp" in
-        /sys/*) rpath="$rp" ;;
+        /*) rpath="$rp" ;;
         *)      rpath="/sys/class/remoteproc/$rp" ;;
     esac
  
@@ -10996,7 +10999,7 @@ wait_remoteproc_state() {
     rp="$1"; want="$2"; to=${3:-10}; poll=${4:-1}
  
     case "$rp" in
-        /sys/*) rpath="$rp" ;;
+        /*) rpath="$rp" ;;
         *)      rpath="/sys/class/remoteproc/$rp" ;;
     esac
  
@@ -11362,9 +11365,14 @@ start_remoteproc() {
 # remoteproc_debugfs_path <remoteproc-sysfs-path>
 # Print <debugfs>/remoteproc/<instance> for a remoteproc when debugfs is
 # mounted and the kernel created that directory. Does not mount debugfs.
-# Returns 0 when found, 1 otherwise.
+# REMOTEPROC_DEBUGFS_ROOT, when set, replaces the mounted debugfs root, for
+# host fixtures. Returns 0 when found, 1 otherwise.
 remoteproc_debugfs_path() {
-    rdp_root=$(socinfra_debugfs_root) || return 1
+    if [ -n "${REMOTEPROC_DEBUGFS_ROOT:-}" ]; then
+        rdp_root=$REMOTEPROC_DEBUGFS_ROOT
+    else
+        rdp_root=$(socinfra_debugfs_root) || return 1
+    fi
     rdp_dir="$rdp_root/remoteproc/${1##*/}"
     [ -d "$rdp_dir" ] || return 1
     printf '%s\n' "$rdp_dir"
@@ -11453,32 +11461,45 @@ remoteproc_name_selected() {
     return 1
 }
 
-# remoteproc_crash_recover <remoteproc-sysfs-path> <timeout-seconds> <kernel-log-file>
-# Report a watchdog crash through remoteproc_inject_crash and wait for the
+# remoteproc_crash_recover <remoteproc-sysfs-path> <timeout-seconds> <kernel-log-file> [crash-type]
+# Report a crash of [crash-type] (default 1, watchdog; see
+# remoteproc_inject_crash) through remoteproc_inject_crash and wait for the
 # kernel's automatic recovery of that instance: after a kernel log mark,
 # "handling crash #N in <name>" followed by "remote processor <name> is now
 # up" on the same remoteproc device, with the sysfs state back to running.
 # The callers check remoteproc_policy first, a disabled recovery policy is
 # never changed. The kernel log from the injection on is saved to
-# <kernel-log-file>. Sets REMOTEPROC_RECOVERY_SECONDS.
+# <kernel-log-file>. Sets REMOTEPROC_RECOVERY_SECONDS (monotonic, 1 s
+# polling), REMOTEPROC_RECOVERY_KERNEL_MS, the milliseconds between the
+# kernel timestamps of the two lines, or "-" when the log has no timestamps,
+# and REMOTEPROC_LOG_MARK, the kernel_log_mark taken before the injection, so
+# a caller can rescan the window after later steps.
 # Returns 0 when recovered, 1 when not recovered within the timeout, 2 when
 # the crash control is unavailable and 3 for invalid input, a failed crash
 # write or an unreadable kernel log, so that recovery cannot be attributed.
-# shellcheck disable=SC2034 # REMOTEPROC_RECOVERY_SECONDS is read by callers.
+# shellcheck disable=SC2034 # REMOTEPROC_RECOVERY_* are read by callers.
 remoteproc_crash_recover() {
     rcr_path=$1
     rcr_timeout=$2
     rcr_log=$3
+    rcr_type=${4:-1}
     REMOTEPROC_RECOVERY_SECONDS=-
+    REMOTEPROC_RECOVERY_KERNEL_MS=-
+    REMOTEPROC_LOG_MARK=""
     case "$rcr_timeout" in
         ''|*[!0-9]*|0*) return 3 ;;
+    esac
+    case "$rcr_type" in
+        0|1|2) ;;
+        *) return 3 ;;
     esac
     rcr_name=""
     [ -r "$rcr_path/name" ] && IFS= read -r rcr_name <"$rcr_path/name"
     [ -n "$rcr_name" ] || return 3
     rcr_mark=$(kernel_log_mark) || return 3
+    REMOTEPROC_LOG_MARK=$rcr_mark
     rcr_begin=$(get_monotonic_seconds)
-    remoteproc_inject_crash "$rcr_path" 1
+    remoteproc_inject_crash "$rcr_path" "$rcr_type"
     rcr_rc=$?
     case "$rcr_rc" in
         0) ;;
@@ -11490,18 +11511,126 @@ remoteproc_crash_recover() {
         rcr_elapsed=$(($(get_monotonic_seconds) - rcr_begin))
         # remoteproc_core.c logs both lines against the rproc device.
         if [ "$(get_remoteproc_state "$rcr_path")" = running ] &&
-           awk -v inst=" ${rcr_path##*/}: " -v name="$rcr_name" '
+           rcr_ms=$(awk -v inst=" ${rcr_path##*/}: " -v name="$rcr_name" '
+               function stamp(line) {
+                   if (match(line, /^\[ *[0-9]+\.[0-9]+\]/)) {
+                       line = substr(line, RSTART + 1, RLENGTH - 2)
+                       sub(/^ +/, "", line)
+                       return line
+                   }
+                   return ""
+               }
                { sub(/\r$/, "") }
-               index($0, inst "handling crash #") && substr($0, length($0) - length(name) - 3) == " in " name { crashed = 1 }
-               crashed && index($0, inst "remote processor " name " is now up") { up = 1 }
-               END { exit !up }
-           ' "$rcr_log"; then
+               !up && index($0, inst "handling crash #") && substr($0, length($0) - length(name) - 3) == " in " name { crashed = 1; t0 = stamp($0) }
+               crashed && !up && index($0, inst "remote processor " name " is now up") { up = 1; t1 = stamp($0) }
+               END {
+                   if (!up) exit 1
+                   if (t0 != "" && t1 != "") printf "%.0f\n", (t1 - t0) * 1000
+                   else print "-"
+               }
+           ' "$rcr_log"); then
             REMOTEPROC_RECOVERY_SECONDS=$rcr_elapsed
+            REMOTEPROC_RECOVERY_KERNEL_MS=$rcr_ms
             return 0
         fi
         [ "$rcr_elapsed" -lt "$rcr_timeout" ] || return 1
         sleep 1
     done
+}
+
+# remoteproc_crash_candidates [sysfs-root]
+# Print one tab-separated row per remoteproc instance below [sysfs-root]
+# (default REMOTEPROC_SYSFS_ROOT when set, for host fixtures, else
+# /sys/class/remoteproc): sysfs path, instance, name, state,
+# recovery policy, coredump policy and "yes" or "no" for a writable debugfs
+# crash control. Unreadable values print as "unknown". Read-only. Returns 1
+# when no instance exists.
+remoteproc_crash_candidates() {
+    rcc_found=1
+    for rcc_path in "${1:-${REMOTEPROC_SYSFS_ROOT:-/sys/class/remoteproc}}"/remoteproc*; do
+        [ -d "$rcc_path" ] || continue
+        rcc_name=""
+        [ -r "$rcc_path/name" ] && IFS= read -r rcc_name <"$rcc_path/name"
+        rcc_state=$(get_remoteproc_state "$rcc_path")
+        rcc_recovery=$(remoteproc_policy "$rcc_path" recovery 2>/dev/null) || rcc_recovery=unknown
+        rcc_coredump=$(remoteproc_policy "$rcc_path" coredump 2>/dev/null) || rcc_coredump=unknown
+        rcc_crash=no
+        if rcc_dir=$(remoteproc_debugfs_path "$rcc_path") && [ -w "$rcc_dir/crash" ]; then
+            rcc_crash=yes
+        fi
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$rcc_path" "${rcc_path##*/}" \
+            "${rcc_name:-unknown}" "${rcc_state:-unknown}" "$rcc_recovery" "$rcc_coredump" "$rcc_crash"
+        rcc_found=0
+    done
+    return "$rcc_found"
+}
+
+# remoteproc_crash_candidate_rows <candidates-file> [name]
+# Print the remoteproc_crash_candidates rows of <candidates-file> that can be
+# crash-recovered: state running or attached, recovery enabled and a
+# writable debugfs crash control, limited to the processor called [name]
+# when given. Read-only. Returns 1 when no row qualifies.
+remoteproc_crash_candidate_rows() {
+    awk -F '\t' -v want="${2:-}" '
+        ($4 == "running" || $4 == "attached") && $5 == "enabled" && $7 == "yes" &&
+        (want == "" || $3 == want) { print; found = 1 }
+        END { exit !found }' "$1"
+}
+
+# process_resource_sample <pid>
+# Print "<open-fds> <threads> <rss-kb>" of a live process from /proc, with 0
+# for a field that cannot be read. Returns 1 when /proc/<pid> is absent.
+process_resource_sample() {
+    [ -d "/proc/$1" ] || return 1
+    prs_fds=$(find "/proc/$1/fd" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ')
+    prs_status=$(awk '$1 == "Threads:" { t = $2 } $1 == "VmRSS:" { r = $2 } END { printf "%d %d\n", t, r }' \
+        "/proc/$1/status" 2>/dev/null) || prs_status="0 0"
+    printf '%s %s\n' "${prs_fds:-0}" "${prs_status:-0 0}"
+}
+
+# tsv_key_span_gain <tsv-file> <key-column> <value-column>...
+# For a tab-separated file with a header row, print one line per distinct
+# value of <key-column>, in first-seen order: "<key> <intervals> <gain>...",
+# each gain being the value in that key's last row minus the value in its
+# first row, and <intervals> its row count minus 1. A key is compared only
+# with itself, so a constant per-key offset (a counter that differs by key at
+# sample time) cancels, while steady growth shows. A last line
+# "* <intervals> <gain>..." does the same over all rows. A gain whose first
+# or last value is not an integer prints "-". Columns are 1-based. Returns 1
+# when the file has no data row.
+tsv_key_span_gain() {
+    [ -r "$1" ] || return 1
+    tksg_file=$1
+    tksg_key=$2
+    shift 2
+    awk -F '\t' -v key="$tksg_key" -v cols="$*" '
+        function gain(a, b) { return (a ~ /^-?[0-9]+$/ && b ~ /^-?[0-9]+$/) ? b - a : "-" }
+        BEGIN { nc = split(cols, c, " ") }
+        NR == 1 { next }
+        {
+            k = $key
+            if (!(k in n)) {
+                order[++nk] = k
+                for (j = 1; j <= nc; j++) first[k, j] = $(c[j])
+            }
+            n[k]++
+            for (j = 1; j <= nc; j++) last[k, j] = $(c[j])
+            if (!rows) for (j = 1; j <= nc; j++) tfirst[j] = $(c[j])
+            rows++
+            for (j = 1; j <= nc; j++) tlast[j] = $(c[j])
+        }
+        END {
+            if (!rows) exit 1
+            for (i = 1; i <= nk; i++) {
+                k = order[i]
+                line = k " " (n[k] - 1)
+                for (j = 1; j <= nc; j++) line = line " " gain(first[k, j], last[k, j])
+                print line
+            }
+            line = "* " (rows - 1)
+            for (j = 1; j <= nc; j++) line = line " " gain(tfirst[j], tlast[j])
+            print line
+        }' "$tksg_file"
 }
 
 # Validate remoteproc running state with retries and logging
