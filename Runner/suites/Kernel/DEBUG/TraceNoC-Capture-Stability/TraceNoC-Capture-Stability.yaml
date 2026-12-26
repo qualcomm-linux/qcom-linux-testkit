@@ -1,0 +1,20 @@
+metadata:
+  name: TraceNoC-Capture-Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of TraceNoC stability: repeat the TPDM-through-TraceNoC capture ITERATIONS times, require PASS on every iteration, steady file descriptors, no CoreSight kernel faults and report MemAvailable and SUnreclaim drift."
+  os:
+    - linux
+  scope:
+    - stability
+
+params:
+  ITERATIONS: "5"
+  TPDM: ""
+  MAX_MEM_DROP_KB: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TraceNoC-Capture-Stability
+    - ./run.sh --iterations "${ITERATIONS}" ${TPDM:+--tpdm "${TPDM}"} ${MAX_MEM_DROP_KB:+--max-mem-drop-kb "${MAX_MEM_DROP_KB}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TraceNoC-Capture-Stability.res || true
