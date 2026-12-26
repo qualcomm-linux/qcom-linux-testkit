@@ -4527,6 +4527,10 @@ run_with_timeout_log() {
 #   $2 - Log-file path to replay.
 #   $3 - Optional maximum lines. Empty or zero preserves the historical full
 #        replay behavior.
+#   $4 - Optional display mode. "escape" writes &, < and > of each logged
+#        line as &amp;, &lt; and &gt;, so that a console parser such as LAVA
+#        does not read file text as a protocol message; the file is not
+#        changed. Any other value logs the lines as they are.
 # Output:
 #   Sends each readable input line through log_info().
 # Returns:
@@ -4535,6 +4539,7 @@ log_file_with_label() {
     lfwl_label="$1"
     lfwl_file="$2"
     lfwl_max_lines="${3:-0}"
+    lfwl_display="${4:-}"
     lfwl_total=0
     lfwl_emitted=0
 
@@ -4556,6 +4561,14 @@ log_file_with_label() {
         if [ "$lfwl_max_lines" -gt 0 ] &&
            [ "$lfwl_emitted" -ge "$lfwl_max_lines" ]; then
             break
+        fi
+        if [ "$lfwl_display" = "escape" ]; then
+            case "$lfwl_line" in
+                *'&'*|*'<'*|*'>'*)
+                    lfwl_line=$(printf '%s\n' "$lfwl_line" |
+                        LC_ALL=C sed 's/&/\&amp;/g;s/</\&lt;/g;s/>/\&gt;/g')
+                    ;;
+            esac
         fi
         log_info "[$lfwl_label] $lfwl_line"
         lfwl_emitted=$((lfwl_emitted + 1))
