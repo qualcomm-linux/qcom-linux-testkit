@@ -1,0 +1,33 @@
+metadata:
+  name: FastRPC_FARF_Runtime_Logging_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay build required (FastRPC and DSP). Measures the fastrpc_test transaction time in ms with and without a .farf file and the logging overhead (one warm-up, then samples), min/median/max; MAX_TXN_MS is an optional goal on the median with-file time."
+  os:
+    - linux
+  scope:
+    - kpi
+  build_requirement: overlay
+  level: kpi
+  area: Multimedia
+  requirements:
+    - PR54670
+    - PR54672
+    - PR54674
+
+params:
+  ITERATIONS: "6"
+  DOMAIN_NAME: ""
+  PD_MODE: "both"
+  BIN_DIR: "/usr/bin"
+  TIMEOUT: "120"
+  SETTLE: "2"
+  FARF_NAME: "fastrpc_test.farf"
+  FARF_CONTENT: "0x1f"
+  FARF_PATTERN: ""
+  MAX_TXN_MS: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_FARF_Runtime_Logging_KPI
+    - if ./run.sh --iterations "${ITERATIONS}" ${DOMAIN_NAME:+--domain-name "${DOMAIN_NAME}"} --pd-mode "${PD_MODE}" --bin-dir "${BIN_DIR}" --timeout "${TIMEOUT}" --settle "${SETTLE}" --farf-name "${FARF_NAME}" --farf-content "${FARF_CONTENT}" ${FARF_PATTERN:+--farf-pattern "${FARF_PATTERN}"} ${MAX_TXN_MS:+--max-txn-ms "${MAX_TXN_MS}"}; then $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_FARF_Runtime_Logging_KPI.res || true; else echo "[ERROR] FastRPC_FARF_Runtime_Logging_KPI aborted before writing a result, nothing published"; fi
