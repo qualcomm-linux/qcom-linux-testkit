@@ -119,6 +119,35 @@ Recommended knobs (names match the suite params):
 
 > Your `run.sh` may expose additional `FILE_*` knobs; keep them documented here as you add them.
 
+### Tool failure and FileIO data validation
+Every sysbench run (prepare, CPU, memory, threads, mutex and each fileio mode)
+is checked after it ends. A nonzero exit status or any `FATAL:` line in its log
+makes the suite FAIL, with the run label, the reason and the log path in the
+console. A run that aborted no longer only lowers an average.
+
+After the KPI runs, one separate fileio pass checks data integrity, with
+`--validate=on` on every step, so every block carries a checksum and its
+offset and sysbench checks each block it reads back (`Checksum mismatch` or
+`Offset mismatch` stops it):
+
+1. remove files an earlier run left and prepare a small dataset; prepare
+   must report `N bytes written in`, because it reuses full-size files
+   without writing them;
+2. drop the page cache and read every block once (`seqrd`);
+3. `rndrw` for `--fileio-validate-time` seconds;
+4. drop the page cache and read every block again, so the blocks rewritten
+   by `rndrw` are checked too.
+
+The cache drops need root; without it the reads may come from the page cache,
+and the log says so. Each step FAILs if sysbench fails, if
+`Validation checks: on` is missing from the log, or if no block was read
+back. The KPI runs keep running without validation, so their throughput
+numbers are unchanged.
+
+- `--fileio-validate 0|1` (default `1`) - run the validation pass
+- `--fileio-validate-time SEC` (default `10`) - duration of the rndrw run
+- `--fileio-validate-size SIZE` (default `64M`) - dataset size, in 4 files under `FILEIO_DIR/validate`
+
 ---
 
 ## Safety warning for File I/O
