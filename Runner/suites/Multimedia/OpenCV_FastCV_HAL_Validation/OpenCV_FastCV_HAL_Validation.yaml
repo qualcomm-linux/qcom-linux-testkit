@@ -1,0 +1,27 @@
+metadata:
+  name: OpenCV_FastCV_HAL_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Image overlay build required. Verify OpenCV build information lists the FastCV HAL, then run opencv_test_core and opencv_test_imgproc gtests for HAL-dispatched functions (arithm, convertTo, resize, warpAffine, GaussianBlur, Sobel, threshold, remap)"
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia
+  requirements:
+    - PR78020
+
+params:
+  BUILD_DIR: "."
+  TESTDATA_PATH: ""
+  TIMEOUT_SECS: "300"
+  REPEAT: "1"
+  DEADLINE_SECS: "720"
+  FUNCTIONS: "arithm convertTo resize warpAffine GaussianBlur Sobel threshold remap"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/OpenCV_FastCV_HAL_Validation
+    - ./run.sh --build-dir "${BUILD_DIR}" --testdata "${TESTDATA_PATH}" --timeout "${TIMEOUT_SECS}" --repeat "${REPEAT}" --deadline "${DEADLINE_SECS}" --functions "${FUNCTIONS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh OpenCV_FastCV_HAL_Validation.res || true
