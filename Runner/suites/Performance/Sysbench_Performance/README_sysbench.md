@@ -108,9 +108,33 @@ The suite is controlled by environment variables (and equivalent CLI flags). Typ
 
 ### File I/O
 File I/O uses sysbench `fileio` with a **prepare → run → cleanup** flow.
+sysbench creates its `test_file.N` files in its current directory, so the
+suite runs every fileio step (prepare, the KPI runs and cleanup) from
+`FILEIO_DIR`, and removes the datasets afterwards, also when it is stopped
+with INT or TERM. Earlier versions ran the KPI dataset in the directory the
+suite was started from and left it there, so fileio KPIs measured that
+filesystem instead.
+
+When `FILEIO_DIR` is not set or empty (the YAML default is `""`), the suite
+picks it: `/var/tmp/sysbench_fileio` (or `/tmp/sysbench_fileio` when
+`/var/tmp` is not writable) when that is on storage with room for the
+datasets, else `sysbench_fileio` under the working directory (the suite
+directory under LAVA) when that is, and logs the choice. On Yocto images
+`/var/tmp` links to the tmpfs `/var/volatile/tmp`, so there the dataset goes
+under the working directory, on the root file system: the storage the
+fileio KPIs measured when the KPI runs used the working directory. When
+neither is on storage with room, the usual directory is used. A
+`FILEIO_DIR` that is set (with the variable or `--fileio-dir`) is used as
+given. On tmpfs or ramfs the suite warns that the fileio KPIs measure RAM,
+and on overlay, squashfs or a type it cannot read that they may not
+measure storage; these are the types it does not pick. The log prints the
+file system type and free space of `FILEIO_DIR`. Before prepare, the suite
+SKIPs with the sizes in the message when the KPI dataset
+(`--fileio-total-size`) plus the validation dataset
+(`--fileio-validate-size`) plus 32 MiB do not fit.
 
 Recommended knobs (names match the suite params):
-- `FILEIO_DIR` – directory where files are created (recommended: **tmpfs** like `/tmp`)
+- `FILEIO_DIR` – directory where files are created (empty: picked as above; a tmpfs path such as `/tmp` measures RAM)
 - `FILE_TOTAL_SIZE` – total size per file, e.g. `1G`
 - `FILE_BLOCK_SIZE` – e.g. `4K`, `1M`
 - `FILE_NUM` – number of files, e.g. `1`, `4`
@@ -155,9 +179,8 @@ numbers are unchanged.
 `sysbench fileio` **creates files and performs reads/writes** in `FILEIO_DIR`.
 
 To avoid accidental wear / regression noise:
-- Prefer `FILEIO_DIR=/tmp/...` (tmpfs) for CI gating.  
-- If you must test real storage, point to a **dedicated mount** (not `/`), and keep sizes small.
-- Do **NOT** point fileio at your root filesystem (`/`) unless you fully understand the impact.
+- With `FILEIO_DIR` empty, the dataset can land on the root file system (the working directory); point `--fileio-dir` at a **dedicated mount** to keep it off `/`, and keep sizes small.
+- `FILEIO_DIR=/tmp/...` (tmpfs) gives low-noise numbers for CI gating, but they measure RAM, not storage.
 
 ---
 
@@ -220,7 +243,7 @@ MEMORY_ACCESS_MODE=seq ./run.sh --iterations 1 --threads-list "4"
 MEMORY_ACCESS_MODE=rnd ./run.sh --iterations 1 --threads-list "4"
 ```
 
-### 7) File I/O on tmpfs (recommended for CI)
+### 7) File I/O on tmpfs (measures RAM, low noise)
 ```
 FILEIO_DIR=/tmp/sysbench_fileio ./run.sh --iterations 1 --threads-list "4"
 ```
