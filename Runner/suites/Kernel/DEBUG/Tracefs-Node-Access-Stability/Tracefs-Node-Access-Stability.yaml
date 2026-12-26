@@ -1,0 +1,28 @@
+metadata:
+  name: Tracefs-Node-Access-Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of tracefs read stability: ITERATIONS rounds of concurrent readers with no hang, no system-wide file handle growth, no steady SUnreclaim growth, tracer state unchanged and no tracing-attributed kernel fault. Debug build required."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Kernel/DEBUG
+  requirements: [PR40253]
+
+params:
+  TRACEFS: ""
+  READERS: ""
+  ITERATIONS: "3"
+  READ_TIMEOUT: "30"
+  MAX_SECONDS: "540"
+  SLAB_GROWTH_KB: "8192"
+  FD_GROWTH: "64"
+  MAX_FILES: "1500"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/Tracefs-Node-Access-Stability
+    - ./run.sh ${TRACEFS:+--tracefs "${TRACEFS}"} ${READERS:+--readers "${READERS}"} --iterations "${ITERATIONS}" --read-timeout "${READ_TIMEOUT}" --max-seconds "${MAX_SECONDS}" --slab-growth-kb "${SLAB_GROWTH_KB}" --fd-growth "${FD_GROWTH}" --max-files "${MAX_FILES}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Tracefs-Node-Access-Stability.res || true
