@@ -1,0 +1,55 @@
+# Video_Decode_DRC
+
+Functional validation of dynamic resolution change (DRC) in the V4L2 hardware decoders (v4l2h264dec, v4l2h265dec, v4l2vp9dec) through GStreamer (PRD FR82787).
+
+Build requirement: base and overlay builds (V4L2 stateful decoder, GStreamer with the v4l2 plugin).
+
+## What it checks
+
+H.264 and HEVC streams are built on the target: one videotestsrc segment per size is encoded (v4l2h264enc/v4l2h265enc, else x264enc/x265enc), parsed to Annex-B and concatenated, so each size starts with an IDR frame and its own parameter sets. Sequences: 720p->2160p, 720p->4096x2160, 1080p->720p, 1080p->2160p, 1080p->4096x2160, 1080p->2160p->1080p, 4096x2160->720p->1080p, 240p(320x240)->720p->1080p, 2160p->240p, 1080p->1024x768. VP9 uses resize clips (`*resiz*.webm|ivf`) from `VIDEO_CLIP_PATH`; the sizes are not known in advance, so the hardware table must show at least two sizes with frames at each, and equal the table of the software `vp9dec` when that element exists.
+
+Pipeline: `filesrc ! <parser> ! v4l2*dec ! identity name=cnt silent=false ! fakevideosink sync=true` (`fakesink` when `fakevideosink` is absent). gst-launch -v prints the identity caps and one line per frame; the order of sizes and frames per size are read from that log.
+
+Each case PASSes only with: the caps transitions equal the expected sizes in order, every segment decoded exactly `--frames` frames, the total matches, EOS reached, no ERROR/not-negotiated, and no codec driver error in the kernel log.
+
+## Parameters
+
+| Option | YAML param | Default |
+|---|---|---|
+| `--codecs` | `DRC_CODECS` | `h264,h265,vp9` |
+| `--sequences` | `DRC_SEQUENCES` | `all` |
+| `--frames` | `DRC_FRAMES` | `30` |
+| `--stack` | `VIDEO_STACK` | `auto` |
+| `--clip-path` | `VIDEO_CLIP_PATH` | empty |
+| `--timeout` | `DRC_TIMEOUT` | `180` |
+| `--budget` | `DRC_BUDGET` | `1500` |
+
+## SKIP conditions
+
+- decoder element missing (hardware decoder not registered); a broken codec driver is FAIL, not SKIP.
+- a segment is larger than the width/height range the decoder advertises (per sequence).
+- no hardware or software encoder, or the encoder refuses a size (H.264/HEVC stream cannot be built).
+- no VP9 resize clip under `VIDEO_CLIP_PATH`.
+- kernel log not readable (that check only).
+
+## Standalone usage
+
+```sh
+cd Runner/suites/Multimedia/GSTreamer/Video/Video_Decode_DRC
+./run.sh --help
+./run.sh
+cat Video_Decode_DRC.res
+```
+
+No LAVA, network or controller is needed. Evidence (streams, gst-launch logs, kernel log extracts) is kept under `results/Video_Decode_DRC/`. The result file holds `Video_Decode_DRC PASS|FAIL|SKIP`; the script always exits 0.
+
+## Runtime budget
+
+The default run is 2 codecs x 10 sequences. Each case builds up to three
+segments and decodes once, so a board without a hardware encoder (software
+x265) can need many minutes. `--budget` (default 1500 s, under the LAVA
+definition limit) stops starting new cases once used up and records each case
+left as SKIP with its name, so the job ends with a verdict instead of a
+timeout. Select fewer `--sequences` or raise `--budget` for a full run.
+VP9 needs resize clips under `VIDEO_CLIP_PATH` (empty by default, as in the
+sibling Video suites); without them the VP9 case SKIPs and says so.
