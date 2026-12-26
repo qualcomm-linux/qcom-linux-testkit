@@ -1,0 +1,17 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: pmu-hardware-events
+    description: "Validate generic PMU hardware events with perf (cycles, instructions, branches, branch-misses, bus-cycles, stalls) and their consistency."
+    maintainer:
+        - vnarapar@qti.qualcomm.com
+    os:
+        - linux
+    scope:
+        - functional
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Baseport/PMU_Hardware_Events
+        - ./run.sh || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh PMU_Hardware_Events.res
