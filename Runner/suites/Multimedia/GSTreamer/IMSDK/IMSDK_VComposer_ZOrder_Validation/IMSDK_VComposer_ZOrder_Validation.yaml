@@ -1,0 +1,31 @@
+metadata:
+  name: imsdk-vcomposer-zorder-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional test of the qtivcomposer zorder pad property. A three-quarter size input is placed with the position and dimensions pad properties over the centre of a full-size input and the zorder is set both ways: above, its pattern must cover the centre, below, the full-size input must hide it. Every frame must match a software compositor reference with the same order, the opposite order is the negative control. The small input is the black and white spokes pattern: its edges are in luma only, so the check does not depend on how the element resamples NV12 chroma when it blends in RGB. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - FR62320
+    - FR62399
+
+params:
+  IMSDK_VC_ORDERS: "above below" # position of the small input: above and/or below
+  IMSDK_VC_FORMATS: "RGBA NV12" # raw formats in and out of qtivcomposer
+  IMSDK_VC_WIDTH: "320" # frame width, multiple of 16
+  IMSDK_VC_HEIGHT: "256" # frame height, multiple of 16
+  IMSDK_VC_FRAMES: "10" # frames per pipeline
+  IMSDK_VC_MAX_MAD: "8" # largest mean absolute byte difference to the reference
+  IMSDK_VC_TIMEOUT: "60" # seconds per pipeline
+  IMSDK_VC_REQUIRE: "0" # 1 = FAIL instead of SKIP when qtivcomposer is not installed
+  IMSDK_VC_ENGINE: null # optional qtivcomposer engine, null keeps the element default
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_VComposer_ZOrder_Validation
+    - ./run.sh --orders "${IMSDK_VC_ORDERS:-above below}" --formats "${IMSDK_VC_FORMATS:-RGBA NV12}" --width "${IMSDK_VC_WIDTH:-320}" --height "${IMSDK_VC_HEIGHT:-256}" --frames "${IMSDK_VC_FRAMES:-10}" --max-mad "${IMSDK_VC_MAX_MAD:-8}" --timeout "${IMSDK_VC_TIMEOUT:-60}" --require "${IMSDK_VC_REQUIRE:-0}" ${IMSDK_VC_ENGINE:+--engine "$IMSDK_VC_ENGINE"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_VComposer_ZOrder_Validation.res || true
