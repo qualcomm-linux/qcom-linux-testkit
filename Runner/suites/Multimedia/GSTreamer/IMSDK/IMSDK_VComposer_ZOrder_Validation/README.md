@@ -4,7 +4,7 @@ Functional test of the qtivcomposer zorder pad property. A three-quarter size in
 
 ## What it checks
 
-1. A full-size smpte-rp-219 input and a three-quarter size spokes input placed in the centre with `sink_1::position` and `sink_1::dimensions` set to its own size.
+1. A full-size smpte-rp-219 input and a three-quarter size spokes input placed in the centre with `sink_1::position` and `sink_1::dimensions` set to its own size. Without dimensions the element draws no destination rectangle and stretches the input over the output, IMSDK_VComposer_Position_Default_Size_Validation covers that case.
 2. `--orders above`: `sink_0::zorder=0 sink_1::zorder=1`, the small input must be visible. `below`: the zorders are swapped, the full-size input must hide it.
 3. The reference is `compositor` with the same zorders, the control with the opposite ones.
 4. Every run must keep the full-size output, write exactly `--frames` frames and match the reference.
