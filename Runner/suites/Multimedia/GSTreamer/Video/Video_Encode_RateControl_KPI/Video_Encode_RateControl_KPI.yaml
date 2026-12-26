@@ -1,0 +1,33 @@
+metadata:
+  name: video-encode-ratecontrol-kpi
+  format: "Lava-Test Test Definition 1.0"
+  description: >
+    KPI: median/min/max realtime encode rate of the V4L2 encoder at a CBR target, after warm-up, with every sample verified for frame count and bitrate. Base and overlay builds.
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Multimedia/GSTreamer/Video
+  requirements:
+    - PR77440
+
+params:
+  VRC_CASE: "h264:1080p:30:cbr:8000000:HP"
+  VRC_DURATION: "10"
+  VRC_SAMPLES: "5"
+  VRC_WARMUP: "1"
+  VRC_MIN_FPS: ""
+  VRC_MIN_RT_X100: ""
+  VRC_CBR_TOL_PCT: "10"
+  VRC_VBR_TOL_PCT: "20"
+  VRC_MBR_TOL_PCT: "0"
+  VIDEO_VERIFY: "off"
+
+run:
+  steps:
+    - REPO_PATH="$PWD"
+    - cd Runner/suites/Multimedia/GSTreamer/Video/Video_Encode_RateControl_KPI/
+    - export VRC_CASE VRC_DURATION VRC_SAMPLES VRC_WARMUP VRC_MIN_FPS VRC_MIN_RT_X100 VRC_CBR_TOL_PCT VRC_VBR_TOL_PCT VRC_MBR_TOL_PCT VIDEO_VERIFY
+    - ./run.sh --case "${VRC_CASE}" --duration "${VRC_DURATION}" --samples "${VRC_SAMPLES}" --warmup "${VRC_WARMUP}" --cbr-tol "${VRC_CBR_TOL_PCT}" --vbr-tol "${VRC_VBR_TOL_PCT}" --mbr-tol "${VRC_MBR_TOL_PCT}" --verify "${VIDEO_VERIFY}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_Encode_RateControl_KPI.res

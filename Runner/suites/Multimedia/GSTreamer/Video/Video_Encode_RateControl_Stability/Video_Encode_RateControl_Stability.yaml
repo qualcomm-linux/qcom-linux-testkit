@@ -1,0 +1,32 @@
+metadata:
+  name: video-encode-ratecontrol-stability
+  format: "Lava-Test Test Definition 1.0"
+  description: >
+    Stability validation: repeated rate-controlled encodes, each checked for frame count and bitrate, with process and file descriptor health across iterations. Base and overlay builds.
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Multimedia/GSTreamer/Video
+  requirements:
+    - PR77440
+
+params:
+  VRC_CASE: "h264:vga:30:cbr:2000000:HP"
+  VRC_DURATION: "10"
+  VRC_ITERATIONS: "10"
+  VRC_MAX_SECONDS: "600"
+  VRC_MAX_MEM_DROP_KB: "131072"
+  VRC_CBR_TOL_PCT: "10"
+  VRC_VBR_TOL_PCT: "20"
+  VRC_MBR_TOL_PCT: "0"
+  VIDEO_VERIFY: "off"
+
+run:
+  steps:
+    - REPO_PATH="$PWD"
+    - cd Runner/suites/Multimedia/GSTreamer/Video/Video_Encode_RateControl_Stability/
+    - export VRC_CASE VRC_DURATION VRC_ITERATIONS VRC_MAX_SECONDS VRC_MAX_MEM_DROP_KB VRC_CBR_TOL_PCT VRC_VBR_TOL_PCT VRC_MBR_TOL_PCT VIDEO_VERIFY
+    - ./run.sh --case "${VRC_CASE}" --duration "${VRC_DURATION}" --iterations "${VRC_ITERATIONS}" --max-seconds "${VRC_MAX_SECONDS}" --max-mem-drop-kb "${VRC_MAX_MEM_DROP_KB}" --cbr-tol "${VRC_CBR_TOL_PCT}" --vbr-tol "${VRC_VBR_TOL_PCT}" --mbr-tol "${VRC_MBR_TOL_PCT}" --verify "${VIDEO_VERIFY}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_Encode_RateControl_Stability.res
