@@ -1,0 +1,26 @@
+metadata:
+  name: FastRPC_IOCTL_Negative_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "FastRPC stability validation: ITERATIONS rounds of the invalid ioctl set followed by a valid request; every round must behave, no leftover client, MemAvailable and Slab are logged, no kernel fault or remoteproc crash. Config 2/overlay build required (FastRPC and DSP firmware)."
+  os:
+    - linux
+  scope:
+    - stability
+  build_requirement: overlay
+  level: stability
+  area: Multimedia
+  requirements:
+    - PR54672
+
+params:
+  NODE: ""
+  ITERATIONS: "20"
+  PROBE_TIMEOUT: "10"
+  MAX_MEM_DROP_KB: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_IOCTL_Negative_Stability
+    - ./run.sh ${NODE:+--node "${NODE}"} --iterations "${ITERATIONS}" --probe-timeout "${PROBE_TIMEOUT}" ${MAX_MEM_DROP_KB:+--max-mem-drop-kb "${MAX_MEM_DROP_KB}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_IOCTL_Negative_Stability.res || true
