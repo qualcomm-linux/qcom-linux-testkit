@@ -1,0 +1,27 @@
+metadata:
+  name: video-decode-drc-stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Stability validation of dynamic resolution change: repeated hardware decodes of a DRC stream, each judged for caps order and frame counts, with process, file handle and kernel memory health and the kernel log checked across the run. Base and overlay build."
+  os:
+    - linux
+  scope:
+    - functional
+  level: stability
+  area: Multimedia/GSTreamer/Video
+  requirements:
+    - FR82787
+
+params:
+  DRC_SEQUENCE: "1080p_2160p_1080p"
+  ITERATIONS: "10"
+  DURATION: "0"
+  DRC_FRAMES: "30"
+  VIDEO_STACK: "auto"
+  DRC_TIMEOUT: "180"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/Video/Video_Decode_DRC_Stability
+    - ./run.sh --sequence "${DRC_SEQUENCE}" --iterations "${ITERATIONS}" --duration "${DURATION}" --frames "${DRC_FRAMES}" --stack "${VIDEO_STACK}" --timeout "${DRC_TIMEOUT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_Decode_DRC_Stability.res || true
