@@ -119,6 +119,35 @@ Recommended knobs (names match the suite params):
 
 > Your `run.sh` may expose additional `FILE_*` knobs; keep them documented here as you add them.
 
+### Tool failure and FileIO data validation
+Every sysbench run (prepare, CPU, memory, threads, mutex and each fileio mode)
+is checked after it ends. A nonzero exit status or any `FATAL:` line in its log
+makes the suite FAIL, with the run label, the reason and the log path in the
+console. A run that aborted no longer only lowers an average.
+
+After the KPI runs, one separate fileio pass checks data integrity, with
+`--validate=on` on every step, so every block carries a checksum and its
+offset and sysbench checks each block it reads back (`Checksum mismatch` or
+`Offset mismatch` stops it):
+
+1. remove files an earlier run left and prepare a small dataset; prepare
+   must report `N bytes written in`, because it reuses full-size files
+   without writing them;
+2. drop the page cache and read every block once (`seqrd`);
+3. `rndrw` for `--fileio-validate-time` seconds;
+4. drop the page cache and read every block again, so the blocks rewritten
+   by `rndrw` are checked too.
+
+The cache drops need root; without it the reads may come from the page cache,
+and the log says so. Each step FAILs if sysbench fails, if
+`Validation checks: on` is missing from the log, or if no block was read
+back. The KPI runs keep running without validation, so their throughput
+numbers are unchanged.
+
+- `--fileio-validate 0|1` (default `1`) - run the validation pass
+- `--fileio-validate-time SEC` (default `10`) - duration of the rndrw run
+- `--fileio-validate-size SIZE` (default `64M`) - dataset size, in 4 files under `FILEIO_DIR/validate`
+
 ---
 
 ## Safety warning for File I/O
@@ -220,6 +249,30 @@ Your LAVA test definition should:
 Keep `CSV_FILE` empty by default (to avoid extra artifacts) and enable only when you explicitly need CSV.
 
 ---
+
+## Image applicability
+
+Traced at meta-qcom 57fe715f and meta-qcom-distro 6e214da. Every image runs
+the linux-qcom 6.18 kernel (`recipes-kernel/linux/linux-qcom_6.18.bb`, SRCREV
+76cf458b). It is configured from `defconfig`, `kernel/configs/hardening.config`,
+`arch/arm64/configs/prune.config` and `arch/arm64/configs/qcom.config`. Two
+builds add fragments:
+
+- debug (`ci/debug.yml`, `DEBUG_BUILD = "1"`): `kernel/configs/debug.config`
+  and `arch/arm64/configs/qcom_debug.config`;
+- RT (`linux-qcom-rt_6.18.bb`): `arch/arm64/configs/rt.config`.
+
+The base image is `qcom-multimedia-image`. The overlay image is
+`qcom-multimedia-proprietary-image`, which does `require
+qcom-multimedia-image.bb`, so userspace is the same on both. The distro sets
+`INIT_MANAGER = "systemd"` in `conf/distro/include/qcom-base.inc`.
+
+| Image | Verdict | Packaging |
+|---|---|---|
+| base | runs | `sysbench` from `packagegroup-qcom-utilities-profile-utils` and `packagegroup-qcom-benchmark`; `taskset` from `util-linux` |
+| overlay | runs | as base |
+| debug | runs | as base |
+| RT | runs | as base |
 
 ## License
 
