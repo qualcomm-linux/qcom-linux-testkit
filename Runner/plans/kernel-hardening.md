@@ -10,6 +10,7 @@
 | `Kernel_CFI_Validation` | kCFI built in and enforcing for the kernel and modules |
 | `Kernel_PAuth_Validation` | Kernel return address signing (`CONFIG_ARM64_PTR_AUTH_KERNEL`) |
 | `BTI_Validation` | `CONFIG_ARM64_BTI_KERNEL` and BTI-guarded user mappings |
+| `Module_Signature_Enforcement_Validation` | module signature enforcement, unsigned-module taint and rejection of unsigned or damaged module copies (may taint the kernel when enforcement is off) |
 | `LSE_Atomics_Validation` | LSE atomics on every CPU and a verified atomic workload |
 
 The plan does not pass `--exercise 1`, so no LKDTM oops is provoked and the

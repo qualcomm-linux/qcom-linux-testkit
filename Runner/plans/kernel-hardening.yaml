@@ -24,6 +24,8 @@ run:
         - $PWD/utils/send-to-lava.sh $PWD/suites/Kernel/Baseport/Kernel_PAuth_Validation/Kernel_PAuth_Validation.res || true
         - $PWD/suites/Kernel/Baseport/BTI_Validation/run.sh || true
         - $PWD/utils/send-to-lava.sh $PWD/suites/Kernel/Baseport/BTI_Validation/BTI_Validation.res || true
+        - $PWD/suites/Kernel/Baseport/Module_Signature_Enforcement_Validation/run.sh || true
+        - $PWD/utils/send-to-lava.sh $PWD/suites/Kernel/Baseport/Module_Signature_Enforcement_Validation/Module_Signature_Enforcement_Validation.res || true
         - $PWD/suites/Kernel/Baseport/LSE_Atomics_Validation/run.sh || true
         - $PWD/utils/send-to-lava.sh $PWD/suites/Kernel/Baseport/LSE_Atomics_Validation/LSE_Atomics_Validation.res || true
         - $PWD/utils/result_parse.sh

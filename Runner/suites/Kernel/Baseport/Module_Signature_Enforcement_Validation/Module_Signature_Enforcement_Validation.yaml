@@ -1,0 +1,20 @@
+metadata:
+  name: Module_Signature_Enforcement_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate module signature enforcement: Kconfig vs sig_enforce, taint bit 13 and E taint clear, installed module signatures, and rejection or tainted load of unsigned, tampered and malformed copies of an unused module (image base build; may taint when enforcement is off)"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  REQUIRE_ENFORCEMENT: "0"
+  ALLOW_TAINT: "1"
+  SAMPLE: "20"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Module_Signature_Enforcement_Validation
+    - ./run.sh --require-enforcement "${REQUIRE_ENFORCEMENT}" --allow-taint "${ALLOW_TAINT}" --sample "${SAMPLE}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Module_Signature_Enforcement_Validation.res || true

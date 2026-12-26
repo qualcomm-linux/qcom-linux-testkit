@@ -1,0 +1,21 @@
+metadata:
+  name: Module_Signature_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Overlapping finit_module callers loading unsigned and damaged copies of one unused module, idle and under CPU load, plus a same-module race when enforcement is off (image base build)"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  WORKERS: null
+  ROUNDS: "5"
+  LOAD_CPUS: null
+  ALLOW_TAINT: "1"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Concurrency/Module_Signature_Concurrency
+    - ./run.sh ${WORKERS:+--workers "${WORKERS}"} --rounds "${ROUNDS}" ${LOAD_CPUS:+--load-cpus "${LOAD_CPUS}"} --allow-taint "${ALLOW_TAINT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Module_Signature_Concurrency.res || true
