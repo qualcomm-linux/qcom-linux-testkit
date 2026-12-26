@@ -1,0 +1,36 @@
+metadata:
+  name: fastrpc-daemon-kill-recovery-kpi-cdsp
+  format: "Lava-Test Test Definition 1.0"
+  description: |
+    Config 2/overlay build required (FastRPC/DSP image with systemd daemon
+    units). Measures the daemon respawn time and the time to a working FastRPC transaction after SIGKILL: warm-up cycles, several samples, min/median/max in a results table. Optional goals only when supplied.
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Multimedia
+  requirements:
+    - PR54670
+    - PR54672
+
+params:
+  DOMAIN_NAME: cdsp # adsp, cdsp, cdsp1 or gdsp0
+  KILL_TO: 5
+  RESPAWN_TO: 15
+  RECOVERY_TO: 30
+  TIMEOUT: 60
+  BOOT_TO: 30
+  SETTLE: 2
+  RESPAWN_POLICY: auto # auto or manual
+  BIN_DIR: /usr/bin
+  WARMUP: 2
+  SAMPLES: 10
+  RESPAWN_GOAL_MS: 0
+  RECOVERY_GOAL_MS: 0
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_Daemon_Kill_Recovery_KPI
+    - if ./run.sh --result-name FastRPC_Daemon_Kill_Recovery_KPI_CDSP --domain-name "${DOMAIN_NAME}" --kill-to "${KILL_TO}" --respawn-to "${RESPAWN_TO}" --recovery-to "${RECOVERY_TO}" --timeout "${TIMEOUT}" --boot-to "${BOOT_TO}" --settle "${SETTLE}" --respawn-policy "${RESPAWN_POLICY}" --bin-dir "${BIN_DIR}" --warmup "${WARMUP}" --samples "${SAMPLES}" --respawn-goal-ms "${RESPAWN_GOAL_MS}" --recovery-goal-ms "${RECOVERY_GOAL_MS}"; then $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_Daemon_Kill_Recovery_KPI_CDSP.res || true; else echo "[ERROR] FastRPC_Daemon_Kill_Recovery_KPI_CDSP aborted before writing a result, nothing published"; fi
