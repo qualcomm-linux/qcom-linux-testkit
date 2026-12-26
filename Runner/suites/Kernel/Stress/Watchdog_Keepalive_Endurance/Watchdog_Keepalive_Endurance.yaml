@@ -1,0 +1,21 @@
+metadata:
+  name: Watchdog_Keepalive_Endurance
+  format: "Lava-Test Test Definition 1.0"
+  description: "Destructive, opt-in: run only on a board reserved for destructive tests, in a fresh_boot job. Arms each watchdog through /dev/watchdogN and feeds it only with userspace keepalives for timeout + 2 s, proving that the keepalive reaches the hardware, then stops it with the magic close and checks the kernel log for 'watchdog did not stop'. A watchdog that systemd holds for RuntimeWatchdogSec is handed over (RELEASE_SYSTEMD=1: RuntimeWatchdogUSec set to 0), then restored and checked to be held and fed by systemd again, FAIL when it is not. A broken hardware keepalive resets the board. Needs root."
+  os:
+    - linux
+  scope:
+    - stress
+
+params:
+  INTERVAL: "2"  # Seconds between keepalives
+  BEYOND_SECONDS: "2"  # Hold length past the watchdog timeout
+  MAX_HOLD_SECONDS: "120"  # Longest hold, a watchdog needing more records SKIP
+  RELEASE_SYSTEMD: "1"  # 1 hands a systemd RuntimeWatchdogSec hold over to the test and restores it
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Stress/Watchdog_Keepalive_Endurance
+    - ./run.sh --interval "${INTERVAL}" --beyond-seconds "${BEYOND_SECONDS}" --max-hold-seconds "${MAX_HOLD_SECONDS}" --release-systemd "${RELEASE_SYSTEMD}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Watchdog_Keepalive_Endurance.res || true

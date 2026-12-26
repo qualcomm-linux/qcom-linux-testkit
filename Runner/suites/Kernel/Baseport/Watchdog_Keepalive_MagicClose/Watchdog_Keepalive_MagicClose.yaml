@@ -1,0 +1,20 @@
+metadata:
+  name: Watchdog_Keepalive_MagicClose
+  format: "Lava-Test Test Definition 1.0"
+  description: "Arms each watchdog through /dev/watchdogN, asserts state active and a timeleft rise after every keepalive, stops it with the magic close (state inactive) and checks the kernel log for 'watchdog did not stop'. Skips watchdogs with nowayout=1, with timeout - pretimeout shorter than three keepalive intervals, or held open by a process other than PID 1 systemd. A watchdog that systemd holds for RuntimeWatchdogSec is handed over (RELEASE_SYSTEMD=1: RuntimeWatchdogUSec set to 0), then restored and checked to be held and fed by systemd again, FAIL when it is not. Needs root."
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  PINGS: "3"  # Keepalive writes while the watchdog is armed
+  INTERVAL: "2"  # Seconds between keepalives
+  RELEASE_SYSTEMD: "1"  # 1 hands a systemd RuntimeWatchdogSec hold over to the test and restores it
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Watchdog_Keepalive_MagicClose
+    - ./run.sh --pings "${PINGS}" --interval "${INTERVAL}" --release-systemd "${RELEASE_SYSTEMD}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Watchdog_Keepalive_MagicClose.res || true
