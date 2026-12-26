@@ -1,0 +1,44 @@
+metadata:
+  name: Video_V4L2_Encode_Rotate_Flip_Dynamic_Validation
+  format: Lava-Test Test Definition 1.0
+  description: >
+    Verify a dynamic HFlip or VFlip control applied at a frame number takes effect from that frame in the decoded output of the V4L2 encoder. Base and overlay builds.
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/Video
+  requirements:
+    - PR03290
+    - PR03301
+    - PR05288
+    - PR13445
+    - PR29732
+    - PR30345
+    - PR41684
+    - PR43075
+params:
+  # Optional iris_v4l2_test path, an installed one takes precedence.
+  APP: null
+  # Job-staged iris_v4l2_test directory, used only when none is installed.
+  APP_FALLBACK_DIR: "/home/testkit-media/tools/Lava_binaries"
+  # avc hevc
+  CODECS: "avc hevc"
+  # WxH list
+  RESOLUTIONS: "1280x720"
+  # frames per encode
+  FRAMES: "24"
+  # frame the flip is applied at
+  FLIP_FRAME: "10"
+  # frames allowed for the firmware to apply it
+  SETTLE: "4"
+  # per-encode deadline in seconds
+  TIMEOUT: "180"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_V4L2_Encode_Rotate_Flip_Dynamic_Validation
+    - |
+      ./run.sh ${APP:+--app "${APP}"} ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} ${CODECS:+--codecs "${CODECS}"} ${RESOLUTIONS:+--resolutions "${RESOLUTIONS}"} ${FRAMES:+--frames "${FRAMES}"} ${FLIP_FRAME:+--flip-frame "${FLIP_FRAME}"} ${SETTLE:+--settle "${SETTLE}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_V4L2_Encode_Rotate_Flip_Dynamic_Validation.res
