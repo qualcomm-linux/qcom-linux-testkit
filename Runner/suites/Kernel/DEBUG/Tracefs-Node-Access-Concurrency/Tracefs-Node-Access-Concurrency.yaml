@@ -1,0 +1,25 @@
+metadata:
+  name: Tracefs-Node-Access-Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of concurrent tracefs reads: READERS processes started together each read every readable tracefs file, must complete their whole list without hang, and tracer state must stay unchanged. Debug build required."
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: Kernel/DEBUG
+  requirements: [PR40253]
+
+params:
+  TRACEFS: ""
+  READERS: ""
+  ITERATIONS: "1"
+  READ_TIMEOUT: "30"
+  MAX_SECONDS: "540"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/Tracefs-Node-Access-Concurrency
+    - ./run.sh ${TRACEFS:+--tracefs "${TRACEFS}"} ${READERS:+--readers "${READERS}"} --iterations "${ITERATIONS}" --read-timeout "${READ_TIMEOUT}" --max-seconds "${MAX_SECONDS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Tracefs-Node-Access-Concurrency.res || true
