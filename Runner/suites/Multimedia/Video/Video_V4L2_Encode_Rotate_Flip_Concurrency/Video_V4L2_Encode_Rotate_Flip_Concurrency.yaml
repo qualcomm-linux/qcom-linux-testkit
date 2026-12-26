@@ -1,0 +1,46 @@
+metadata:
+  name: Video_V4L2_Encode_Rotate_Flip_Concurrency
+  format: Lava-Test Test Definition 1.0
+  description: >
+    Run several V4L2 encoder sessions at once with different rotation and flip settings, one unrotated, and verify each output. Base and overlay builds.
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: Multimedia/Video
+  requirements:
+    - PR03290
+    - PR03301
+    - PR05288
+    - PR13445
+    - PR29732
+    - PR30345
+    - PR41684
+    - PR43075
+params:
+  # Optional iris_v4l2_test path, an installed one takes precedence.
+  APP: null
+  # Job-staged iris_v4l2_test directory, used only when none is installed.
+  APP_FALLBACK_DIR: "/home/testkit-media/tools/Lava_binaries"
+  # avc hevc
+  CODECS: "avc hevc"
+  # WxH list
+  RESOLUTIONS: "1280x720"
+  # frames per encode
+  FRAMES: "20"
+  # overlapping sessions 2..8
+  WORKERS: "3"
+  # rotate:hflip:vflip per worker, round robin
+  MIX: "0:0:0 90:0:0 180:1:0 270:0:1"
+  # luma PSNR goal in dB
+  MIN_PSNR: "25"
+  # per-encode deadline in seconds
+  TIMEOUT: "300"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_V4L2_Encode_Rotate_Flip_Concurrency
+    - |
+      ./run.sh ${APP:+--app "${APP}"} ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} ${CODECS:+--codecs "${CODECS}"} ${RESOLUTIONS:+--resolutions "${RESOLUTIONS}"} ${FRAMES:+--frames "${FRAMES}"} ${WORKERS:+--workers "${WORKERS}"} ${MIX:+--mix "${MIX}"} ${MIN_PSNR:+--min-psnr "${MIN_PSNR}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_V4L2_Encode_Rotate_Flip_Concurrency.res
