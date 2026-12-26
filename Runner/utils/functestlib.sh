@@ -4557,6 +4557,13 @@ log_file_with_label() {
            [ "$lfwl_emitted" -ge "$lfwl_max_lines" ]; then
             break
         fi
+        # Replayed text must not be readable as a LAVA signal. Only the
+        # displayed copy is changed, the artifact file stays as captured.
+        case "$lfwl_line" in
+            *LAVA_*)
+                lfwl_line=$(printf '%s\n' "$lfwl_line" | sed 's/LAVA_/LAVA-/g')
+                ;;
+        esac
         log_info "[$lfwl_label] $lfwl_line"
         lfwl_emitted=$((lfwl_emitted + 1))
     done < "$lfwl_file"
@@ -10775,7 +10782,25 @@ wait_remoteproc_state() {
             log_info "Waiting for state='$want' timed out (got='$cur')..."
             return 1
         }
-        sleep "$poll"
+        # Never sleep past the deadline when the poll interval exceeds the
+        # time left. Integer intervals need no external tool.
+        wrs_remaining=$((to - (now_ts - start_ts)))
+        wrs_sleep="$poll"
+        case "$poll" in
+            *[!0-9]*)
+                if command -v awk >/dev/null 2>&1; then
+                    wrs_sleep=$(awk -v remaining="$wrs_remaining" -v poll="$poll" '
+                        BEGIN { print poll < remaining ? poll : remaining }
+                    ')
+                fi
+                ;;
+            *)
+                if [ "$poll" -gt "$wrs_remaining" ]; then
+                    wrs_sleep="$wrs_remaining"
+                fi
+                ;;
+        esac
+        sleep "$wrs_sleep"
     done
 }
 

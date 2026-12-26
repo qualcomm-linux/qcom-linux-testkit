@@ -39,8 +39,39 @@ fi
 . "$TOOLS/functestlib.sh"
 
 TESTNAME="cdsp_remoteproc"
-RES_FILE="./$TESTNAME.res"
 FW="cdsp"
+
+# is_target_name <value>
+# Accept only letters, digits, underscore and hyphen, so the value is safe in
+# result file names, directory lookups and the device tree pattern below.
+is_target_name() {
+    case "$1" in
+        ''|*[!A-Za-z0-9_-]*)
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+# Select the target before the result file is created, so another DSP using this
+# runner reports under its own test name. Values are validated in parse_args.
+target_prev=""
+for target_arg in "$@"; do
+    case "$target_prev" in
+        --testname)
+            if is_target_name "$target_arg"; then
+                TESTNAME="$target_arg"
+            fi
+            ;;
+        --firmware)
+            if is_target_name "$target_arg"; then
+                FW="$target_arg"
+            fi
+            ;;
+    esac
+    target_prev="$target_arg"
+done
+RES_FILE="./$TESTNAME.res"
 
 test_path=$(find_test_case_by_name "$TESTNAME")
 cd "$test_path" || exit 1
@@ -62,9 +93,11 @@ POLL_I="${POLL_I:-1}"
 DO_SSR=0
 
 usage() {
-    echo "Usage: $0 [--boot-to SEC] [--ssr] [--stop-to SEC] [--start-to SEC] [--poll-i SEC]" >&2
+    echo "Usage: $0 [--firmware NAME] [--testname NAME] [--boot-to SEC] [--ssr] [--stop-to SEC] [--start-to SEC] [--poll-i SEC]" >&2
+    echo " --firmware NAME Remoteproc name or firmware to validate (default: $FW)" >&2
+    echo " --testname NAME Test and result name (default: $TESTNAME)" >&2
     echo " --boot-to SEC Passive boot-readiness timeout (default: $BOOT_TO, 0 samples immediately)" >&2
-    echo " --ssr Perform CDSP stop/start (SSR). Default: OFF" >&2
+    echo " --ssr Perform $FW stop/start (SSR). Default: OFF" >&2
     echo " --stop-to SEC Stop timeout (default: $STOP_TO)" >&2
     echo " --start-to SEC Start timeout (default: $START_TO)" >&2
     echo " --poll-i SEC Poll interval (default: $POLL_I)" >&2
@@ -73,6 +106,15 @@ usage() {
 parse_args() {
     while [ $# -gt 0 ]; do
         case "$1" in
+            --firmware|--testname)
+                # The values were applied before result initialization
+                if [ $# -lt 2 ] || ! is_target_name "$2"; then
+                    log_fail "$1 requires letters, digits, underscore or hyphen"
+                    usage
+                    test_result_finish FAIL "Invalid or incomplete argument, see usage"
+                fi
+                shift 2
+                ;;
             --boot-to)
                 if [ $# -lt 2 ]; then
                     test_result_finish FAIL "Missing value for --boot-to"
@@ -165,8 +207,14 @@ log_info "DSP diagnostics: $OUT_DIR"
 SSR_OWNED_PATH=""
 
 # cleanup_ssr
-# Restore only the running instance stopped by this explicit SSR invocation.
+# Cancel any pending bounded stop/start, then restore only the running instance
+# stopped by this explicit SSR invocation. A pending stop must not finish after
+# restoration and leave the processor offline, so a failed cancel is a failure.
 cleanup_ssr() {
+    if ! bounded_timeout_cancel; then
+        log_fail "DSP pending stop/start could not be cancelled: ${SSR_OWNED_PATH:-none}"
+        return 1
+    fi
     if [ -n "$SSR_OWNED_PATH" ]; then
         if remoteproc_restore_running "$SSR_OWNED_PATH" "$START_TO" "$POLL_I"; then
             SSR_OWNED_PATH=""
@@ -184,7 +232,20 @@ trap 'test_result_finish FAIL "DSP validation interrupted"' HUP INT TERM
 
 # --- Device Tree gate ----------------------------------------------------
 entries="$(get_remoteproc_by_firmware "$FW" "" all 2>/dev/null)" || entries=""
+dt_present=0
 if dt_has_remoteproc_fw "$FW" || [ -n "$entries" ]; then
+    dt_present=1
+else
+    # An enabled PAS node may omit firmware-name, because the driver supplies a
+    # default. Match it by compatible, so a node that failed to register is
+    # reported as a failure below and not as not applicable. This scan walks the
+    # whole device tree, so it only runs when the quick checks found nothing.
+    pas_nodes="$(dt_list_compatible_nodes '(^|[[:space:]])qcom,[[:alnum:]_-]+-'"$FW"'-pas([[:space:]]|$)' regex 2>/dev/null)" || pas_nodes=""
+    if [ -n "$pas_nodes" ]; then
+        dt_present=1
+    fi
+fi
+if [ "$dt_present" -eq 1 ]; then
     log_info "DT indicates $FW is present"
 else
     log_skip "$TESTNAME SKIP – $FW not described in DT"
