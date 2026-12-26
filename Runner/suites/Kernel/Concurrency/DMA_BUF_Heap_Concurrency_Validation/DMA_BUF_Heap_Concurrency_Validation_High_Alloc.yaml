@@ -1,0 +1,26 @@
+metadata:
+  name: DMA_BUF_Heap_Concurrency_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base image validation of concurrent multi-process DMA-BUF heap clients sharing the heap fd and shared buffers with per-worker patterns, CMO sync, zeroing, fd, MemAvailable and kernel-log checks; high-allocation profile of 1500 buffers per worker, scaled down on system heaps to the memory budget"
+  os:
+    - linux
+  scope:
+    - concurrency
+
+params:
+  DMABUF_HEAPS: "auto"
+  DMABUF_WORKERS: "0"
+  DMABUF_ALLOCS: "1500"
+  DMABUF_ALLOCATION_BYTES: "65536"
+  DMABUF_ROUNDS: "8"
+  DMABUF_TIMEOUT: "600"
+  DMABUF_MEM_TOLERANCE_MIB: "64"
+  DMABUF_MEM_BUDGET_PCT: "40"
+  DMABUF_RECOVER_SECONDS: "15"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Concurrency/DMA_BUF_Heap_Concurrency_Validation
+    - ./run.sh --heaps "${DMABUF_HEAPS}" --workers "${DMABUF_WORKERS}" --allocs "${DMABUF_ALLOCS}" --size "${DMABUF_ALLOCATION_BYTES}" --rounds "${DMABUF_ROUNDS}" --timeout "${DMABUF_TIMEOUT}" --mem-tolerance-mib "${DMABUF_MEM_TOLERANCE_MIB}" --mem-budget-pct "${DMABUF_MEM_BUDGET_PCT}" --recover-seconds "${DMABUF_RECOVER_SECONDS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh DMA_BUF_Heap_Concurrency_Validation.res
