@@ -1,0 +1,24 @@
+metadata:
+  name: KGSL_GPU_Memory_Concurrency
+  format: Lava-Test Test Definition 1.0
+  description: "Overlay image (KGSL on /dev/kgsl-3d0) required. Overlapping KGSL allocator clients, one thread and fd per CPU doing alloc/map/verify/free, plus a racing free of one id and cross-fd isolation."
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: Multimedia/Graphics
+  requirements:
+    - PR26260
+params:
+  DEVICE: "/dev/kgsl-3d0"
+  TIMEOUT: "300"
+  ITERATIONS: "500"
+  DURATION: "20"
+  WORKERS: "0"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/KGSL_GPU_Memory_Concurrency
+    - ./run.sh ${DEVICE:+--device "${DEVICE}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${ITERATIONS:+--iterations "${ITERATIONS}"} ${DURATION:+--duration "${DURATION}"} ${WORKERS:+--workers "${WORKERS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KGSL_GPU_Memory_Concurrency.res
