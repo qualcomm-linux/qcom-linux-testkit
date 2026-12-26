@@ -557,6 +557,36 @@ diag_nonempty_file_count() {
         | awk '{ print $1 + 0 }'
 }
 
+# diag_output_bytes <dir>
+# Print the total size in bytes of the regular files below <dir>, 0 when the
+# directory is absent or empty.
+diag_output_bytes() {
+    [ -d "${1:-}" ] || { printf '%s\n' 0; return 0; }
+    find "$1" -type f -exec wc -c {} + 2>/dev/null |
+        awk '$2 != "total" { s += $1 } END { printf "%d\n", s }'
+}
+
+# diag_wait_output_growth <dir> <bytes-before> <timeout-s> <pid>
+# Wait up to <timeout-s> seconds for the logger <pid> to write more than
+# <bytes-before> bytes below <dir>, polling once a second. Sets
+# DIAG_OUTPUT_BYTES to the last size and DIAG_GROWTH_WAIT_S to the seconds
+# waited. Returns 0 when the output grew, 1 when it did not and 2 when <pid>
+# exited first.
+# shellcheck disable=SC2034 # DIAG_OUTPUT_BYTES and DIAG_GROWTH_WAIT_S are read by callers.
+diag_wait_output_growth() {
+    DIAG_GROWTH_WAIT_S=0
+    DIAG_OUTPUT_BYTES=$(diag_output_bytes "$1")
+    while [ "$DIAG_OUTPUT_BYTES" -le "$2" ]; do
+        diag_pid_alive "$4" || return 2
+        [ "$DIAG_GROWTH_WAIT_S" -lt "$3" ] || return 1
+        sleep 1
+        DIAG_GROWTH_WAIT_S=$((DIAG_GROWTH_WAIT_S + 1))
+        DIAG_OUTPUT_BYTES=$(diag_output_bytes "$1")
+    done
+    diag_pid_alive "$4" || return 2
+    return 0
+}
+
 diag_first_child_directory() {
     diag_fcd_root="${1:-}"
 
@@ -1035,6 +1065,21 @@ diag_find_active_router_pid() {
     done
 
     return 1
+}
+
+# diag_router_acquire <log-file>
+# Make sure a diag-router serves the DIAG clients: reuse a live one, else
+# start an owned one with diag_start_router_process logging to <log-file>.
+# Sets DIAG_ROUTER_PID and DIAG_ROUTER_OWNED (1 when started here, the caller
+# stops it with diag_stop_router_pid). Returns 0 when a router is live, 1
+# when the started router exited and 2 when diag-router is not installed.
+diag_router_acquire() {
+    DIAG_ROUTER_OWNED=0
+    DIAG_ROUTER_PID=$(diag_find_active_router_pid || true)
+    [ -n "$DIAG_ROUTER_PID" ] && return 0
+    command -v diag-router >/dev/null 2>&1 || return 2
+    diag_start_router_process "diag_router_acquire" "$1" || return 1
+    return 0
 }
 
 diag_ensure_router_for_session() {
