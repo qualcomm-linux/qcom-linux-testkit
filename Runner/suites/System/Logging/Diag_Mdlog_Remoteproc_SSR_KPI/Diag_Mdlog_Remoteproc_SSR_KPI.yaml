@@ -1,0 +1,32 @@
+metadata:
+  name: Diag_Mdlog_Remoteproc_SSR_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "KPI: median, min and max milliseconds from the kernel handling-crash line to the is-now-up line per processor (first recovery is a warm-up) while diag_mdlog logs while the modem, or every running remoteproc with recovery enabled when no modem is restartable, is crash-recovered through the remoteproc debugfs crash control; each cycle requires recovery to running, diag_mdlog and diag-router (when present) alive, output growth (when it grew before any crash) and no kernel fault attributed to remoteproc, glink, smp2p, sysmon, qrtr or DIAG; optional GOAL_MEDIAN_MS goal. Destructive: crashes remote processors and the suite sequences each crash and recovery itself; dispatch on lemans-evk (iq-9075) with fresh_boot only, Config 2/overlay image only (diag_mdlog is shipped by libdiag-bin)."
+  os:
+    - linux
+  scope:
+    - kpi
+  build_requirement: overlay
+  level: kpi
+  area: System/Logging
+  requirements:
+    - PR45507
+
+params:
+  ITERATIONS: "6"
+  PROCESSORS: ""
+  RECOVERY_TIMEOUT: "60"
+  GROWTH_TIMEOUT: "30"
+  QDSS_MASK: ""
+  CRASH_TYPE: "1"
+  FILE_SIZE: "20"
+  FILE_COUNT: "10"
+  KEEP_LOGS: "0"
+  GOAL_MEDIAN_MS: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Logging/Diag_Mdlog_Remoteproc_SSR_KPI
+    - ./run.sh ${ITERATIONS:+--iterations "${ITERATIONS}"} ${PROCESSORS:+--processors "${PROCESSORS}"} ${RECOVERY_TIMEOUT:+--recovery-timeout "${RECOVERY_TIMEOUT}"} ${GROWTH_TIMEOUT:+--growth-timeout "${GROWTH_TIMEOUT}"} ${QDSS_MASK:+--qdss-mask "${QDSS_MASK}"} ${CRASH_TYPE:+--crash-type "${CRASH_TYPE}"} ${FILE_SIZE:+--file-size "${FILE_SIZE}"} ${FILE_COUNT:+--file-count "${FILE_COUNT}"} ${KEEP_LOGS:+--keep-logs "${KEEP_LOGS}"} ${GOAL_MEDIAN_MS:+--goal-median-ms "${GOAL_MEDIAN_MS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Diag_Mdlog_Remoteproc_SSR_KPI.res
