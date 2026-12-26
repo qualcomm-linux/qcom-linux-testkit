@@ -1,0 +1,26 @@
+metadata:
+  name: VM_Compaction_Proactiveness_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate vm.compaction_proactiveness against the expected value, kcompactd presence and compact_daemon_wake and compact_migrate_scanned deltas over an idle window, with kcompactd scheduling judged from /proc (base image)"
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+  requirements:
+    - PR3205819
+
+params:
+  EXPECTED: "0"  # Expected sysctl value, base image ships 0 (upstream default is 20)
+  WINDOW: "60"  # Idle window in seconds
+  MAX_WAKE_DELTA: null  # Optional ceiling
+  MAX_SCAN_DELTA: null  # Optional ceiling
+  MIN_IDLE: "80"  # CPU idle percent required before a ceiling is judged
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/VM_Compaction_Proactiveness_Validation
+    - ./run.sh --expected "${EXPECTED}" --window "${WINDOW}" ${MAX_WAKE_DELTA:+--max-wake-delta "${MAX_WAKE_DELTA}"} ${MAX_SCAN_DELTA:+--max-scan-delta "${MAX_SCAN_DELTA}"} --min-idle "${MIN_IDLE}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh VM_Compaction_Proactiveness_Validation.res || true
