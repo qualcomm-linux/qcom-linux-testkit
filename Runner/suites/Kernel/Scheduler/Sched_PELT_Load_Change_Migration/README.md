@@ -30,6 +30,15 @@ Assertions per cycle:
 - **PELT decay**: util_avg in the light phase falls to at most a quarter of
   the busy value (32 ms half-life).
 
+The ramp and decay checks here follow a task that changes CPU during the
+cycle, so its utilization is carried by `migrate_task_rq_fair()` and
+`attach_entity_load_avg()`, and decays across wakeup migrations
+(`sync_entity_load_avg()`). They also confirm the misfit condition behind
+the upmigration. On every SoC, `Sched_PELT_Util_Ramp_Decay_Validation`
+judges ramp, decay and util_est times against PELT-derived bounds for a
+task pinned to one CPU, and `Sched_PELT_Util_Signal_Validation` judges the
+duty-cycle ordering of util_avg and its decay after sleep.
+
 Where the light task runs afterwards is reported, not judged. This is the
 time to the first activation on a CPU of lower capacity than the busy
 phase ended on, the share of the second half spent there, and the busiest
@@ -74,11 +83,25 @@ No scheduler tunable is changed. CPUs are `Cpus_allowed_list` of the shell
 - SKIP, only when no check failed:
   - python3 is missing;
   - no `cpu_capacity` in sysfs;
-  - every allowed CPU has the same capacity (misfit is inactive on
-    symmetric SoCs);
+  - every allowed CPU has the same capacity and the CPUs are alike: one
+    `cpuinfo_max_freq` and one core type (MIDR implementer and part), so the
+    SoC is symmetric and misfit is inactive by design. The log prints, per
+    CPUFreq policy, the CPUs, `cpu_capacity`, `cpuinfo_max_freq`, the
+    `capacity-dmips-mhz` property of each CPU devicetree node
+    (`cpuN/of_node`) and the core types. The SKIP names the two suites that
+    judge PELT on such a SoC. When the CPUs differ but no CPU has a DT node
+    to check, or every node has `capacity-dmips-mhz` and the capacities are
+    still equal, the suite also SKIPs and gives that reason;
   - no cycle could be judged;
   - util_avg was unavailable.
 - FAIL:
+  - every allowed CPU has the same capacity although the CPUs differ in
+    hardware (in `cpuinfo_max_freq` or core type, data independent of the
+    DT capacity), and the linked CPU nodes carry no `capacity-dmips-mhz`,
+    or only some do. arch_topology then keeps capacity 1024 on every CPU,
+    so misfit migration cannot work. This is a DT defect, reported as FAIL
+    with the missing property ("add capacity-dmips-mhz to the CPU nodes");
+    on sm8750 and kaanapali it is qualcomm-linux/kernel#1794;
   - an assertion above failed in a judged cycle;
   - the workload client failed;
   - the kernel logged a fault attributed to the scheduler paths

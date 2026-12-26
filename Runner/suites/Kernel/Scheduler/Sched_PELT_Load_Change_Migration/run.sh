@@ -134,12 +134,11 @@ cleanup() {
 start_policy_limited() {
     for spl_cpu in $(printf '%s' "$MIN_CPUS" | tr ',' ' '); do
         spl_pol=$(cpufreq_policy_of_cpu "$spl_cpu") || continue
-        spl_ref=$(cpufreq_policy_ref_khz "$spl_pol") || continue
-        spl_reach=$(cpufreq_policy_reachable_khz "$spl_pol") || continue
-        if [ $((spl_reach * 10)) -lt $((spl_ref * 8)) ]; then
+        if spl_state=$(cpufreq_policy_reach_below "$spl_pol" 80); then
             printf '%s of cpu%s: governor %s, scaling_max_freq %s kHz, can reach %s kHz, below 80%% of the reference %s kHz\n' \
-                "${spl_pol##*/}" "$spl_cpu" "$(read_first_line "$spl_pol/scaling_governor")" \
-                "$(read_first_line "$spl_pol/scaling_max_freq")" "$spl_reach" "$spl_ref"
+                "${spl_pol##*/}" "$spl_cpu" "$(system_resource_field "$spl_state" governor)" \
+                "$(system_resource_field "$spl_state" scaling_max_freq)" \
+                "$(system_resource_field "$spl_state" reachable)" "$(system_resource_field "$spl_state" ref)"
             return 0
         fi
     done
@@ -174,8 +173,24 @@ log_info "CPU capacity (cpu:capacity): $CAPS -> $SUMMARY"
 for c in $ALLOWED; do
     log_info "cpu$c capacity=$(printf '%s\n' "$CAPS" | tr ',' '\n' | sed -n "s/^$c://p") $(cpufreq_cpu_policy_state "$c" 2>/dev/null || printf 'no CPUFreq policy')"
 done
+# shellcheck disable=SC2086 # one argument per CPU
+TABLE=$(sched_policy_capacity_table $ALLOWED) || TABLE=""
+printf '%s\n' "$TABLE" >"$OUT_DIR/capacity-table.txt"
+log_info "Capacity source per CPUFreq policy (capacity: cpu_capacity, max_khz: cpuinfo_max_freq, dmips: capacity-dmips-mhz of the CPU DT nodes, parts: MIDR implementer:part):"
+log_file_with_label CAPACITY "$OUT_DIR/capacity-table.txt"
 if [ "$(system_resource_field "$SUMMARY" classes)" -lt 2 ]; then
-    test_result_finish SKIP "every allowed CPU has capacity $MIN_CAP ($CAPS): misfit migration (update_misfit_status() returns early without sched_asym_cpucap_active()) needs asymmetric CPU capacities, so a load change has no capacity class to move between on this SoC"
+    reason=$(sched_capacity_symmetry_reason "$TABLE")
+    rrc=$?
+    [ -n "$reason" ] || reason="symmetric SoC"
+    judged_by="on this SoC PELT is judged by Sched_PELT_Util_Ramp_Decay_Validation (timed ramp, decay and util_est) and Sched_PELT_Util_Signal_Validation (duty-cycle ordering, decay after sleep)"
+    if [ "$rrc" = 2 ]; then
+        # The CPUs differ in max frequency or core type, data independent of
+        # the DT capacity, but the DT does not describe their capacities:
+        # a product defect, reported as FAIL with its issue, not hidden as
+        # a SKIP.
+        test_result_finish FAIL "every allowed CPU has capacity $MIN_CAP although the CPUs differ in hardware: $reason (on sm8750 and kaanapali this is qualcomm-linux/kernel#1794). Misfit migration cannot be tested until the DT describes the capacities; $judged_by"
+    fi
+    test_result_finish SKIP "every allowed CPU has capacity $MIN_CAP: $reason. Misfit migration needs asymmetric CPU capacities (update_misfit_status() returns early without sched_asym_cpucap_active()); $judged_by"
 fi
 em=$(energy_model_present 2>/dev/null) || em="no energy model found (debugfs energy_model or dmesg)"
 log_info "Context for the light-phase placement line: sched_energy_aware='$(tr -d '\n' </proc/sys/kernel/sched_energy_aware 2>/dev/null || printf 'absent')', $em (placement is reported, not judged)"
