@@ -1,0 +1,35 @@
+metadata:
+  name: CPUFreq_Load_Ramp_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Measure per policy, with the default (load-tracking) governor, the time for scaling_cur_freq to reach the policy cap, re-read every cycle, under a busy loop pinned to an idle CPU, and to fall back to the idle level after the load stops, with a light heartbeat on the load CPU while idle so the governor re-evaluates an otherwise fully idle policy, after dropping the policy to its lowest frequency (not while a cpufreq cooling device of the policy is active) and restoring its limit from the snapshot so an earlier user's cap does not set the idle level: median/p90/max ms over several cycles against ceilings. The loop starts only with its affinity read back as the load CPU, and the load is proven by its own utime+stime and the CPU busy share in /proc/stat; cap, thermal cooling state and LMh evidence are reported. Base build."
+  os:
+    - linux
+  scope:
+    - performance
+  level: kpi
+  area: Kernel/KPI
+  requirements:
+    - PR43018
+
+params:
+  CPUFREQ_POLICIES: null  # space separated policy names to measure, default every policy
+  RAMP_GOVERNOR: null  # governor to measure, default each policy's current governor
+  RAMP_ITERATIONS: "5"  # load on/off cycles per policy
+  RAMP_UP_CEILING_MS: "500"  # fail a policy whose slowest ramp to the cap is above this
+  RAMP_DOWN_CEILING_MS: "2000"  # fail a policy whose slowest return to idle is above this
+  RAMP_UP_TIMEOUT_MS: "2000"  # give up the ramp-up after this
+  RAMP_DOWN_TIMEOUT_MS: "4000"  # give up the ramp-down after this
+  RAMP_LOAD_MS: "2000"  # load duration per cycle
+  RAMP_IDLE_MS: "500"  # idle sampling before each cycle, sets the idle level
+  RAMP_POLL_US: "1000"  # frequency sampling period
+  RAMP_HEARTBEAT_MS: "4"  # light wakeup period on the load CPU while idle and ramping down, 0 disables
+  RAMP_FLOOR_MS: "300"  # lower scaling_max_freq to the lowest frequency before each cycle, wait up to this, restore; 0 disables
+  RAMP_MIN_BUSY_PCT: "90"  # minimum load share, of the CPU in /proc/stat and of the loop's own CPU time
+  RAMP_MAX_RUNTIME_S: "300"  # bound for all measurements
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/KPI/CPUFreq_Load_Ramp_KPI
+    - ./run.sh ${CPUFREQ_POLICIES:+--policies "${CPUFREQ_POLICIES}"} ${RAMP_GOVERNOR:+--governor "${RAMP_GOVERNOR}"} ${RAMP_ITERATIONS:+--iterations "${RAMP_ITERATIONS}"} ${RAMP_UP_CEILING_MS:+--up-ceiling-ms "${RAMP_UP_CEILING_MS}"} ${RAMP_DOWN_CEILING_MS:+--down-ceiling-ms "${RAMP_DOWN_CEILING_MS}"} ${RAMP_UP_TIMEOUT_MS:+--up-timeout-ms "${RAMP_UP_TIMEOUT_MS}"} ${RAMP_DOWN_TIMEOUT_MS:+--down-timeout-ms "${RAMP_DOWN_TIMEOUT_MS}"} ${RAMP_LOAD_MS:+--load-ms "${RAMP_LOAD_MS}"} ${RAMP_IDLE_MS:+--idle-ms "${RAMP_IDLE_MS}"} ${RAMP_POLL_US:+--poll-us "${RAMP_POLL_US}"} ${RAMP_HEARTBEAT_MS:+--heartbeat-ms "${RAMP_HEARTBEAT_MS}"} ${RAMP_FLOOR_MS:+--floor-ms "${RAMP_FLOOR_MS}"} ${RAMP_MIN_BUSY_PCT:+--min-busy-pct "${RAMP_MIN_BUSY_PCT}"} ${RAMP_MAX_RUNTIME_S:+--max-runtime "${RAMP_MAX_RUNTIME_S}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CPUFreq_Load_Ramp_KPI.res || true
