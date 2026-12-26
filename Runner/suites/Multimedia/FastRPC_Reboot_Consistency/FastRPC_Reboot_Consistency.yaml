@@ -1,0 +1,41 @@
+metadata:
+  name: fastrpc-reboot-consistency
+  format: "Lava-Test Test Definition 1.0"
+  description: |
+    Config 2/overlay build required. DESTRUCTIVE: reboots the target. Phased
+    reset suite: the first run arms (records the fastrpc_test pass matrix of
+    every runnable DSP domain x PD, its subtest counts and the DSP firmware
+    identity), publishes the result and reboots the target as its last step.
+    After the boot the same definition verifies the new boot_id, the domain
+    set, the matrix, the firmware identity and a clean DSP kernel log, then
+    reboots again until CYCLES cycles are verified. Dispatch with fresh_boot,
+    a login boot action after the trigger step and hard_reset as fallback, and
+    repeat this definition CYCLES + 1 times in the job.
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia
+  requirements:
+    - PR54670
+
+params:
+  PHASE: auto # arm, verify, trigger or auto
+  CYCLES: 3 # reboot cycles to verify (1 to 100)
+  STATE_DIR: /var/tmp/FastRPC_Reboot_Consistency # persistent across reboots
+  BIN_DIR: /usr/bin # directory containing fastrpc_test
+  TIMEOUT: 120 # timeout of each fastrpc_test run (s)
+  READY_TO: 60 # wait for the DSP domain set to settle after boot (s)
+  HEALTHCHECK_TIMEOUT: 15 # fastrpc-healthcheck timeout (s)
+  STATE_MAX_AGE: 3600 # age after which an unverified pending state is discarded (s)
+  REBOOT_DELAY: 20 # s between the trigger step returning and the reboot (0 to 3600)
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_Reboot_Consistency
+    - ./run.sh --phase "${PHASE}" --cycles "${CYCLES}" --state-dir "${STATE_DIR}" --bin-dir "${BIN_DIR}" --timeout "${TIMEOUT}" --ready-timeout "${READY_TO}" --healthcheck-timeout "${HEALTHCHECK_TIMEOUT}" --state-max-age "${STATE_MAX_AGE}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_Reboot_Consistency.res || true
+    # Last step: reboot when this run left a reboot pending (arm or a verified cycle that is not the last)
+    - ./run.sh --phase trigger --state-dir "${STATE_DIR}" --reboot-delay "${REBOOT_DELAY}" || true
