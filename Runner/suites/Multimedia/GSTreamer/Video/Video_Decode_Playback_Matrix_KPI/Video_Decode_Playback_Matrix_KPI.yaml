@@ -1,0 +1,29 @@
+metadata:
+  name: video-decode-playback-matrix-kpi
+  format: "Lava-Test Test Definition 1.0"
+  description: "KPI of V4L2 hardware decode rate: free-running (sync=false) decode of generated clips per codec/size/fps case after a warm-up pass, median/min/max decode fps over several samples, goal median >= stream fps. Base and overlay build."
+  os:
+    - linux
+  scope:
+    - functional
+  level: kpi
+  area: Multimedia/GSTreamer/Video
+  requirements:
+    - PR77441
+
+params:
+  VIDEO_KPI_CASES: "h264:1280x720:30,h264:1920x1080:30,h265:1920x1080:30" # codec:WxH:fps
+  VIDEO_KPI_FRAMES: "300"
+  KPI_SAMPLES: "5"
+  KPI_WARMUP: "1"
+  KPI_MIN_RATIO_PCT: "100" # goal in percent of the stream fps, 0 = report only
+  VIDEO_CLIP_FILE: "" # optional clip to decode (one case) instead of an encoder-generated one
+  VIDEO_STACK: "auto"
+  REQUIRE: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/Video/Video_Decode_Playback_Matrix_KPI
+    - ./run.sh --cases "${VIDEO_KPI_CASES}" --frames "${VIDEO_KPI_FRAMES}" --samples "${KPI_SAMPLES}" --warmup "${KPI_WARMUP}" --min-ratio-pct "${KPI_MIN_RATIO_PCT}" --clip-file "${VIDEO_CLIP_FILE}" --stack "${VIDEO_STACK}" --require "${REQUIRE}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_Decode_Playback_Matrix_KPI.res || true

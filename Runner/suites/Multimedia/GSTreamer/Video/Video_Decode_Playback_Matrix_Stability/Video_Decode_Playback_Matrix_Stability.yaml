@@ -1,0 +1,34 @@
+metadata:
+  name: video-decode-playback-matrix-stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Stability of V4L2 hardware decode: ITERATIONS repeated realtime playbacks of one generated clip, each forced through the v4l2 decoder with exact frame count and no dropped frames, with gst-launch process, MemAvailable and Slab health and a codec dmesg scan. Base and overlay build."
+  os:
+    - linux
+  scope:
+    - functional
+  level: stability
+  area: Multimedia/GSTreamer/Video
+  requirements:
+    - PR77441
+
+params:
+  VIDEO_CODEC: "h264" # h264 | h265
+  VIDEO_WXH: "1280x720"
+  VIDEO_FPS: "30"
+  VIDEO_FRAMES: "90"
+  VIDEO_CONTAINER: "mp4"
+  ITERATIONS: "20"
+  DURATION: "0" # seconds; when > 0 iterate until this time elapsed and ignore ITERATIONS
+  VIDEO_STACK: "auto"
+  MAX_SLAB_GROWTH_KB: "" # optional limit of Slab growth, empty = report only
+  MAX_FD_GROWTH: "" # optional limit of open fd growth of the run shell, empty = report only
+  VIDEO_CLIP_FILE: "" # optional clip to decode instead of an encoder-generated one
+  MAX_MEM_DROP_KB: "" # optional limit of MemAvailable decrease, empty = report only
+  REQUIRE: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/Video/Video_Decode_Playback_Matrix_Stability
+    - ./run.sh --codec "${VIDEO_CODEC}" --wxh "${VIDEO_WXH}" --fps "${VIDEO_FPS}" --frames "${VIDEO_FRAMES}" --container "${VIDEO_CONTAINER}" --iterations "${ITERATIONS}" --duration "${DURATION}" --stack "${VIDEO_STACK}" --max-mem-drop-kb "${MAX_MEM_DROP_KB}" --max-slab-growth-kb "${MAX_SLAB_GROWTH_KB}" --max-fd-growth "${MAX_FD_GROWTH}" --clip-file "${VIDEO_CLIP_FILE}" --require "${REQUIRE}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_Decode_Playback_Matrix_Stability.res || true
