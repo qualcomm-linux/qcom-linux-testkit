@@ -1,0 +1,29 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: Sched_CFS_Load_Balance_Spread
+    description: "Check CFS load balancing: CPU-bound tasks (allowed CPUs - 1) stacked on one CPU must spread to one task per CPU after their affinity is widened, with no wait over the stall limit for any further CPU, stay spread with a full CPU share each, and every migration must agree across se.nr_migrations, the sched_migrate_task tracepoint and /proc/schedstat lb_gained. Rounds from the minimum- and maximum-capacity CPUs, total spread time and longest wait as KPIs. SMP and asymmetric SoCs. Default build."
+    os:
+        - linux
+    scope:
+        - functional
+        - performance
+    level: functional
+    area: Kernel/Scheduler
+    requirements:
+        - PR54687
+
+params:
+    SPREAD_ITERATIONS: "3"  # judged rounds, each from another start CPU
+    SPREAD_TASKS: null  # CPU-bound tasks, default allowed CPUs - 1 (at least 2)
+    SPREAD_DURATION_MS: "4000"  # time after the affinity is widened (up to twice this after a late spread)
+    SPREAD_STALL_MS: "1000"  # until spread, each further distinct CPU must follow within this
+    SPREAD_SHARE_MIN: "0.75"  # minimum CPU share of every task in the measured window
+    SPREAD_STEADY_MIN: "0.80"  # minimum fraction of the measured window's samples on distinct CPUs
+    SPREAD_QUIET_MAX: "50"  # wait for every CPU to be at most this busy (percent) before a round
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Scheduler/Sched_CFS_Load_Balance_Spread
+        - ./run.sh ${SPREAD_ITERATIONS:+--iterations "${SPREAD_ITERATIONS}"} ${SPREAD_TASKS:+--tasks "${SPREAD_TASKS}"} ${SPREAD_DURATION_MS:+--duration-ms "${SPREAD_DURATION_MS}"} ${SPREAD_STALL_MS:+--stall-ms "${SPREAD_STALL_MS}"} ${SPREAD_SHARE_MIN:+--share-min "${SPREAD_SHARE_MIN}"} ${SPREAD_STEADY_MIN:+--steady-min "${SPREAD_STEADY_MIN}"} ${SPREAD_QUIET_MAX:+--quiet-max "${SPREAD_QUIET_MAX}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Sched_CFS_Load_Balance_Spread.res || true

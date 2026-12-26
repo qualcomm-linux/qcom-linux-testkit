@@ -1,0 +1,15 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: Sched_Uclamp_ABI_Validation
+    description: "Check the sched_setattr() utilization clamp ABI: uclamp.min or uclamp.max above 1024, min above max, min above the current max, max below the current min and clamps in a struct sched_attr smaller than SCHED_ATTR_SIZE_VER1 fail with EINVAL and leave the clamps unchanged; 1024/1024, 0/0, equal clamps, a reset of both or one clamp (-1) and a request by pid from another task are accepted and read back by sched_getattr(); setup clamps must read back before each request; the child runs as SCHED_OTHER; when not root, a request for another user's task fails with EPERM. SKIP when EOPNOTSUPP without CONFIG_UCLAMP_TASK=y, FAIL with it. No privilege needed. Default build."
+    os:
+        - linux
+    scope:
+        - functional
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Scheduler/Sched_Uclamp_ABI_Validation
+        - ./run.sh || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Sched_Uclamp_ABI_Validation.res || true

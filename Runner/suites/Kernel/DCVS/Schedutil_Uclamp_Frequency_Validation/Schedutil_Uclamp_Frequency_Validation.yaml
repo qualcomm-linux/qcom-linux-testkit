@@ -1,0 +1,22 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: Schedutil_Uclamp_Frequency_Validation
+    description: "Check that per-task utilization clamps (sched_setattr uclamp.min/max) reach the run queue clamps schedutil reads on the task's CPU and steer the schedutil frequency of every CPUFreq policy: uclamp.min 1024 and capacity/2 raise a 25% load to the level they map to, uclamp.max capacity/2 holds a CPU-bound task at or below its level, and a reset drops the clamp. Per-CPU inputs come from an effective_cpu_util return probe (uclamp.min shares judged against the unclamped phase, uclamp.max not judged when other tasks share the CPU); a shared policy's frequency is judged over its whole sampled window only when its other CPUs ask for less, and is cross-checked against schedutil's raw requests and each CPU's clamp bound. Only the uclamp.max limit is required: PASS needs a judged uclamp.max check, SKIP when none is decidable; the uclamp.min boost and the reset are judged when observable on the target, and the log names each check not judged. EOPNOTSUPP with CONFIG_UCLAMP_TASK=y is a FAIL. Frequencies are sampled by the clamped task while it runs; repeated sequences, time-to-cap KPI. The sched_setattr argument checks are in Sched_Uclamp_ABI_Validation. Default build."
+    os:
+        - linux
+    scope:
+        - functional
+        - performance
+
+params:
+    UCLAMP_ITERATIONS: "2"  # clamp sequences per policy
+    UCLAMP_PHASE_MS: "1500"  # measured time per clamp phase
+    UCLAMP_SETTLE_MS: "200"  # time after a clamp change before samples count
+    UCLAMP_POLICIES: null  # comma separated policy names, default every policy
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/DCVS/Schedutil_Uclamp_Frequency_Validation
+        - ./run.sh ${UCLAMP_ITERATIONS:+--iterations "${UCLAMP_ITERATIONS}"} ${UCLAMP_PHASE_MS:+--phase-ms "${UCLAMP_PHASE_MS}"} ${UCLAMP_SETTLE_MS:+--settle-ms "${UCLAMP_SETTLE_MS}"} ${UCLAMP_POLICIES:+--policies "${UCLAMP_POLICIES}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Schedutil_Uclamp_Frequency_Validation.res || true

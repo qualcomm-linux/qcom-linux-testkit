@@ -1,0 +1,30 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: Sched_PELT_Util_Ramp_Decay_Validation
+    description: "Check the PELT time response of a CFS task pinned to one CPU on any SMP SoC, symmetric CPU capacities or not: made 100% busy after a light warm-up, its util_avg must pass 80% of the CPU capacity within the time the 32.768 ms half-life allows at that CPU's capacity between cpuinfo_min_freq and the reference frequency; light again, util_avg must fall to a quarter of the busy value within the PELT decay time, and util_est (when /proc/<pid>/sched exposes it) must reset to the busy value, stay at or above util_avg and decay within the replayed EWMA bound. Repeated cycles, ramp and decay time KPIs. Default (base) build."
+    os:
+        - linux
+    scope:
+        - functional
+        - performance
+    level: functional
+    area: Kernel/Scheduler
+    requirements:
+        - PR54687
+
+params:
+    RAMP_ITERATIONS: "3"  # judged cycles
+    RAMP_CPU: null  # CPU to pin the task to, default auto (lowest capacity class, policy able to reach 80% of its reference)
+    RAMP_WARM_MS: "1500"  # light warm-up
+    RAMP_HEAVY_MS: "3000"  # busy phase
+    RAMP_LIGHT_MS: "3000"  # light phase after the busy phase
+    RAMP_QUIET_MAX: "50"  # wait for the CPU to be at most this busy (percent) before a cycle
+    RAMP_MIN_SHARE: "90"  # a busy phase in which the task ran less than this percent is not judged
+    RAMP_BUDGET_S: "600"  # start no new cycle after this many seconds
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Scheduler/Sched_PELT_Util_Ramp_Decay_Validation
+        - ./run.sh ${RAMP_ITERATIONS:+--iterations "${RAMP_ITERATIONS}"} ${RAMP_CPU:+--cpu "${RAMP_CPU}"} ${RAMP_WARM_MS:+--warm-ms "${RAMP_WARM_MS}"} ${RAMP_HEAVY_MS:+--heavy-ms "${RAMP_HEAVY_MS}"} ${RAMP_LIGHT_MS:+--light-ms "${RAMP_LIGHT_MS}"} ${RAMP_QUIET_MAX:+--quiet-max "${RAMP_QUIET_MAX}"} ${RAMP_MIN_SHARE:+--min-share "${RAMP_MIN_SHARE}"} ${RAMP_BUDGET_S:+--budget-s "${RAMP_BUDGET_S}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Sched_PELT_Util_Ramp_Decay_Validation.res || true
