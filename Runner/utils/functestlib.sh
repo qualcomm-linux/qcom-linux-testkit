@@ -19003,6 +19003,24 @@ cpufreq_policy_reachable_khz() {
     printf '%s\n' "$cprk2_v"
 }
 
+# cpufreq_policy_reach_below <policy-dir> <percent>
+# Return 0 when the highest frequency the policy's governor can select now
+# (cpufreq_policy_reachable_khz) is below <percent> of its schedutil
+# reference frequency (cpufreq_policy_ref_khz): powersave, userspace at a
+# low frequency, or a low or thermally capped scaling_max_freq. Prints
+# "governor=<g> scaling_max_freq=<kHz> reachable=<kHz> ref=<kHz>" either
+# way. Returns 1 when the policy can reach it, 2 when a value is unreadable.
+# shellcheck disable=SC2317
+cpufreq_policy_reach_below() {
+    cprb_ref=$(cpufreq_policy_ref_khz "${1:-}") || return 2
+    cprb_reach=$(cpufreq_policy_reachable_khz "$1") || return 2
+    is_unsigned_number "${2:-}" || return 2
+    printf 'governor=%s scaling_max_freq=%s reachable=%s ref=%s\n' \
+        "$(read_first_line "$1/scaling_governor")" "$(read_first_line "$1/scaling_max_freq")" \
+        "$cprb_reach" "$cprb_ref"
+    [ $((cprb_reach * 100)) -lt $((cprb_ref * $2)) ]
+}
+
 # cpufreq_policy_cooling_devices <policy-path>
 # Print the sysfs directory of every thermal cooling device of type
 # "cpufreq-cpuN" for a CPU of the policy, one per line. cpufreq_cooling
