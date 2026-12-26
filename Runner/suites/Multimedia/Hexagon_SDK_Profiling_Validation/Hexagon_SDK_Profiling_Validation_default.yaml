@@ -1,0 +1,31 @@
+metadata:
+  name: hexagon-sdk-profiling-validation-default
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional validation of the Hexagon SDK profiling example, default (cached, no boost) call profiling, on every runnable FastRPC domain and PD. Config 2/overlay build required; the SDK example payload (SDK_EXAMPLES_DIR or SDK_EXAMPLES_URL) must be present or the suite SKIPs."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia
+  requirements:
+    - PR54670
+    - PR54674
+
+params:
+  VARIANT: "default"
+  SDK_EXAMPLES_DIR: "/opt/hexagon-sdk-examples"
+  SDK_EXAMPLES_URL: ""
+  EXAMPLE_NAME: "profiling"
+  SKEL_NAME: "libprofiling_skel.so"
+  DOMAIN_NAME: ""
+  PD_MODE: "both"
+  TOLERANCE_PCT: "20"
+  TIMEOUT: "120"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Hexagon_SDK_Profiling_Validation
+    - ./run.sh --variant "${VARIANT}" --sdk-dir "${SDK_EXAMPLES_DIR}" --sdk-url "${SDK_EXAMPLES_URL}" --example "${EXAMPLE_NAME}" --skel "${SKEL_NAME}" --domain-name "${DOMAIN_NAME}" --pd-mode "${PD_MODE}" --tolerance-pct "${TOLERANCE_PCT}" --timeout "${TIMEOUT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Hexagon_SDK_Profiling_Validation_default.res
