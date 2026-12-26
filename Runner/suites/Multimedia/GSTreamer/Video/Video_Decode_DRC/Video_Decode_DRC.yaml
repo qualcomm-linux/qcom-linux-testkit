@@ -1,0 +1,28 @@
+metadata:
+  name: video-decode-drc
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional validation of dynamic resolution change (DRC) in the V4L2 hardware decoders through GStreamer for H.264, HEVC and VP9. H.264 and HEVC DRC streams are built on the target from videotestsrc segments and concatenated; VP9 uses resize clips from VIDEO_CLIP_PATH. Checks ordered caps transitions, frames after each change, total frame count and a clean kernel log. Base and overlay build."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/GSTreamer/Video
+  requirements:
+    - FR82787
+
+params:
+  DRC_CODECS: "h264,h265,vp9"
+  DRC_SEQUENCES: "all"
+  DRC_FRAMES: "30"
+  VIDEO_STACK: "auto"
+  VIDEO_CLIP_PATH: ""
+  DRC_TIMEOUT: "180"
+  DRC_BUDGET: "1500"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/Video/Video_Decode_DRC
+    - ./run.sh --codecs "${DRC_CODECS}" --sequences "${DRC_SEQUENCES}" --frames "${DRC_FRAMES}" --stack "${VIDEO_STACK}" --clip-path "${VIDEO_CLIP_PATH}" --timeout "${DRC_TIMEOUT}" --budget "${DRC_BUDGET}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_Decode_DRC.res || true
