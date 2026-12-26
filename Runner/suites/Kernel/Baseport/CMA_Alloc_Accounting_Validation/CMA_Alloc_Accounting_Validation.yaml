@@ -1,0 +1,23 @@
+metadata:
+  name: CMA_Alloc_Accounting_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of CMA allocation accounting: per area, debugfs alloc of several sizes must grow used by the allocated pages and bump cma_alloc_success and the sysfs counters, free must restore the baseline, and the negative, partial-free and over-free paths must behave as mm/cma_debug.c defines. Needs CONFIG_CMA_DEBUGFS (debug build)"
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+  requirements:
+    - PR40232
+
+params:
+  PAGES: "16"
+  AREA: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/CMA_Alloc_Accounting_Validation
+    - ./run.sh --pages "${PAGES}" ${AREA:+--area "${AREA}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CMA_Alloc_Accounting_Validation.res || true
