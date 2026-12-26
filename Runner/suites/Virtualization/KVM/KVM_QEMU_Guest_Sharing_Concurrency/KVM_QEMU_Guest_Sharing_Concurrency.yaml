@@ -1,0 +1,25 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: KVM_QEMU_Guest_Sharing_Concurrency
+    description: "Base image concurrency validation: several QEMU guests share separate host directories over virtio-9p or virtio-fs at the same time, each verifying its own checksum and write-back"
+    maintainer:
+        - smuppand@qualcomm.com
+    os:
+        - openembedded
+    scope:
+        - concurrency
+    level: concurrency
+    area: Virtualization/KVM
+    requirements:
+        - FR99728
+    build_requirement: base
+params:
+    GUESTS: "2"
+    TRANSPORT: "9p"
+    GUEST_TIMEOUT: "180"
+run:
+    steps:
+        - REPO_PATH=$(pwd)
+        - cd "$REPO_PATH/Runner/suites/Virtualization/KVM/KVM_QEMU_Guest_Sharing_Concurrency"
+        - ./run.sh --guests "$GUESTS" --transport "$TRANSPORT" --guest-timeout "$GUEST_TIMEOUT" || true
+        - '"$REPO_PATH/Runner/utils/send-to-lava.sh" "KVM_QEMU_Guest_Sharing_Concurrency.res"'
