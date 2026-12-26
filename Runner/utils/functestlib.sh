@@ -16472,14 +16472,72 @@ sysfs_attr_read_error() {
 # sysfs_attr_write <file> <value> <error-file>
 # Write one value to a sysfs attribute. Returns the write status. On failure
 # <error-file> holds the kernel's errno string (such as "Invalid argument")
-# without the shell's script, line and printf prefix; it is empty on success.
+# without the writer's prefix; it is empty on success. The write goes through
+# dd (sysfs_errno_write), so the errno string does not depend on /bin/sh:
+# dash reports only "I/O error" or "Directory nonexistent" for a refused
+# redirection and BusyBox sh often nothing.
 sysfs_attr_write() {
-    if saw_err=$( (printf '%s\n' "$2" >"$1") 2>&1); then
+    if saw_err=$(sysfs_errno_write "$1" "$2"); then
         : >"$3"
         return 0
     fi
     printf '%s\n' "$saw_err" | sed '$!d; s/.*: //' >"$3"
     return 1
+}
+
+# sysfs_errno_write <file> <value>
+# Write "<value>\n" to <file> through dd, which names the kernel's errno in
+# its message under GNU coreutils, BusyBox and uutils. dd opens the file as
+# the shell's ">" does (O_WRONLY|O_CREAT|O_TRUNC) and, with bs=, writes each
+# read as it came: printf's single short write into the pipe arrives in
+# one read, so the file gets one write(). Only bs= is used, which every
+# BusyBox build accepts; ibs= and obs= need FEATURE_DD_IBS_OBS, which
+# OE-core's BusyBox lacks. uutils dd (/usr/bin/dd on Ubuntu 26.04) spells
+# some errnos by their Rust error kind; dd_strerror_sed maps them back.
+# When dd is missing, or exits 1 without a "dd: " line (it rejected its
+# operands before opening <file>), the shell's redirection makes the
+# write, so a write is never dropped. Stdout: nothing on success, the
+# writer's last error line on failure (such as "dd: error writing
+# '<file>': Device or resource busy"), for a caller to keep the text after
+# its last ": ". Returns the write status.
+sysfs_errno_write() {
+    if command -v dd >/dev/null 2>&1; then
+        sew_out=$(printf '%s\n' "$2" | dd of="$1" bs=4096 2>&1)
+        sew_rc=$?
+        [ "$sew_rc" -ne 0 ] || return 0
+        sew_line=$(printf '%s\n' "$sew_out" | grep '^dd: ' | sed -e "$(dd_strerror_sed)" -e '$!d')
+        if [ "$sew_rc" -ne 1 ] || [ -n "$sew_line" ]; then
+            printf '%s\n' "${sew_line:-dd exited with status $sew_rc}"
+            return 1
+        fi
+    fi
+    sew_out=$( (printf '%s\n' "$2" >"$1") 2>&1) && return 0
+    printf '%s\n' "$sew_out" | sed '$!d'
+    return 1
+}
+
+# dd_strerror_sed
+# Print a sed program that rewrites, on "dd: " lines, the errno names of
+# uutils dd to the C library's strerror text that callers compare. uucore
+# prints a raw OS error by its Rust ErrorKind (UIoError's Display in
+# src/uucore/src/lib/mods/error.rs, uutils 0.8.0), so EINVAL reads
+# "Invalid input" instead of "Invalid argument", EAGAIN "Would block",
+# ETIMEDOUT "Timed out", EINTR "Interrupted", EADDRINUSE "Address in use",
+# EADDRNOTAVAIL "Address not available", ECONNRESET "Connection reset",
+# ECONNABORTED "Connection aborted" and ENOTCONN "Not connected". Its
+# other kinds already read as strerror, and GNU and BusyBox dd print
+# strerror, so the program changes nothing for them.
+dd_strerror_sed() {
+    printf '%s\n' \
+        '/^dd: /s/: Invalid input$/: Invalid argument/' \
+        '/^dd: /s/: Would block$/: Resource temporarily unavailable/' \
+        '/^dd: /s/: Timed out$/: Connection timed out/' \
+        '/^dd: /s/: Interrupted$/: Interrupted system call/' \
+        '/^dd: /s/: Address in use$/: Address already in use/' \
+        '/^dd: /s/: Address not available$/: Cannot assign requested address/' \
+        '/^dd: /s/: Connection reset$/: Connection reset by peer/' \
+        '/^dd: /s/: Connection aborted$/: Software caused connection abort/' \
+        '/^dd: /s/: Not connected$/: Transport endpoint is not connected/'
 }
 
 # sysfs_attr_write_logged <file> <value> <error-file>
@@ -17486,34 +17544,133 @@ cpu_hotplug_boot_cpu_offline_note() {
 # right before and after the write, so the 1 s polling of the timeout helper
 # does not enter the measurement. [control-file] replaces cpuN/online, used to
 # calibrate the clock and shell overhead against a regular file.
-# Stdout: elapsed nanoseconds. Stderr: the write error text.
+# The error text must name the kernel's errno. When sh reports it for a
+# refused redirection (bash; probed on every call with a write to the
+# /dev/full character device), the shell's redirection makes the write, as
+# it always did. Otherwise (dash, BusyBox ash) the write goes through dd,
+# started outside the timed window: it reads a FIFO (<result-file>.fifo),
+# and the clock starts only once dd has opened the control and waits in
+# read(). The open is seen by file identity, as any descriptor of dd that
+# is the control: GNU coreutils and BusyBox dd move of= onto stdout,
+# uutils dd (Ubuntu 26.04) keeps it on its own descriptor. The window then
+# holds the shell's write of the value into the FIFO, dd's one write() to
+# the control, its exit and the wait for it. Without dd, mkfifo or /proc,
+# when dd rejects its operands before opening the control, or when dd has
+# not opened it after about 1 s (dd is then killed and reaped), the
+# shell's redirection makes the write, with sh's own text. dd's error text
+# goes through dd_strerror_sed.
+# Stdout: elapsed nanoseconds. Stderr: the write error text, ending in the
+# kernel's errno string (such as "Device or resource busy").
 # Returns: 0 for an accepted write, 1 for a rejected write or a missing
 # nanosecond clock, 2 when <result-file>.err cannot be created (the
 # evidence directory is not writable) and the write was not made, 124 when
-# the write did not return within the timeout.
-# Side effects: replaces <result-file> and <result-file>.err/.process.
+# the write did not return within the timeout, after which the writer's
+# wait state is logged.
+# Side effects: replaces <result-file> and <result-file>.err/.process/.dd;
+# <result-file>.fifo exists only during the write and <result-file>.ddpid
+# only while dd runs unreaped.
 # shellcheck disable=SC2317
 cpu_hotplug_timed_write() {
     chtw_file="${5:-$(cpu_hotplug_control_file "$1")}"
     chtw_result="$3"
-    rm -f "$chtw_result" "$chtw_result.err"
+    rm -f "$chtw_result" "$chtw_result.err" "$chtw_result.dd" "$chtw_result.ddpid" "$chtw_result.fifo"
     if ! chtw_evid=$(file_create_error "$chtw_result.err"); then
         printf 'the evidence directory %s is not writable (%s), the write of %s to %s was not made\n' "$(dirname "$chtw_result")" "${chtw_evid:-unknown error}" "$2" "$chtw_file" >&2
         return 2
     fi
+    chtw_sh_errno=0
+    if [ -c /dev/full ]; then
+        case "$(sh -c 'printf "x\n" >/dev/full' 2>&1)" in
+            *"No space left on device"*) chtw_sh_errno=1 ;;
+        esac
+    fi
     # shellcheck disable=SC2016 # Positional arguments belong to the child shell.
     run_with_bounded_timeout_capture "$4" "$chtw_result.process" sh -c '
+        s=""
+        if [ "$4" != 1 ] && [ -d "/proc/$$/fd" ] && command -v dd >/dev/null 2>&1 &&
+            mkfifo "$3.fifo" 2>/dev/null; then
+            dd of="$1" bs=4096 >/dev/null 2>"$3.dd" <"$3.fifo" &
+            p=$!
+            printf "%s\n" "$p" >"$3.ddpid"
+            exec 3>"$3.fifo"
+            rm -f "$3.fifo"
+            trap "" PIPE
+            # Wait until a descriptor of dd is the control, dd has exited,
+            # or about 1 s has passed.
+            n=%N
+            d=$(date +%s%N)
+            case "$d" in
+                ""|*[!0-9]*) n=""; d=$(($(date +%s) + 2)) ;;
+                *) d=$((d + 1000000000)) ;;
+            esac
+            s=late
+            while :; do
+                if ! read -r t 2>/dev/null <"/proc/$p/stat"; then
+                    s=gone
+                    break
+                fi
+                case "$t" in
+                    *") Z "*|*") X "*) s=gone; break ;;
+                esac
+                for f in /proc/"$p"/fd/*; do
+                    if [ "$f" -ef "$1" ]; then
+                        s=open
+                        break 2
+                    fi
+                done
+                [ "$(date +%s$n)" -lt "$d" ] || break
+            done
+            if [ "$s" = gone ]; then
+                exec 3>&-
+                wait "$p"
+                rc=$?
+                rm -f "$3.ddpid"
+                l=$(grep "^dd: " "$3.dd" 2>/dev/null | sed -e "$5" -e "\$!d")
+                if [ "$rc" -ne 1 ] || [ -n "$l" ]; then
+                    printf "%s\n" "${l:-dd exited with status $rc before the write was made}" >&2
+                    [ "$rc" -ne 0 ] || rc=1
+                    printf "%s 0 0\n" "$rc" >"$3"
+                    exit 0
+                fi
+            elif [ "$s" = late ]; then
+                kill -KILL "$p" 2>/dev/null
+                exec 3>&-
+                wait "$p" 2>/dev/null
+                rm -f "$3.ddpid"
+                printf "dd did not open %s within 1 s, the shell writes it\n" "$1" >>"$3.dd"
+            fi
+        fi
         t0=$(date +%s%N)
-        printf "%s\n" "$2" >"$1"
-        rc=$?
-        t1=$(date +%s%N)
+        if [ "$s" = open ]; then
+            printf "%s\n" "$2" >&3
+            exec 3>&-
+            wait "$p"
+            rc=$?
+            t1=$(date +%s%N)
+            rm -f "$3.ddpid"
+            if [ "$rc" -ne 0 ]; then
+                l=$(grep "^dd: " "$3.dd" 2>/dev/null | sed -e "$5" -e "\$!d")
+                printf "%s\n" "${l:-dd exited with status $rc}" >&2
+            fi
+        else
+            printf "%s\n" "$2" >"$1"
+            rc=$?
+            t1=$(date +%s%N)
+        fi
         printf "%s %s %s\n" "$rc" "$t0" "$t1" >"$3"
-    ' sh "$chtw_file" "$2" "$chtw_result" 2>"$chtw_result.err"
+    ' sh "$chtw_file" "$2" "$chtw_result" "$chtw_sh_errno" "$(dd_strerror_sed)" 2>"$chtw_result.err"
     chtw_status=$?
+    rm -f "$chtw_result.fifo"
     if [ "$chtw_status" -eq 124 ]; then
         {
             printf 'the write of %s to %s did not return within %s s\n' "$2" "$chtw_file" "$4"
             bounded_timeout_log_wait_state "CPU$1-online-write" "$chtw_result.process"
+            chtw_ddpid=$(cat "$chtw_result.ddpid" 2>/dev/null)
+            if [ -n "$chtw_ddpid" ] && [ -d "/proc/$chtw_ddpid" ] &&
+                bounded_timeout_capture_process_state "$chtw_ddpid" "$chtw_result.process.dd"; then
+                bounded_timeout_log_wait_state "CPU$1-online-write-dd" "$chtw_result.process.dd"
+                kill -KILL "$chtw_ddpid" 2>/dev/null
+            fi
         } >&2
         return 124
     fi
@@ -17532,6 +17689,68 @@ cpu_hotplug_timed_write() {
     esac
     cat "$chtw_result.err" >&2
     return 1
+}
+
+# cpu_hotplug_timed_write_list <0|1> <cpu-list> <result-prefix> <timeout-seconds>
+# Write every CPU of <cpu-list> (space or comma separated) offline (0,
+# highest first) or online (1, lowest first) with cpu_hotplug_timed_write,
+# its evidence in <result-prefix>-cpuN. Print "writes=<n> busy=<n>
+# max_ms=<ms>", with " failed=<reason>" for the first failure. An offline
+# write refused with EBUSY leaves that CPU online and is counted as busy;
+# without a nanosecond clock a write is accepted when the CPU then reads the
+# requested state. Returns 0 when every write was accepted, 3 when the only
+# refusals were offline EBUSY, 1 for another refusal, 2 when the evidence
+# cannot be written and 124 when a write did not return within
+# <timeout-seconds>, which stops the list.
+# shellcheck disable=SC2317
+cpu_hotplug_timed_write_list() {
+    chtwl_list=$(printf '%s\n' "$2" | tr ',' ' ' | tr -s ' ' '\n' | grep -E '^[0-9]+$')
+    if [ "$1" = 0 ]; then
+        chtwl_list=$(printf '%s\n' "$chtwl_list" | sort -rn)
+    else
+        chtwl_list=$(printf '%s\n' "$chtwl_list" | sort -n)
+    fi
+    chtwl_n=0
+    chtwl_busy=0
+    chtwl_max=0
+    chtwl_failed=""
+    chtwl_rc=0
+    for chtwl_cpu in $chtwl_list; do
+        chtwl_n=$((chtwl_n + 1))
+        chtwl_wrc=0
+        chtwl_ns=$(cpu_hotplug_timed_write "$chtwl_cpu" "$1" "$3-cpu$chtwl_cpu" "$4" 2>"$3-cpu$chtwl_cpu.stderr") || chtwl_wrc=$?
+        case "$chtwl_wrc" in
+            0)
+                chtwl_ms=$((chtwl_ns / 1000000))
+                [ "$chtwl_ms" -le "$chtwl_max" ] || chtwl_max=$chtwl_ms
+                ;;
+            124)
+                chtwl_failed="CPU$chtwl_cpu online=$1 write did not return within $4 s"
+                chtwl_rc=124
+                break
+                ;;
+            2)
+                chtwl_failed="CPU$chtwl_cpu online=$1 write not made, evidence not writable"
+                chtwl_rc=2
+                break
+                ;;
+            *)
+                chtwl_err=$(sed -n '$s/.*: //p' "$3-cpu$chtwl_cpu.stderr" 2>/dev/null)
+                if grep -q 'no nanosecond clock' "$3-cpu$chtwl_cpu.stderr" 2>/dev/null &&
+                    [ "$(cpu_hotplug_read_state "$chtwl_cpu")" = "$1" ]; then
+                    :
+                elif [ "$1" = 0 ] && [ "$chtwl_err" = "Device or resource busy" ]; then
+                    chtwl_busy=$((chtwl_busy + 1))
+                    [ "$chtwl_rc" -ne 0 ] || chtwl_rc=3
+                else
+                    [ -n "$chtwl_failed" ] || chtwl_failed="CPU$chtwl_cpu online=$1 write rejected: ${chtwl_err:-unknown error}"
+                    chtwl_rc=1
+                fi
+                ;;
+        esac
+    done
+    printf 'writes=%s busy=%s max_ms=%s%s\n' "$chtwl_n" "$chtwl_busy" "$chtwl_max" "${chtwl_failed:+ failed=$chtwl_failed}"
+    return "$chtwl_rc"
 }
 
 # cpu_run_pinned_probe <cpu>
@@ -18065,6 +18284,17 @@ cpu_cluster_key() {
     printf 'unknown\n'
 }
 
+# cpu_hotplug_failure_messages <kernel-log> <output-file>
+# Save to <output-file> the CPU hotplug, PSCI and cpuidle failure messages
+# of arm64 smp.c and psci.c, kernel/cpu.c and cpuidle-psci.c in
+# <kernel-log>: lines the kernel prints for a failed bring-up or teardown,
+# not fault blocks. Returns 0 when one was found, 1 when none was.
+# shellcheck disable=SC2317
+cpu_hotplug_failure_messages() {
+    grep -E 'CPU[0-9]+: failed to (boot|come online)|failed to boot CPU[0-9]+|CPU[0-9]+: failed in unknown state|CPU[0-9]+: died during early boot|may not have shut down cleanly|CPU[0-9]+: is stuck in kernel|CPU[0-9]+: will not boot|CPU[0-9]+ failed to report (dead|alive) state|Failed to offline CPU|CPU [0-9]+ (UP|DOWN) state .* failed|failed to PSCI idle|CPUidle PSCI: .*[Ff]ailed|Error taking CPU[0-9]+ (up|down)' \
+        "$1" >"$2" 2>/dev/null
+}
+
 # cpu_hotplug_scan_kernel_faults <kernel-log> <output-file> [other-faults-file]
 # Save to <output-file> the CPU hotplug, PSCI and cpuidle failure messages of
 # arm64 smp.c and psci.c, kernel/cpu.c and cpuidle-psci.c, lockup, stall and
@@ -18077,14 +18307,57 @@ cpu_cluster_key() {
 # shellcheck disable=SC2317
 cpu_hotplug_scan_kernel_faults() {
     chskf_stack='cpuhp|_cpu_(up|down)|cpu_(up|down|die)|cpu_startup_entry|takedown_cpu|secondary_start_kernel|__secondary_switched|do_idle|cpuidle|psci|smpboot|sched_cpu_|migration_cpu|multi_cpu_stop|stop_machine|tick_nohz|tick_cpu_dying|hrtimers_(prepare|dead|cpu)|timers_(prepare|dead)_cpu|rcutree_|rcu_report_dead|workqueue_(online|offline)_cpu|irq_migrate|irq_affinity_online|ct_(idle|kernel)_'
-    grep -E 'CPU[0-9]+: failed to (boot|come online)|failed to boot CPU[0-9]+|CPU[0-9]+: failed in unknown state|CPU[0-9]+: died during early boot|may not have shut down cleanly|CPU[0-9]+: is stuck in kernel|CPU[0-9]+: will not boot|CPU[0-9]+ failed to report (dead|alive) state|Failed to offline CPU|CPU [0-9]+ (UP|DOWN) state .* failed|failed to PSCI idle|CPUidle PSCI: .*[Ff]ailed|Error taking CPU[0-9]+ (up|down)|blocked for more than|soft lockup|hard LOCKUP|rcu: INFO: .*stall|detected stalls? on CPUs|self-detected stall|workqueue lockup' \
-        "$1" >"$2" 2>/dev/null
+    cpu_hotplug_failure_messages "$1" "$2" || :
+    grep -E 'blocked for more than|soft lockup|hard LOCKUP|rcu: INFO: .*stall|detected stalls? on CPUs|self-detected stall|workqueue lockup' \
+        "$1" >>"$2" 2>/dev/null
     kernel_log_filter_faults "$1" "$chskf_stack" >>"$2" 2>/dev/null || true
     if [ -n "${3:-}" ]; then
         grep -E 'BUG:|WARNING:|Oops|Internal error:|Unable to handle kernel|Kernel panic|kernel BUG at' "$1" 2>/dev/null |
             grep -vxF -f "$2" >"$3" 2>/dev/null || true
     fi
     [ -s "$2" ]
+}
+
+# cpu_hotplug_fault_report <kernel-log> <out-dir> <what> [extra-module-regex]
+# Judge the kernel log of a window in which a test took CPUs offline and
+# online: the CPU bring-up and teardown failure messages
+# (cpu_hotplug_failure_messages, saved in <out-dir>/hotplug-failures.log);
+# the soft and hard lockup, RCU stall and workqueue lockup detector lines
+# anywhere in the window (saved in <out-dir>/hotplug-lockups.log), as
+# liveness failures of the whole window; and through kernel_fault_report
+# the other fault blocks, hung tasks included, whose header, stack or work
+# function names a CPU hotplug callback path (cpuhp_*, _cpu_up/_cpu_down,
+# takedown_cpu, cpu_die, smpboot, the scheduler, timer, RCU and workqueue
+# CPU callbacks, the suspend-time secondary CPU freeze and thaw) or
+# [extra-module-regex].
+# Idle-path frames do not attribute a block: an interrupt taken on an idle
+# CPU carries do_idle, cpuidle and secondary_start_kernel under its
+# handler, so a driver fault raised there is reported as another fault and
+# not counted. <what> names the window in the messages. Returns 0 when a
+# failure message, a detector line or an attributed fault was found, 1 when
+# none was, 2 when <kernel-log> is unreadable, so a clean window cannot be
+# claimed.
+# shellcheck disable=SC2317
+cpu_hotplug_fault_report() {
+    [ -r "$1" ] || return 2
+    chfr_ere='cpuhp_[a-z_]+|_cpu_(up|down)|(^|[^a-z_])cpu_die|takedown_cpu|smpboot_[a-z_]+|sched_cpu_(activate|deactivate|dying|starting)|(hrtimers|timers)_(prepare|dead)_cpu|rcutree_[a-z_]*cpu|workqueue_(online|offline)_cpu|irq_migrate_all_off_this_cpu|(freeze|thaw)_secondary_cpus'
+    chfr_rc=1
+    if cpu_hotplug_failure_messages "$1" "$2/hotplug-failures.log"; then
+        log_file_with_label_escaped HOTPLUG-FAILURE "$2/hotplug-failures.log" 40
+        chfr_rc=0
+    fi
+    if grep -E 'soft lockup|hard LOCKUP|rcu: INFO: .*stall|detected stalls? on CPUs|self-detected stall|workqueue lockup' \
+        "$1" >"$2/hotplug-lockups.log" 2>/dev/null; then
+        log_file_with_label_escaped LOCKUP "$2/hotplug-lockups.log" 40
+        chfr_rc=0
+    fi
+    chfr_krc=0
+    kernel_fault_report "$1" "$chfr_ere${4:+|$4}" "$2" "$3" || chfr_krc=$?
+    case "$chfr_krc" in
+        0) chfr_rc=0 ;;
+        2) [ "$chfr_rc" -eq 0 ] || chfr_rc=2 ;;
+    esac
+    return "$chfr_rc"
 }
 
 # numeric_min_median_max <file>
@@ -21557,4 +21830,193 @@ thread_count_outside_sessions() {
             print total + 0
         }
     '
+}
+
+# ---------- Test lifecycle and kernel log windows ----------
+# test_require_commands <command>...
+# Check image-provided commands without installing or changing packages.
+# Missing optional tools record SKIP and return 1, all available tools return 0.
+test_require_commands() {
+    local tool missing=0
+    for tool in "$@"; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            test_result_record SKIP "Image-provided utility=$tool is unavailable, provision it in the image or supply its installed path"
+            missing=1
+        fi
+    done
+    [ "$missing" -eq 0 ]
+}
+
+# test_run_command [--stdout-only] <label> <command>...
+# Bound a command and retain CWD output, optionally keep stderr out of parsed stdout.
+test_run_command() {
+    local stdout_only=0 label status
+    if [ "$1" = --stdout-only ]; then
+        stdout_only=1
+        shift
+    fi
+    label="$1"
+    shift
+    test_result_valid_name "$label" || return 3
+    log_info "[$label] command=$* timeout=${TEST_RUN_TIMEOUT}s"
+    if [ "$stdout_only" = 1 ]; then
+        run_with_managed_timeout "$TEST_RUN_TIMEOUT" "$TEST_RUN_DIR" "$label" \
+            "$@" >"$TEST_RUN_DIR/$label.log" 2>"$TEST_RUN_DIR/$label.stderr.log"
+        status=$?
+        log_file_with_label "$label-diagnostics" "$TEST_RUN_DIR/$label.stderr.log" 40
+    else
+        run_with_managed_timeout "$TEST_RUN_TIMEOUT" "$TEST_RUN_DIR" "$label" \
+            "$@" >"$TEST_RUN_DIR/$label.log" 2>&1
+        status=$?
+    fi
+    log_file_with_label "$label" "$TEST_RUN_DIR/$label.log" 40
+    return "$status"
+}
+
+# test_run_start
+# Create fresh evidence and preserve bootstrap stdout cleanup on all exits.
+test_run_start() {
+    TEST_RUN_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") || {
+        test_result_record FAIL "Cannot create results under CWD=$PWD"
+        test_result_finish
+    }
+    TEST_RUN_CLEANUP=""
+    TEST_RUN_CLEANUP_FAULT_MODULES=""
+    TEST_RUN_CLEANUP_LOG_SEQUENCE=0
+    TEST_RUN_LOAD_PIDS=""
+    TEST_RUN_FINISHED=0
+    TEST_RUN_VALIDATED=0
+    trap 'test_run_exit "$?"' EXIT
+    trap 'test_run_interrupt' INT TERM
+    log_info "Test=$TESTNAME kernel=$(uname -r) arch=$(uname -m) artifacts=$TEST_RUN_DIR"
+}
+
+# test_run_cleanup
+# Stop owned workers before restoration, retaining unfinished cleanup for retry.
+# With TEST_RUN_CLEANUP_FAULT_MODULES set, each cleanup attempt, including a
+# deferred restoration, is a kernel log window judged for those modules.
+test_run_cleanup() {
+    local pid remaining="" failed=0 evidence_failed=0 cleanup_label="" cleanup_mark=""
+    if [ -n "${TEST_RUN_CLEANUP_FAULT_MODULES:-}" ]; then
+        TEST_RUN_CLEANUP_LOG_SEQUENCE=$((${TEST_RUN_CLEANUP_LOG_SEQUENCE:-0} + 1))
+        cleanup_label="cleanup-$TEST_RUN_CLEANUP_LOG_SEQUENCE"
+        cleanup_mark=$(kernel_log_mark) || cleanup_mark=""
+    fi
+    if ! managed_timeout_cancel_bounded 2; then
+        test_result_record FAIL "Managed command cleanup incomplete, restoration deferred"
+        failed=1
+    fi
+    for pid in $TEST_RUN_LOAD_PIDS; do
+        if ! kill_process "$pid"; then
+            remaining="$remaining $pid"
+            test_result_record FAIL "Owned workload PID=$pid could not be stopped before restoration"
+            failed=1
+        fi
+    done
+    TEST_RUN_LOAD_PIDS="${remaining# }"
+    if [ "$failed" -eq 0 ] && [ -n "$TEST_RUN_CLEANUP" ]; then
+        if "$TEST_RUN_CLEANUP"; then
+            TEST_RUN_CLEANUP=""
+        else
+            test_result_record FAIL "State restoration failed, artifacts=$TEST_RUN_DIR"
+            failed=1
+        fi
+    fi
+    if [ -n "$cleanup_label" ]; then
+        test_kernel_window_check "$cleanup_mark" "$cleanup_label" "$TEST_RUN_CLEANUP_FAULT_MODULES" ||
+            evidence_failed=1
+    fi
+    [ "$failed" -eq 0 ] && [ "$evidence_failed" -eq 0 ]
+}
+
+# test_run_finish [PASS|FAIL|SKIP] [message]
+# Restore state before choosing the final shared PASS/FAIL/SKIP result.
+# shellcheck disable=SC2120 # Optional status/message are supplied by sourced runners.
+test_run_finish() {
+    if [ "$#" -gt 0 ]; then
+        test_result_record "$1" "$2"
+    fi
+    test_run_cleanup
+    TEST_RUN_FINISHED=1
+    if [ "$TEST_RESULT_FAIL_COUNT" -eq 0 ] && [ "$TEST_RUN_VALIDATED" -eq 0 ]; then
+        # The default SKIP line repeats the first recorded prerequisite reason.
+        if [ -n "${TEST_RESULT_FIRST_SKIP:-}" ]; then
+            test_result_finish SKIP
+        fi
+        test_result_finish SKIP "$TESTNAME SKIP: no selected functional validation completed, see prerequisite messages"
+    fi
+    test_result_finish
+}
+
+# test_run_interrupt
+# Mark interruptions as failures, restore owned state, and publish the result.
+test_run_interrupt() {
+    trap '' INT TERM
+    test_result_record FAIL "Test interrupted before validation completed"
+    # shellcheck disable=SC2119 # Interrupts finalize counters without CLI arguments.
+    test_run_finish
+}
+
+# test_run_exit <exit-status>
+# Preserve failed early exits and the repository's stdout capture cleanup.
+test_run_exit() {
+    local status="$1" unexpected=0
+    trap - EXIT
+    if [ "$TEST_RUN_FINISHED" -ne 1 ]; then
+        test_run_cleanup
+        test_result_record FAIL "Unexpected exit before validation completed, status=$status"
+        TEST_RUN_FINISHED=1
+        unexpected=1
+    fi
+    # Retry pending cleanup once on final exit, without clearing earlier FAIL.
+    if [ -n "$TEST_RUN_CLEANUP$TEST_RUN_LOAD_PIDS${MANAGED_TIMEOUT_CMD_PID:-}${MANAGED_TIMEOUT_WATCHER_PID:-}" ]; then
+        test_run_cleanup || true
+    fi
+    if [ "$unexpected" -eq 1 ]; then
+        # Finalization exits, keep the parent alive for stdout capture cleanup.
+        (test_result_finish)
+    fi
+    if [ "${__RUN_STDOUT_ACTIVE:-0}" = 1 ]; then
+        # Repository bootstrap API, retain its externally defined name.
+        _runner_stdout_cleanup
+    fi
+    if [ "$unexpected" -eq 1 ]; then
+        exit 0
+    fi
+}
+
+# test_kernel_window_check <mark> <label> <fault-module-regex> [error-regex]
+# Judge the kernel log logged since kernel_log_mark printed <mark>, saved as
+# $TEST_RUN_DIR/<label>.kernel.log, with kernel_log_window_faults. Fault
+# blocks attributed to <fault-module-regex> and lines matching <error-regex>
+# record FAIL. Other fault blocks belong to drivers the test does not
+# exercise, so they are logged as a warning only. Pass "." as the module
+# regex to judge every fault, for a window whose faults are the test's own
+# effect. An empty <mark> or an unreadable log records SKIP.
+# Returns 0 for a clean window, 1 for attributed faults, 2 when unavailable.
+test_kernel_window_check() {
+    local log="$TEST_RUN_DIR/$2.kernel.log" status=0
+    if [ -z "$1" ]; then
+        test_result_record SKIP "Kernel log window $2 has no start mark, the kernel log was unreadable, no fault verdict"
+        return 2
+    fi
+    log_info "[KERNEL-WINDOW] $2 attributes faults of modules matching: $3${4:+, and lines matching: $4}"
+    kernel_log_window_faults "$1" "$log" "$3" "${4:-}" || status=$?
+    case "$status" in
+        0)
+            log_file_with_label_escaped KERNEL-FAULT "$log.faults" 30
+            test_result_record FAIL "Kernel faults of the tested drivers during $2: $({ grep -m 1 -E 'WARNING:|BUG:|Oops|panic|Unable to handle|crash detected|fatal error|watchdog' "$log.faults" || head -n 1 "$log.faults"; } | cut -c1-160), artifact=$log.faults"
+            return 1
+            ;;
+        2)
+            test_result_record SKIP "Kernel log of window $2 is unreadable, no fault verdict, artifact=$log"
+            return 2
+            ;;
+    esac
+    if [ "$3" != . ] && kernel_log_filter_faults "$log" . >"$log.other" 2>/dev/null &&
+        [ -s "$log.other" ]; then
+        log_warn "Kernel faults of other drivers during $2 are not attributed to this test, artifact=$log.other"
+        log_file_with_label_escaped KERNEL-OTHER "$log.other" 10
+    fi
+    test_result_record PASS "No kernel faults of the tested drivers during $2"
 }

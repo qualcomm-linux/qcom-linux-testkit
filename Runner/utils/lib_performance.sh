@@ -6215,22 +6215,78 @@ cpufreq_stress_policy() (
     exit 0
 )
 
-# cpufreq_conc_worker <role> <policy-path> <result-file> <end-epoch>
-# One client until <end-epoch>, roles gov, lim or rd. Writes
-# "ops=<n> errors=<n> first=<msg>" to the result file. Return 0 clean, 1 error
-# or no ops, 5 role not exercisable. Restores nothing.
+# cpufreq_schedutil_attr <policy-path> <attribute>
+# Print the path of the schedutil tunable <attribute> of a policy: the
+# per-policy one (<policy>/schedutil/<attribute>), else the global one of a
+# driver without CPUFREQ_HAVE_GOVERNOR_PER_POLICY
+# (<policy>/../schedutil/<attribute>). The tunables exist only while
+# schedutil governs the policy. Read-only. Returns 1, printing the
+# per-policy path, when neither exists.
+cpufreq_schedutil_attr() {
+    if [ -e "$1/schedutil/$2" ] || [ ! -e "${1%/*}/schedutil/$2" ]; then
+        printf '%s\n' "$1/schedutil/$2"
+        [ -e "$1/schedutil/$2" ]
+        return
+    fi
+    printf '%s\n' "${1%/*}/schedutil/$2"
+}
+
+# cpufreq_conc_worker <role> <policy-path> <result-file> <end-epoch> [hotplug-cpus] [go-file] [dwell-ms] [write-timeout-s] [limits-held]
+# One client until <end-epoch>, roles gov, lim or rd, and in a hotplug run
+# also hp (take [hotplug-cpus], space or comma separated, offline and back
+# online, [dwell-ms] apart, default 100), rl (schedutil rate_limit_us
+# writes) and st (cpufreq_stats reset and reads). With [hotplug-cpus] the
+# policy is inactive whenever all its CPUs are offline, and the cpufreq core
+# then answers every policy attribute with EBUSY (cpufreq.c show() and
+# store()): such an answer is counted as busy instead of an error. The
+# schedutil tunables directory of the rl role goes away whenever the
+# governor exits, on a governor switch by a gov client or when the policy
+# goes inactive (cpufreq_exit_governor() -> sugov_exit() ->
+# gov_attr_set_put() drops its kobject): a write then fails with ENOENT
+# (opened after the removal), ENODEV (kernfs, opened before it) or EACCES
+# (the directory exists while its attribute is not yet created or already
+# removed, and the O_CREAT open of the shell or dd finds no ->create in the
+# kernfs directory: lookup_open() in fs/namei.c), counted as removed when
+# running as root, and with EBUSY while the last policy detaches
+# (governor_store() with usage_count 0), counted as busy; any other errno,
+# or no accepted write at all, is an error. A hotplug write that does not
+# return within [write-timeout-s] (default 20) is an error. The client
+# starts once [go-file] exists, waiting up to 5 s for it, after reading the
+# policy's limits. Writes "ops=<n> errors=<n> busy=<n> inactive=<n>
+# start_cs=<cs> end_cs=<cs> max_hotplug_ms=<ms> removed=<n> first=<msg>"
+# to the result file, inactive being the hp cycles that left the policy
+# without an online CPU and the times /proc/uptime in 1/100 s.
+# A non-empty [limits-held], the cpufreq cooling devices active when the
+# run saved the policy, keeps the lim role from running: scaling_max_freq
+# then reads their cap, not the user limit, so the limits must not be
+# written. Return 0 clean, 1 error or no ops, 5 role not exercisable. An hp
+# client brings its CPUs back online when it ends; nothing else is
+# restored.
 cpufreq_conc_worker() (
     ccw_role=$1
     ccw_policy=$2
     ccw_out=$3
     ccw_end=$4
+    ccw_hp=$(printf '%s\n' "${5:-}" | tr ',' ' ')
+    ccw_go=${6:-}
+    ccw_dwell=${7:-100}
+    ccw_wto=${8:-20}
+    ccw_held=${9:-}
+    ccw_errf="$ccw_out.err"
     ccw_ops=0
     ccw_err=0
+    ccw_busy=0
+    ccw_inactive=0
+    ccw_removed=0
+    ccw_uid=$(id -u 2>/dev/null || echo unknown)
+    ccw_rl_ok=0
+    ccw_maxms=0
     ccw_first=""
     ccw_imin=$(cpufreq_khz_attr "$ccw_policy" cpuinfo_min_freq) || exit 1
     ccw_imax=$(cpufreq_khz_attr "$ccw_policy" cpuinfo_max_freq) || exit 1
     ccw_max0=$(cpufreq_khz_attr "$ccw_policy" scaling_max_freq) || exit 1
     ccw_govs=$(cat "$ccw_policy/scaling_available_governors") || exit 1
+    ccw_rel=$(cat "$ccw_policy/related_cpus") || exit 1
     ccw_flist=$(cat "$ccw_policy/scaling_available_frequencies" 2>/dev/null || true)
     ccw_pick=""
     for ccw_g in $ccw_govs; do
@@ -6241,57 +6297,184 @@ cpufreq_conc_worker() (
     for ccw_g in $ccw_pick; do ccw_np=$((ccw_np + 1)); done
     ccw_nf=0
     for ccw_f in $ccw_flist; do ccw_nf=$((ccw_nf + 1)); done
-    if [ "$ccw_role" = gov ] && [ "$ccw_np" -lt 2 ]; then
-        echo "ops=0 errors=0 first=not exercised: fewer than two non-userspace governors" >"$ccw_out"
-        exit 5
-    fi
-    if [ "$ccw_role" = lim ] && [ "$ccw_nf" -lt 2 ]; then
-        echo "ops=0 errors=0 first=not exercised: fewer than two table frequencies" >"$ccw_out"
+    ccw_skip=""
+    case "$ccw_role" in
+        gov) [ "$ccw_np" -ge 2 ] || ccw_skip="fewer than two non-userspace governors" ;;
+        lim)
+            if [ -n "$ccw_held" ]; then
+                ccw_skip="cpufreq cooling $ccw_held held a cap when the policy was saved, its limits are not written"
+            elif [ "$ccw_nf" -lt 2 ]; then
+                ccw_skip="fewer than two table frequencies"
+            fi
+            ;;
+        hp) [ -n "$ccw_hp" ] || ccw_skip="no hot-pluggable CPU of the policy" ;;
+        rl) case " $ccw_govs " in *" schedutil "*) ;; *) ccw_skip="no schedutil governor" ;; esac ;;
+        st) [ -d "$ccw_policy/stats" ] || ccw_skip="no cpufreq_stats (CONFIG_CPU_FREQ_STAT)" ;;
+    esac
+    if [ -n "$ccw_skip" ]; then
+        echo "ops=0 errors=0 first=not exercised: $ccw_skip" >"$ccw_out"
         exit 5
     fi
     ccw_bad() {
         ccw_err=$((ccw_err + 1))
         [ -n "$ccw_first" ] || ccw_first=$1
     }
+    # ccw_note <errno-text> <message>: an EBUSY answer while a hotplug client
+    # may hold the policy inactive is busy, anything else an error.
+    ccw_note() {
+        if [ -n "$ccw_hp" ] && [ "$1" = "Device or resource busy" ]; then
+            ccw_busy=$((ccw_busy + 1))
+            return 0
+        fi
+        ccw_bad "$2${1:+ ($1)}"
+    }
+    # ccw_hotplug <0|1>: write all hotplug CPUs of the policy with
+    # cpu_hotplug_timed_write_list; an offline refused with EBUSY is busy.
+    ccw_hotplug() {
+        ccw_rc=0
+        ccw_line=$(cpu_hotplug_timed_write_list "$1" "$ccw_hp" "$ccw_out" "$ccw_wto") || ccw_rc=$?
+        ccw_n=$(printf '%s\n' "$ccw_line" | sed -n 's/^writes=\([0-9]*\).*/\1/p')
+        ccw_b=$(printf '%s\n' "$ccw_line" | sed -n 's/.* busy=\([0-9]*\).*/\1/p')
+        ccw_ms=$(printf '%s\n' "$ccw_line" | sed -n 's/.* max_ms=\([0-9]*\).*/\1/p')
+        ccw_ops=$((ccw_ops + ${ccw_n:-0}))
+        ccw_busy=$((ccw_busy + ${ccw_b:-0}))
+        [ "${ccw_ms:-0}" -le "$ccw_maxms" ] || ccw_maxms=$ccw_ms
+        case "$ccw_rc" in
+            0|3) ;;
+            *) ccw_bad "$(printf '%s\n' "$ccw_line" | sed -n 's/.* failed=//p')" ;;
+        esac
+    }
+    if [ "$ccw_role" = hp ]; then
+        ccw_x=0
+        trap 'ccw_x=$?
+            trap - 0
+            for ccw_c in $ccw_hp; do
+                [ "$(cpu_hotplug_read_state "$ccw_c")" = 1 ] || cpu_hotplug_restore_best_effort "$ccw_c"
+            done
+            exit "$ccw_x"' 0
+        trap 'exit 1' HUP INT TERM
+    fi
+    ccw_dwell_s=$(awk -v ms="$ccw_dwell" 'BEGIN { printf "%.3f", ms / 1000 }')
+    if [ -n "$ccw_go" ]; then
+        ccw_w=0
+        while [ ! -e "$ccw_go" ] && [ "$ccw_w" -lt 100 ]; do
+            sleep 0.05 2>/dev/null || sleep 1
+            ccw_w=$((ccw_w + 1))
+        done
+    fi
+    ccw_start=$(awk '{ printf "%d", $1 * 100 }' /proc/uptime 2>/dev/null)
     while [ "$(date +%s)" -lt "$ccw_end" ]; do
         case "$ccw_role" in
             gov)
                 for ccw_g in $ccw_pick; do
                     # Two writers share the policy, so readback may show the
                     # other writer's value: only the write status is asserted.
-                    cpufreq_try_write "$ccw_policy/scaling_governor" "$ccw_g" || ccw_bad "governor $ccw_g write rejected"
+                    sysfs_attr_write "$ccw_policy/scaling_governor" "$ccw_g" "$ccw_errf" ||
+                        ccw_note "$(cat "$ccw_errf" 2>/dev/null)" "governor $ccw_g write rejected"
                     ccw_ops=$((ccw_ops + 1))
                 done
                 ;;
             lim)
                 for ccw_f in $ccw_flist; do
-                    if [ "$ccw_f" -ge "$(cat "$ccw_policy/scaling_min_freq")" ] && [ "$ccw_f" -le "$ccw_max0" ]; then
-                        cpufreq_try_write "$ccw_policy/scaling_max_freq" "$ccw_f" || ccw_bad "scaling_max_freq=$ccw_f rejected"
+                    ccw_min=$(cat "$ccw_policy/scaling_min_freq" 2>/dev/null)
+                    if ! is_unsigned_number "$ccw_min"; then
+                        [ -z "$ccw_hp" ] || ccw_busy=$((ccw_busy + 1))
+                        continue
+                    fi
+                    if [ "$ccw_f" -ge "$ccw_min" ] && [ "$ccw_f" -le "$ccw_max0" ]; then
+                        sysfs_attr_write "$ccw_policy/scaling_max_freq" "$ccw_f" "$ccw_errf" ||
+                            ccw_note "$(cat "$ccw_errf" 2>/dev/null)" "scaling_max_freq=$ccw_f rejected"
                         ccw_ops=$((ccw_ops + 1))
                     fi
                 done
-                cpufreq_try_write "$ccw_policy/scaling_max_freq" "$ccw_max0" || ccw_bad "scaling_max_freq restore rejected"
+                sysfs_attr_write "$ccw_policy/scaling_max_freq" "$ccw_max0" "$ccw_errf" ||
+                    ccw_note "$(cat "$ccw_errf" 2>/dev/null)" "scaling_max_freq restore rejected"
                 ccw_ops=$((ccw_ops + 1))
                 ;;
             rd)
-                ccw_v=$(cat "$ccw_policy/scaling_cur_freq" 2>/dev/null)
-                if ! is_unsigned_number "$ccw_v" || [ "$ccw_v" -lt "$((ccw_imin * 95 / 100))" ] || [ "$ccw_v" -gt "$((ccw_imax * 105 / 100))" ]; then
-                    ccw_bad "scaling_cur_freq read '$ccw_v' outside $ccw_imin..$ccw_imax"
-                fi
-                ccw_v=$(cat "$ccw_policy/scaling_max_freq" 2>/dev/null)
-                if ! is_unsigned_number "$ccw_v" || [ "$ccw_v" -lt "$ccw_imin" ] || [ "$ccw_v" -gt "$ccw_imax" ]; then
-                    ccw_bad "scaling_max_freq read '$ccw_v' outside $ccw_imin..$ccw_imax"
-                fi
-                ccw_v=$(cat "$ccw_policy/scaling_governor" 2>/dev/null)
-                case " $ccw_govs " in
-                    *" $ccw_v "*) ;;
-                    *) ccw_bad "scaling_governor read '$ccw_v' not an available governor" ;;
-                esac
-                ccw_ops=$((ccw_ops + 3))
+                for ccw_a in scaling_cur_freq scaling_max_freq scaling_governor; do
+                    ccw_ops=$((ccw_ops + 1))
+                    if ! ccw_v=$(sysfs_attr_read_error "$ccw_policy/$ccw_a" "$ccw_errf"); then
+                        ccw_note "$(cat "$ccw_errf" 2>/dev/null)" "$ccw_a read failed"
+                        continue
+                    fi
+                    case "$ccw_a" in
+                        scaling_cur_freq)
+                            if ! is_unsigned_number "$ccw_v" || [ "$ccw_v" -lt "$((ccw_imin * 95 / 100))" ] || [ "$ccw_v" -gt "$((ccw_imax * 105 / 100))" ]; then
+                                ccw_bad "scaling_cur_freq read '$ccw_v' outside $ccw_imin..$ccw_imax"
+                            fi
+                            ;;
+                        scaling_max_freq)
+                            if ! is_unsigned_number "$ccw_v" || [ "$ccw_v" -lt "$ccw_imin" ] || [ "$ccw_v" -gt "$ccw_imax" ]; then
+                                ccw_bad "scaling_max_freq read '$ccw_v' outside $ccw_imin..$ccw_imax"
+                            fi
+                            ;;
+                        *)
+                            case " $ccw_govs " in
+                                *" $ccw_v "*) ;;
+                                *) ccw_bad "scaling_governor read '$ccw_v' not an available governor" ;;
+                            esac
+                            ;;
+                    esac
+                done
+                ;;
+            hp)
+                ccw_hotplug 0
+                ccw_left=0
+                for ccw_c in $ccw_rel; do
+                    [ "$(cpu_hotplug_read_state "$ccw_c")" = 0 ] || ccw_left=1
+                done
+                [ "$ccw_left" -eq 1 ] || ccw_inactive=$((ccw_inactive + 1))
+                sleep "$ccw_dwell_s" 2>/dev/null || sleep 1
+                ccw_hotplug 1
+                sleep "$ccw_dwell_s" 2>/dev/null || sleep 1
+                ;;
+            rl)
+                for ccw_v in 0 500 2000 10000; do
+                    ccw_ops=$((ccw_ops + 1))
+                    ccw_rl=$(cpufreq_schedutil_attr "$ccw_policy" rate_limit_us) || :
+                    if sysfs_attr_write "$ccw_rl" "$ccw_v" "$ccw_errf"; then
+                        ccw_rl_ok=$((ccw_rl_ok + 1))
+                        continue
+                    fi
+                    # The errno, not a later existence check: the governor
+                    # may be back by then.
+                    # EACCES for root is the O_CREAT open of an attribute
+                    # missing from the tunables directory while the kobject
+                    # is created or torn down; the post-restore readback
+                    # still FAILs a tunable that stays unwritable.
+                    case "$(cat "$ccw_errf" 2>/dev/null)" in
+                        "No such file or directory" | "No such device") ccw_removed=$((ccw_removed + 1)) ;;
+                        "Permission denied") if [ "$ccw_uid" = 0 ]; then ccw_removed=$((ccw_removed + 1)); else ccw_bad "rate_limit_us=$ccw_v rejected (Permission denied, not running as root)"; fi ;;
+                        "Device or resource busy") ccw_busy=$((ccw_busy + 1)) ;;
+                        *) ccw_bad "rate_limit_us=$ccw_v rejected ($(cat "$ccw_errf" 2>/dev/null))" ;;
+                    esac
+                done
+                ;;
+            st)
+                ccw_ops=$((ccw_ops + 1))
+                sysfs_attr_write "$ccw_policy/stats/reset" 1 "$ccw_errf" ||
+                    ccw_note "$(cat "$ccw_errf" 2>/dev/null)" "stats/reset write rejected"
+                for ccw_a in total_trans time_in_state trans_table; do
+                    ccw_ops=$((ccw_ops + 1))
+                    if ! ccw_v=$(sysfs_attr_read_error "$ccw_policy/stats/$ccw_a" "$ccw_errf"); then
+                        # trans_table fails with EFBIG once it exceeds a page.
+                        [ "$ccw_a" = trans_table ] && [ "$(cat "$ccw_errf" 2>/dev/null)" = "File too large" ] && continue
+                        ccw_note "$(cat "$ccw_errf" 2>/dev/null)" "stats/$ccw_a read failed"
+                        continue
+                    fi
+                    if [ "$ccw_a" = total_trans ] && ! is_unsigned_number "$ccw_v"; then
+                        ccw_bad "stats/total_trans read '$ccw_v', not a count"
+                    fi
+                done
                 ;;
         esac
     done
-    echo "ops=$ccw_ops errors=$ccw_err first=$ccw_first" >"$ccw_out"
+    ccw_stop=$(awk '{ printf "%d", $1 * 100 }' /proc/uptime 2>/dev/null)
+    if [ "$ccw_role" = rl ] && [ "$ccw_ops" -gt 0 ] && [ "$ccw_rl_ok" -eq 0 ]; then
+        ccw_bad "no rate_limit_us write was accepted in $ccw_ops attempts ($ccw_removed with the tunable removed, $ccw_busy busy)"
+    fi
+    echo "ops=$ccw_ops errors=$ccw_err busy=$ccw_busy inactive=$ccw_inactive start_cs=${ccw_start:-0} end_cs=${ccw_stop:-0} max_hotplug_ms=$ccw_maxms removed=$ccw_removed first=$ccw_first" >"$ccw_out"
     if [ "$ccw_ops" -eq 0 ]; then
         echo "no operation completed before the end time" >>"$ccw_out"
         exit 1
@@ -6299,13 +6482,38 @@ cpufreq_conc_worker() (
     [ "$ccw_err" -eq 0 ]
 )
 
-# cpufreq_concurrency_run <evidence-directory> <duration-seconds> <loaders>
+# cpufreq_concurrency_run <evidence-directory> <duration-seconds> <loaders> [hotplug-dwell-ms] [write-timeout-s]
 # Overlap per policy governor, limit and reader clients plus busy loops, wait
-# for every PID and restore. Return 0 PASS, 1 FAIL, 4 SKIP (<2 governors).
+# for every PID and restore. The clients of a policy are the roles of
+# CPUFREQ_CONC_ROLES (default "gov gov lim rd rd"), see cpufreq_conc_worker.
+# They start together once all are running and stop at a shared deadline.
+# [hotplug-dwell-ms] makes it a hotplug run: an hp role of a policy takes
+# its online, hot-pluggable CPUs other than CPU0 (cpufreq_policy_hotplug_cpus,
+# saved in <policy>.hp) offline and online with that dwell, and every client
+# of that policy accepts the EBUSY of an inactive policy. Those CPUs are
+# brought back online before the limits, the governor and a schedutil
+# rate_limit_us saved before the run (<policy>.rl) are restored; a policy
+# that runs schedutil after the restore but has no rate_limit_us, or does
+# not read the saved value back, prints a FAIL line. When the roles have
+# an rl client but no gov client, a policy not on schedutil is switched to
+# it before the clients start, so the tunables the rl client writes exist;
+# its saved governor is restored. Each
+# policy is saved with cpufreq_policy_save in <evidence-directory>/save and
+# restored with cpufreq_saved_policies_restore, which writes a limit back
+# only while it reads a value the run left there. Before the clients start,
+# the user maximum of each policy is set to cpuinfo_max_freq and checked
+# with cpufreq_policy_saved_max_check, so a firmware cap held at the save is
+# not restored as the user limit. A policy with an active cpufreq cooling
+# device at the save gets no lim client and none of its limits is
+# restored, only its governor, since its scaling_max_freq reads the
+# cooling cap, not the user limit.
+# Return 0 PASS, 1 FAIL, 4 SKIP (<2 governors).
 cpufreq_concurrency_run() (
     ccr_ev=$1
     ccr_dur=$2
     ccr_loaders=$3
+    ccr_dwell=${4:-}
+    ccr_wto=${5:-20}
     ccr_list=""
     ccr_pids=""
     ccr_lpids=""
@@ -6322,11 +6530,40 @@ cpufreq_concurrency_run() (
         done
         [ "$ccr_n" -ge 2 ] || continue
         ccr_name=${ccr_p##*/}
-        printf '%s %s %s\n' "$(cat "$ccr_p/scaling_governor")" "$(cat "$ccr_p/scaling_min_freq")" "$(cat "$ccr_p/scaling_max_freq")" >"$ccr_ev/$ccr_name.orig" || exit 1
+        cpufreq_policy_save "$ccr_p" "$ccr_ev/save/$ccr_name" >/dev/null || exit 1
+        if [ -f "$ccr_ev/save/$ccr_name/cooling" ]; then
+            # No lim client, and scaling_max_freq reads the cooling cap:
+            # no limit is restored, only the governor.
+            cpufreq_policy_written "$ccr_ev/save/$ccr_name" "" "" || exit 1
+        else
+            # Governor clients change the governor, lim clients the user
+            # maximum, to a table frequency or back to the one they read
+            # when they start; the run first sets it to cpuinfo_max_freq.
+            cpufreq_policy_written "$ccr_ev/save/$ccr_name" "" \
+                "$(cat "$ccr_p/scaling_max_freq") $(cat "$ccr_p/cpuinfo_max_freq") $(cat "$ccr_p/scaling_available_frequencies" 2>/dev/null)" || exit 1
+        fi
+        rm -f "$ccr_ev/$ccr_name.hp" "$ccr_ev/$ccr_name.rl"
+        if [ -n "$ccr_dwell" ]; then
+            cpufreq_policy_hotplug_cpus "$ccr_p" >"$ccr_ev/$ccr_name.hp" 2>/dev/null || [ "$?" -eq 1 ] || : >"$ccr_ev/$ccr_name.hp"
+        fi
         ccr_list="$ccr_list $ccr_p"
     done
     [ -n "$ccr_list" ] || exit 4
     ccr_rc=0
+    # ccr_online: bring back every CPU a hotplug client of the run owns.
+    ccr_online() {
+        for ccr_p in $ccr_list; do
+            [ -s "$ccr_ev/${ccr_p##*/}.hp" ] || continue
+            # shellcheck disable=SC2013 # One line of CPU numbers.
+            for ccr_c in $(cat "$ccr_ev/${ccr_p##*/}.hp"); do
+                [ "$(cpu_hotplug_read_state "$ccr_c")" = 1 ] || cpu_hotplug_restore_best_effort "$ccr_c"
+                [ "$(cpu_hotplug_read_state "$ccr_c")" = 1 ] || {
+                    echo "FAIL CPU$ccr_c could not be brought back online"
+                    ccr_rc=1
+                }
+            done
+        done
+    }
     # ccr_restore: stop loaders and restore every policy to its saved state.
     ccr_restore() {
         for ccr_e in $ccr_pids; do
@@ -6339,14 +6576,71 @@ cpufreq_concurrency_run() (
             wait "$ccr_lp" 2>/dev/null
         done
         ccr_lpids=""
-        for ccr_p in $ccr_list; do
-            read -r ccr_og ccr_omin ccr_omax <"$ccr_ev/${ccr_p##*/}.orig" || { ccr_rc=1; continue; }
-            cpufreq_set_limits "$ccr_p" "$ccr_omin" "$ccr_omax" || ccr_rc=1
-            cpufreq_write "$ccr_p/scaling_governor" "$ccr_og" || ccr_rc=1
-        done
+        [ -z "$ccr_dwell" ] || ccr_online
+        cpufreq_saved_policies_restore "$ccr_ev/save" || ccr_rc=1
+        # A policy back on schedutil must have its tunables again, and the
+        # saved rate_limit_us must read back once written (checked once,
+        # the exit trap restores again).
+        if [ -z "$ccr_rl_done" ]; then
+            for ccr_p in $ccr_list; do
+                [ -s "$ccr_ev/${ccr_p##*/}.rl" ] || continue
+                [ "$(cat "$ccr_p/scaling_governor" 2>/dev/null)" = schedutil ] || continue
+                ccr_v=$(cat "$ccr_ev/${ccr_p##*/}.rl")
+                if ! ccr_rlp=$(cpufreq_schedutil_attr "$ccr_p" rate_limit_us); then
+                    echo "FAIL ${ccr_p##*/} runs schedutil after the race but its tunables directory is gone ($ccr_rlp missing), rate_limit_us $ccr_v was not restored"
+                    ccr_rc=1
+                elif ! cpufreq_write "$ccr_rlp" "$ccr_v"; then
+                    echo "FAIL ${ccr_p##*/} rate_limit_us $ccr_v could not be written back to $ccr_rlp (reads '$(cat "$ccr_rlp" 2>/dev/null)')"
+                    ccr_rc=1
+                fi
+            done
+        fi
+        ccr_rl_done=1
     }
+    ccr_rl_done=""
     trap 'ccr_restore; trap - 0; exit "$ccr_rc"' 0
     trap 'ccr_rc=1; exit 1' HUP INT TERM
+    ccr_roles=${CPUFREQ_CONC_ROLES:-gov gov lim rd rd}
+    case " $ccr_roles " in
+        *" rl "*)
+            for ccr_p in $ccr_list; do
+                ccr_name=${ccr_p##*/}
+                ccr_g=$(cat "$ccr_p/scaling_governor" 2>/dev/null)
+                # Without a gov client nothing selects schedutil, and its
+                # tunables exist only under it: select it for the rl client.
+                # The saved governor is restored at the end.
+                case " $ccr_roles :: $(cat "$ccr_p/scaling_available_governors") " in
+                    *" gov "*) ;;
+                    *" schedutil "*)
+                        if [ "$ccr_g" != schedutil ]; then
+                            if cpufreq_write "$ccr_p/scaling_governor" schedutil; then
+                                echo "$ccr_name governor $ccr_g -> schedutil for the rl client, no gov client in the roles"
+                            else
+                                echo "FAIL $ccr_name schedutil could not be selected for the rl client (scaling_governor reads '$(cat "$ccr_p/scaling_governor" 2>/dev/null)')"
+                                ccr_rc=1
+                                exit 1
+                            fi
+                        fi
+                        ;;
+                esac
+                cat "$(cpufreq_schedutil_attr "$ccr_p" rate_limit_us)" >"$ccr_ev/$ccr_name.rl" 2>/dev/null || rm -f "$ccr_ev/$ccr_name.rl"
+            done
+            ;;
+    esac
+    # A saved maximum below cpuinfo_max_freq that still holds with the user
+    # limit at the top is a firmware cap, not the user limit: it must not
+    # be restored as one.
+    for ccr_p in $ccr_list; do
+        ccr_name=${ccr_p##*/}
+        [ ! -f "$ccr_ev/save/$ccr_name/cooling" ] || continue
+        cpufreq_write "$ccr_p/scaling_max_freq" "$(cat "$ccr_p/cpuinfo_max_freq")" || {
+            ccr_rc=1
+            exit 1
+        }
+        cpufreq_policy_saved_max_check "$ccr_ev/save/$ccr_name" || true
+    done
+    ccr_go="$ccr_ev/go"
+    rm -f "$ccr_go"
     ccr_end=$(( $(date +%s) + ccr_dur ))
     ccr_i=0
     while [ "$ccr_i" -lt "$ccr_loaders" ]; do
@@ -6354,16 +6648,24 @@ cpufreq_concurrency_run() (
         ccr_lpids="$ccr_lpids $!"
         ccr_i=$((ccr_i + 1))
     done
-    echo "concurrency policies=[$ccr_list ] duration=${ccr_dur}s loaders=$ccr_loaders"
+    ccr_hpdesc=""
+    for ccr_p in $ccr_list; do
+        [ -s "$ccr_ev/${ccr_p##*/}.hp" ] && ccr_hpdesc="$ccr_hpdesc ${ccr_p##*/}:$(tr ' ' ',' <"$ccr_ev/${ccr_p##*/}.hp")"
+    done
+    echo "concurrency policies=[$ccr_list ] duration=${ccr_dur}s loaders=$ccr_loaders${ccr_dwell:+ hotplug=[$ccr_hpdesc ] dwell_ms=$ccr_dwell write_timeout_s=$ccr_wto}"
     for ccr_p in $ccr_list; do
         ccr_name=${ccr_p##*/}
-        for ccr_role in ${CPUFREQ_CONC_ROLES:-gov gov lim rd rd}; do
+        ccr_hp=""
+        [ -z "$ccr_dwell" ] || ccr_hp=$(cat "$ccr_ev/$ccr_name.hp" 2>/dev/null)
+        for ccr_role in $ccr_roles; do
             ccr_k=$((ccr_k + 1))
             ccr_tag="$ccr_name.$ccr_role.$ccr_k"
-            cpufreq_conc_worker "$ccr_role" "$ccr_p" "$ccr_ev/$ccr_tag.res" "$ccr_end" &
+            cpufreq_conc_worker "$ccr_role" "$ccr_p" "$ccr_ev/$ccr_tag.res" "$ccr_end" "$ccr_hp" "$ccr_go" "${ccr_dwell:-100}" "$ccr_wto" \
+                "$(cat "$ccr_ev/save/$ccr_name/cooling" 2>/dev/null)" &
             ccr_pids="$ccr_pids $!:$ccr_tag"
         done
     done
+    : >"$ccr_go"
     for ccr_e in $ccr_pids; do
         wait "${ccr_e%%:*}"
         ccr_wrc=$?
@@ -6378,6 +6680,7 @@ cpufreq_concurrency_run() (
     # Contention outcome: every policy still holds a valid governor.
     ccr_pids=""
     echo "roles_not_exercised=$ccr_skipped"
+    [ -z "$ccr_dwell" ] || ccr_online
     for ccr_p in $ccr_list; do
         ccr_g=$(cat "$ccr_p/scaling_governor")
         ccr_av=$(cat "$ccr_p/scaling_available_governors")
@@ -7171,4 +7474,656 @@ cpufreq_stats_transition_check() {
             exit bad
         }
     '
+}
+
+# ---------- CPU policy feedback and batch hotplug helpers ----------
+# cpu_policy_limit_evidence <policy>
+# Print one line with the policy's current scaling and cpuinfo frequency
+# limits and governor, the evidence behind a rejected limit write. Read-only.
+cpu_policy_limit_evidence() {
+    printf 'policy=%s' "${1##*/}"
+    for cple_attr in scaling_min_freq scaling_max_freq cpuinfo_min_freq cpuinfo_max_freq scaling_governor; do
+        printf ' %s=%s' "$cple_attr" "$(cat "$1/$cple_attr" 2>/dev/null || printf unreadable)"
+    done
+    printf '\n'
+}
+
+# cpu_allowed_cpus
+# Print, one per line, the runtime-online CPUs that the current process's
+# Cpus_allowed_list permits. Returns 1 when the affinity list is unreadable.
+cpu_allowed_cpus() (
+    allowed=$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' /proc/self/status)
+    [ -n "$allowed" ] || exit 1
+    cpu_list_common "$(get_online_cpus | tr '\n' ',')" "$allowed"
+)
+
+# cpu_set_frequency <policy> <frequency>
+# Select an image-supported frequency with the userspace governor. The
+# limits are first widened to the cpuinfo range through
+# cpufreq_policy_set_range, unless $TEST_RUN_DIR/policies/<policy>/cooling
+# exists: a cooling device held the policy's cap at the snapshot, so its
+# limits are left alone. The limits written are recorded as "<min> <max>"
+# (empty when none) in $TEST_RUN_DIR/policies/<policy>/changed before the
+# first write, for cpufreq_restore_policy_logged.
+# shellcheck disable=SC2016
+cpu_set_frequency() {
+    local saved="$TEST_RUN_DIR/policies/${1##*/}" low="" high=""
+    if [ ! -f "$saved/cooling" ]; then
+        low=$(cat "$1/cpuinfo_min_freq") || return 1
+        high=$(cat "$1/cpuinfo_max_freq") || return 1
+    fi
+    # Register before the first write so partial changes are restored too.
+    printf '%s %s\n' "$low" "$high" >"$saved/changed" || return 1
+    test_run_command "set-${1##*/}-$2" sh -c '
+        . "$1"
+        . "${1%/*}/lib_performance.sh"
+        if [ -n "$5" ] && ! cpufreq_policy_set_range "$2" "$5" "$4"; then
+            printf "limit widening failed: requested min=%s max=%s\n" "$5" "$4"
+            cpu_policy_limit_evidence "$2"
+            exit 1
+        fi
+        if ! printf "userspace\n" >"$2/scaling_governor" ||
+            ! printf "%s\n" "$3" >"$2/scaling_setspeed"; then
+            printf "userspace selection failed: requested=%s setspeed=%s\n" "$3" \
+                "$(cat "$2/scaling_setspeed" 2>/dev/null || printf unreadable)"
+            cpu_policy_limit_evidence "$2"
+            exit 1
+        fi
+    ' sh "$TOOLS/functestlib.sh" "$1" "$2" "$high" "$low"
+}
+
+# cpu_frequency_samples <policy> <cpu> <frequency> <label> <sample-count> <tolerance-percent> [attribute]
+# Wait for two in-tolerance observations of <policy>/<attribute> (default
+# scaling_cur_freq) with <cpu> busy, then read every requested measured
+# sample. Bound settling and measurement by TEST_RUN_TIMEOUT, retain evidence
+# and return 1 on invalid feedback without recording a testcase verdict.
+# shellcheck disable=SC2016
+cpu_frequency_samples() {
+    local policy="$1" cpu="$2" requested="$3" label="$4" source failed=0
+    local samples="$5" tolerance="$6"
+    source="$policy/${7:-scaling_cur_freq}"
+    if ! printf '%s' '' >"$TEST_RUN_DIR/$label-settling.log"; then
+        log_error "Cannot retain CPUFreq settling evidence under $TEST_RUN_DIR"
+        return 1
+    fi
+    if ! test_run_command --stdout-only "$label" taskset -c "$cpu" sh -c '
+        . "$7"
+        start=$(get_monotonic_seconds)
+        settled=0
+        while [ "$settled" -lt 2 ]; do
+            busy=0
+            while [ "$busy" -lt 10000 ]; do
+                busy=$((busy + 1))
+            done
+            value=$(cat "$1") || exit 1
+            elapsed=$(($(get_monotonic_seconds) - start))
+            printf "elapsed=%ss requested=%s observed=%s provider=%s\n" \
+                "$elapsed" "$3" "$value" "$1" >>"$6"
+            if ! is_decimal_in_range "$value" 1 100000000; then
+                printf "status=invalid-feedback\n" >>"$6"
+                exit 1
+            fi
+            if [ "$elapsed" -ge "$5" ]; then
+                printf "status=settling-deadline\n" >>"$6"
+                exit 1
+            fi
+            if awk -v value="$value" -v target="$3" -v tolerance="$4" \
+                "
+                BEGIN {
+                    difference = value - target
+                    if (difference < 0) difference = -difference
+                    exit difference * 100 > target * tolerance
+                }
+                "; then
+                settled=$((settled + 1))
+            else
+                settled=0
+            fi
+            sleep 0.2
+        done
+        printf "status=settled consecutive=%s elapsed=%ss\n" "$settled" "$elapsed" >>"$6"
+        sample=0
+        while [ "$sample" -lt "$2" ]; do
+            busy=0
+            while [ "$busy" -lt 10000 ]; do
+                busy=$((busy + 1))
+            done
+            cat "$1" || exit 1
+            sleep 0.2
+            sample=$((sample + 1))
+        done
+    ' sh "$source" "$samples" "$requested" "$tolerance" \
+        "$TEST_RUN_TIMEOUT" "$TEST_RUN_DIR/$label-settling.log" "$TOOLS/functestlib.sh"; then
+        log_file_with_label CPUFREQ-SETTLING "$TEST_RUN_DIR/$label-settling.log" 20
+        log_error "$label feedback did not settle or complete within ${TEST_RUN_TIMEOUT}s, inspect $TEST_RUN_DIR/$label-settling.log and $TEST_RUN_DIR/$label.log"
+        return 1
+    fi
+    log_file_with_label CPUFREQ-SETTLING "$TEST_RUN_DIR/$label-settling.log" 20
+    if ! awk -v target="$requested" -v tolerance="$tolerance" \
+        -v expected="$samples" '
+        {
+            count++
+            if ($0 !~ /^[0-9]+$/ || $1 <= 0 || $1 > 100000000) bad = 1
+            difference = $1 - target
+            if (difference < 0) difference = -difference
+            if (difference * 100 > target * tolerance) bad = 1
+        }
+        END { exit bad || count != expected }
+    ' "$TEST_RUN_DIR/$label.log"; then
+        failed=1
+    fi
+    if [ "$failed" -eq 0 ]; then
+        log_info "$label repeated feedback within ${tolerance}% of $requested kHz, provider=${source##*/}"
+    else
+        log_error "$label frequency feedback differs from request=$requested kHz, provider=${source##*/}"
+    fi
+    return "$failed"
+}
+
+# cpu_runtime_ratio_deviation <low-ticks> <high-ticks> <low-kHz> <high-kHz>
+# Print, in percent with two decimals, how far the runtime ratio of one
+# pinned workload at the low and high frequency differs from the frequency
+# ratio. Returns 1 for non-positive input.
+cpu_runtime_ratio_deviation() {
+    awk -v low="$1" -v high="$2" -v lo="$3" -v hi="$4" '
+        BEGIN {
+            if (low <= 0 || high <= 0 || lo <= 0 || hi <= 0) exit 1
+            expected = hi / lo
+            difference = low / high - expected
+            if (difference < 0) difference = -difference
+            printf "%.2f\n", difference * 100 / expected
+        }'
+}
+
+# cpu_frequency_log_scaled <log> <min-kHz> <max-kHz>
+# Return 0 when every line of <log> is a frequency within [min, max] and at
+# least one is above <min-kHz>, so the governor scaled up.
+cpu_frequency_log_scaled() {
+    awk -v minimum="$2" -v maximum="$3" '
+        /^[0-9]+$/ && $1 > minimum && $1 <= maximum { scaled = 1 }
+        !/^[0-9]+$/ || $1 < minimum || $1 > maximum { bad = 1 }
+        END { exit bad || !scaled }
+    ' "$1"
+}
+
+# cpu_timed_loop <cpu> <iterations> <label>
+# Measure a fixed pinned workload using monotonic procfs time, no Python needed.
+# shellcheck disable=SC2016
+cpu_timed_loop() {
+    test_run_command --stdout-only "$3" taskset -c "$1" sh -c '
+        start=$(awk "{print int(\$1 * 100)}" /proc/uptime)
+        iteration=0
+        while [ "$iteration" -lt "$1" ]; do
+            iteration=$((iteration + 1))
+        done
+        end=$(awk "{print int(\$1 * 100)}" /proc/uptime)
+        printf "%s\n" "$((end - start))"
+    ' sh "$2"
+}
+
+
+# cpu_hotplug_restore
+# Restore the CPUs recorded by cpu_hotplug_record_offlined_cpu through the
+# shared cpu_hotplug_cleanup_registered, then require the initial online
+# mask. test_run_cleanup stops owned load workers before calling it.
+# On failure, log each recorded CPU's online state and both online masks.
+cpu_hotplug_restore() {
+    local cpu state failed=0
+    cpu_hotplug_cleanup_registered || failed=1
+    [ "$(get_online_cpus)" = "$TEST_RUN_INITIAL_CPUS" ] || failed=1
+    if [ "$failed" -ne 0 ]; then
+        for cpu in $CPU_HOTPLUG_OFFLINED_CPUS; do
+            state=$(cpu_hotplug_read_state "$cpu")
+            log_error "[HOTPLUG-RESTORE] CPU$cpu online=${state:-unreadable}"
+        done
+        log_error "[HOTPLUG-RESTORE] online=$(get_online_cpus | tr '\n' ' ')initial=$(printf '%s\n' "$TEST_RUN_INITIAL_CPUS" | tr '\n' ' ')"
+    fi
+    [ "$failed" -eq 0 ]
+}
+
+# cpu_hotplug_transition <cpu> <0|1> <label>
+# Reuse bounded state writes and require sysfs plus scheduler-mask readback.
+# shellcheck disable=SC2016
+cpu_hotplug_transition() {
+    local cpu="$1" state="$2" label="$3"
+    if [ "$state" = 0 ]; then
+        cpu_hotplug_record_offlined_cpu "$cpu"
+    fi
+    if ! test_run_command "$label" sh -c \
+        '
+            . "$1"
+            cpu_hotplug_write_state "$2" "$3" "$4" "$5"
+        ' \
+        sh "$TOOLS/functestlib.sh" "$cpu" "$state" "$label" "$TEST_RUN_DIR"; then
+        return 1
+    fi
+    [ "$(cpu_hotplug_read_state "$cpu")" = "$state" ] || return 1
+    if [ "$state" = 1 ]; then
+        cpu_hotplug_in_online_mask "$cpu" && cpu_is_schedulable "$cpu"
+    else
+        ! cpu_hotplug_in_online_mask "$cpu"
+    fi
+}
+
+# cpu_hotplug_batch_offline <out-dir> <retries> <retry-delay> <cpu>...
+# Take the CPUs offline one after another, keeping the earlier ones offline,
+# through cpu_hotplug_try_offline_with_retry, so a transient EBUSY from
+# cpu_down() is retried <retries> times <retry-delay> seconds apart. Each CPU
+# is recorded with cpu_hotplug_record_offlined_cpu first, so cleanup restores
+# it. An accepted request must read back offline in cpuN/online and the
+# online mask. Prints "offline=<cpus> busy=<cpus> failed=<cpu|none>", where
+# busy lists the CPUs left online after EBUSY persisted (its contract allows
+# the caller to defer them). Request logs go to <out-dir>/cpuN-offline.log.
+# Returns 0 when no request failed, 1 on a non-EBUSY failure or a readback
+# mismatch, which stops the batch at that CPU. Each CPU is added to the
+# cleanup registry first, so call it with a redirect, not in a command
+# substitution, or the registry is lost with the subshell.
+cpu_hotplug_batch_offline() {
+    local out="$1" retries="$2" delay="$3" cpu status offline="" busy=""
+    shift 3
+    for cpu in "$@"; do
+        cpu_hotplug_record_offlined_cpu "$cpu"
+        status=0
+        cpu_hotplug_try_offline_with_retry "$cpu" "$retries" "$delay" "$out" \
+            >"$out/cpu$cpu-offline.log" 2>&1 || status=$?
+        case "$status" in
+            0)
+                if [ "$(cpu_hotplug_read_state "$cpu")" != 0 ] || cpu_hotplug_in_online_mask "$cpu"; then
+                    printf 'offline=%s busy=%s failed=%s\n' "${offline:-none}" "${busy:-none}" "$cpu"
+                    return 1
+                fi
+                offline="${offline:+$offline,}$cpu"
+                ;;
+            2)
+                busy="${busy:+$busy,}$cpu"
+                ;;
+            *)
+                printf 'offline=%s busy=%s failed=%s\n' "${offline:-none}" "${busy:-none}" "$cpu"
+                return 1
+                ;;
+        esac
+    done
+    printf 'offline=%s busy=%s failed=none\n' "${offline:-none}" "${busy:-none}"
+}
+
+# ---------- Saved CPUFreq policies ----------
+# cpufreq_policy_save <policy-path> <save-directory>
+# Save one policy for cpufreq_saved_policies_restore, so a suite can change
+# several policies and restore all of them: <save-directory>/path, the
+# cpufreq_policy_snapshot line in <save-directory>/original_state, the
+# per-policy boost setting in <save-directory>/boost when the policy has
+# one, and the active cpufreq cooling devices in <save-directory>/cooling.
+# While a cooling device is active, scaling_max_freq reads its cap, not the
+# user limit, so the caller must not write the limits of that policy. Print
+# the snapshot line. Returns 1 when the policy is unreadable (an inactive
+# policy answers EBUSY) or <save-directory> cannot be written.
+cpufreq_policy_save() {
+    mkdir -p "$2" || return 1
+    rm -f "$2/changed" "$2/boost" "$2/cooling"
+    printf '%s\n' "$1" >"$2/path" || return 1
+    cpsv_line=$(cpufreq_policy_snapshot "$1" "$2") || return 1
+    printf '%s\n' "$cpsv_line" >"$2/original_state" || return 1
+    if [ -r "$1/boost" ]; then
+        cat "$1/boost" >"$2/boost" 2>/dev/null || rm -f "$2/boost"
+    fi
+    if cpsv_cool=$(cpufreq_policy_cooling_active "$1"); then
+        printf '%s\n' "$cpsv_cool" >"$2/cooling"
+    fi
+    printf '%s\n' "$cpsv_line"
+}
+
+# cpufreq_policy_written_read <save-directory>
+# Set cpufreq_written_min and cpufreq_written_max from <save-directory>/changed:
+# "<min-kHz-list>|<max-kHz-list>" as cpufreq_policy_written records it, or
+# "<min-kHz> <max-kHz>" as cpu_set_frequency records it. Both are empty when
+# nothing was recorded.
+cpufreq_policy_written_read() {
+    cpufreq_written_min=""
+    cpufreq_written_max=""
+    [ -f "$1/changed" ] || return 0
+    if grep -q '|' "$1/changed" 2>/dev/null; then
+        IFS='|' read -r cpufreq_written_min cpufreq_written_max <"$1/changed" || :
+    else
+        read -r cpufreq_written_min cpufreq_written_max <"$1/changed" || :
+    fi
+}
+
+# cpufreq_policy_written <save-directory> <min-kHz-list> <max-kHz-list>
+# Mark a policy saved with cpufreq_policy_save as changed and record, before
+# the write, the scaling_min_freq and scaling_max_freq values the caller may
+# leave there (space separated, empty for a limit it does not write), added
+# to those recorded earlier. Call it with two empty lists before changing
+# only the governor or boost. Returns 1 when the record cannot be written.
+cpufreq_policy_written() {
+    cpufreq_policy_written_read "$1"
+    printf '%s|%s\n' "$cpufreq_written_min${2:+ $2}" "$cpufreq_written_max${3:+ $3}" >"$1/changed"
+}
+
+# cpufreq_policy_saved_max_check <save-directory>
+# Call after writing cpuinfo_max_freq to scaling_max_freq of a policy saved
+# with cpufreq_policy_save. With the user limit at the top and no active
+# cpufreq cooling device, scaling_max_freq reads the lowest other freq QoS
+# maximum, such as an SCMI firmware limit, which sysfs does not show. When
+# it still reads the saved maximum after 1 s and that is below
+# cpuinfo_max_freq, the saved maximum was that cap, not the user limit: it
+# is replaced in original_state by cpuinfo_max_freq, the user limit
+# consistent with the reading, the cap is saved in <save-directory>/max_cap,
+# so cpufreq_saved_policies_restore neither writes the cap back as a user
+# limit nor fails when the cap still holds, and a note is printed. Returns
+# 0 when the saved maximum was replaced, 1 otherwise.
+cpufreq_policy_saved_max_check() {
+    cpsm_p=$(cat "$1/path" 2>/dev/null) || return 1
+    ! cpufreq_policy_cooling_active "$cpsm_p" >/dev/null || return 1
+    cpsm_state=$(cat "$1/original_state" 2>/dev/null) || return 1
+    cpsm_saved=$(kv_get "$cpsm_state" max)
+    cpsm_top=$(cat "$cpsm_p/cpuinfo_max_freq" 2>/dev/null) || return 1
+    is_unsigned_number "$cpsm_saved" && is_unsigned_number "$cpsm_top" || return 1
+    [ "$cpsm_saved" -lt "$cpsm_top" ] || return 1
+    ! cpsm_now=$(sysfs_attr_wait_value "$cpsm_p/scaling_max_freq" "$cpsm_top" 1000) || return 1
+    [ "$cpsm_now" = "$cpsm_saved" ] || return 1
+    printf '%s\n' "$cpsm_state" | awk -v m="$cpsm_top" '{
+        for (i = 1; i <= NF; i++) if ($i ~ /^max=/) $i = "max=" m
+        print
+    }' >"$1/original_state" || return 1
+    printf '%s\n' "$cpsm_saved" >"$1/max_cap" || return 1
+    printf '%s: scaling_max_freq still reads the saved %s kHz with the user limit at %s kHz and no cpufreq cooling device active, so another freq QoS cap held it%s; the user limit to restore is taken as %s kHz\n' \
+        "${cpsm_p##*/}" "$cpsm_saved" "$cpsm_top" \
+        "$(cpufreq_policy_driver_cap_note "$cpsm_p" | sed 's/^/ (/; s/$/)/')" "$cpsm_top"
+}
+
+# cpufreq_saved_max_restore <save-directory> <max-list>
+# Restore scaling_max_freq of a policy whose saved maximum
+# cpufreq_policy_saved_max_check replaced because a firmware cap held it
+# (<save-directory>/max_cap): when it reads a value of <max-list>, the cap
+# or a value below the cap that cpufreq_policy_driver_cap_note or an active
+# cpufreq cooling device explains, the saved maximum (cpuinfo_max_freq) is
+# written, and a readback held at the cap, or below it so explained, counts
+# as restored, logged as a warning naming the cap.
+# Another reading is left to its writer and logged. Returns 1 when the write
+# is rejected or the readback is above the cap but not the saved maximum.
+cpufreq_saved_max_restore() {
+    csmr_p=$(cat "$1/path" 2>/dev/null) || return 1
+    csmr_cap=$(cat "$1/max_cap" 2>/dev/null) || return 1
+    csmr_want=$(kv_get "$(cat "$1/original_state" 2>/dev/null)" max)
+    csmr_name=${csmr_p##*/}
+    csmr_now=$(sysfs_attr_read "$csmr_p/scaling_max_freq" 2>/dev/null) || csmr_now=""
+    csmr_drv=$(cpufreq_policy_driver_cap_note "$csmr_p" 2>/dev/null ||
+        cpufreq_policy_cooling_active "$csmr_p" 2>/dev/null) || csmr_drv=""
+    if [ "$csmr_now" = "$csmr_want" ]; then
+        log_info "[$csmr_name] scaling_max_freq reads its original $csmr_want kHz"
+        return 0
+    fi
+    case " $2 $csmr_cap " in
+        *" $csmr_now "*) ;;
+        *)
+            if ! is_unsigned_number "$csmr_now" || [ "$csmr_now" -gt "$csmr_cap" ] || [ -z "$csmr_drv" ]; then
+                log_warn "[$csmr_name] scaling_max_freq changed to ${csmr_now:-unreadable} kHz by another writer during the run, not overwritten with the original $csmr_want kHz; caps: $(cpufreq_policy_cap_evidence "$csmr_p")"
+                return 0
+            fi
+            ;;
+    esac
+    if ! sysfs_attr_write "$csmr_p/scaling_max_freq" "$csmr_want" "$1/restore-scaling_max_freq.err"; then
+        log_fail "[$csmr_name] scaling_max_freq=$csmr_want kHz was rejected ($(cat "$1/restore-scaling_max_freq.err" 2>/dev/null)), it reads $csmr_now kHz"
+        return 1
+    fi
+    if csmr_back=$(sysfs_attr_wait_value "$csmr_p/scaling_max_freq" "$csmr_want" 1000); then
+        log_info "[$csmr_name] scaling_max_freq restored to $csmr_want kHz from $csmr_now kHz, the firmware cap of $csmr_cap kHz seen at the start has lifted"
+        return 0
+    fi
+    if is_unsigned_number "$csmr_back" && { [ "$csmr_back" = "$csmr_cap" ] || { [ "$csmr_back" -lt "$csmr_cap" ] && [ -n "$csmr_drv" ]; }; }; then
+        log_warn "[$csmr_name] scaling_max_freq written back as $csmr_want kHz, held at $csmr_back kHz by the firmware cap of $csmr_cap kHz seen at the start${csmr_drv:+ ($csmr_drv)}, so the original user limit is in place"
+        return 0
+    fi
+    log_fail "[$csmr_name] scaling_max_freq written back as $csmr_want kHz but reads $csmr_back kHz, above the firmware cap of $csmr_cap kHz seen at the start; caps: $(cpufreq_policy_cap_evidence "$csmr_p")"
+    return 1
+}
+
+# cpufreq_saved_policies_restore <base-directory>
+# Restore every policy saved under <base-directory>/* with
+# cpufreq_policy_save and marked by cpufreq_policy_written or
+# cpu_set_frequency (cpufreq_policy_written_read), through
+# cpufreq_restore_policy_logged: first the saved per-policy boost, since
+# with boost off the cpufreq core holds a freq QoS maximum at the highest
+# base frequency (policy_set_boost(), boost_freq_req) and a boost
+# frequency written back to scaling_max_freq would read that; then a limit
+# is written back only while it reads a value the caller recorded, so a
+# cooling or firmware cap present at the save is never written back as a
+# user limit, then the governor and the userspace request. The maximum of a
+# policy with a firmware cap found by cpufreq_policy_saved_max_check is
+# restored first by cpufreq_saved_max_restore, which accepts a readback
+# held by that cap. A restore that fails,
+# for example while the policy has no online CPU, is retried once through
+# cpufreq_restore_retry_pending. Returns 1 when something could not be
+# restored.
+# shellcheck disable=SC2034 # The cpufreq_* globals are read by the restore helpers.
+cpufreq_saved_policies_restore() {
+    cspr_rc=0
+    for cspr_dir in "$1"/*; do
+        [ -f "$cspr_dir/changed" ] || continue
+        cspr_state=$(cat "$cspr_dir/original_state" 2>/dev/null)
+        cpufreq_policy=$(cat "$cspr_dir/path" 2>/dev/null)
+        cpufreq_evidence_dir=$cspr_dir
+        cpufreq_governor=$(kv_get "$cspr_state" governor)
+        cpufreq_min=$(kv_get "$cspr_state" min)
+        cpufreq_max=$(kv_get "$cspr_state" max)
+        cpufreq_request=$(kv_get "$cspr_state" setspeed)
+        [ "$cpufreq_request" != none ] || cpufreq_request=""
+        cpufreq_policy_written_read "$cspr_dir"
+        if [ -f "$cspr_dir/boost" ]; then
+            cspr_boost=$(cat "$cspr_dir/boost")
+            if [ "$(cat "$cpufreq_policy/boost" 2>/dev/null)" != "$cspr_boost" ]; then
+                if sysfs_attr_write "$cpufreq_policy/boost" "$cspr_boost" "$cspr_dir/restore-boost.err"; then
+                    log_info "[${cpufreq_policy##*/}] boost restored to $cspr_boost before its limits"
+                else
+                    log_fail "Could not restore ${cpufreq_policy##*/} boost=$cspr_boost: $(cat "$cspr_dir/restore-boost.err" 2>/dev/null)"
+                    cspr_rc=1
+                fi
+            fi
+        fi
+        if [ -s "$cspr_dir/max_cap" ] && [ -n "$(printf '%s' "$cpufreq_written_max" | tr -d ' ')" ]; then
+            cpufreq_saved_max_restore "$cspr_dir" "$cpufreq_written_max" || cspr_rc=1
+            cpufreq_written_max=""
+        fi
+        cpufreq_limits_log=""
+        cpufreq_changed=1
+        cpufreq_restore_policy_logged || [ "$?" -eq 3 ] || cspr_rc=1
+        rm -f "$cspr_dir/changed"
+    done
+    cpufreq_restore_retry_pending || cspr_rc=1
+    return "$cspr_rc"
+}
+
+# cpufreq_policy_state <policy-path>
+# Print the DCVS state of a policy that a suite compares across an
+# operation such as suspend: "governor=<g> min=<kHz> max=<kHz>
+# setspeed=<kHz>|none boost=<0|1>|none cur=<kHz>", setspeed only under the
+# userspace governor, boost only for a policy with a per-policy boost
+# attribute, cur from scaling_cur_freq. Unreadable attributes read
+# "unreadable". Read-only.
+cpufreq_policy_state() {
+    cpst_gov=$(cat "$1/scaling_governor" 2>/dev/null) || cpst_gov=unreadable
+    cpst_speed=none
+    [ "$cpst_gov" != userspace ] || cpst_speed=$(cat "$1/scaling_setspeed" 2>/dev/null) || cpst_speed=unreadable
+    cpst_boost=none
+    [ ! -e "$1/boost" ] || cpst_boost=$(cat "$1/boost" 2>/dev/null) || cpst_boost=unreadable
+    printf 'governor=%s min=%s max=%s setspeed=%s boost=%s cur=%s\n' "$cpst_gov" \
+        "$(cat "$1/scaling_min_freq" 2>/dev/null || printf unreadable)" \
+        "$(cat "$1/scaling_max_freq" 2>/dev/null || printf unreadable)" \
+        "$cpst_speed" "$cpst_boost" "$(cat "$1/scaling_cur_freq" 2>/dev/null || printf unreadable)"
+}
+
+# ---------- CPUFreq hotplug, stats and effective frequency helpers ----------
+# cpufreq_policy_hotplug_cpus <policy-path>
+# Print, space separated, the CPUs of the policy's related_cpus that are
+# online and hot-pluggable (cpu_hotplug_capable_cpus), leaving out the boot
+# CPU 0, which suites keep online (cpu_hotplug_without_boot_cpu). Returns 0
+# when they are every CPU of the policy, so taking them offline leaves the
+# policy inactive, 1 when some CPU of the policy stays online, and 2 when
+# none can be taken offline or related_cpus is unreadable. Read-only.
+cpufreq_policy_hotplug_cpus() {
+    cphc_rel=$(cat "$1/related_cpus" 2>/dev/null) || return 2
+    cphc_cap=$(cpu_hotplug_capable_cpus 2>/dev/null | tr '\n' ' ')
+    cphc_out=""
+    cphc_all=0
+    for cphc_cpu in $cphc_rel; do
+        case " $cphc_cap " in
+            *" $cphc_cpu "*)
+                if [ "$cphc_cpu" != 0 ]; then
+                    cphc_out="${cphc_out:+$cphc_out }$cphc_cpu"
+                    continue
+                fi
+                ;;
+        esac
+        cphc_all=1
+    done
+    [ -n "$cphc_out" ] || return 2
+    printf '%s\n' "$cphc_out"
+    return "$cphc_all"
+}
+
+# cpufreq_stats_table_total <snapshot>
+# Check a cpufreq_stats_snapshot: total_trans must equal the sum of the
+# trans_table cells, since cpufreq_stats_record_transition() counts every
+# transition in both. Print "total=<n> table_sum=<n> cells=<n>". Returns 0
+# when they are equal, 1 when they differ and 2 when the snapshot has no
+# total or no trans_table (it fails with EFBIG beyond a page).
+cpufreq_stats_table_total() {
+    awk '
+        $1 == "total" { total = $2; have = 1 }
+        $1 == "trans" && NF == 4 { sum += $4; cells++ }
+        $1 == "trans_table" && $2 == "unavailable" { gone = 1 }
+        END {
+            printf "total=%s table_sum=%d cells=%d\n", (have ? total : "none"), sum, cells
+            if (!have || gone || cells == 0) exit 2
+            exit (total + 0 != sum)
+        }' "$1" 2>/dev/null
+}
+
+# cpufreq_stats_monotonic <before-snapshot> <after-snapshot>
+# Compare two cpufreq_stats_snapshot files of one policy with no reset in
+# between: total_trans must not fall and the time_in_state of every
+# frequency of <before-snapshot> must be listed after and not fall. Print
+# "total <before>-><after> times=<n> ok" or the first regression. Returns 0
+# when nothing fell, 1 on a regression and 2 when a snapshot lacks
+# total_trans.
+cpufreq_stats_monotonic() {
+    awk '
+        FNR == NR {
+            if ($1 == "total") t0 = $2
+            if ($1 == "time") { b[$2] = $3; nb++ }
+            next
+        }
+        $1 == "total" { t1 = $2 }
+        $1 == "time" { a[$2] = $3 }
+        END {
+            if (t0 == "" || t1 == "") { print "total_trans missing"; exit 2 }
+            if (t1 + 0 < t0 + 0) { printf "total_trans fell %s->%s\n", t0, t1; exit 1 }
+            for (f in b) {
+                if (!(f in a)) { printf "time_in_state lost %s kHz (was %s)\n", f, b[f]; exit 1 }
+                if (a[f] + 0 < b[f] + 0) { printf "time_in_state of %s kHz fell %s->%s\n", f, b[f], a[f]; exit 1 }
+            }
+            printf "total %s->%s times=%d ok\n", t0, t1, nb
+        }' "$1" "$2" 2>/dev/null
+}
+
+# cpufreq_level_tolerance_pct <freq-kHz> <table-kHz>...
+# Print the tolerance, in percent of <freq-kHz>, that accepts a reading one
+# table level away: the larger gap to the next lower and next higher table
+# frequency, at least 1. A frequency read back from hardware or firmware
+# can land on a neighbouring level. Returns 1 for a non-numeric frequency.
+cpufreq_level_tolerance_pct() {
+    is_unsigned_number "$1" && [ "$1" -gt 0 ] || return 1
+    cltp_f=$1
+    shift
+    printf '%s\n' "$@" | tr ' ' '\n' | awk -v f="$cltp_f" '
+        $1 ~ /^[0-9]+$/ && $1 < f && $1 > lo { lo = $1 }
+        $1 ~ /^[0-9]+$/ && $1 > f && (hi == "" || $1 < hi) { hi = $1 }
+        END {
+            gap = 0
+            if (lo != "") gap = f - lo
+            if (hi != "" && hi - f > gap) gap = hi - f
+            pct = gap * 100 / f
+            if (pct < 1) pct = 1
+            printf "%.2f\n", pct
+        }'
+}
+
+# cpufreq_known_defect_note <policy-path> [observed-kHz] [request-kHz]
+# Print, with a leading space and in parentheses for a FAIL message, the
+# open kernel issue or posted fix that matches a frequency not following a
+# request on this SoC and driver (platform_identity_matches); nothing
+# otherwise:
+# - qualcomm-linux/kernel#1763, qcom-cpufreq-hw on QCM2290 (RB1), when the
+#   highest reading [observed-kHz] is above cpuinfo_max_freq;
+# - qualcomm-linux/kernel#1793, qcom-cpufreq-hw on QCS6490 (RB3 Gen 2),
+#   when [observed-kHz] is above the request [request-kHz]
+#   (scaling_cur_freq) but inside the cpuinfo range;
+# - qcom-cpufreq-hw on any SoC, when [observed-kHz] is [request-kHz]
+#   rounded down to a multiple of the 19.2 MHz XO: the GPLL0 row (300000
+#   kHz) read back as its L value times XO (288000 kHz), recorded on
+#   qualcomm-linux/kernel#1793, which the posted "cpufreq: qcom-cpufreq-hw:
+#   report the GPLL0 row at its real frequency" (Message-Id
+#   20261223-qcom-cpufreq-hw-fixes-v1-3-5ac11efbcc23@oss.qualcomm.com)
+#   fixes for SM8250, SM8350 and SC7280;
+# - qualcomm-linux/kernel#1764, scmi-cpufreq on SM8750, where requests are
+#   not applied.
+# Read-only.
+cpufreq_known_defect_note() {
+    ckdn_max=$(read_first_line "${1:-}/cpuinfo_max_freq" 2>/dev/null)
+    is_unsigned_number "${2:-}" && is_unsigned_number "$ckdn_max" || ckdn_max=""
+    case "$(read_first_line "${1:-}/scaling_driver" 2>/dev/null)" in
+        qcom-cpufreq-hw)
+            [ -n "$ckdn_max" ] || return 0
+            if [ "$2" -gt "$ckdn_max" ]; then
+                platform_identity_matches qcom,qcm2290 || return 0
+                printf ' (qualcomm-linux/kernel#1763: on QCM2290/RB1 qcom-cpufreq-hw reports cpuinfo_cur_freq above cpuinfo_max_freq %s kHz)' "$ckdn_max"
+            elif is_unsigned_number "${3:-}" && [ "$2" -gt "$3" ]; then
+                platform_identity_matches qcom,qcs6490 || return 0
+                printf ' (qualcomm-linux/kernel#1793: on QCS6490/RB3 Gen 2 qcom-cpufreq-hw (epss) cpuinfo_cur_freq reads above the request %s kHz)' "$3"
+            elif is_unsigned_number "${3:-}" && [ "$2" -lt "$3" ] && [ $(($3 - $2)) -lt 19200 ] && [ $(($2 % 19200)) -eq 0 ]; then
+                printf ' (qcom-cpufreq-hw reports the GPLL0 row %s kHz as its L value times the 19.2 MHz XO, %s kHz, recorded on qualcomm-linux/kernel#1793; fix posted upstream: "cpufreq: qcom-cpufreq-hw: report the GPLL0 row at its real frequency", Message-Id 20261223-qcom-cpufreq-hw-fixes-v1-3-5ac11efbcc23@oss.qualcomm.com)' "$3" "$2"
+            fi
+            ;;
+        scmi*)
+            platform_identity_matches qcom,sm8750 || return 0
+            printf ' (qualcomm-linux/kernel#1764: scmi-cpufreq requests are not applied on SM8750)'
+            ;;
+    esac
+}
+
+# cpufreq_concurrency_overlap <concurrency-log> [policy]
+# Summarize the client lines cpufreq_concurrency_run printed, over every
+# client that ran (rc other than 5) or those of [policy]: print
+# "clients=<n> overlap_cs=<cs> hp_cycles=<n> inactive=<n> busy=<n>
+# max_hotplug_ms=<ms> removed=<n>", overlap_cs being the time all of them
+# ran together (latest start to earliest end, 0 when they did not overlap),
+# hp_cycles the hotplug writes of the hp clients, inactive the cycles that
+# left a policy without an online CPU and removed the rate_limit_us writes
+# that found the schedutil tunables gone. Returns 1 when no client ran.
+cpufreq_concurrency_overlap() {
+    awk -v pol="${2:-}" '
+        /^client=/ {
+            split($1, c, "=")
+            if (pol != "" && index(c[2], pol ".") != 1) next
+            split("", v)
+            for (i = 2; i <= NF; i++) {
+                split($i, kv, "=")
+                v[kv[1]] = kv[2]
+            }
+            if (v["rc"] == 5 || v["start_cs"] == "") next
+            n++
+            if (v["start_cs"] + 0 > ms) ms = v["start_cs"] + 0
+            if (me == "" || v["end_cs"] + 0 < me) me = v["end_cs"] + 0
+            busy += v["busy"]
+            inact += v["inactive"]
+            rem += v["removed"]
+            if (c[2] ~ /\.hp\./) hp += v["ops"]
+            if (v["max_hotplug_ms"] + 0 > mh) mh = v["max_hotplug_ms"] + 0
+        }
+        END {
+            if (!n) exit 1
+            ov = me - ms
+            if (ov < 0) ov = 0
+            printf "clients=%d overlap_cs=%d hp_cycles=%d inactive=%d busy=%d max_hotplug_ms=%d removed=%d\n", n, ov, hp, inact, busy, mh, rem
+        }' "$1"
 }

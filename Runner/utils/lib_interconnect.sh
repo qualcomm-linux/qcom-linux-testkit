@@ -366,6 +366,36 @@ bwmon_irq_lines() {
     ' /proc/interrupts 2>/dev/null
 }
 
+# bwmon_load_irq_delta <devices-file> <seconds> <workers> <size-MiB> <dir>
+# Run <workers> memory bandwidth load workers (memory_load_workers_start) for
+# <seconds> and set BWMON_IRQ_DELTA to the interrupts the bandwidth monitors
+# of <devices-file> raised meanwhile (bwmon_irq_total before and after), the
+# evidence that qcom-bwmon samples traffic and votes. Per interrupt line
+# (bwmon_irq_lines; monitors may share one), "irq=<n> delta=<count>
+# actions=<a,b>" lines go to <dir>/bwmon-irq-deltas.txt, and the worker logs
+# to <dir>. Call it directly, not in a command substitution, so a cleanup
+# trap can stop MEMORY_LOAD_PIDS. Returns 0 when the load ran, 1 when no
+# memory load tool is available, 2 when a worker failed (MEMORY_LOAD_FAILED)
+# and the delta does not reflect the intended load.
+# shellcheck disable=SC2034 # BWMON_IRQ_DELTA is read by the calling suite.
+bwmon_load_irq_delta() {
+    BWMON_IRQ_DELTA=""
+    mkdir -p "$5" 2>/dev/null || return 1
+    bwmon_irq_lines "$1" >"$5/bwmon-irq-before.txt" || :
+    blid_before=$(bwmon_irq_total "$1")
+    memory_load_workers_start bandwidth "$2" "$3" "$4" "$5" || return 1
+    sleep "$2"
+    blid_rc=0
+    memory_load_workers_stop || blid_rc=2
+    BWMON_IRQ_DELTA=$(($(bwmon_irq_total "$1") - blid_before))
+    bwmon_irq_lines "$1" >"$5/bwmon-irq-after.txt" || :
+    awk '
+        FNR == NR { split($2, c, "="); before[$1] = c[2]; next }
+        { split($2, c, "="); printf "%s delta=%d %s\n", $1, c[2] - before[$1], $3 }
+    ' "$5/bwmon-irq-before.txt" "$5/bwmon-irq-after.txt" >"$5/bwmon-irq-deltas.txt" 2>/dev/null || :
+    return "$blid_rc"
+}
+
 # bwmon_trace_start <name>
 # Create a private trace instance <name> recording icc_bwmon:qcom_bwmon_update
 # and switch it on, so a suite can see the bandwidth every monitor measured
@@ -943,4 +973,22 @@ interconnect_scan_kernel_faults() {
         kernel_log_filter_faults "$1" 'bwmon|interconnect|icc_|qcom_icc|bcm_voter|rpmh|osm_l3|epss' 2>/dev/null
     } >"$2"
     [ -s "$2" ]
+}
+
+# interconnect_cpu_opp_vote <summary-file> <cpu> <opp-peaks-file> <freq-kHz>
+# Compare the interconnect requests of CPU device cpu<cpu> in one
+# interconnect_summary snapshot with the opp-peak-kBps of the OPP at
+# <freq-kHz> in <opp-peaks-file> (dt_opp_table_peaks of the CPU node).
+# qcom-cpufreq-hw votes exactly those peaks with every frequency it sets
+# (qcom_cpufreq_set_bw() -> dev_pm_opp_set_opp()). Print "got=<peaks>
+# want=<peaks>", each the distinct values ascending, comma separated.
+# Returns 0 when they match, 1 when they differ, 2 when <freq-kHz> is not
+# an OPP of the table and 3 when cpu<cpu> has no request in the snapshot.
+interconnect_cpu_opp_vote() {
+    icov_got=$(interconnect_summary_consumer_rows "$1" "cpu$2" 2>/dev/null | awk '{ print $4 }' | sort -n -u | tr '\n' ',')
+    icov_want=$(awk -v hz="$(($4 * 1000))" '$1 == hz { for (i = 2; i <= NF; i++) print $i }' "$3" 2>/dev/null | sort -n -u | tr '\n' ',')
+    printf 'got=%s want=%s\n' "${icov_got%,}" "${icov_want%,}"
+    [ -n "$icov_got" ] || return 3
+    [ -n "$icov_want" ] || return 2
+    [ "$icov_got" = "$icov_want" ]
 }

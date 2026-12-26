@@ -1,0 +1,28 @@
+metadata:
+  name: BWMON_Suspend_Resume_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Destructive: suspends the board to RAM and wakes it with an RTC alarm, run it in an isolated (fresh boot) job on a dedicated board. Measure the interrupts each Qualcomm bandwidth monitor (qcom-bwmon) line raises under memory bandwidth load before suspend, then suspend in each mem_sleep variant offered (s2idle, deep) for several cycles: each cycle counts as a suspend success, after every resume the same load makes every line that fired before fire again, and the kernel log of the reference load and from each suspend to the end of the load after it has no fault attributed to qcom-bwmon. SKIP without a bound bandwidth monitor, suspend to RAM, suspend_stats or an RTC alarm. Base build."
+  os:
+    - linux
+  scope:
+    - functional
+    - power-management
+  level: functional
+  area: Kernel/DCVS
+  requirements:
+    - PR39960
+
+params:
+  BWSR_CYCLES: "2"  # suspend/resume cycles per mem_sleep variant
+  BWSR_SLEEP_S: "10"  # seconds suspended before the RTC alarm
+  BWSR_MODES: "auto"  # s2idle, deep, both, or auto for every variant offered
+  BWSR_RTC: "auto"  # RTC whose alarm wakes the board, such as /dev/rtc0
+  BWSR_LOAD_S: "4"  # memory bandwidth load window before suspend and after each resume
+  BWSR_TIME_BUDGET: "600"  # the cycles must fit in this many seconds
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/BWMON_Suspend_Resume_Validation
+    - ./run.sh ${BWSR_CYCLES:+--cycles "${BWSR_CYCLES}"} ${BWSR_SLEEP_S:+--sleep "${BWSR_SLEEP_S}"} ${BWSR_MODES:+--modes "${BWSR_MODES}"} ${BWSR_RTC:+--rtc "${BWSR_RTC}"} ${BWSR_LOAD_S:+--load-s "${BWSR_LOAD_S}"} ${BWSR_TIME_BUDGET:+--time-budget "${BWSR_TIME_BUDGET}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh BWMON_Suspend_Resume_Validation.res || true

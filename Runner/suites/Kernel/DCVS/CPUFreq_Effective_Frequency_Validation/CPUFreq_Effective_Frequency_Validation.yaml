@@ -1,0 +1,28 @@
+metadata:
+  name: CPUFreq_Effective_Frequency_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Check per CPUFreq policy that the frequencies requested through the userspace governor are the ones the CPUs run: cpuinfo_cur_freq must report each request within one table level and stay within cpuinfo_min_freq..cpuinfo_max_freq, cpuinfo_avg_freq (AMU) must follow it under load, and the run time of a pinned busy loop must follow the frequency ratio within the tolerance; requests held by cooling or limits are logged, not judged. Base build."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/DCVS
+  requirements:
+    - PR43018
+
+params:
+  CPUFREQ_POLICIES: null  # space separated policy names, default every policy
+  EFF_OPPS: "8"  # frequencies per policy spread over the non-boost table
+  EFF_SAMPLES: "3"  # cpuinfo_cur_freq readings and loop runs per frequency
+  EFF_WORK_MS: "400"  # loop run time at the highest frequency
+  EFF_TOLERANCE_PERCENT: "10"  # allowed loop-speed deviation from the frequency ratio
+  EFF_TIMEOUT: "10"  # bound in seconds for each request and readback; a loop run gets at least its expected time
+  EFF_TIME_BUDGET: "900"  # no further frequency is started after this many seconds
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/CPUFreq_Effective_Frequency_Validation
+    - ./run.sh ${CPUFREQ_POLICIES:+--policies "${CPUFREQ_POLICIES}"} ${EFF_OPPS:+--opps "${EFF_OPPS}"} ${EFF_SAMPLES:+--samples "${EFF_SAMPLES}"} ${EFF_WORK_MS:+--work-ms "${EFF_WORK_MS}"} ${EFF_TOLERANCE_PERCENT:+--tolerance-percent "${EFF_TOLERANCE_PERCENT}"} ${EFF_TIMEOUT:+--timeout "${EFF_TIMEOUT}"} ${EFF_TIME_BUDGET:+--time-budget "${EFF_TIME_BUDGET}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CPUFreq_Effective_Frequency_Validation.res || true
