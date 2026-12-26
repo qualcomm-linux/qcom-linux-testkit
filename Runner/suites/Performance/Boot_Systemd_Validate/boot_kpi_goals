@@ -18,31 +18,154 @@
 # - Use --goal-metric boot_total_sec when gating against boot_total_sec.
 # - Default script metric may be boot_total_effective_sec, so pass --goal-metric
 #   explicitly if using one of the raw metrics below.
- 
+
 # Kodiak
-kodiak,qcs6490,qcm6490,rb3gen2,rb3gen2-core-kit firmware_time_sec 5.67 2
-kodiak,qcs6490,qcm6490,rb3gen2,rb3gen2-core-kit bootloader_time_sec 0.222 2
-kodiak,qcs6490,qcm6490,rb3gen2,rb3gen2-core-kit kernel_time_sec 7.8 2
-kodiak,qcs6490,qcm6490,rb3gen2,rb3gen2-core-kit userspace_time_sec 15.94 2
-kodiak,qcs6490,qcm6490,rb3gen2,rb3gen2-core-kit boot_total_sec 24.6 2
- 
+# Reference: catchall-performance, Apps-252, Config2
+# Build: performance, meta-qcom wrynose nightly #909, built 2026-11-25
+# Boot type: cold boot, samples: 4, measured: 2026-12-02, 2026-12-08
+# Goal: mean of the samples
+kodiak,qcs6490,qcm6490,rb3gen2,rb3gen2-core-kit firmware_time_sec 2.823 5
+kodiak,qcs6490,qcm6490,rb3gen2,rb3gen2-core-kit bootloader_time_sec 0.227 5
+kodiak,qcs6490,qcm6490,rb3gen2,rb3gen2-core-kit kernel_time_sec 1.541 5
+kodiak,qcs6490,qcm6490,rb3gen2,rb3gen2-core-kit userspace_to_sysinit_sec 5.869 5
+kodiak,qcs6490,qcm6490,rb3gen2,rb3gen2-core-kit sysinit_target_sec 7.410 5
+kodiak,qcs6490,qcm6490,rb3gen2,rb3gen2-core-kit userspace_time_sec 11.592 20
+kodiak,qcs6490,qcm6490,rb3gen2,rb3gen2-core-kit boot_total_sec 16.183 20
+
 # Lemans
-lemans,qcs9100-ride-sx,iq-9075-evk firmware_time_sec 3.182 2
-lemans,qcs9100-ride-sx,iq-9075-evk bootloader_time_sec 0.182 2
-lemans,qcs9100-ride-sx,iq-9075-evk kernel_time_sec 2.126 2
-lemans,qcs9100-ride-sx,iq-9075-evk userspace_time_sec 15.54 2
-lemans,qcs9100-ride-sx,iq-9075-evk boot_total_sec 21.03 2
- 
+# Reference: catchall-performance, Apps-252, Config2
+# Build: performance, meta-qcom wrynose nightly #909, built 2026-11-25
+# Boot type: cold boot, samples: 4, measured: 2026-12-02, 2026-12-08
+# Goal: mean of the samples
+# Note: rootfs (otaroot) device was ready after 1.1 s in 1 of 4 runs and 6.4-6.5 s in
+#       the others, so sysinit_target_sec ranges 4.84-9.29 s; cause under investigation.
+lemans,qcs9100-ride-sx,iq-9075-evk firmware_time_sec 2.884 5
+lemans,qcs9100-ride-sx,iq-9075-evk bootloader_time_sec 0.198 5
+lemans,qcs9100-ride-sx,iq-9075-evk kernel_time_sec 1.550 5
+lemans,qcs9100-ride-sx,iq-9075-evk userspace_to_sysinit_sec 6.590 5
+lemans,qcs9100-ride-sx,iq-9075-evk sysinit_target_sec 8.139 5
+lemans,qcs9100-ride-sx,iq-9075-evk userspace_time_sec 14.411 20
+lemans,qcs9100-ride-sx,iq-9075-evk boot_total_sec 19.043 20
+
 # Monaco
-monaco,qcs8300-ride-sx,iq-8275-evk firmware_time_sec 3.51 2
-monaco,qcs8300-ride-sx,iq-8275-evk bootloader_time_sec 0.36 2
-monaco,qcs8300-ride-sx,iq-8275-evk kernel_time_sec 2.59 2
-monaco,qcs8300-ride-sx,iq-8275-evk userspace_time_sec 16.6 2
-monaco,qcs8300-ride-sx,iq-8275-evk boot_total_sec 23.07 2
- 
+# Reference: catchall-performance, Apps-252, Config2
+# Build: performance, meta-qcom wrynose nightly #909, built 2026-11-25
+# Boot type: cold boot, samples: 4, measured: 2026-12-02, 2026-12-08
+# Goal: mean of the samples
+# Note: NetworkManager-wait-online.service adds 5.2-8.3 s to userspace/total.
+monaco,qcs8300-ride-sx,iq-8275-evk firmware_time_sec 3.313 5
+monaco,qcs8300-ride-sx,iq-8275-evk bootloader_time_sec 0.397 5
+monaco,qcs8300-ride-sx,iq-8275-evk kernel_time_sec 0.876 5
+monaco,qcs8300-ride-sx,iq-8275-evk userspace_to_sysinit_sec 4.168 5
+monaco,qcs8300-ride-sx,iq-8275-evk sysinit_target_sec 5.045 5
+monaco,qcs8300-ride-sx,iq-8275-evk userspace_time_sec 12.872 20
+monaco,qcs8300-ride-sx,iq-8275-evk boot_total_sec 17.459 20
+
 # Talos
-talos,qcs615-ride,iq-615-evk firmware_time_sec 1.56 2
-talos,qcs615-ride,iq-615-evk bootloader_time_sec 0.26 2
-talos,qcs615-ride,iq-615-evk kernel_time_sec 1.69 2
-talos,qcs615-ride,iq-615-evk userspace_time_sec 14.57 2
-talos,qcs615-ride,iq-615-evk boot_total_sec 18.1 2
+# Reference: catchall-performance, Apps-252, Config2
+# Build: performance, meta-qcom wrynose nightly #909, built 2026-11-25
+# Boot type: cold boot, samples: 3, measured: 2026-12-08
+# Goal: mean of the samples
+# Note: 3 samples on this build; the fourth run (655509) used a different nightly
+#       (wrynose ext #14) and is excluded.
+#       NetworkManager-wait-online.service hits its 60 s timeout on every run and is
+#       included in userspace/total.
+talos,qcs615-ride,iq-615-evk firmware_time_sec 2.111 5
+talos,qcs615-ride,iq-615-evk bootloader_time_sec 0.277 5
+talos,qcs615-ride,iq-615-evk kernel_time_sec 1.184 5
+talos,qcs615-ride,iq-615-evk userspace_to_sysinit_sec 4.751 5
+talos,qcs615-ride,iq-615-evk sysinit_target_sec 5.935 5
+talos,qcs615-ride,iq-615-evk userspace_time_sec 67.670 20
+talos,qcs615-ride,iq-615-evk boot_total_sec 71.243 20
+
+# Shikra
+# Reference: catchall-performance, Apps-252, Config2
+# Build: performance, meta-qcom wrynose nightly #909, built 2026-11-25
+# Boot type: cold boot, samples: 4, measured: 2026-12-02, 2026-12-08
+# Goal: mean of the samples
+# Note: NetworkManager-wait-online.service hits its 60 s timeout in 3 of 4 runs and is
+#       included in userspace/total.
+shikra firmware_time_sec 4.058 5
+shikra bootloader_time_sec 0.416 5
+shikra kernel_time_sec 1.416 5
+shikra userspace_to_sysinit_sec 11.091 5
+shikra sysinit_target_sec 12.508 5
+shikra userspace_time_sec 71.212 20
+shikra boot_total_sec 77.104 20
+
+# Hamoa
+# Reference: catchall-performance, Apps-252, Config2
+# Build: performance, meta-qcom wrynose nightly #909, built 2026-11-25
+# Boot type: cold boot, samples: 4, measured: 2026-12-07, 2026-12-08
+# Goal: mean of the samples
+# Note: NetworkManager-wait-online.service took 16 s in 1 of 4 runs (userspace 22.9 s).
+hamoa,hamoa-iot-evk,x1e80100,iq-x7181-evk firmware_time_sec 6.462 5
+hamoa,hamoa-iot-evk,x1e80100,iq-x7181-evk bootloader_time_sec 0.350 5
+hamoa,hamoa-iot-evk,x1e80100,iq-x7181-evk kernel_time_sec 1.348 5
+hamoa,hamoa-iot-evk,x1e80100,iq-x7181-evk userspace_to_sysinit_sec 6.456 5
+hamoa,hamoa-iot-evk,x1e80100,iq-x7181-evk sysinit_target_sec 7.804 5
+hamoa,hamoa-iot-evk,x1e80100,iq-x7181-evk userspace_time_sec 11.147 20
+hamoa,hamoa-iot-evk,x1e80100,iq-x7181-evk boot_total_sec 19.309 20
+
+# Purwa
+# Reference: catchall-performance, Apps-252, Config2
+# Build: performance, meta-qcom wrynose nightly #909, built 2026-11-25
+# Boot type: cold boot, samples: 4, measured: 2026-12-07, 2026-12-08
+# Goal: mean of the samples
+purwa,purwa-iot-evk,x1p42100,iq-x5121-evk firmware_time_sec 6.643 5
+purwa,purwa-iot-evk,x1p42100,iq-x5121-evk bootloader_time_sec 0.350 5
+purwa,purwa-iot-evk,x1p42100,iq-x5121-evk kernel_time_sec 1.472 5
+purwa,purwa-iot-evk,x1p42100,iq-x5121-evk userspace_to_sysinit_sec 6.589 5
+purwa,purwa-iot-evk,x1p42100,iq-x5121-evk sysinit_target_sec 8.062 5
+purwa,purwa-iot-evk,x1p42100,iq-x5121-evk userspace_time_sec 7.266 20
+purwa,purwa-iot-evk,x1p42100,iq-x5121-evk boot_total_sec 15.732 20
+
+# Kaanapali
+# Reference: catchall-performance, Apps-252, Config2
+# Build: performance, meta-qcom wrynose nightly #909, built 2026-11-25
+# Boot type: cold boot, samples: 4, measured: 2026-12-08
+# Goal: mean of the samples
+kaanapali,kaanapali-mtp,sm8850 firmware_time_sec 5.222 5
+kaanapali,kaanapali-mtp,sm8850 bootloader_time_sec 0.317 5
+kaanapali,kaanapali-mtp,sm8850 kernel_time_sec 0.494 5
+kaanapali,kaanapali-mtp,sm8850 userspace_to_sysinit_sec 2.335 5
+kaanapali,kaanapali-mtp,sm8850 sysinit_target_sec 2.829 5
+kaanapali,kaanapali-mtp,sm8850 userspace_time_sec 4.510 20
+kaanapali,kaanapali-mtp,sm8850 boot_total_sec 10.544 20
+
+# SM8750
+# Reference: catchall-performance, Apps-252, Config2
+# Build: performance, meta-qcom wrynose nightly #909, built 2026-11-25
+# Boot type: cold boot, samples: 4, measured: 2026-12-08
+# Goal: mean of the samples
+# Note: NetworkManager-wait-online.service took 12 s in 2 of 4 runs.
+sm8750,sm8750-mtp firmware_time_sec 4.271 5
+sm8750,sm8750-mtp bootloader_time_sec 0.348 5
+sm8750,sm8750-mtp kernel_time_sec 0.477 5
+sm8750,sm8750-mtp userspace_to_sysinit_sec 3.062 5
+sm8750,sm8750-mtp sysinit_target_sec 3.539 5
+sm8750,sm8750-mtp userspace_time_sec 10.850 20
+sm8750,sm8750-mtp boot_total_sec 15.947 20
+
+# RB1
+# Reference: catchall-performance, Apps-252, Config2
+# Build: performance, meta-qcom wrynose nightly #909, built 2026-11-25
+# Boot type: cold boot, samples: 4, measured: 2026-12-08
+# Goal: mean of the samples
+# Note: qwesd.service is on the critical chain and starts at ~91 s on every boot,
+#       so userspace/total are dominated by it.
+rb1,qrb2210,rb1-core-kit firmware_time_sec 5.931 5
+rb1,qrb2210,rb1-core-kit bootloader_time_sec 1.588 5
+rb1,qrb2210,rb1-core-kit kernel_time_sec 1.495 5
+rb1,qrb2210,rb1-core-kit userspace_to_sysinit_sec 9.188 5
+rb1,qrb2210,rb1-core-kit sysinit_target_sec 10.684 5
+rb1,qrb2210,rb1-core-kit userspace_time_sec 91.411 20
+rb1,qrb2210,rb1-core-kit boot_total_sec 100.427 20
+
+# Boards without a validated baseline (no goal rows; gating them reports a missing goal):
+# - glymur-crd: the wrynose #909 performance build carries older SPI-NOR UEFI firmware
+#   and the board boot-loops before Linux, so no samples could be collected.
+# - eliza-evk-emmc, hawi-mtp, mahua-crd: no catchall-performance Apps-252 build yet.
+# - nord-rrd, nord-rrd-open-fw: no LAVA device type to measure on.
+# Open-firmware variants (for example nord-rrd-open-fw) need their own measured rows.
+# No row above has an alias that matches them, so they never reuse closed-firmware goals.
