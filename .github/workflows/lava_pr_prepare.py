@@ -67,6 +67,15 @@ OSTREE_WORKSPACE = "/var/lib/lava-testkit"
 # the result is derived from the arm phase and LAVA's ramdump test case.
 # STATE_DIR is a persistent directory both phases can reach.
 REBOOT_MODES = ("warm", "power-cycle", "crashdump")
+# A suite below VIDEO_SUITES_DIR that is not in STAGED_TOOL_SUITES opts in to
+# staging through the YAML defaults of its parameters, see video_opt_ins. Its
+# iris tool follows VIDEO_TOOL_USE, the runner prefers an installed
+# iris_v4l2_test over the staged copy. The video media entry is staged as the
+# file VIDEO_CLIPS_PATH.
+VIDEO_SUITES_DIR = "Runner/suites/Multimedia/Video/"
+VIDEO_TOOL_USE = dict(tool="iris_v4l2_test", override="APP", unset={""},
+                      fallback_unset={"", "/home/testkit-media/tools/Lava_binaries"}, optional=False)
+VIDEO_CLIPS_PATH = "/home/testkit-media/video_clips_iris.tar.gz"
 # Suites that fall back to a staged tool when the image lacks it, from the
 # test_binaries bundle or from the tool's own standalone file (see
 # STANDALONE_TOOLS_DIR). Both are staged below /home/testkit-media/tools and each
@@ -75,13 +84,12 @@ REBOOT_MODES = ("warm", "power-cycle", "crashdump")
 # unset values are YAML defaults that name the image or the staged path. An
 # optional consumer is staged only when its YAML declares or consumes
 # APP_FALLBACK_DIR, so older definitions keep their image-only behavior.
+# Look a suite up with staged_tool_use.
 STAGED_TOOL_SUITES = {
     "Runner/suites/Multimedia/Video/Video_V4L2_Runner": dict(
         tool="iris_v4l2_test", override="APP_PATH", unset={"", "/usr/bin/iris_v4l2_test"},
         fallback_unset={""}, optional=False),
-    # The runner prefers an installed iris_v4l2_test over the staged copy.
-    **{suite: dict(tool="iris_v4l2_test", override="APP", unset={""},
-                   fallback_unset={"", "/home/testkit-media/tools/Lava_binaries"}, optional=False)
+    **{suite: VIDEO_TOOL_USE
        for suite in ("Runner/suites/Multimedia/Video/Video_Runtime_PM_Validation",
                      "Runner/suites/Multimedia/Video/Video_Driver_Rebind_Validation")},
     # Yocto images do not ship stressapptest. The runner prefers an installed
@@ -90,7 +98,7 @@ STAGED_TOOL_SUITES = {
        for suite in ("Runner/suites/Kernel/Stress/Stressapptest",
                      "Runner/suites/Kernel/Stress/Cache_Coherency_Stress")},
 }
-STAGED_TOOLS = tuple(sorted({use["tool"] for use in STAGED_TOOL_SUITES.values()}))
+STAGED_TOOLS = tuple(sorted({use["tool"] for use in (*STAGED_TOOL_SUITES.values(), VIDEO_TOOL_USE)}))
 # A media_urls entry named after a staged tool is one standalone ARM64 ELF.
 # It replaces the test_binaries lookup for that tool and is staged as a single
 # file in this directory. Requests saved without such an entry keep using the
@@ -470,12 +478,49 @@ def yaml_parameter_use(document, parameter):
             any(re.search(r"\$\{?" + parameter + r"\b", step) for step in document["run"]["steps"]))
 
 
+def video_opt_ins(suite, document):
+    """Map each staging parameter an unlisted video suite opts in to onto whether run.steps passes it."""
+    # Only video suites opt in by declaration, APP_FALLBACK_DIR elsewhere does
+    # not say which tool the suite needs. A declared but empty clip parameter
+    # does not say the suite wants the iris clips either, it may take its own.
+    if suite in STAGED_TOOL_SUITES or not suite.startswith(VIDEO_SUITES_DIR):
+        return {}
+    declared = document.get("params") or {}
+    defaults = {key: "" if value is None else str(value).rstrip("/") for key, value in declared.items()}
+    opted = [key for key in ("STREAMS", "CLIPS_TAR") if defaults.get(key) == VIDEO_CLIPS_PATH]
+    if "APP" in declared and defaults.get("APP_FALLBACK_DIR", "").endswith("/Lava_binaries"):
+        opted.append("APP_FALLBACK_DIR")
+    return {key: yaml_parameter_use(document, key)[1] for key in opted}
+
+
+def staged_tool_use(suite, document):
+    """Return the staged tool rules of a suite directory, None when it takes no staged tool."""
+    use = STAGED_TOOL_SUITES.get(suite)
+    if use is None and video_opt_ins(suite, document).get("APP_FALLBACK_DIR"):
+        use = VIDEO_TOOL_USE
+    return use
+
+
+def staged_clip_parameter(suite, document, params):
+    """Return the parameter of an unlisted video suite that receives the staged clips, or ""."""
+    opted = [key for key, consumed in video_opt_ins(suite, document).items()
+             if consumed and key != "APP_FALLBACK_DIR"]
+    # An explicit path in any of them is the clip source the job asks for.
+    if any(params.get(key, "") not in {"", VIDEO_CLIPS_PATH} for key in opted):
+        return ""
+    return opted[0] if opted else ""
+
+
 def stage_media(job, documents, resolve, token_name, standalone_tools=()):
     """Attach media to the flashed filesystem and wire selected YAML consumers.
 
     A tool in standalone_tools is resolved as its own media entry instead of
     from the test_binaries bundle.
     """
+    def staged_tool(definition):
+        suite = PurePosixPath(definition["path"]).parent.as_posix()
+        return staged_tool_use(suite, documents[definition["path"]])["tool"]
+
     required = []
     for definition in entries(job):
         suite = PurePosixPath(definition["path"]).parent.as_posix()
@@ -502,14 +547,21 @@ def stage_media(job, documents, resolve, token_name, standalone_tools=()):
         elif suite in {"Runner/suites/Multimedia/Video/Video_Runtime_PM_Validation",
                        "Runner/suites/Multimedia/Video/Video_Driver_Rebind_Validation"}:
             # Their defaults name the staged paths, replace them like unset values.
-            if params.get("STREAMS", "") in {"", "/home/testkit-media/video_clips_iris.tar.gz"}:
+            if params.get("STREAMS", "") in {"", VIDEO_CLIPS_PATH}:
                 name, parameter = "video", "STREAMS"
         elif suite.startswith("Runner/suites/AI_ML/") and params.get("TFLITE_MODEL_ASSET"):
             # TFLITE_MODEL_ASSET names a graph in the AI/ML bundle. An explicit
             # TFLITE_MODEL is a path the job provisions itself and is kept.
             if not params.get("TFLITE_MODEL"):
                 name, parameter = "aiml", "TFLITE_MODEL"
-        use = STAGED_TOOL_SUITES.get(suite)
+        else:
+            parameter = staged_clip_parameter(suite, documents[definition["path"]], params)
+            name = "video" if parameter else ""
+        for key, consumed in video_opt_ins(suite, documents[definition["path"]]).items():
+            if not consumed:
+                print(f"Media not staged: {definition['name']} declares {key} with the staged default "
+                      f"but run.steps never passes it, pass ${{{key}}} or drop the declaration")
+        use = staged_tool_use(suite, documents[definition["path"]])
         if (use and params.get(use["override"], "") in use["unset"] and
                 params.get("APP_FALLBACK_DIR", "").rstrip("/") in use["fallback_unset"]):
             declared, consumed = yaml_parameter_use(documents[definition["path"]], "APP_FALLBACK_DIR")
@@ -551,7 +603,7 @@ def stage_media(job, documents, resolve, token_name, standalone_tools=()):
             raise ValueError(f"{error}, required by {', '.join(consumers)}") from None
     for definition, name, parameter in required:
         if name == "test_binaries":
-            tool = STAGED_TOOL_SUITES[PurePosixPath(definition["path"]).parent.as_posix()]["tool"]
+            tool = staged_tool(definition)
             if tool not in bundles[name].get("tools", {}):
                 raise ValueError(f"Test_binaries archive must contain one ARM64 {tool} at an unambiguous path, "
                                  f"required by {definition['path']}")
@@ -582,7 +634,7 @@ def stage_media(job, documents, resolve, token_name, standalone_tools=()):
         elif name == "aiml":
             overlay.update(format="tar", compression="gz", path="/home/testkit-media/aiml")
         else:
-            overlay.update(format="file", path="/home/testkit-media/video_clips_iris.tar.gz")
+            overlay.update(format="file", path=VIDEO_CLIPS_PATH)
         overlays[key] = overlay
     images[0].clear()
     images[0].update(image)
@@ -596,9 +648,9 @@ def stage_media(job, documents, resolve, token_name, standalone_tools=()):
                       f"the AI/ML bundle has {', '.join(bundles[name]['models'])}")
                 continue
         elif name == "test_binaries" or name in STAGED_TOOLS:
-            destination = bundles[name]["tools"][STAGED_TOOL_SUITES[PurePosixPath(definition["path"]).parent.as_posix()]["tool"]]
+            destination = bundles[name]["tools"][staged_tool(definition)]
         else:
-            destination = bundles[name].get("directory", "/home/testkit-media/video_clips_iris.tar.gz")
+            destination = bundles[name].get("directory", VIDEO_CLIPS_PATH)
         definition.setdefault("params", {})[parameter] = destination
         print(f"Media staged: {definition['name']} uses {parameter}={destination}")
 
