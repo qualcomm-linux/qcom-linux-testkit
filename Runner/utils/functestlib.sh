@@ -20763,7 +20763,8 @@ stressapptest_verify_result() {
 # Sets MEMORY_LOAD_PIDS, MEMORY_LOAD_DIR and MEMORY_LOAD_TOOL (the tool, with
 # "pinned" or "unpinned", and the lmbench interval). Worker i writes the tool output to
 # <dir>/memory-load-<i>.log and "<i> <cpu>" (the CPU "-" when unpinned) to
-# <dir>/memory-load-workers.txt. Call it directly, not in a command substitution,
+# <dir>/memory-load-workers.txt; the tool name goes to <dir>/memory-load-tool.txt
+# for memory_load_workers_stop. Call it directly, not in a command substitution,
 # and reap with memory_load_workers_stop. Returns 0 when the workers started,
 # 1 when no tool is available, 3 for invalid input.
 # shellcheck disable=SC2034 # MEMORY_LOAD_TOOL is read by the calling suite.
@@ -20827,6 +20828,7 @@ memory_load_workers_start() {
     mlws_stop="$MEMORY_LOAD_DIR/memory-load.stop"
     rm -f "$mlws_stop"
     : >"$MEMORY_LOAD_DIR/memory-load-workers.txt"
+    printf '%s\n' "$mlws_tool" >"$MEMORY_LOAD_DIR/memory-load-tool.txt"
     mlws_i=0
     while [ "$mlws_i" -lt "$3" ]; do
         mlws_cpu=""
@@ -20835,6 +20837,8 @@ memory_load_workers_start() {
             mlws_cpu=$(printf '%s\n' $mlws_cpus | awk -v i="$mlws_i" '{ c[NR - 1] = $1 } END { print c[i % NR] }')
         fi
         printf '%s %s\n' "$mlws_i" "${mlws_cpu:--}" >>"$MEMORY_LOAD_DIR/memory-load-workers.txt"
+        mlws_stopped="$MEMORY_LOAD_DIR/memory-load-$mlws_i.stopped"
+        rm -f "$mlws_stopped"
         (
             mlww_child=""
             mlww_tree=""
@@ -20847,7 +20851,9 @@ memory_load_workers_start() {
             # lmbench forks its benchmark processes, so stop the whole tree;
             # memory_load_workers_stop already signalled it when the stop
             # file exists.
-            trap 'if [ -n "$mlww_child" ]; then [ -e "$mlws_stop" ] || mlww_tree=$(process_descendants "$mlww_child" || true); kill "$mlww_child" 2>/dev/null; process_kill_saved TERM "$mlww_tree"; fi; exit 0' TERM
+            # <dir>/memory-load-<i>.stopped tells memory_load_workers_stop
+            # that a signal ended the last run.
+            trap 'if [ -n "$mlww_child" ]; then : >"$mlws_stopped"; [ -e "$mlws_stop" ] || mlww_tree=$(process_descendants "$mlww_child" || true); kill "$mlww_child" 2>/dev/null; process_kill_saved TERM "$mlww_tree"; fi; exit 0' TERM
             mlww_end=$(($(get_monotonic_seconds) + mlws_seconds))
             while [ ! -e "$mlws_stop" ] && [ "$(get_monotonic_seconds)" -lt "$mlww_end" ]; do
                 case "$mlws_tool" in
@@ -20871,6 +20877,12 @@ memory_load_workers_start() {
                 wait "$mlww_child"
                 mlww_rc=$?
                 mlww_child=""
+                # A run that ends after the stop file exists was stopped by
+                # memory_load_workers_stop, whatever its status.
+                if [ -e "$mlws_stop" ]; then
+                    : >"$mlws_stopped"
+                    exit 0
+                fi
                 # A status above 128 is the TERM sent by memory_load_workers_stop.
                 [ "$mlww_rc" -eq 0 ] || [ "$mlww_rc" -gt 128 ] || exit 1
             done
@@ -20893,11 +20905,22 @@ memory_load_workers_start() {
 # the TERM wait. Writes "<pid> <status>" lines to [status-file] (default
 # <dir>/memory-load-status.txt): 0 for a worker that reached its deadline or
 # was stopped, 1 for one whose tool run failed, 124 for one that had to be
-# killed. Sets MEMORY_LOAD_FAILED to the number of workers with status 1.
-# Returns 1 when a tool run failed.
+# killed. For stress-ng randlist workers, each worker log is then checked with
+# stress_ng_verify_result, with --stopped when the stop ended the last run
+# (<dir>/memory-load-<i>.stopped), its summary kept in
+# <dir>/memory-load-<i>.verify and appended to the worker log, so a data
+# check failure that a stopped run cannot report through its exit status
+# still counts. Sets MEMORY_LOAD_FAILED to the number of workers with
+# status 1 or a reported verification failure, MEMORY_LOAD_VERIFY_FAILED to
+# the number with a reported verification failure and
+# MEMORY_LOAD_VERIFY_REASON to the first such report.
+# Returns 1 when a tool run failed or reported a verification failure.
+# shellcheck disable=SC2034 # MEMORY_LOAD_VERIFY_REASON is read by callers.
 memory_load_workers_stop() {
     MEMORY_LOAD_FAILED=0
     MEMORY_LOAD_LEFTOVER=0
+    MEMORY_LOAD_VERIFY_FAILED=0
+    MEMORY_LOAD_VERIFY_REASON=""
     [ -n "${MEMORY_LOAD_PIDS:-}" ] || return 0
     mlwt_status=${1:-$MEMORY_LOAD_DIR/memory-load-status.txt}
     : >"$MEMORY_LOAD_DIR/memory-load.stop"
@@ -20917,9 +20940,33 @@ memory_load_workers_stop() {
         mlwt_i=$((mlwt_i + 1))
     done
     [ "$MEMORY_LOAD_LEFTOVER" -eq 0 ] || process_kill_saved KILL "$mlwt_tree"
+    mlwt_tool=$(cat "$MEMORY_LOAD_DIR/memory-load-tool.txt" 2>/dev/null || true)
+    mlwt_failed=" $(awk '$2 == 1 { printf "%s ", $1 }' "$mlwt_status" 2>/dev/null) "
+    mlwt_i=0
+    for mlwt_pid in $MEMORY_LOAD_PIDS; do
+        mlwt_bad=0
+        case "$mlwt_failed" in
+            *" $mlwt_pid "*) mlwt_bad=1 ;;
+        esac
+        mlwt_log="$MEMORY_LOAD_DIR/memory-load-$mlwt_i.log"
+        if [ "$mlwt_tool" = stress-ng-randlist ] && [ -r "$mlwt_log" ]; then
+            set -- "$mlwt_log" randlist
+            [ ! -e "$MEMORY_LOAD_DIR/memory-load-$mlwt_i.stopped" ] || set -- --stopped "$@"
+            stress_ng_verify_result "$@" >"$MEMORY_LOAD_DIR/memory-load-$mlwt_i.verify" 2>&1
+            if [ "$?" -eq 1 ]; then
+                mlwt_bad=1
+                MEMORY_LOAD_VERIFY_FAILED=$((MEMORY_LOAD_VERIFY_FAILED + 1))
+                [ -n "$MEMORY_LOAD_VERIFY_REASON" ] ||
+                    MEMORY_LOAD_VERIFY_REASON="worker $mlwt_i: $STRESS_NG_VERIFY_REASON"
+                log_warn "Memory load worker $mlwt_i: stress-ng randlist reported a failure: $STRESS_NG_VERIFY_REASON (see $mlwt_log)"
+            fi
+            cat "$MEMORY_LOAD_DIR/memory-load-$mlwt_i.verify" >>"$mlwt_log" 2>/dev/null || true
+        fi
+        [ "$mlwt_bad" -eq 0 ] || MEMORY_LOAD_FAILED=$((MEMORY_LOAD_FAILED + 1))
+        mlwt_i=$((mlwt_i + 1))
+    done
     MEMORY_LOAD_PIDS=""
-    MEMORY_LOAD_FAILED=$(awk '$2 == 1 { n++ } END { print n + 0 }' "$mlwt_status" 2>/dev/null)
-    [ "${MEMORY_LOAD_FAILED:-0}" -eq 0 ]
+    [ "$MEMORY_LOAD_FAILED" -eq 0 ]
 }
 
 # memory_load_throughput [dir]
