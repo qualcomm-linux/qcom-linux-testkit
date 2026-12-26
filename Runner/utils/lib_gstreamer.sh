@@ -4652,6 +4652,263 @@ gstreamer_log_caps_expect() {
   return 0
 }
 
+# gstreamer_tensor_buffer_bytes <file> <type> <width> <height> <channels> <batch> [<buffers>]
+# Bytes per buffer in a capture of qtimlvconverter output tensors written
+# back to back by filesink (<type> u8, i8 or f32). The element writes each
+# tensor without row padding at the start of its buffer, but sizes the
+# buffers of its output pool with the row (<width> x <channels> elements)
+# rounded up to the GPU alignment and the height rounded up to 4
+# (gst_ml_video_converter_create_pool), and filesink writes the whole
+# buffer. The candidates are the tensor size and that pool size for each
+# power-of-two alignment up to 4096. With <buffers>, the number of buffers
+# the pipeline pushed, the candidate that times <buffers> is the file size
+# is printed. Otherwise, or when none is, the first candidate the file is a
+# whole number of: a file can be both, for example 30 buffers padded from
+# 384 to 512 bytes per row are 40 tensors. The padding after each tensor is
+# the printed size minus the tensor size. Returns 1 when the file is empty
+# or no candidate fits.
+gstreamer_tensor_buffer_bytes() {
+  case "$2" in
+    u8|i8) gtbb_esize=1 ;;
+    f32) gtbb_esize=4 ;;
+    *) return 1 ;;
+  esac
+  for gtbb_value in "$3" "$4" "$5" "$6"; do
+    is_decimal_in_range "$gtbb_value" 1 100000 || return 1
+  done
+  gtbb_size=$(gstreamer_file_size_bytes "$1") || return 1
+  [ "$gtbb_size" -gt 0 ] || return 1
+  gtbb_dense=$(($3 * $4 * $5 * $6 * gtbb_esize))
+  gtbb_row=$(($3 * $5))
+  gtbb_rows=$((($4 + 3) / 4 * 4))
+  gtbb_list=$gtbb_dense
+  gtbb_align=2
+  while [ "$gtbb_align" -le 4096 ]; do
+    gtbb_pool=$(($6 * ((gtbb_row + gtbb_align - 1) / gtbb_align * gtbb_align) * gtbb_rows * gtbb_esize))
+    case " $gtbb_list " in
+      *" $gtbb_pool "*) ;;
+      *) [ "$gtbb_pool" -gt "$gtbb_dense" ] && gtbb_list="$gtbb_list $gtbb_pool" ;;
+    esac
+    gtbb_align=$((gtbb_align * 2))
+  done
+  gtbb_pick=""
+  if is_decimal_in_range "${7:-}" 1 100000000; then
+    for gtbb_value in $gtbb_list; do
+      if [ $((gtbb_value * $7)) -eq "$gtbb_size" ]; then
+        gtbb_pick=$gtbb_value
+        break
+      fi
+    done
+  fi
+  if [ -z "$gtbb_pick" ]; then
+    for gtbb_value in $gtbb_list; do
+      if [ $((gtbb_size % gtbb_value)) -eq 0 ]; then
+        gtbb_pick=$gtbb_value
+        break
+      fi
+    done
+  fi
+  [ -n "$gtbb_pick" ] || return 1
+  printf '%s\n' "$gtbb_pick"
+  return 0
+}
+
+# gstreamer_tensor_regions_check <file> <type> <layout> <width> <height> <channels> <batch> <tensor|all> <tolerance> <border> <default> [<x,y,w,h=v0/v1/...>]...
+# Checks the element values of a capture of qtimlvconverter output tensors
+# written back to back by filesink. <type> is u8, i8 or f32 and <layout>
+# nhwc (interleaved channels) or nchw (one plane per channel). One tensor
+# holds <batch> images of <width> x <height> pixels and <channels> values,
+# addressed as one image <batch> x <height> rows high: rows k x <height> to
+# (k + 1) x <height> - 1 are batch slot k. Each element must be within
+# <tolerance> of the value list of the last region that holds its pixel, or
+# of <default> ("v0/v1/..." in tensor channel order, "-" leaves pixels
+# outside every region unchecked). Pixels closer than <border> to a region
+# edge inside the image are skipped, because scaling blends colours there.
+# <tensor> selects one tensor by 0-based index, or all of them. Logs the
+# observed minimum and maximum per region and channel and the first
+# mismatching elements. Each tensor is read at the start of its buffer,
+# whose size comes from gstreamer_tensor_buffer_bytes with
+# GSTREAMER_TENSOR_BUFFERS, the number of buffers the caller's pipeline
+# pushed (empty when unknown), and the padding after it is logged once per
+# buffer size. Sets GSTREAMER_TENSOR_FRAMES to the number of complete
+# tensors and GSTREAMER_TENSOR_REASON to the evidence. Returns 0 when every
+# checked element matches, 2 when one does not, 3 when the capture holds no
+# complete tensor or a partial one or od is missing, and 1 on a usage error.
+# shellcheck disable=SC2034 # GSTREAMER_TENSOR_* results are read by the caller.
+gstreamer_tensor_regions_check() {
+  GSTREAMER_TENSOR_REASON=""
+  GSTREAMER_TENSOR_FRAMES=0
+  gtrc_file=$1
+  gtrc_type=$2
+  gtrc_layout=$3
+  gtrc_w=$4
+  gtrc_h=$5
+  gtrc_c=$6
+  gtrc_n=$7
+  gtrc_sel=$8
+  gtrc_tol=$9
+  shift 9
+  gtrc_border=$1
+  gtrc_default=$2
+  shift 2
+  case "$gtrc_type" in
+    u8) gtrc_size=1; gtrc_od=u1 ;;
+    i8) gtrc_size=1; gtrc_od=d1 ;;
+    f32) gtrc_size=4; gtrc_od=f4 ;;
+    *) GSTREAMER_TENSOR_REASON="tensor type '$gtrc_type' is not u8, i8 or f32"; return 1 ;;
+  esac
+  case "$gtrc_layout" in
+    nhwc|nchw) ;;
+    *) GSTREAMER_TENSOR_REASON="tensor layout '$gtrc_layout' is not nhwc or nchw"; return 1 ;;
+  esac
+  for gtrc_value in "$gtrc_w" "$gtrc_h" "$gtrc_c" "$gtrc_n"; do
+    is_decimal_in_range "$gtrc_value" 1 100000 || {
+      GSTREAMER_TENSOR_REASON="tensor width, height, channels and batch must be positive integers (got $gtrc_w $gtrc_h $gtrc_c $gtrc_n)"
+      return 1
+    }
+  done
+  if ! is_unsigned_number "$gtrc_border" || ! numeric_compare "$gtrc_tol" ge 0 >/dev/null 2>&1; then
+    GSTREAMER_TENSOR_REASON="tensor tolerance and border must be non-negative numbers (got '$gtrc_tol', '$gtrc_border')"
+    return 1
+  fi
+  gtrc_regions=""
+  for gtrc_region in "$@"; do
+    printf '%s\n' "$gtrc_region" | grep -Eq '^[0-9]+,[0-9]+,[0-9]+,[0-9]+=-?[0-9.]+(/-?[0-9.]+)*$' || {
+      GSTREAMER_TENSOR_REASON="tensor region '$gtrc_region' is not x,y,w,h=v0/v1/..."
+      return 1
+    }
+    gtrc_regions="$gtrc_regions${gtrc_regions:+;}$gtrc_region"
+  done
+  gtrc_bytes=$((gtrc_w * gtrc_h * gtrc_c * gtrc_n * gtrc_size))
+  if ! gtrc_buf=$(gstreamer_tensor_buffer_bytes "$gtrc_file" "$gtrc_type" "$gtrc_w" "$gtrc_h" "$gtrc_c" "$gtrc_n" "${GSTREAMER_TENSOR_BUFFERS:-}"); then
+    gtrc_count=$(gstreamer_raw_frame_count "$gtrc_file" "$gtrc_bytes")
+    GSTREAMER_TENSOR_FRAMES=${gtrc_count:-0}
+    GSTREAMER_TENSOR_REASON="$gtrc_file ($(gstreamer_file_size_bytes "$gtrc_file" 2>/dev/null || echo 0) bytes) is not a whole number of ${gtrc_bytes}-byte tensors ($gtrc_type $gtrc_layout ${gtrc_n}x${gtrc_h}x${gtrc_w}x${gtrc_c}), with or without output pool padding"
+    return 3
+  fi
+  if [ "$gtrc_buf" -gt "$gtrc_bytes" ] && [ "${GSTREAMER_TENSOR_PADDING_LOGGED:-}" != "$gtrc_buf" ]; then
+    log_info "[tensor] each buffer is $gtrc_buf bytes: the $gtrc_bytes-byte tensor, then $((gtrc_buf - gtrc_bytes)) bytes of output pool padding (row of $gtrc_w x $gtrc_c elements rounded up to the GPU alignment), only the tensor is checked"
+    GSTREAMER_TENSOR_PADDING_LOGGED=$gtrc_buf
+  fi
+  gtrc_count=$(gstreamer_raw_frame_count "$gtrc_file" "$gtrc_buf")
+  GSTREAMER_TENSOR_FRAMES=$gtrc_count
+  command -v od >/dev/null 2>&1 || {
+    GSTREAMER_TENSOR_REASON="reading tensor values needs od (coreutils or BusyBox), it is not installed"
+    return 3
+  }
+  gtrc_first=0
+  gtrc_skip=0
+  gtrc_len=$((gtrc_count * gtrc_buf))
+  gtrc_stride=$gtrc_buf
+  if [ "$gtrc_sel" != all ]; then
+    if ! is_unsigned_number "$gtrc_sel" || [ "$gtrc_sel" -ge "$gtrc_count" ]; then
+      GSTREAMER_TENSOR_REASON="tensor $gtrc_sel is not in $gtrc_file, it holds $gtrc_count"
+      return 3
+    fi
+    gtrc_first=$gtrc_sel
+    gtrc_skip=$((gtrc_sel * gtrc_buf))
+    gtrc_len=$gtrc_bytes
+    gtrc_stride=$gtrc_bytes
+  fi
+  gtrc_out=$(od -An -v -t"$gtrc_od" -j "$gtrc_skip" -N "$gtrc_len" "$gtrc_file" 2>/dev/null | awk \
+    -v W="$gtrc_w" -v H="$gtrc_h" -v C="$gtrc_c" -v N="$gtrc_n" -v layout="$gtrc_layout" \
+    -v tol="$gtrc_tol" -v border="$gtrc_border" -v def="$gtrc_default" -v regions="$gtrc_regions" \
+    -v first="$gtrc_first" -v stride="$((gtrc_stride / gtrc_size))" '
+    BEGIN {
+      per = W * H * C * N; rows = H * N
+      nr = (regions == "") ? 0 : split(regions, list, ";")
+      for (r = 1; r <= nr; r++) {
+        split(list[r], part, "="); split(part[1], g, ",")
+        rx[r] = g[1] + 0; ry[r] = g[2] + 0; rw[r] = g[3] + 0; rh[r] = g[4] + 0
+        nv = split(part[2], vals, "/")
+        for (c = 0; c < C; c++) rv[r, c] = (c < nv) ? vals[c + 1] + 0 : vals[nv] + 0
+        name[r] = part[1]
+      }
+      hasdef = (def != "-")
+      if (hasdef) {
+        nv = split(def, vals, "/")
+        for (c = 0; c < C; c++) rv[0, c] = (c < nv) ? vals[c + 1] + 0 : vals[nv] + 0
+        name[0] = (nr > 0) ? "outside the regions" : "whole tensor"
+      }
+      i = 0; checked = 0; bad = 0
+    }
+    {
+      for (f = 1; f <= NF; f++) {
+        # Elements past the tensor in its buffer are pool padding.
+        v = $f + 0; t = int(i / stride); e = i % stride; i++
+        if (e >= per) continue
+        if (layout == "nhwc") {
+          c = e % C; p = int(e / C); x = p % W; y = int(p / W)
+        } else {
+          x = e % W; q = int(e / W); yy = q % H; q = int(q / H); c = q % C
+          y = int(q / C) * H + yy
+        }
+        hit = hasdef ? 0 : -1; near = 0
+        for (r = 1; r <= nr; r++) {
+          if (x >= rx[r] && x < rx[r] + rw[r] && y >= ry[r] && y < ry[r] + rh[r]) hit = r
+          if (border > 0) {
+            if (y >= ry[r] - border && y < ry[r] + rh[r] + border) {
+              if (rx[r] > 0 && x >= rx[r] - border && x < rx[r] + border) near = 1
+              ex = rx[r] + rw[r]
+              if (ex < W && x >= ex - border && x < ex + border) near = 1
+            }
+            if (x >= rx[r] - border && x < rx[r] + rw[r] + border) {
+              if (ry[r] > 0 && y >= ry[r] - border && y < ry[r] + border) near = 1
+              ey = ry[r] + rh[r]
+              if (ey < rows && y >= ey - border && y < ey + border) near = 1
+            }
+          }
+        }
+        if (hit < 0 || near) continue
+        checked++
+        k = hit SUBSEP c
+        if (!(k in mn) || v < mn[k]) mn[k] = v
+        if (!(k in mx) || v > mx[k]) mx[k] = v
+        seen[hit] = 1
+        d = v - rv[hit, c]; if (d < 0) d = -d
+        if (d > tol) {
+          bad++
+          if (bad <= 5) printf "BAD tensor %d slot %d pixel %d,%d channel %d (%s) = %s, expected %s\n", t + first, int(y / H), x, y % H, c, name[hit], $f, rv[hit, c]
+        }
+      }
+    }
+    END {
+      for (r = (hasdef ? 0 : 1); r <= nr; r++) {
+        if (!(r in seen)) { printf "STAT %s: no pixel checked\n", name[r]; continue }
+        s = ""; x = ""
+        # A name followed by "(" is a function call to BusyBox awk, so the
+        # separators are concatenated through variables.
+        for (c = 0; c < C; c++) {
+          sp = c ? " " : ""; sl = c ? "/" : ""
+          s = s sp mn[r, c] "-" mx[r, c]; x = x sl rv[r, c]
+        }
+        printf "STAT %s: expected %s, observed min-max per channel %s\n", name[r], x, s
+      }
+      printf "SUMMARY %d %d %d\n", i, checked, bad
+    }')
+  printf '%s\n' "$gtrc_out" | grep -E '^(STAT|BAD) ' | sed 's/^/[tensor] /' | while IFS= read -r gtrc_line; do
+    log_info "$gtrc_line"
+  done
+  gtrc_sum=$(printf '%s\n' "$gtrc_out" | sed -n 's/^SUMMARY //p')
+  gtrc_read=${gtrc_sum%% *}
+  gtrc_bad=${gtrc_sum##* }
+  gtrc_checked=$(printf '%s\n' "$gtrc_sum" | awk '{ print $2 }')
+  if [ -z "$gtrc_sum" ] || [ "$gtrc_read" -ne $((gtrc_len / gtrc_size)) ]; then
+    GSTREAMER_TENSOR_REASON="od read ${gtrc_read:-no} of $((gtrc_len / gtrc_size)) $gtrc_type values from $gtrc_file"
+    return 3
+  fi
+  if [ "$gtrc_checked" -eq 0 ]; then
+    GSTREAMER_TENSOR_REASON="no tensor element was checked, the regions and border leave nothing to compare"
+    return 1
+  fi
+  if [ "$gtrc_bad" -gt 0 ]; then
+    GSTREAMER_TENSOR_REASON="$gtrc_bad of $gtrc_checked checked $gtrc_type values differ by more than $gtrc_tol, first: $(printf '%s\n' "$gtrc_out" | sed -n 's/^BAD //p' | head -n 1)"
+    return 2
+  fi
+  GSTREAMER_TENSOR_REASON="$gtrc_checked $gtrc_type values within $gtrc_tol"
+  return 0
+}
+
 # gstreamer_vtransform_operation <operation> <width> <height>
 # One qtivtransform operation on a <width>x<height> input, shared by the
 # concurrency and stability tests: rotate (90CW, RGBA), flip (horizontal,
