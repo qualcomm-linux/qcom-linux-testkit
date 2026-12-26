@@ -55,13 +55,29 @@ suspend_uint() {
 }
 
 # suspend_read_counter NAME
-# Prints the counter NAME from /sys/power/suspend_stats (e.g. success, fail,
-# failed_resume) as a decimal number. The counters are cumulative for the
-# boot. Returns 1, printing nothing, when the counter is missing, unreadable
-# or not a non-negative integer, so that callers can tell an unavailable
-# counter from zero.
+# Prints the counter NAME (e.g. success, fail, failed_resume) as a decimal
+# number, from /sys/power/suspend_stats/NAME (v5.4 and later), else from the
+# "NAME: <n>" line of /sys/kernel/debug/suspend_stats (older kernels, with
+# debugfs mounted). The counters are cumulative for the boot. Returns 1,
+# printing nothing, when the counter is missing, unreadable or not a
+# non-negative integer, so that callers can tell an unavailable counter from
+# zero. The number check (suspend_uint) needs lib_system.sh: when the caller
+# has not sourced it, it is sourced from $TOOLS, and without it the reason
+# is printed to stderr instead of the counter silently reading as missing.
 suspend_read_counter() {
-    src_raw=$(cat "/sys/power/suspend_stats/$1" 2>/dev/null) || return 1
+    src_raw=$(cat "/sys/power/suspend_stats/$1" 2>/dev/null) ||
+        src_raw=$(sed -n "s/^$1: *//p" /sys/kernel/debug/suspend_stats 2>/dev/null | head -n 1)
+    [ -n "$src_raw" ] || return 1
+    if ! command -v system_is_uint >/dev/null 2>&1; then
+        if [ -n "${TOOLS:-}" ] && [ -r "$TOOLS/lib_system.sh" ]; then
+            # shellcheck disable=SC1091
+            . "$TOOLS/lib_system.sh"
+        fi
+        if ! command -v system_is_uint >/dev/null 2>&1; then
+            printf 'suspend_read_counter: %s reads "%s", but lib_system.sh (system_is_uint) is not sourced and %s is not readable, so it cannot be checked\n' "$1" "$src_raw" "${TOOLS:-\$TOOLS}/lib_system.sh" >&2
+            return 1
+        fi
+    fi
     suspend_uint "$src_raw"
 }
 
