@@ -1,0 +1,25 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: Memory_Alloc_Touch_Verify_Validation
+    description: "User scenario behind the memory load suites: the bundled python3 client allocates a working set sized from the cgroup-bounded MemAvailable (and CommitLimit under strict overcommit), checks it reads zero, touches every page, checks that RssAnon or RssShmem (with the part moved to swap) grows by the size and returns after unmap, and writes and verifies walking-ones, address-in-address, seeded random and inverse patterns, in private anonymous memory with a fork copy-on-write check, in anonymous memory advised MADV_HUGEPAGE (huge-page kB reported, not applicable when THP is disabled or the kernel allocated no huge page) and in a MAP_SHARED file on a tmpfs mounted under the run directory (a memfd when no tmpfs can be mounted, plus a pread() readback). All variants share one 840 s budget. A mismatch prints its offset, expected and actual words. memtester's cell-level tests belong to Memory_Pattern_Verify_Validation. The kernel log must show no fault in mm code or in the test's tasks, uncorrectable EDAC error or OOM of the test. Base build."
+    os:
+        - linux
+    scope:
+        - functional
+    level: functional
+    area: Kernel/Baseport
+
+params:
+    SIZE_MIB: null  # working set in MiB, default PERCENT of the available memory
+    PERCENT: "25"  # share of the available memory for the automatic size
+    MAX_MIB: "512"  # ceiling of the automatic size
+    TIMEOUT: "840"  # time budget of all variants together in seconds
+    SEED: null  # random pattern seed, default derived from the PID and time and printed
+    VARIANTS: "anon anon-thp tmpfs-file"  # memory types to verify
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Baseport/Memory_Alloc_Touch_Verify_Validation
+        - ./run.sh ${SIZE_MIB:+--size-mib "${SIZE_MIB}"} ${PERCENT:+--percent "${PERCENT}"} ${MAX_MIB:+--max-mib "${MAX_MIB}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${SEED:+--seed "${SEED}"} ${VARIANTS:+--variants "${VARIANTS}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Memory_Alloc_Touch_Verify_Validation.res || true
