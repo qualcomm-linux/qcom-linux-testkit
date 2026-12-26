@@ -1,0 +1,21 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+metadata:
+  name: CMA_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate CMA enablement and runtime state: kernel config, CmaTotal against cma= and device-tree pools, kernel log, debugfs per-area statistics, vmstat counters, and an optional dma-buf heap allocation"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  CMA_ACTIVE_CHECK: "auto"
+
+run:
+  steps:
+    - REPO_PATH="$PWD"
+    - cd "$REPO_PATH/Runner/suites/Kernel/Baseport/CMA_Validation"
+    - ./run.sh
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CMA_Validation.res --strict --expected-testcase-id CMA_Validation
