@@ -1,0 +1,20 @@
+metadata:
+  name: Memory_Dump_CPUSS_Table_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of the Memory Dump V2 CPUSS dump table per CPU and dump type: SPR and CPUSS register dump regions against possible and online CPUs, format versions, region wiring, capacity uniformity and isolation"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  REQUIRED: "0"
+  FILL_LIMIT: "4096"
+  EXPECT_ALL_CPUS: "1"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/Memory_Dump_CPUSS_Table_Validation
+    - ./run.sh --required "${REQUIRED}" --fill-limit "${FILL_LIMIT}" --expect-all-cpus "${EXPECT_ALL_CPUS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Memory_Dump_CPUSS_Table_Validation.res || true
