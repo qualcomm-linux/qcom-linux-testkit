@@ -182,6 +182,45 @@ perf_memory_budget_mib() {
         }'
 }
 
+# memory_test_working_set_mib <percent> <headroom-mib> <max-mib> <min-mib> [size-mib]
+# Size the working set of a CPU memory test from perf_available_memory_kb
+# (MemAvailable bounded by the cgroup and, under vm.overcommit_memory=2, by
+# the commit limit) and perf_memory_budget_mib (<percent> of it with
+# <headroom-mib> left, at most <max-mib>).
+# A given [size-mib] is used when it fits with <headroom-mib> beside it. Sets
+# MEMORY_WS_AVAIL_KB, MEMORY_WS_SIZE_MIB, MEMORY_WS_SOURCE and, when it
+# fails, MEMORY_WS_REASON. Returns 0 when the size fits, 1 when the automatic
+# size is below <min-mib> (SKIP), 2 when [size-mib] plus <headroom-mib>
+# exceeds the available memory (FAIL) and 3 when the memory state is
+# unreadable (FAIL).
+# shellcheck disable=SC2034 # MEMORY_WS_* are read by callers.
+memory_test_working_set_mib() {
+    MEMORY_WS_SIZE_MIB=0
+    MEMORY_WS_SOURCE=""
+    MEMORY_WS_REASON=""
+    if ! MEMORY_WS_AVAIL_KB=$(perf_available_memory_kb); then
+        MEMORY_WS_AVAIL_KB=""
+        MEMORY_WS_REASON="cannot read MemAvailable, the cgroup memory limit or the commit limit (/proc/meminfo, /proc/self/cgroup)"
+        return 3
+    fi
+    if [ -n "${5:-}" ]; then
+        MEMORY_WS_SIZE_MIB=$5
+        MEMORY_WS_SOURCE=cli
+        if [ $((($5 + $2) * 1024)) -gt "$MEMORY_WS_AVAIL_KB" ]; then
+            MEMORY_WS_REASON="--size-mib $5 plus $2 MiB headroom exceeds the $MEMORY_WS_AVAIL_KB kB that can be used safely; lower --size-mib"
+            return 2
+        fi
+        return 0
+    fi
+    MEMORY_WS_SIZE_MIB=$(perf_memory_budget_mib "$MEMORY_WS_AVAIL_KB" "$1" "$2" "$3") || MEMORY_WS_SIZE_MIB=0
+    MEMORY_WS_SOURCE="$1% of $MEMORY_WS_AVAIL_KB kB with $2 MiB left, at most $3 MiB"
+    if [ "$MEMORY_WS_SIZE_MIB" -lt "$4" ]; then
+        MEMORY_WS_REASON="only $MEMORY_WS_AVAIL_KB kB of memory can be used safely (MemAvailable, cgroup memory.max, overcommit), below $4 MiB plus $2 MiB headroom; free memory or lower --max-mib/--size-mib"
+        return 1
+    fi
+    return 0
+}
+
 # perf_stress_scratch [DIRECTORY]
 # Print an existing writable disk-backed directory. Do not select tmpfs or an
 # overlay of unknown backing, create directories or modify unrelated files.

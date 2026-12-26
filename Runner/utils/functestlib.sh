@@ -20780,6 +20780,470 @@ memory_pressure_stall_us() {
     ' /proc/pressure/memory 2>/dev/null
 }
 
+# memory_pattern_client_run <seconds> <log> <client-arg...>
+# Run the bundled memory_pattern_client.py with python3 -I through
+# run_with_managed_timeout, in its own session when setsid is installed, so
+# the deadline and managed_timeout_cancel_bounded in the caller's cleanup
+# also stop the fork child of its copy-on-write step. Its output goes to
+# <log> and is replayed as [MPC] lines. The client gets a deadline 30 s
+# shorter than <seconds> (at least half of it) to report the phase it
+# reached, the managed timeout ends it at <seconds>. Sets MPC_RESULT to its
+# last MPC-RESULT line (or the last log line), MPC_MISMATCH to its first
+# MPC-MISMATCH line, and MPC_VERDICT to PASS, FAIL, SKIP (size refused,
+# python3 missing) or NA (the variant is not enabled in this kernel, or
+# anon-thp got no huge page), with MPC_REASON for the caller's result line.
+# Returns the client status: 0 PASS, 1 data or RSS FAIL, 2 error, 3 refused,
+# 4 not applicable, 124 deadline, 126 client missing from the checkout and
+# 127 python3 missing. When the client reports that it could not rename
+# itself, its task name is added to MEMORY_TEST_TASK_ERE.
+# shellcheck disable=SC2034 # MPC_* and MANAGED_TIMEOUT_USE_SESSION are read elsewhere.
+memory_pattern_client_run() {
+    MPC_RESULT=""
+    MPC_MISMATCH=""
+    MPC_VERDICT=FAIL
+    MPC_REASON=""
+    mpcr_seconds=$1
+    mpcr_log=$2
+    shift 2
+    mpcr_client="$TOOLS/memory_pattern_client.py"
+    if ! command -v python3 >/dev/null 2>&1; then
+        MPC_VERDICT=SKIP
+        MPC_REASON="python3 is not installed; the bundled client $mpcr_client needs it (image: python3)"
+        return 127
+    fi
+    if [ ! -r "$mpcr_client" ]; then
+        MPC_REASON="the bundled client $mpcr_client is missing from the checkout"
+        return 126
+    fi
+    mpcr_deadline=$((mpcr_seconds - 30))
+    [ "$mpcr_deadline" -ge $((mpcr_seconds / 2)) ] || mpcr_deadline=$((mpcr_seconds / 2))
+    [ "$mpcr_deadline" -ge 1 ] || mpcr_deadline=1
+    MANAGED_TIMEOUT_USE_SESSION=0
+    if command -v setsid >/dev/null 2>&1; then
+        MANAGED_TIMEOUT_USE_SESSION=1
+    fi
+    mpcr_dir=$(dirname "$mpcr_log")
+    run_with_managed_timeout "$mpcr_seconds" "$mpcr_dir" mpc \
+        python3 -I "$mpcr_client" "$@" --deadline-s "$mpcr_deadline" >"$mpcr_log" 2>&1
+    mpcr_rc=$?
+    log_file_with_label_escaped MPC "$mpcr_log" 60
+    # The client names itself "memory_pattern"; when the kernel refused, its
+    # faults carry the interpreter's name, which the health check must know.
+    mpcr_comm=$(sed -n 's/^MPC-START .* comm=\([^ ]*\).*/\1/p' "$mpcr_log" 2>/dev/null | head -n 1)
+    case "$mpcr_comm" in
+        ''|memory_pattern|memory_pattern_) ;;
+        *[!A-Za-z0-9._-]*) ;;
+        *)
+            mpcr_comm_ere=$(printf '%s\n' "$mpcr_comm" | sed 's/[.]/\\./g')
+            case "|$MEMORY_TEST_TASK_ERE|" in
+                *"|$mpcr_comm_ere|"*) ;;
+                *) MEMORY_TEST_TASK_ERE="$MEMORY_TEST_TASK_ERE|$mpcr_comm_ere" ;;
+            esac
+            ;;
+    esac
+    MPC_RESULT=$(grep '^MPC-RESULT ' "$mpcr_log" 2>/dev/null | tail -n 1)
+    MPC_MISMATCH=$(grep -m 1 '^MPC-MISMATCH ' "$mpcr_log" 2>/dev/null)
+    [ -n "$MPC_RESULT" ] || MPC_RESULT=$(read_last_line "$mpcr_log")
+    case "$mpcr_rc" in
+        0)
+            MPC_VERDICT=PASS
+            MPC_REASON="$MPC_RESULT"
+            ;;
+        1)
+            MPC_REASON="verification failed: $MPC_RESULT${MPC_MISMATCH:+ $MPC_MISMATCH} (log $mpcr_log)"
+            ;;
+        3)
+            MPC_VERDICT=SKIP
+            MPC_REASON="the client refused the size: $MPC_RESULT"
+            ;;
+        4)
+            MPC_VERDICT=NA
+            MPC_REASON="not applicable here: $MPC_RESULT"
+            ;;
+        124)
+            MPC_REASON="did not finish within $mpcr_seconds s: ${MPC_RESULT:-killed at the deadline}"
+            ;;
+        *)
+            MPC_REASON="client error rc=$mpcr_rc: $MPC_RESULT (log $mpcr_log)"
+            ;;
+    esac
+    return "$mpcr_rc"
+}
+
+# edac_counters_snapshot <output-file>
+# Write one "<path> <value>" line for every readable EDAC error counter: the
+# ce_count and ue_count of each memory controller
+# (/sys/devices/system/edac/mc/mc<N>/) and of each EDAC device instance, such
+# as the Qualcomm LLCC banks (/sys/devices/system/edac/qcom-llcc/<instance>/).
+# Per-block counters below an instance are left out, because the instance
+# total already counts them. Returns 0 when a counter was read, 1 when the
+# target exposes none and 2 when <output-file> cannot be written.
+edac_counters_snapshot() {
+    : >"$1" 2>/dev/null || return 2
+    ecs_found=1
+    for ecs_file in /sys/devices/system/edac/*/*/ce_count /sys/devices/system/edac/*/*/ue_count; do
+        [ -r "$ecs_file" ] || continue
+        ecs_value=$(tr -d '[:space:]' <"$ecs_file" 2>/dev/null)
+        is_unsigned_number "$ecs_value" || continue
+        printf '%s %s\n' "$ecs_file" "$ecs_value" >>"$1" || return 2
+        ecs_found=0
+    done
+    return "$ecs_found"
+}
+
+# edac_counters_new_errors <before> <after> <output-file>
+# Compare two edac_counters_snapshot files. Writes "<path> <before> <after>"
+# to <output-file> for every counter that grew, a counter missing from
+# <before> counting from 0, and "<path> <before>" to <output-file>.gone for
+# every counter of <before> that <after> no longer has, such as the counters
+# of an EDAC device removed or unbound during the test. Sets EDAC_NEW_CE and
+# EDAC_NEW_UE to the total growth of the ce_count and ue_count counters and
+# EDAC_GONE to the number of counters gone. Returns 0 when a counter grew, 1
+# when none did and 2 when a snapshot is unreadable or an output cannot be
+# written.
+# shellcheck disable=SC2034 # EDAC_NEW_CE, EDAC_NEW_UE and EDAC_GONE are read by callers.
+edac_counters_new_errors() {
+    EDAC_NEW_CE=0
+    EDAC_NEW_UE=0
+    EDAC_GONE=0
+    [ -r "$1" ] && [ -r "$2" ] || return 2
+    : >"$3" 2>/dev/null || return 2
+    : >"$3.gone" 2>/dev/null || return 2
+    ecne_sum=$(awk -v out="$3" -v gone="$3.gone" '
+        FILENAME == ARGV[1] { seen[$1] = $2; next }
+        {
+            now[$1] = 1
+            old = ($1 in seen) ? seen[$1] : 0
+            if ($2 + 0 > old + 0) {
+                printf "%s %s %s\n", $1, old, $2 > out
+                if ($1 ~ /\/ue_count$/) ue += $2 - old
+                else ce += $2 - old
+            }
+        }
+        END {
+            for (path in seen) {
+                if (!(path in now)) {
+                    printf "%s %s\n", path, seen[path] > gone
+                    lost++
+                }
+            }
+            printf "%d %d %d\n", ce, ue, lost
+        }
+    ' "$1" "$2") || return 2
+    EDAC_NEW_CE=${ecne_sum%% *}
+    ecne_sum=${ecne_sum#* }
+    EDAC_NEW_UE=${ecne_sum%% *}
+    EDAC_GONE=${ecne_sum#* }
+    [ "$EDAC_NEW_CE" -gt 0 ] || [ "$EDAC_NEW_UE" -gt 0 ]
+}
+
+# Tasks of a CPU memory test, as an extended regex for the task-regex of
+# kernel_log_split_faults, matched against a whole task name (comm, at most
+# 15 characters): the bundled client, which names itself "memory_pattern"
+# (memory_pattern_client_run adds the interpreter's name when it could not),
+# memtester and the suite runner. System Python daemons are not test tasks.
+# A caller running another tool adds its name before memory_test_health_check.
+# shellcheck disable=SC2034 # Read by memory_test_health_check and callers.
+MEMORY_TEST_TASK_ERE='memory_pattern_?|memtester|run\.sh'
+# The mm kernel threads a memory test drives: page reclaim, THP collapse,
+# compaction, KSM merging and the OOM reaper.
+# shellcheck disable=SC2034 # Read by memory_test_health_check and callers.
+MEMORY_TEST_KTHREAD_ERE='kswapd[0-9:]*|khugepaged|kcompactd[0-9]*|ksmd|oom_reaper'
+# Fault blocks raised in mm code, as the module-regex of
+# kernel_log_split_faults, whatever task raised them: a WARNING or BUG header
+# in mm/ ("WARNING: ... at mm/memory.c:<line>", "kernel BUG at
+# mm/huge_memory.c:<line>!"), mm per-CPU work ("Workqueue: mm_percpu_wq
+# vmstat_update"), or an Oops whose faulting pc is an mm function. Only the
+# "pc :" line names the faulting function: generic page fault, page cache and
+# allocator frames further down the stack appear in every driver fault taken
+# on a user mapping and in every hung task waiting for I/O, so they are left
+# out on purpose.
+# shellcheck disable=SC2034 # Read by memory_test_health_check and callers.
+MEMORY_TEST_FAULT_ERE=' at mm/|Workqueue: mm_percpu_wq |pc : (zap_|unmap_|copy_page|wp_page|do_anonymous_page|do_swap_page|shmem_|folio_|__?handle_mm_fault|rmqueue|__free_pages|free_pcppages_bulk|get_page_from_freelist|migrate_|compact_|isolate_|rmap_|try_to_unmap|refresh_cpu_vm_stats|lru_add)[a-z_]*\+'
+# Kernel log lines that fail a memory test wherever they are raised:
+# uncorrectable EDAC/ECC reports ("EDAC MC0: 1 UE ..." from edac_mc,
+# "EDAC DEVICE0: UE: ..." from edac_device), memory failure handling, and page
+# state and RSS accounting corruption. OOM reports are judged by
+# memory_test_kernel_errors.
+# shellcheck disable=SC2034 # Read by memory test suites.
+MEMORY_TEST_ERROR_ERE='EDAC [^:]*: ([0-9]+ )?UE|EDAC .*[Uu]ncorrect|[Uu]ncorrect(able|ed) (ECC|memory|error)|Memory failure:|BUG: Bad page (state|map)|Bad rss-counter state|non-zero pgtables_bytes'
+
+# memory_test_kernel_errors <kernel-log> <errors-out> <notes-out>
+# Write the kernel log lines that fail a CPU memory test to <errors-out>:
+# MEMORY_TEST_ERROR_ERE lines, and the OOM reports of a global OOM
+# (constraint=CONSTRAINT_NONE, "Out of memory:"), of an OOM invoked by or
+# killing a MEMORY_TEST_TASK_ERE task, and of a memcg OOM in the memcg that
+# holds the caller's cgroup or that kills a task in it. Lines reported without
+# failing go to <notes-out>: the OOM of another cgroup, such as a service
+# reaching its own MemoryMax=, corrected EDAC/ECC errors and page allocation
+# failures. Returns 0 when an error line was found, 1 when none was and 2
+# when <kernel-log> is unreadable or an output cannot be written.
+memory_test_kernel_errors() {
+    [ -r "$1" ] || return 2
+    : >"$2" 2>/dev/null || return 2
+    : >"$3" 2>/dev/null || return 2
+    grep -E -- "$MEMORY_TEST_ERROR_ERE" "$1" >>"$2" 2>/dev/null
+    mtke_cgroup=$(awk -F: '$1 == "0" && $2 == "" { print $3; exit }' /proc/self/cgroup 2>/dev/null)
+    awk -v tasks="^($MEMORY_TEST_TASK_ERE)\$" -v cgroup="$mtke_cgroup" '
+        function own(name) { return name ~ tasks }
+        # The memcg that ran out holds the caller: its cgroup or an ancestor.
+        function holds(path) {
+            return cgroup != "" && cgroup != "/" && path != "" && path != "/" &&
+                (cgroup == path || index(cgroup, path "/") == 1)
+        }
+        # The killed task runs in the caller cgroup or below it.
+        function inside(path) {
+            return cgroup != "" && cgroup != "/" && (path == cgroup || index(path, cgroup "/") == 1)
+        }
+        function field(name) {
+            if (!match($0, "[,:]" name "=[^,]*")) return ""
+            return substr($0, RSTART + length(name) + 2, RLENGTH - length(name) - 2)
+        }
+        /invoked oom-killer/ {
+            name = $0
+            sub(/ invoked oom-killer.*/, "", name)
+            sub(/.*[][[:space:]]/, "", name)
+            print (own(name) ? "F " : "N ") $0
+            next
+        }
+        /oom-kill:/ {
+            hit = ($0 ~ /constraint=CONSTRAINT_NONE/) || own(field("task")) ||
+                holds(field("oom_memcg")) || inside(field("task_memcg"))
+            print (hit ? "F " : "N ") $0
+            next
+        }
+        /Memory cgroup out of memory:/ {
+            name = $0
+            sub(/^[^(]*\(/, "", name)
+            sub(/\).*/, "", name)
+            print (own(name) ? "F " : "N ") $0
+            next
+        }
+        /Out of memory/ { print "F " $0 }
+    ' "$1" >"$2.oom" 2>/dev/null || return 2
+    sed -n 's/^F //p' "$2.oom" >>"$2"
+    sed -n 's/^N //p' "$2.oom" >>"$3"
+    rm -f "$2.oom"
+    grep -E 'EDAC [^:]*: ([0-9]+ )?CE|[Cc]orrected (ECC|memory|error)|[^n][Cc]orrectable (ECC|memory|error)|page allocation failure' \
+        "$1" 2>/dev/null | grep -vE -- "$MEMORY_TEST_ERROR_ERE" >>"$3"
+    [ -s "$2" ]
+}
+
+# memory_test_health_check <mark> <edac-before> <output-dir>
+# Check the kernel side of a CPU memory test after it ran. The kernel log
+# since kernel_log_mark printed <mark> is saved to
+# <output-dir>/kernel-window.log. It covers the whole system, so
+# kernel_fault_report counts a fault block only when it is raised in mm code
+# (MEMORY_TEST_FAULT_ERE) or by a MEMORY_TEST_TASK_ERE task or
+# MEMORY_TEST_KTHREAD_ERE thread; every other block is printed as a
+# [KERNEL-OTHER-FAULT] warning and not counted, such as a GPU WARNING raised
+# through the page fault path of a compositor or a journal writer hung in
+# filemap_fault(). memory_test_kernel_errors adds the failing error and OOM
+# lines, replayed as [MEM-KERNEL-FAULT] lines, and the notes, replayed as
+# [MEM-KERNEL-NOTE] lines. When <edac-before> is an edac_counters_snapshot
+# taken before the test, a second snapshot is compared with it: a new
+# uncorrectable error fails, new corrected errors and counters gone since are
+# reported. Sets MEMORY_HEALTH_RESULT to PASS or FAIL, or to SKIP when neither
+# the kernel log nor an EDAC counter could be read, and MEMORY_HEALTH_DETAIL
+# to the reason for the caller's result line. Returns 0 for PASS, 1 for FAIL
+# and 2 for SKIP.
+# shellcheck disable=SC2034 # MEMORY_HEALTH_* are read by callers.
+memory_test_health_check() {
+    MEMORY_HEALTH_RESULT=PASS
+    MEMORY_HEALTH_DETAIL=""
+    mthc_log="$3/kernel-window.log"
+    mthc_klog=2
+    if kernel_log_since "$1" "$mthc_log" 2>/dev/null; then
+        kernel_fault_report "$mthc_log" "$MEMORY_TEST_FAULT_ERE" "$3" \
+            "the memory test (its tasks, the mm kernel threads and mm code)" "" \
+            "$MEMORY_TEST_TASK_ERE|$MEMORY_TEST_KTHREAD_ERE"
+        mthc_blocks=$?
+        memory_test_kernel_errors "$mthc_log" "$3/kernel-memory-errors.log" "$3/kernel-memory-notes.log"
+        mthc_lines=$?
+        log_file_with_label_escaped MEM-KERNEL-NOTE "$3/kernel-memory-notes.log" 10
+        if [ "$mthc_blocks" -eq 2 ] || [ "$mthc_lines" -eq 2 ]; then
+            mthc_klog=2
+        elif [ "$mthc_blocks" -eq 0 ] || [ "$mthc_lines" -eq 0 ]; then
+            mthc_klog=0
+        else
+            mthc_klog=1
+        fi
+    fi
+    case "$mthc_klog" in
+        0)
+            log_file_with_label_escaped MEM-KERNEL-FAULT "$3/kernel-memory-errors.log" 40
+            mthc_first=$(grep -m 1 -E "$KERNEL_FAULT_HEADER_ERE" "$3/kernel-faults.log" 2>/dev/null)
+            [ -n "$mthc_first" ] || mthc_first=$(head -n 1 "$3/kernel-memory-errors.log")
+            mthc_first=$(printf '%s\n' "$mthc_first" | cut -c1-240 | sed 's/<LAVA_/< LAVA_/g')
+            MEMORY_HEALTH_RESULT=FAIL
+            MEMORY_HEALTH_DETAIL="kernel logged memory faults during the test: $mthc_first (artifacts $3/kernel-faults.log, $3/kernel-memory-errors.log)"
+            ;;
+        1)
+            MEMORY_HEALTH_DETAIL="no fault in mm code or in the test's tasks, uncorrectable EDAC/ECC error, bad page, bad RSS counter or OOM of the test in the kernel log during the test"
+            ;;
+        *)
+            MEMORY_HEALTH_DETAIL="kernel log unreadable, faults during the test were not checked"
+            ;;
+    esac
+    mthc_edac=unavailable
+    if [ -s "${2:-}" ]; then
+        edac_counters_snapshot "$3/edac-after.txt"
+        if [ "$?" -le 1 ]; then
+            edac_counters_new_errors "$2" "$3/edac-after.txt" "$3/edac-new.txt"
+            log_file_with_label EDAC-NEW "$3/edac-new.txt" 20
+            mthc_edac="ce+$EDAC_NEW_CE ue+$EDAC_NEW_UE over $(awk 'END { print NR }' "$2") counters"
+            if [ "${EDAC_GONE:-0}" -gt 0 ]; then
+                log_warn "$EDAC_GONE EDAC counter(s) disappeared during the test (EDAC device removed or unbound), see $3/edac-new.txt.gone"
+                log_file_with_label EDAC-GONE "$3/edac-new.txt.gone" 20
+                mthc_edac="$mthc_edac, $EDAC_GONE gone"
+            fi
+            if [ "$EDAC_NEW_UE" -gt 0 ]; then
+                MEMORY_HEALTH_RESULT=FAIL
+                MEMORY_HEALTH_DETAIL="$EDAC_NEW_UE new uncorrectable EDAC error(s) during the test, see $3/edac-new.txt; $MEMORY_HEALTH_DETAIL"
+            elif [ "$EDAC_NEW_CE" -gt 0 ]; then
+                log_warn "$EDAC_NEW_CE new corrected EDAC error(s) during the test, see $3/edac-new.txt"
+            fi
+        fi
+    fi
+    MEMORY_HEALTH_DETAIL="$MEMORY_HEALTH_DETAIL; EDAC counters: $mthc_edac"
+    if [ "$MEMORY_HEALTH_RESULT" = PASS ] && [ "$mthc_klog" -eq 2 ] && [ "$mthc_edac" = unavailable ]; then
+        MEMORY_HEALTH_RESULT=SKIP
+        return 2
+    fi
+    [ "$MEMORY_HEALTH_RESULT" = PASS ]
+}
+
+# memtester_run <seconds> <log-file> <size-mib> [failure-lines]
+# Run "memtester <size-mib>M 1" through run_with_managed_timeout, its stdout
+# and stderr to <log-file>. MEMTESTER_TEST_MASK is unset in the calling
+# shell, so every test of the build runs. memtester prints one FAILURE line
+# per mismatching word, so a stuck data line over a large buffer would write
+# millions of lines: when setsid is installed, the run goes through a filter
+# in its own session that keeps the first [failure-lines] (default 64)
+# FAILURE lines, ends the log with "MEMTESTER-FAILURE-LINES-DROPPED <n>" and
+# records the exit status as "MEMTESTER-EXIT <rc>"; without setsid, memtester
+# runs directly and the log is trimmed the same way afterwards. Sets
+# MEMTESTER_RC to memtester's exit status, 124 when the bound ended it, 125
+# when the status was lost. Returns MEMTESTER_RC.
+# shellcheck disable=SC2034 # MEMTESTER_RC and MANAGED_TIMEOUT_USE_SESSION are read elsewhere.
+memtester_run() {
+    MEMTESTER_RC=""
+    unset MEMTESTER_TEST_MASK
+    mtr_dir=$(dirname "$2")
+    mtr_cap=${4:-64}
+    # Keep the first <cap> FAILURE lines and the stdout text before a dropped
+    # one, which can hold the name of the test that failed.
+    # shellcheck disable=SC2016 # An awk program, expanded by awk.
+    mtr_awk='
+        /^MEMTESTER-EXIT / { print; fflush(); next }
+        /FAILURE/ {
+            n = split($0, parts, "FAILURE") - 1
+            if (kept >= cap) {
+                dropped += n
+                pre = substr($0, 1, index($0, "FAILURE") - 1)
+                if (pre ~ /[^[:space:]]/) print pre
+                next
+            }
+            kept += n
+        }
+        { print; fflush() }
+        END { if (dropped > 0) printf "MEMTESTER-FAILURE-LINES-DROPPED %d (the first %d kept)\n", dropped, cap }
+    '
+    if command -v setsid >/dev/null 2>&1; then
+        MANAGED_TIMEOUT_USE_SESSION=1
+        # shellcheck disable=SC2016 # Expanded by the inner shell.
+        run_with_managed_timeout "$1" "$mtr_dir" memtester sh -c '
+            { memtester "${1}M" 1 2>&1; printf "\nMEMTESTER-EXIT %s\n" "$?"; } | awk -v cap="$2" "$3"
+        ' sh "$3" "$mtr_cap" "$mtr_awk" >"$2" 2>&1
+        MEMTESTER_RC=$?
+        if [ "$MEMTESTER_RC" -ne 124 ]; then
+            MEMTESTER_RC=$(sed -n 's/^MEMTESTER-EXIT \([0-9]*\)$/\1/p' "$2" | tail -n 1)
+            [ -n "$MEMTESTER_RC" ] || MEMTESTER_RC=125
+        fi
+    else
+        MANAGED_TIMEOUT_USE_SESSION=0
+        run_with_managed_timeout "$1" "$mtr_dir" memtester memtester "${3}M" 1 >"$2" 2>&1
+        MEMTESTER_RC=$?
+        awk -v cap="$mtr_cap" "$mtr_awk" "$2" >"$2.trim" 2>/dev/null && mv "$2.trim" "$2"
+    fi
+    return "$MEMTESTER_RC"
+}
+
+# memtester_log_verdict <log-file> [summary-file] [required-tests]
+# Summarise a memtester run. memtester prints the requested size ("want <N>MB
+# (<bytes> bytes)") and the size it allocated and locked ("got  <N>MB
+# (<bytes> bytes)", the last such line): it shrinks the buffer page by page
+# when malloc fails, and when mlock fails with ENOMEM or EAGAIN (RLIMIT_MEMLOCK
+# below the size without CAP_IPC_LOCK); with EPERM it tests the full size
+# unlocked. It then prints every test name and, after a progress display drawn
+# with backspaces, "ok" when the test passed; a mismatch prints "FAILURE: ..."
+# on stderr; a finished run ends with "Done.". Prints "tests=<n> ok=<n>
+# failures=<n> done=<0|1> lock=<state> want_bytes=<n> tested_bytes=<n>" and,
+# when a mismatch was reported, a line "first_failure=<text>", and when a
+# test named in [required-tests] ("|"-separated names) did not pass, a line
+# "missing=<name>, <name>". FAILURE lines dropped by memtester_run count. With
+# [summary-file], writes there one "<test name>: ok|not ok" line per test and
+# the FAILURE lines, without the progress display. Returns 1 when a FAILURE
+# line was printed or a test did not end with "ok" (whatever the size), 2
+# when the log holds no finished run (killed, or memtester did not start), 3
+# when a finished run passed on fewer bytes than requested, 4 when it passed
+# on the full size without a required test, and 0 otherwise.
+memtester_log_verdict() {
+    [ -r "$1" ] || return 2
+    if [ -n "${2:-}" ]; then
+        : >"$2" 2>/dev/null || return 2
+    fi
+    tr -d '\b' <"$1" | awk -v summary="${2:-}" -v required="${3:-}" '
+        /^MEMTESTER-FAILURE-LINES-DROPPED [0-9]+/ { failures += $2; next }
+        /FAILURE/ {
+            n = split($0, parts, "FAILURE")
+            failures += n - 1
+            text = substr($0, index($0, "FAILURE"))
+            gsub(/[[:cntrl:]]/, "", text)
+            if (first == "") first = text
+            if (summary != "") print text > summary
+        }
+        /^want [0-9]+MB \([0-9]+ bytes\)/ {
+            s = $0; sub(/^want [0-9]+MB \(/, "", s); sub(/ bytes.*/, "", s); want = s
+        }
+        /^got +[0-9]+MB \([0-9]+ bytes\)/ {
+            s = $0; sub(/^got +[0-9]+MB \(/, "", s); sub(/ bytes.*/, "", s); got = s
+        }
+        /trying mlock/ {
+            lock = ($0 ~ /locked\./) ? "locked" : "unlocked"
+        }
+        /^Loop [0-9]+/ { inloop = 1; next }
+        /^Done\./ { done = 1 }
+        inloop && /^  [A-Za-z0-9][A-Za-z0-9 -]*:/ {
+            tests++
+            line = $0
+            sub(/[[:space:]]+$/, "", line)
+            name = substr(line, 3, index(line, ":") - 3)
+            sub(/[[:space:]]+$/, "", name)
+            passed = (line ~ /ok$/)
+            if (passed) { ok++; good[name] = 1 }
+            if (summary != "") print substr(line, 1, index(line, ":")) " " (passed ? "ok" : "not ok") > summary
+        }
+        END {
+            printf "tests=%d ok=%d failures=%d done=%d lock=%s want_bytes=%s tested_bytes=%s\n", tests, ok, failures, done, (lock == "" ? "unknown" : lock), (want == "" ? "unknown" : want), (got == "" ? "unknown" : got)
+            if (first != "") printf "first_failure=%s\n", first
+            missing = ""
+            n = split(required, names, "|")
+            for (i = 1; i <= n; i++)
+                if (names[i] != "" && !(names[i] in good)) {
+                    sep = (missing == "") ? "" : ", "
+                    missing = missing sep names[i]
+                }
+            if (missing != "") printf "missing=%s\n", missing
+            if (failures > 0 || (done && ok < tests)) exit 1
+            if (!done || tests == 0) exit 2
+            if (want == "" || got == "" || got + 0 < want + 0) exit 3
+            if (missing != "") exit 4
+            exit 0
+        }
+    '
+}
+
 # file_read_batch_ns <file> <count> [<expected-first-line>]
 # Read <file> <count> times in one awk process. Each read opens the file,
 # reads it to the end through buffered getline (one read() of the contents
