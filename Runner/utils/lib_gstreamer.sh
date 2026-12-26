@@ -4690,6 +4690,90 @@ gstreamer_vtransform_operation() {
   return 0
 }
 
+# gstreamer_vcomposer_operation <operation> <width> <height> <source-options>
+# One qtivcomposer composition of <width>x<height> inputs, shared by the
+# concurrency and stability tests:
+#   grid:       two inputs scaled to half size side by side, RGBA, output
+#               <width>x<height>/2. The control swaps the two cells.
+#   overlay:    a three-quarter size input on the first pad raised above a
+#               full-size input on the second pad by zorder, against pad
+#               order, NV12. The small input is the black and white spokes
+#               pattern, its edges are in luma only, so the check does not
+#               depend on how the element resamples NV12 chroma. The control
+#               uses the opposite zorder, which is also what a composer that
+#               ignores zorder draws.
+#   blend:      a full-size input blended over another with alpha 0.25,
+#               RGBA. The control is opaque.
+#   background: a half-size input in the centre of a 0x2080C0FF background,
+#               NV12. The control has the default black background. Both
+#               go through NV12 like the output, the solid colour layer is
+#               BGRA.
+# Every placed input gets explicit position and dimensions. Sets
+# VC_OP_INPUTS (the input branches linked to dut.sink_N, each videotestsrc
+# with <source-options> such as "num-buffers=30", non-live sources only, a
+# live aggregator may repeat frames),
+# VC_OP_PROPS (qtivcomposer properties), VC_OP_OUT_CAPS, VC_OP_W, VC_OP_H
+# and VC_OP_OUT_FORMAT (the expected output), and VC_OP_REF and VC_OP_CTL
+# (one-frame software compositor reference and negative control pipelines
+# for gstreamer_raw_reference_pipelines). Returns 1 for an unknown operation.
+# shellcheck disable=SC2034 # The VC_OP_* values are read by the caller.
+gstreamer_vcomposer_operation() {
+  gvco_w=$2
+  gvco_h=$3
+  gvco_hw=$((gvco_w / 2))
+  gvco_hh=$((gvco_h / 2))
+  case "$1" in
+    grid)
+      gvco_fmt=RGBA
+      VC_OP_W=$gvco_w; VC_OP_H=$gvco_hh
+      gvco_full="video/x-raw,format=$gvco_fmt,width=$gvco_w,height=$gvco_h,framerate=30/1"
+      VC_OP_INPUTS="videotestsrc $4 pattern=smpte-rp-219 ! $gvco_full ! dut.sink_0 videotestsrc $4 pattern=gradient ! $gvco_full ! dut.sink_1"
+      VC_OP_PROPS="sink_0::position=<0,0> sink_0::dimensions=<$gvco_hw,$gvco_hh> sink_1::position=<$gvco_hw,0> sink_1::dimensions=<$gvco_hw,$gvco_hh>"
+      # The reference scales with a bilinear filter, as the GPU samples.
+      gvco_scale="videoscale method=bilinear ! video/x-raw,width=$gvco_hw,height=$gvco_hh"
+      gvco_in="videotestsrc num-buffers=1 pattern=smpte-rp-219 ! $gvco_full ! $gvco_scale ! ref.sink_0 videotestsrc num-buffers=1 pattern=gradient ! $gvco_full ! $gvco_scale ! ref.sink_1"
+      gvco_out="video/x-raw,width=$VC_OP_W,height=$VC_OP_H"
+      VC_OP_REF="$gvco_in compositor name=ref background=black sink_1::xpos=$gvco_hw ! $gvco_out"
+      VC_OP_CTL="$gvco_in compositor name=ref background=black sink_0::xpos=$gvco_hw ! $gvco_out" ;;
+    overlay)
+      gvco_fmt=NV12
+      VC_OP_W=$gvco_w; VC_OP_H=$gvco_h
+      gvco_sw=$((gvco_w * 3 / 4)); gvco_sh=$((gvco_h * 3 / 4))
+      gvco_sx=$((gvco_w / 8)); gvco_sy=$((gvco_h / 8))
+      gvco_full="video/x-raw,format=$gvco_fmt,width=$gvco_w,height=$gvco_h,framerate=30/1"
+      gvco_small="video/x-raw,format=$gvco_fmt,width=$gvco_sw,height=$gvco_sh,framerate=30/1"
+      # The small input is on the first pad, so pad order alone puts it
+      # below the full-size one and only a working zorder raises it.
+      VC_OP_INPUTS="videotestsrc $4 pattern=spokes ! $gvco_small ! dut.sink_0 videotestsrc $4 pattern=smpte-rp-219 ! $gvco_full ! dut.sink_1"
+      VC_OP_PROPS="sink_0::zorder=1 sink_1::zorder=0 sink_0::position=<$gvco_sx,$gvco_sy> sink_0::dimensions=<$gvco_sw,$gvco_sh>"
+      gvco_in="videotestsrc num-buffers=1 pattern=spokes ! $gvco_small ! ref.sink_0 videotestsrc num-buffers=1 pattern=smpte-rp-219 ! $gvco_full ! ref.sink_1"
+      VC_OP_REF="$gvco_in compositor name=ref background=black sink_0::zorder=1 sink_1::zorder=0 sink_0::xpos=$gvco_sx sink_0::ypos=$gvco_sy"
+      VC_OP_CTL="$gvco_in compositor name=ref background=black sink_0::zorder=0 sink_1::zorder=1 sink_0::xpos=$gvco_sx sink_0::ypos=$gvco_sy" ;;
+    blend)
+      gvco_fmt=RGBA
+      VC_OP_W=$gvco_w; VC_OP_H=$gvco_h
+      gvco_full="video/x-raw,format=$gvco_fmt,width=$gvco_w,height=$gvco_h,framerate=30/1"
+      VC_OP_INPUTS="videotestsrc $4 pattern=smpte-rp-219 ! $gvco_full ! dut.sink_0 videotestsrc $4 pattern=checkers-8 ! $gvco_full ! dut.sink_1"
+      VC_OP_PROPS="sink_1::alpha=0.25"
+      gvco_in="videotestsrc num-buffers=1 pattern=smpte-rp-219 ! $gvco_full ! ref.sink_0 videotestsrc num-buffers=1 pattern=checkers-8 ! $gvco_full ! ref.sink_1"
+      VC_OP_REF="$gvco_in compositor name=ref background=black sink_1::alpha=0.25"
+      VC_OP_CTL="$gvco_in compositor name=ref background=black sink_1::alpha=1.0" ;;
+    background)
+      gvco_fmt=NV12
+      VC_OP_W=$gvco_w; VC_OP_H=$gvco_h
+      gvco_qx=$((gvco_w / 4)); gvco_qy=$((gvco_h / 4))
+      gvco_small="video/x-raw,format=$gvco_fmt,width=$gvco_hw,height=$gvco_hh,framerate=30/1"
+      VC_OP_INPUTS="videotestsrc $4 pattern=smpte-rp-219 ! $gvco_small ! dut.sink_0"
+      VC_OP_PROPS="background=0x2080C0FF sink_0::position=<$gvco_qx,$gvco_qy> sink_0::dimensions=<$gvco_hw,$gvco_hh>"
+      VC_OP_REF="videotestsrc num-buffers=1 pattern=solid-color foreground-color=0xFF2080C0 ! video/x-raw,format=BGRA,width=$gvco_w,height=$gvco_h,framerate=30/1 ! ref.sink_0 videotestsrc num-buffers=1 pattern=smpte-rp-219 ! $gvco_small ! ref.sink_1 compositor name=ref background=black sink_0::zorder=0 sink_1::zorder=1 sink_1::xpos=$gvco_qx sink_1::ypos=$gvco_qy ! videoconvert ! video/x-raw,format=$gvco_fmt"
+      VC_OP_CTL="videotestsrc num-buffers=1 pattern=smpte-rp-219 ! $gvco_small ! ref.sink_0 compositor name=ref background=black sink_0::xpos=$gvco_qx sink_0::ypos=$gvco_qy ! video/x-raw,width=$gvco_w,height=$gvco_h ! videoconvert ! video/x-raw,format=$gvco_fmt" ;;
+    *) return 1 ;;
+  esac
+  VC_OP_OUT_FORMAT=$gvco_fmt
+  VC_OP_OUT_CAPS="video/x-raw,format=$gvco_fmt,width=$VC_OP_W,height=$VC_OP_H"
+  return 0
+}
+
 # gstreamer_kernel_window_faults <mark> <out-dir> <what>
 # Checks the kernel log written since kernel_log_mark printed <mark> for
 # faults of the GPU and dma-buf paths that GStreamer hardware elements use:
