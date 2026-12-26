@@ -4485,6 +4485,106 @@ gstreamer_raw_capture_matches() {
   return 0
 }
 
+# gstreamer_raw_pixel_bgr <file> <index|last> <frame-bytes> <width> <x> <y>
+# Prints "B G R", the bytes of pixel <x>,<y> in frame <index> (0-based or
+# last) of a packed BGR capture <width> pixels wide. Returns 1 when the
+# frame or the pixel is not in the capture or od is not installed.
+gstreamer_raw_pixel_bgr() {
+  grpb_count=$(gstreamer_raw_frame_count "$1" "$3")
+  [ "${grpb_count:-0}" -gt 0 ] 2>/dev/null || return 1
+  grpb_index="$2"
+  [ "$grpb_index" = last ] && grpb_index=$((grpb_count - 1))
+  is_unsigned_number "$grpb_index" && [ "$grpb_index" -lt "$grpb_count" ] || return 1
+  is_unsigned_number "$5" && is_unsigned_number "$6" && [ "$5" -lt "$4" ] || return 1
+  grpb_pos=$(( ($6 * $4 + $5) * 3 ))
+  [ $((grpb_pos + 3)) -le "$3" ] || return 1
+  command -v od >/dev/null 2>&1 || return 1
+  grpb_out=$(od -An -v -tu1 -j $((grpb_index * $3 + grpb_pos)) -N 3 "$1" 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) { sep = (v == "") ? "" : " "; v = v sep $i } } END { print v }')
+  [ "$(printf '%s\n' "$grpb_out" | awk '{ print NF }')" = 3 ] || return 1
+  printf '%s\n' "$grpb_out"
+}
+
+# gstreamer_raw_log_pixel_row <label> <capture> <reference> <frame-bytes> <width> <x> <y> <count>
+# Logs <count> pixels of row <y>, from column <x>, of the first frame of the
+# packed BGR <capture> and of the one-frame <reference>, as B,G,R per pixel.
+# After a whole-frame content FAIL the two rows show whether the output is
+# shifted, blurred or colour-shifted across an edge. Diagnostic only, it
+# never decides a verdict. The row is cut at the frame width. Returns 1 when
+# a row cannot be read (no complete frame, a pixel outside the frame or od
+# not installed).
+gstreamer_raw_log_pixel_row() {
+  is_unsigned_number "$4" && is_unsigned_number "$5" && is_unsigned_number "$6" &&
+    is_unsigned_number "$7" && is_unsigned_number "$8" || return 1
+  [ "$5" -gt 0 ] && [ "$6" -lt "$5" ] || return 1
+  grlpr_n=$8
+  [ $(($6 + grlpr_n)) -le "$5" ] || grlpr_n=$(($5 - $6))
+  [ "$grlpr_n" -gt 0 ] || return 1
+  grlpr_pos=$((($7 * $5 + $6) * 3))
+  [ $((grlpr_pos + grlpr_n * 3)) -le "$4" ] || return 1
+  command -v od >/dev/null 2>&1 || return 1
+  grlpr_rows=""
+  for grlpr_file in "$2" "$3"; do
+    grlpr_size=$(gstreamer_file_size_bytes "$grlpr_file") || return 1
+    [ "$grlpr_size" -ge "$4" ] || return 1
+    grlpr_row=$(od -An -v -tu1 -j "$grlpr_pos" -N $((grlpr_n * 3)) "$grlpr_file" 2>/dev/null | awk '
+      { for (i = 1; i <= NF; i++) { v = v sep $i; c++; sep = (c % 3 == 0) ? " " : "," } }
+      END { print v }')
+    [ "$(printf '%s\n' "$grlpr_row" | awk '{ print NF }')" = "$grlpr_n" ] || return 1
+    grlpr_rows="$grlpr_rows|$grlpr_row"
+  done
+  grlpr_rows=${grlpr_rows#|}
+  log_info "$1: row $7 from x=$6, $grlpr_n pixels B,G,R, output:    ${grlpr_rows%%|*}"
+  log_info "$1: row $7 from x=$6, $grlpr_n pixels B,G,R, reference: ${grlpr_rows#*|}"
+}
+
+# gstreamer_raw_pixels_match <capture> <reference> <frame-bytes> <width> <limit> <x,y>...
+# Compares pixels of the first and last frames of a packed BGR capture with
+# the same pixels of the one-frame <reference>. Every channel may differ by
+# at most <limit>. Logs each measured and expected value. Returns 0 when all
+# match, 2 when one differs and 3 when a pixel cannot be read (a capture
+# without a complete frame, or od missing), with GSTREAMER_PIXEL_REASON set
+# to the evidence.
+# shellcheck disable=SC2034 # GSTREAMER_PIXEL_REASON is read by the caller.
+gstreamer_raw_pixels_match() {
+  GSTREAMER_PIXEL_REASON=""
+  grpm_cap=$1
+  grpm_ref=$2
+  grpm_bytes=$3
+  grpm_w=$4
+  grpm_limit=$5
+  shift 5
+  for grpm_file in "$grpm_cap" "$grpm_ref"; do
+    grpm_count=$(gstreamer_raw_frame_count "$grpm_file" "$grpm_bytes")
+    case "$grpm_count" in
+      ''|0)
+        GSTREAMER_PIXEL_REASON="$grpm_file holds 0 complete frames of $grpm_bytes bytes, no pixel can be read"
+        return 3
+        ;;
+    esac
+  done
+  for grpm_xy in "$@"; do
+    grpm_x=${grpm_xy%%,*}
+    grpm_y=${grpm_xy#*,}
+    if ! grpm_exp=$(gstreamer_raw_pixel_bgr "$grpm_ref" 0 "$grpm_bytes" "$grpm_w" "$grpm_x" "$grpm_y"); then
+      GSTREAMER_PIXEL_REASON="pixel $grpm_xy of the reference could not be read (od is required)"
+      return 3
+    fi
+    for grpm_index in 0 last; do
+      if ! grpm_got=$(gstreamer_raw_pixel_bgr "$grpm_cap" "$grpm_index" "$grpm_bytes" "$grpm_w" "$grpm_x" "$grpm_y"); then
+        GSTREAMER_PIXEL_REASON="pixel $grpm_xy of frame $grpm_index could not be read (od is required)"
+        return 3
+      fi
+      grpm_diff=$(printf '%s %s\n' "$grpm_got" "$grpm_exp" | awk '{ m = 0; for (i = 1; i <= 3; i++) { d = $i - $(i + 3); if (d < 0) d = -d; if (d > m) m = d } print m }')
+      log_info "pixel $grpm_xy frame $grpm_index: B G R = $grpm_got, reference $grpm_exp, largest channel difference $grpm_diff (limit $grpm_limit)"
+      if ! numeric_compare "$grpm_diff" le "$grpm_limit"; then
+        GSTREAMER_PIXEL_REASON="pixel $grpm_xy of frame $grpm_index is B G R $grpm_got, the reference has $grpm_exp (channel difference $grpm_diff, limit $grpm_limit)"
+        return 2
+      fi
+    done
+  done
+  return 0
+}
+
 # gstreamer_raw_reference_pair <timeout> <dir> <id> <source> <ref-chain> <ctl-chain> <frame-bytes> <max-mad>
 # Writes one software reference frame <dir>/<id>.ref.bgr and one negative
 # control frame <dir>/<id>.control.bgr by running the one-buffer <source>
@@ -4493,23 +4593,42 @@ gstreamer_raw_capture_matches() {
 # tell the expected output from the wrong one. Sets GSTREAMER_REFERENCE_REASON.
 # Returns 0 when the pair is usable, 1 when a pipeline failed, 2 when the
 # reference and control are too similar.
-# shellcheck disable=SC2034 # GSTREAMER_REFERENCE_REASON is read by the caller.
 gstreamer_raw_reference_pair() {
+  gstreamer_raw_reference_pipelines "$1" "$2" "$3" "$4 ! $5" "$4 ! $6" "$7" "$8"
+  grrpa_rc=$?
+  [ "$grrpa_rc" -eq 2 ] &&
+    GSTREAMER_REFERENCE_REASON="the source cannot tell the reference from the control (difference $GSTREAMER_REFERENCE_MAD, needs more than $GSTREAMER_REFERENCE_MIN), choose an asymmetric static videotestsrc pattern such as smpte-rp-219"
+  return "$grrpa_rc"
+}
+
+# gstreamer_raw_reference_pipelines <timeout> <dir> <id> <ref-pipeline> <ctl-pipeline> <frame-bytes> <max-mad>
+# Same as gstreamer_raw_reference_pair for references that need several
+# sources, such as a software compositor: each pipeline is complete except
+# for its output, which is the last element named in it. Its one frame is
+# converted to packed BGR and written to <dir>/<id>.ref.bgr and
+# <dir>/<id>.control.bgr. Other branches of the pipeline may link to the
+# last element by name (videotestsrc ! mix.sink_0 ... compositor name=mix).
+# GSTREAMER_REFERENCE_MAD and GSTREAMER_REFERENCE_MIN hold the measured
+# reference to control difference and the separation it must exceed.
+# shellcheck disable=SC2034 # The GSTREAMER_REFERENCE_* values are read by the caller.
+gstreamer_raw_reference_pipelines() {
   GSTREAMER_REFERENCE_REASON=""
   grrp_bgr="videoconvert ! video/x-raw,format=BGR"
-  if ! gstreamer_run_finite_pipeline "$1" "$2/$3.ref.log" "$4 ! $5 ! $grrp_bgr ! filesink location=$2/$3.ref.bgr"; then
+  if ! gstreamer_run_finite_pipeline "$1" "$2/$3.ref.log" "$4 ! $grrp_bgr ! filesink location=$2/$3.ref.bgr"; then
     GSTREAMER_REFERENCE_REASON="software reference pipeline failed ($GSTREAMER_RUN_REASON), see $2/$3.ref.log"
     return 1
   fi
-  if ! gstreamer_run_finite_pipeline "$1" "$2/$3.control.log" "$4 ! $6 ! $grrp_bgr ! filesink location=$2/$3.control.bgr"; then
+  if ! gstreamer_run_finite_pipeline "$1" "$2/$3.control.log" "$5 ! $grrp_bgr ! filesink location=$2/$3.control.bgr"; then
     GSTREAMER_REFERENCE_REASON="software control pipeline failed ($GSTREAMER_RUN_REASON), see $2/$3.control.log"
     return 1
   fi
-  grrp_mad=$(gstreamer_raw_frame_mad "$2/$3.ref.bgr" 0 "$2/$3.control.bgr" 0 "$7")
-  grrp_min=$(awk -v t="$8" 'BEGIN { print t * 4 }')
+  grrp_mad=$(gstreamer_raw_frame_mad "$2/$3.ref.bgr" 0 "$2/$3.control.bgr" 0 "$6")
+  grrp_min=$(awk -v t="$7" 'BEGIN { print t * 4 }')
+  GSTREAMER_REFERENCE_MAD=${grrp_mad:-n/a}
+  GSTREAMER_REFERENCE_MIN=$grrp_min
   log_info "$3: reference vs control difference=${grrp_mad:-n/a} (must exceed $grrp_min)"
   if ! numeric_compare "${grrp_mad:-x}" gt "$grrp_min"; then
-    GSTREAMER_REFERENCE_REASON="the source cannot tell the reference from the control (difference ${grrp_mad:-n/a}, needs more than $grrp_min), choose an asymmetric static videotestsrc pattern such as smpte-rp-219"
+    GSTREAMER_REFERENCE_REASON="the software reference and control are too similar to tell the expected output from a wrong one (difference ${grrp_mad:-n/a}, needs more than $grrp_min), the frame size or the layout leaves too little visible difference"
     return 2
   fi
   return 0
