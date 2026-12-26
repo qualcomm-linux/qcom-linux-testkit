@@ -1,0 +1,26 @@
+metadata:
+  name: KGSL_Cache_Ops_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay build required (kgsl module, /dev/kgsl-3d0). Validate the KGSL GPU memory cache maintenance ioctls with a bundled python3 ctypes client: for every cache mode on gpumem, gpumem_id, gpuobj and SVM allocations clean, invalidate and flush by id, address and GPUOBJ_SYNC keep the CPU data intact, bulk and gpuobj sync groups work, invalid requests return the driver's documented errno, and no buffer, fd, per-process counter or GPU fault is left behind. SKIPs when /dev/kgsl-3d0 is absent (base image: msm DRM owns the GPU) or the KGSL UAPI version is older than the client layouts."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/Graphics
+  requirements:
+    - PR26260
+
+params:
+  DEVICE: "/dev/kgsl-3d0"
+  SIZE_KIB: "256"
+  MODES: "writecombine uncached writethrough writeback"
+  ONLY: ""
+  TIMEOUT: "600"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/KGSL_Cache_Ops_Validation
+    - ./run.sh --device "${DEVICE}" --size-kib "${SIZE_KIB}" --modes "${MODES}" --timeout "${TIMEOUT}" ${ONLY:+--only "${ONLY}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KGSL_Cache_Ops_Validation.res || true
