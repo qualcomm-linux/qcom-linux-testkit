@@ -1,0 +1,27 @@
+metadata:
+  name: Memory_Dump_Crash_Capture
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation: check the Memory Dump V2 table and CPUSS register dump set-up, enable crash dumps and trigger a kernel panic for the host to collect the crash dump"
+  os:
+    - linux
+  scope:
+    - functional
+
+testkit:
+  reboot:
+    mode: crashdump
+
+params:
+  PHASE: "arm"
+  STATE_DIR: null
+  PANIC_TIMEOUT: "5"
+  REQUIRED: "0"
+  FALLBACK_REBOOT: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Memory_Dump_Crash_Capture
+    - ./run.sh --phase "${PHASE}" ${STATE_DIR:+--state-dir "${STATE_DIR}"} --panic-timeout "${PANIC_TIMEOUT}" --required "${REQUIRED}" --fallback-reboot "${FALLBACK_REBOOT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Memory_Dump_Crash_Capture.res || true
+    - ./run.sh --phase trigger ${STATE_DIR:+--state-dir "${STATE_DIR}"} || true

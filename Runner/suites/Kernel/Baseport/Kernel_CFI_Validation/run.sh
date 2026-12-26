@@ -86,11 +86,11 @@ TEST_RESULT_CLEANUP=cleanup
 trap cleanup 0
 trap 'test_result_finish FAIL "Kernel CFI validation interrupted"' HUP INT TERM
 
-cfi=$(hardening_config_state CONFIG_CFI)
-cfi_clang=$(hardening_config_state CONFIG_CFI_CLANG)
-permissive=$(hardening_config_state CONFIG_CFI_PERMISSIVE)
-cc_clang=$(hardening_config_state CONFIG_CC_IS_CLANG)
-cc_version=$(hardening_config_state CONFIG_CC_VERSION_TEXT)
+cfi=$(kernel_config_state_text CONFIG_CFI)
+cfi_clang=$(kernel_config_state_text CONFIG_CFI_CLANG)
+permissive=$(kernel_config_state_text CONFIG_CFI_PERMISSIVE)
+cc_clang=$(kernel_config_state_text CONFIG_CC_IS_CLANG)
+cc_version=$(kernel_config_state_text CONFIG_CC_VERSION_TEXT)
 log_info "CONFIG_CFI=$cfi CONFIG_CFI_CLANG=$cfi_clang CONFIG_CFI_PERMISSIVE=$permissive CONFIG_CC_IS_CLANG=$cc_clang compiler=$cc_version"
 
 if [ "$cfi" = "unavailable" ]; then
