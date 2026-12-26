@@ -1,0 +1,22 @@
+metadata:
+  name: Memlat_Vote_Crosscheck_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Memory-latency (memlat) vote cross-check: CPU OPP path, each pinned CPU frequency must vote exactly its device-tree opp-peak-kBps on every L3/DDR interconnect node; SCMI devfreq path, trans_stat must follow the firmware cur_freq and account transitions and time"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  MAX_OPPS: "8"  # CPU OPPs pinned per policy (cpu path)
+  WINDOW_MS: "4000"  # Idle, load and idle window each (devfreq path)
+  INTERVAL_MS: "100"  # Sampling interval (devfreq path)
+  MIN_AGREEMENT: "80"  # Percent of samples where trans_stat matches cur_freq
+  SIZE_MIB: "64"  # Pointer-chase buffer per worker, one worker per online CPU (devfreq path)
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/Memlat_Vote_Crosscheck_Validation
+    - ./run.sh ${MAX_OPPS:+--max-opps "${MAX_OPPS}"} ${WINDOW_MS:+--window-ms "${WINDOW_MS}"} ${INTERVAL_MS:+--interval-ms "${INTERVAL_MS}"} ${MIN_AGREEMENT:+--min-agreement "${MIN_AGREEMENT}"} ${SIZE_MIB:+--size-mib "${SIZE_MIB}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Memlat_Vote_Crosscheck_Validation.res || true

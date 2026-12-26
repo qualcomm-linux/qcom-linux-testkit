@@ -1,0 +1,23 @@
+metadata:
+  name: Memlat_Scaling_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Long memory-latency (memlat) scaling stability loop: repeated cluster load and release cycles must raise and drop every tracked L3/LLCC/DDR vote each time, keep the governor or interconnect consumer, without resource growth or kernel faults"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  ITERATIONS: "30"  # Cycles to run, 0 for no limit
+  DURATION: "240"  # Seconds to run, 0 for no limit; the first limit reached stops
+  LOAD_MS: "3000"  # Load window per cycle
+  DROP_TIMEOUT_MS: "5000"  # Time allowed to fall back to the baseline
+  INTERVAL_MS: "100"  # Vote sampling interval
+  SIZE_MIB: "64"  # Pointer-chase buffer
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/Memlat_Scaling_Stability
+    - ./run.sh ${ITERATIONS:+--iterations "${ITERATIONS}"} ${DURATION:+--duration "${DURATION}"} ${LOAD_MS:+--load-ms "${LOAD_MS}"} ${DROP_TIMEOUT_MS:+--drop-timeout-ms "${DROP_TIMEOUT_MS}"} ${INTERVAL_MS:+--interval-ms "${INTERVAL_MS}"} ${SIZE_MIB:+--size-mib "${SIZE_MIB}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Memlat_Scaling_Stability.res || true
