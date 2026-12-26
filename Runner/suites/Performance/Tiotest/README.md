@@ -33,7 +33,7 @@ Dependencies (checked by script):
 
 ## Quick Start (filesystem mode)
 
-Run on a disk-backed path (recommended, avoids tmpfs variance):
+Run on a disk-backed path (recommended, avoids tmpfs variance; `/var/tmp` is tmpfs on Yocto images, where the suite SKIPs on it with `--require-non-tmpfs 1`):
 
 ```sh
 cd Runner/suites/Performance/Tiotest
@@ -60,6 +60,31 @@ cd Runner/suites/Performance/Tiotest
 Result:
 - `Tiotest.res` contains **one line**: `Tiotest PASS|FAIL|SKIP`
 - Summary at `./tiotest_out/tiotest_summary.txt`
+
+### Test directory
+
+When `--tiotest-dir` is not given or empty (the YAML default is `""`), file
+system mode picks the directory: `/var/tmp/tiotest_fileio` (or
+`/tmp/tiotest_fileio` when `/var/tmp` is not writable) when that is on
+storage with room, else `tiotest_fileio` under the working directory (the
+suite directory under LAVA) when that is, and logs the choice. The suite
+removes that directory at exit, with any data files a failed tiotest run
+left in it (tiotest removes them itself when it ends normally). "On
+storage" excludes tmpfs, ramfs, overlay, squashfs and types that cannot be
+read. On Yocto images
+`/var/tmp` links to the tmpfs `/var/volatile/tmp`, so there the runs use the
+root file system. Earlier versions did not follow that link: under LAVA the
+YAML passed `/var/tmp/tiotest_fileio`, the tmpfs check did not see tmpfs,
+and the KPIs measured RAM.
+
+"Room" is the largest thread count times the largest file size
+(`--seq-file-mb`, `--rnd-file-mb`, `--integrity-file-mb`) plus 32 MiB, as
+`df` reports it. When no directory qualifies, the usual one is used; with
+`--require-non-tmpfs 1` and that directory not on storage the suite SKIPs
+and names the options to change. A directory that is given is used as
+given; with `--require-non-tmpfs 1` and not on storage it SKIPs, as before
+for tmpfs. In file system mode the suite also SKIPs, with the sizes, when the
+directory has less free space than that.
 
 ---
 
@@ -330,6 +355,6 @@ Typical steps:
 
 ## Tips for Stable KPI Numbers
 
-- Use a disk-backed directory (e.g., `/var/tmp/...` or your storage mount), not tmpfs.
+- Use a disk-backed directory (your storage mount, or leave `--tiotest-dir` empty), not tmpfs; on Yocto `/var/tmp` is tmpfs.
 - Keep device idle; run 2–3 iterations and compare variance.
 - Consider performance governor (`--set-perf-gov 1`) if supported on your platform.

@@ -2120,36 +2120,6 @@ perf_sysbench_gate_eval_line_safe() {
 ###############################################################################
 # Tiotest helpers (Storage_Tiotest)
 ###############################################################################
-tiotest_is_tmpfs_path() {
-  # Best-effort: detect if a path is on tmpfs
-  # Usage: tiotest_is_tmpfs_path /path ; returns 0 if tmpfs, 1 otherwise
-  p=$1
-  [ -z "$p" ] && return 1
-  if command -v df >/dev/null 2>&1; then
-    # BusyBox df prints "Filesystem" and type may not be available.
-    # Use /proc/mounts as primary.
-    :
-  fi
-  if [ -r /proc/mounts ]; then
-    # Find the mountpoint for p and check fstype
-    # Simple heuristic: if any mount entry matches prefix and fstype=tmpfs
-    mp=""
-    while read -r _dev mnt fstype rest; do
-      case "$p" in
-        "$mnt"|"$mnt"/*)
-          # pick longest matching mountpoint
-          if [ -z "$mp" ] || [ "${#mnt}" -gt "${#mp}" ]; then
-            mp="$mnt"
-            mpfstype="$fstype"
-          fi
-          ;;
-      esac
-    done </proc/mounts
-    [ "${mpfstype:-}" = "tmpfs" ] && return 0
-  fi
-  return 1
-}
-
 tiotest_drop_caches_best_effort() {
   # Avoid SC2015; best-effort only
   if command -v perf_drop_caches >/dev/null 2>&1; then
