@@ -5,7 +5,14 @@
 log() {
     level=$1
     shift
-    echo "[$level] $(date '+%Y-%m-%d %H:%M:%S') - $*"
+    log_msg="$*"
+    # Console replay of captured text must not form a LAVA signal token.
+    case "$log_msg" in
+        *LAVA_SIGNAL*)
+            log_msg=$(printf '%s\n' "$log_msg" | sed 's/LAVA_SIGNAL/LAVA-SIGNAL/g')
+            ;;
+    esac
+    echo "[$level] $(date '+%Y-%m-%d %H:%M:%S') - $log_msg"
 }
 log_info()  { log "INFO"  "$@"; }
 log_pass()  { log "PASS"  "$@"; }
