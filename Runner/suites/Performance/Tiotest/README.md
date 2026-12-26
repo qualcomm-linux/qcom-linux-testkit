@@ -86,6 +86,52 @@ Options:
 
 > Caution: Raw mode can stress the device. Ensure you are using the correct target block device.
 
+In raw mode, thread i of a run writes at i x (offset + file size) on the
+device. The integrity pass (see below) uses at most `--seq-file-mb` per
+thread there, so it stays inside the region the sequential KPI runs use.
+
+---
+
+## Tool failures and data integrity
+
+Each tiotest log is checked after its run. A `consistency check failed`
+line, an I/O error line (`Error pread()ing to file`, `Tried to read|write N
+bytes ... but only ...`), a data file open failure (`<error>: <file>`),
+`Unable to start N threads` or `Specified file size too large` makes the
+suite FAIL, with the run, the first such line and the log path in the
+console. The sequential runs must also print the Write and Read rows with a
+nonzero rate.
+
+After the KPI runs, one sequential write+read pass runs with `-c`. tiotest
+fills each thread's block with random bytes once and keeps its CRC, then
+compares the CRC of every block it reads back. The pass FAILs if tiotest
+reports a mismatch or an error, exits nonzero, or does not print both the
+Write and Read rows with a nonzero rate. The KPI runs do not use `-c`, so their numbers are
+unchanged. When `--consistency 1` is set the KPI runs already check, and the
+pass is not run.
+
+As root, when `/proc/sys/vm/drop_caches` is writable and `tiotest -h` lists
+it, the pass adds `-F`, so tiotest drops the page cache before each test and
+the read-back check reads from the device. tiotest stops a test before any
+I/O when that flush fails, so `-F` is left out with a read-only
+`/proc/sys`. tiobench 0.3.3, which meta-oe ships, has no `-F`. Without `-F`
+the reads may come from the page cache, and the log says why.
+
+With `--terse 1`, tiotest prints `write:`, `rwrite:`, `read:` and `rread:`
+lines (MB, seconds, CPU, latency) instead of the result table. The rates and
+the row checks then come from those lines: MB / seconds must be nonzero.
+
+Each run also fails on a nonzero tiotest exit status. tiobench 0.3.3 exits 10
+or 11 after a `-c` mismatch (`io error: crc read error`); its
+`Error writing to file` and `Error read from file` lines are I/O errors.
+
+- `--integrity-check 0|1` (default `1`) - run the integrity pass
+- `--integrity-file-mb MB` (default `64`) - file size per thread; the pass
+  uses the last entry of `--threads-list` and `--seq-block`
+
+Its log is `$OUT_DIR/tiotest_integrity.log` (`./tiotest_out` by default,
+`./logs_Tiotest` under the YAML).
+
 ---
 
 ## Running Only a Subset of Modes

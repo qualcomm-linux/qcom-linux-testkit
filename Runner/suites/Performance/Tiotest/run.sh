@@ -34,6 +34,8 @@ TERSE="${TERSE:-0}"
 SEQ_WRITE_PHASE="${SEQ_WRITE_PHASE:-0}"
 SYNC_WRITES="${SYNC_WRITES:-0}"
 CONSISTENCY="${CONSISTENCY:-0}"
+INTEGRITY_CHECK="${INTEGRITY_CHECK:-1}"
+INTEGRITY_FILE_MB="${INTEGRITY_FILE_MB:-64}"
 DEBUG_LEVEL="${DEBUG_LEVEL:-}"
 
 DROP_CACHES="${DROP_CACHES:-0}"
@@ -73,6 +75,8 @@ ENV (defaults shown):
   SEQ_WRITE_PHASE=$SEQ_WRITE_PHASE
   SYNC_WRITES=$SYNC_WRITES
   CONSISTENCY=$CONSISTENCY
+  INTEGRITY_CHECK=$INTEGRITY_CHECK
+  INTEGRITY_FILE_MB=$INTEGRITY_FILE_MB
   DEBUG_LEVEL=$DEBUG_LEVEL
   DROP_CACHES=$DROP_CACHES
   SET_PERF_GOV=$SET_PERF_GOV
@@ -101,6 +105,8 @@ CLI options:
   --seq-write-phase 0|1
   --sync-writes 0|1
   --consistency 0|1
+  --integrity-check 0|1     one sequential write+read pass with -c after the KPI runs
+  --integrity-file-mb MB    file size per thread of that pass
   --debug-level N
   --drop-caches 0|1
   --set-perf-gov 0|1
@@ -140,6 +146,8 @@ while [ $# -gt 0 ]; do
     --seq-write-phase) SEQ_WRITE_PHASE=$2; shift 2 ;;
     --sync-writes) SYNC_WRITES=$2; shift 2 ;;
     --consistency) CONSISTENCY=$2; shift 2 ;;
+    --integrity-check) INTEGRITY_CHECK=$2; shift 2 ;;
+    --integrity-file-mb) INTEGRITY_FILE_MB=$2; shift 2 ;;
     --debug-level) DEBUG_LEVEL=$2; shift 2 ;;
 
     --drop-caches) DROP_CACHES=$2; shift 2 ;;
@@ -247,6 +255,8 @@ log_info "THREADS_LIST=$THREADS_LIST MODE_LIST=$MODE_LIST"
 log_info "TIOTEST_BIN=$TIOTEST_BIN USE_RAW=$USE_RAW TIOTEST_DIR=$TIOTEST_DIR offset_mb=${OFFSET_MB:-none} offset_first=$OFFSET_FIRST"
 log_info "SEQ blk=$SEQ_BLOCK_SIZE file_mb=$SEQ_FILE_SIZE_MB RND blk=$RND_BLOCK_SIZE file_mb=$RND_FILE_SIZE_MB ops=$RND_OPS"
 log_info "FLAGS hide_lat=$HIDE_LATENCY terse=$TERSE W=$SEQ_WRITE_PHASE S=$SYNC_WRITES c=$CONSISTENCY D=${DEBUG_LEVEL:-none}"
+log_info "INTEGRITY check=$INTEGRITY_CHECK file_mb=$INTEGRITY_FILE_MB"
+[ "$TERSE" = "1" ] && log_info "TERSE: tiotest -T prints write:/rwrite:/read:/rread: lines instead of the result table; rates and the row checks use those lines"
 log_info "STABILITY drop_caches=$DROP_CACHES set_perf_gov=$SET_PERF_GOV require_non_tmpfs=$REQUIRE_NON_TMPFS"
 
 perf_clock_sanity_warn 2>/dev/null || true
@@ -289,6 +299,33 @@ fi
 
 suite_rc=0
 gate_fail=0
+tool_fail=0
+tool_fail_reason=""
+
+# tiotest_check_log <label> <log> [rows]
+# Check one tiotest log for the failures tiotest prints before it exits
+# (consistency check, I/O and open errors, thread start) and, with [rows],
+# that those result rows have a nonzero rate. The KPI parsing ignores the
+# errors and the exit status is not kept, so a run that stopped early could
+# still leave a Write row behind.
+tiotest_check_log() {
+  tcl_label=$1
+  tcl_log=$2
+  perf_tiotest_verify_result "$tcl_log" "${3:-}" "$TIOTEST_DIR"
+  tcl_rc=$?
+  if [ "$tcl_rc" -eq 1 ]; then
+    log_fail "$tcl_label: tiotest reported a failure: $PERF_TIOTEST_VERIFY_REASON (log $tcl_log)"
+    tool_fail=$((tool_fail + 1))
+    if [ -z "$tool_fail_reason" ]; then
+      tool_fail_reason="$tcl_label: $PERF_TIOTEST_VERIFY_REASON"
+    fi
+    return 1
+  fi
+  if [ "$tcl_rc" -ne 0 ]; then
+    log_warn "$tcl_label: $PERF_TIOTEST_VERIFY_REASON"
+  fi
+  return 0
+}
 
 summary="$OUT_DIR/tiotest_summary.txt"
 metrics="$OUT_DIR/tiotest_metrics.tsv"
@@ -345,6 +382,7 @@ for tt in $THREADS_LIST; do
         log_warn "tiotest: seq pair metrics missing threads=$tt iter=$it (see $logf_seq)"
         suite_rc=1
       fi
+      tiotest_check_log "seq threads=$tt iter=$it" "$logf_seq" "Write Read" || true
     fi
 
     if [ "$NEED_RND" = "1" ]; then
@@ -359,6 +397,7 @@ for tt in $THREADS_LIST; do
         log_warn "tiotest: rnd metrics missing threads=$tt iter=$it (see $logf_rnd)"
         suite_rc=1
       fi
+      tiotest_check_log "rnd threads=$tt iter=$it" "$logf_rnd" || true
     fi
 
     # Emit per-mode ITER summary + append values
@@ -444,10 +483,76 @@ for tt in $THREADS_LIST; do
   echo >>"$summary"
 done
 
+# ---------------- Data integrity pass ----------------
+# The KPI runs do not use -c by default. One sequential write+read run with
+# -c fills each thread's block with random bytes once and keeps its CRC;
+# tiotest then compares the CRC of every block it reads back and stops with
+# "consistency check failed at offset N" on a mismatch. It runs after the KPI
+# runs so their numbers are unchanged.
+if [ "$INTEGRITY_CHECK" = "1" ] && [ "$CONSISTENCY" = "1" ]; then
+  log_info "Integrity pass not needed: the KPI runs already used -c"
+elif [ "$INTEGRITY_CHECK" = "1" ]; then
+  int_tt=""
+  for t in $THREADS_LIST; do int_tt=$t; done
+  [ -n "$int_tt" ] || int_tt=1
+  int_log="$OUT_DIR/tiotest_integrity.log"
+  : >"$int_log" 2>/dev/null || true
+  # In raw mode thread i writes at i x (offset + file size) on the device,
+  # so the pass stays inside the region the sequential KPI runs already
+  # use: at most --seq-file-mb per thread.
+  int_mb=$INTEGRITY_FILE_MB
+  if [ "$USE_RAW" = "1" ] && [ "$SEQ_FILE_SIZE_MB" -lt "$int_mb" ] 2>/dev/null; then
+    int_mb=$SEQ_FILE_SIZE_MB
+    log_info "Integrity pass: raw mode, file size bounded to --seq-file-mb $SEQ_FILE_SIZE_MB MB per thread (asked for $INTEGRITY_FILE_MB)"
+  fi
+  int_args=$(tiotest_build_common_args "$int_tt" "$TIOTEST_DIR" "$USE_RAW" "$SEQ_BLOCK_SIZE" "$int_mb" "" \
+    1 0 0 0 1 "" "$OFFSET_MB" "$OFFSET_FIRST")
+  # As root, -F drops the page cache before each test, so the read-back
+  # check reads from the device (tiotest flush_caches() needs root and a
+  # writable /proc/sys/vm/drop_caches, and the test stops before any I/O
+  # when the flush fails). The file is opened for appending, which writes
+  # nothing, because BusyBox "test -w" is always true for root, also on a
+  # read-only /proc/sys. tiobench 0.3.3, which meta-oe ships, has no -F
+  # and exits on it, so it is added only when "tiotest -h" lists it.
+  int_flush="no (needs root)"
+  if [ "$(id -u 2>/dev/null)" = "0" ]; then
+    if ! (: >>/proc/sys/vm/drop_caches) 2>/dev/null; then
+      int_flush="no (drop_caches not writable)"
+    elif "$TIOTEST_BIN" -h 2>&1 | grep -Eq '^[[:space:]]*-F([[:space:]]|$)'; then
+      int_args="$int_args -F"
+      int_flush=yes
+    else
+      int_flush="no (this tiotest has no -F)"
+    fi
+  fi
+  log_info "Integrity pass: threads=$int_tt file_mb=$int_mb block=$SEQ_BLOCK_SIZE cache_flush=$int_flush"
+  log_info "RUN: $TIOTEST_BIN $int_args -k 1 -k 3"
+  # shellcheck disable=SC2086
+  "$TIOTEST_BIN" $int_args -k 1 -k 3 >>"$int_log" 2>&1
+  int_rc=$?
+  # perf_tiotest_verify_result reads this line.
+  echo "# tiotest exit status: $int_rc" >>"$int_log"
+  int_wr=$(tiotest_extract_mbps "$int_log" "Write" 2>/dev/null || true)
+  int_rd=$(tiotest_extract_mbps "$int_log" "Read" 2>/dev/null || true)
+  log_info "Integrity pass: rc=$int_rc write_mbps=${int_wr:-missing} read_mbps=${int_rd:-missing}"
+  # Both rows must be there with a nonzero rate, else not every block was
+  # written and read back; a nonzero exit fails it too.
+  if tiotest_check_log "integrity" "$int_log" "Write Read"; then
+    log_info "Integrity pass: every block read back matched its CRC"
+  fi
+  echo "integrity : rc=$int_rc write_mbps=${int_wr:-missing} read_mbps=${int_rd:-missing}" >>"$summary"
+fi
+
 log_info "Final summary written → $summary"
 log_info "----- TIOTEST SUMMARY (stdout) -----"
 cat "$summary" || true
 log_info "----- END SUMMARY -----"
+
+if [ "$tool_fail" -ne 0 ]; then
+  log_fail "$TESTNAME FAIL - tiotest reported a failure in $tool_fail run(s), first: $tool_fail_reason"
+  echo "$TESTNAME FAIL" >"$RES_FILE"
+  exit 1
+fi
 
 # latency strict check applies only when we actually collected latency
 if [ "$HIDE_LATENCY" != "1" ]; then
