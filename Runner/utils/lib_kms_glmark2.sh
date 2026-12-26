@@ -110,12 +110,14 @@ kmsg_validate_config() {
     [ -n "$KMSG_SCENES" ] || KMSG_SCENES="$KMSG_DEFAULT_SCENES"
     KMSG_BENCH_LIST=""
     KMSG_SCENE_COUNT=0
-    kvc_old_ifs=$IFS
-    IFS=','
-    # shellcheck disable=SC2086
-    set -- $KMSG_SCENES
-    IFS=$kvc_old_ifs
-    for kvc_scene in "$@"; do
+    # Walk the comma list with parameter expansion: no IFS change, no globbing.
+    kvc_rest=$KMSG_SCENES
+    while [ -n "$kvc_rest" ]; do
+        kvc_scene=${kvc_rest%%,*}
+        case "$kvc_rest" in
+            *,*) kvc_rest=${kvc_rest#*,} ;;
+            *) kvc_rest="" ;;
+        esac
         [ -n "$kvc_scene" ] || continue
         case "$kvc_scene" in
             *[!A-Za-z0-9_:=.-]*)
@@ -569,19 +571,15 @@ kmsg_exec() {
 # sample count and min/median/max FPS; append "name<TAB>stats" lines to OUTFILE.
 kmsg_scene_table() {
     kst_names=$(cut -d'|' -f1 "$1" | sort -u)
-    kst_old_ifs=$IFS
-    IFS='
-'
-    for kst_n in $kst_names; do
-        IFS=$kst_old_ifs
+    while IFS= read -r kst_n; do
+        [ -n "$kst_n" ] || continue
         # shellcheck disable=SC2046
         kst_s=$(kmsg_stats $(awk -F'|' -v n="$kst_n" '$1 == n { print $2 }' "$1"))
         printf '    %-44s %s\n' "$kst_n" "$kst_s"
         if [ -n "${2:-}" ]; then
             printf '%s\t%s\n' "$kst_n" "$kst_s" >>"$2"
         fi
-        IFS='
-'
-    done
-    IFS=$kst_old_ifs
+    done <<EOF
+$kst_names
+EOF
 }
