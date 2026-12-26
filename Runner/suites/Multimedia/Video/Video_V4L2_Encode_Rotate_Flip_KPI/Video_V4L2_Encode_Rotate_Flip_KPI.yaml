@@ -1,0 +1,46 @@
+metadata:
+  name: Video_V4L2_Encode_Rotate_Flip_KPI
+  format: Lava-Test Test Definition 1.0
+  description: >
+    Measure V4L2 encoder throughput in frames per second unrotated and with rotate 90 after a warm-up, with median, min and max. Base and overlay builds.
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Multimedia/Video
+  requirements:
+    - PR03290
+    - PR03301
+    - PR05288
+    - PR13445
+    - PR29732
+    - PR30345
+    - PR41684
+    - PR43075
+params:
+  # Optional iris_v4l2_test path, an installed one takes precedence.
+  APP: null
+  # Job-staged iris_v4l2_test directory, used only when none is installed.
+  APP_FALLBACK_DIR: "/home/testkit-media/tools/Lava_binaries"
+  # avc hevc
+  CODECS: "avc hevc"
+  # WxH list
+  RESOLUTIONS: "1920x1080"
+  # frames per encode
+  FRAMES: "60"
+  # timed samples per setting
+  SAMPLES: "3"
+  # optional median goal in fps
+  MIN_FPS: ""
+  # optional rotated/unrotated median ratio goal
+  MIN_RATIO: ""
+  # per-encode deadline in seconds
+  TIMEOUT: "300"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_V4L2_Encode_Rotate_Flip_KPI
+    - |
+      ./run.sh ${APP:+--app "${APP}"} ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} ${CODECS:+--codecs "${CODECS}"} ${RESOLUTIONS:+--resolutions "${RESOLUTIONS}"} ${FRAMES:+--frames "${FRAMES}"} ${SAMPLES:+--samples "${SAMPLES}"} ${MIN_FPS:+--min-fps "${MIN_FPS}"} ${MIN_RATIO:+--min-ratio "${MIN_RATIO}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_V4L2_Encode_Rotate_Flip_KPI.res
