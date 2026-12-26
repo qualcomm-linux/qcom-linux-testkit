@@ -317,10 +317,16 @@ thermal_stop_controlled_load() {
 }
 
 # thermal_run_controlled_load <sample-file> <log-file> <seconds> <workers>
-# Runs stress-ng with its own duration plus an outer watchdog while collecting
-# one thermal and cooling-state sample per second. Produces no stdout, exports
-# process ownership and sample-failure counters, returns the stress-ng status or
-# 124 on watchdog expiry, and leaves cleanup to thermal_stop_controlled_load.
+# Runs stress-ng --cpu with --verify (the cpu methods check their results)
+# and --metrics-brief, with its own duration plus an outer watchdog, while
+# collecting one thermal and cooling-state sample per second. When stress-ng
+# exits, stress_ng_verify_result checks its report, and the summary goes to
+# <log-file>.verify and is appended to <log-file>. Produces no stdout,
+# exports process ownership and sample-failure counters and
+# THERMAL_LOAD_VERIFY_REASON (empty unless the report failed), returns the
+# stress-ng status, 1 when stress-ng exited 0 but its report shows a failure
+# or no completed run, or 124 on watchdog expiry, and leaves cleanup to
+# thermal_stop_controlled_load.
 thermal_run_controlled_load() {
     trcl_sample_file="$1"
     trcl_log_file="$2"
@@ -330,7 +336,9 @@ thermal_run_controlled_load() {
     trcl_limit=$((trcl_seconds + 10))
 
     THERMAL_LOAD_SAMPLE_FAILURES=0
-    stress-ng --cpu "$trcl_workers" --timeout "${trcl_seconds}s" --metrics-brief \
+    THERMAL_LOAD_VERIFY_REASON=""
+    export THERMAL_LOAD_VERIFY_REASON
+    stress-ng --cpu "$trcl_workers" --timeout "${trcl_seconds}s" --verify --metrics-brief \
         >"$trcl_log_file" 2>&1 &
     THERMAL_CONTROLLED_LOAD_PID=$!
     export THERMAL_CONTROLLED_LOAD_PID
@@ -354,5 +362,13 @@ thermal_run_controlled_load() {
     trcl_rc=$?
     THERMAL_CONTROLLED_LOAD_PID=""
     export THERMAL_CONTROLLED_LOAD_PID THERMAL_LOAD_SAMPLE_FAILURES
+    stress_ng_verify_result "$trcl_log_file" cpu >"$trcl_log_file.verify"
+    trcl_vrc=$?
+    cat "$trcl_log_file.verify" >>"$trcl_log_file"
+    if [ "$trcl_vrc" -ne 0 ]; then
+        THERMAL_LOAD_VERIFY_REASON=$STRESS_NG_VERIFY_REASON
+        export THERMAL_LOAD_VERIFY_REASON
+        [ "$trcl_rc" -ne 0 ] || return 1
+    fi
     return "$trcl_rc"
 }
