@@ -1,0 +1,32 @@
+metadata:
+  name: Khronos_CTS_Mustpass_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Repeat a bounded CTS caselist and require identical per-case results, no stray CTS process, a still-present hardware device and no GPU fault. Base (Turnip/freedreno) or overlay (Adreno, /dev/kgsl-3d0) image with a user-provided or sideloaded CTS binary and caselist."
+  os:
+    - linux
+  scope:
+    - stability
+    - external-fixture
+  level: stability
+  area: Multimedia/Graphics
+  requirements:
+    - PR02836
+    - PR39632
+
+params:
+  CTS_API: "vulkan"
+  CTS_ITERATIONS: "3"
+  CTS_BINARY: ""
+  CTS_CASELIST: ""
+  CTS_CASES: ""
+  CTS_SURFACE_TYPE: "auto"
+  CTS_WSI: ""
+  CTS_TIMEOUT: "1800"
+  CTS_REQUIRED: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/Khronos_CTS_Mustpass_Stability
+    - ./run.sh --api "${CTS_API}" --iterations "${CTS_ITERATIONS}" --deqp-bin "${CTS_BINARY}" --caselist "${CTS_CASELIST}" --cases "${CTS_CASES}" --surface-type "${CTS_SURFACE_TYPE}" --wsi "${CTS_WSI}" --timeout "${CTS_TIMEOUT}" --required "${CTS_REQUIRED}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Khronos_CTS_Mustpass_Stability.res
