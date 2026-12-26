@@ -16445,6 +16445,19 @@ is_decimal_in_range() {
     [ "${#1}" -le 9 ] && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
 }
 
+# decimal_range_check <label> <value> <min> <max>
+# Validate a numeric option with is_decimal_in_range. Prints nothing and
+# returns 0 when <value> is in range; otherwise prints a one-line reason naming
+# <label>, the accepted range and the rejected value on stdout and returns 1.
+decimal_range_check() {
+    if is_decimal_in_range "$2" "$3" "$4"; then
+        return 0
+    fi
+    printf '%s must be a decimal integer without leading zeros within %s..%s, got "%s"\n' \
+        "$1" "$3" "$4" "$2"
+    return 1
+}
+
 # sysfs_attr_read <file>
 # Print a sysfs attribute value with all whitespace removed. Returns 1 when
 # the attribute is missing or unreadable.
