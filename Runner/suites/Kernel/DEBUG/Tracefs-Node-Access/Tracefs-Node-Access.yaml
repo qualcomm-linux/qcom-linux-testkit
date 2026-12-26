@@ -1,0 +1,22 @@
+metadata:
+  name: Tracefs-Node-Access
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of tracefs read access by one reader: reads every readable regular tracefs file (options and instances included, blocking trace pipes excluded) without writing, accepting only success or EINVAL/ENODEV/EPERM/EBUSY, requires options to read 0 or 1 and tracing_on, current_tracer and set_event to stay unchanged. Debug build required."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/DEBUG
+  requirements: [PR40253]
+
+params:
+  TRACEFS: ""
+  READ_TIMEOUT: "30"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/Tracefs-Node-Access
+    - ./run.sh ${TRACEFS:+--tracefs "${TRACEFS}"} --read-timeout "${READ_TIMEOUT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Tracefs-Node-Access.res || true
