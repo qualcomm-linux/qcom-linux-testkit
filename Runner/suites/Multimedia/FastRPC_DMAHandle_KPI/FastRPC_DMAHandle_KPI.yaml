@@ -1,0 +1,32 @@
+metadata:
+  name: FastRPC_DMAHandle_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay build required (FastRPC base-test payload with dmahandle groups). Wall time of one dmahandle group run (process start, DSP session, dma-buf allocation, test, exit) with warm-up and several samples; median, min and max in ms per domain, PD and group are written to results/FastRPC_DMAHandle_KPI/kpi.tsv. An optional --goal-ms bounds the median."
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Multimedia
+  requirements:
+    - PR54672
+    - PR54674
+
+params:
+  FASTRPC_TEST_BIN: ""  # FastRPC base-test binary, default fastrpc_test from PATH
+  FASTRPC_TEST_SKEL_DIR: ""  # directory with the DSP test skels
+  FASTRPC_TEST_URL: ""  # tarball with binary and skels, fetched by extract_tar_from_url
+  DOMAIN_NAME: ""  # adsp cdsp cdsp1 gdsp0, empty = every running domain
+  PD_MODE: "both"  # signed-only, unsigned-only or both
+  GROUPS_OVERRIDE: ""  # exact Unity group names replacing the keyword selection
+  TIMEOUT: "120"  # bound of one group run in seconds
+  SAMPLES: "5"  # measured runs per group
+  WARMUP: "1"  # discarded warm-up runs
+  GOAL_MS: ""  # optional goal for the median group time in ms
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_DMAHandle_KPI
+    - ./run.sh ${FASTRPC_TEST_BIN:+--bin "${FASTRPC_TEST_BIN}"} ${FASTRPC_TEST_SKEL_DIR:+--skel-dir "${FASTRPC_TEST_SKEL_DIR}"} ${FASTRPC_TEST_URL:+--url "${FASTRPC_TEST_URL}"} ${DOMAIN_NAME:+--domain "${DOMAIN_NAME}"} ${PD_MODE:+--pd-mode "${PD_MODE}"} ${GROUPS_OVERRIDE:+--groups "${GROUPS_OVERRIDE}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${SAMPLES:+--samples "${SAMPLES}"} ${WARMUP:+--warmup "${WARMUP}"} ${GOAL_MS:+--goal-ms "${GOAL_MS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_DMAHandle_KPI.res || true
