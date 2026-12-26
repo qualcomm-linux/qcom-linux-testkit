@@ -1,0 +1,26 @@
+metadata:
+  name: Vulkan_Sample_Benchmark_Functional_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Run each selected Vulkan example (default bloom: offscreen render passes, separable blur, composition) in benchmark mode fullscreen on Wayland and validate exit status, result file, frame count against fps x duration and frame-time statistics. Config 1/base or 2/overlay image; examples directory must be provided."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/Graphics
+  requirements:
+    - PR39632
+
+params:
+  EXAMPLES_DIR: ""
+  SAMPLES: "bloom"
+  WARMUP: "2"
+  RUNTIME: "10"
+  RUN_TIMEOUT: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/Vulkan_Sample_Benchmark_Functional_Validation
+    - ./run.sh ${EXAMPLES_DIR:+--examples-dir "${EXAMPLES_DIR}"} ${SAMPLES:+--samples "${SAMPLES}"} ${WARMUP:+--warmup "${WARMUP}"} ${RUNTIME:+--runtime "${RUNTIME}"} ${RUN_TIMEOUT:+--timeout "${RUN_TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Vulkan_Sample_Benchmark_Functional_Validation.res || true
