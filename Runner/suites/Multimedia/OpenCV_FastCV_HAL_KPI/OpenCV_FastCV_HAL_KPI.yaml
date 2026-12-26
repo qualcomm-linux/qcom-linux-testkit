@@ -1,0 +1,30 @@
+metadata:
+  name: OpenCV_FastCV_HAL_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Image overlay build required. Measure median milliseconds of FastCV HAL-dispatched functions with opencv_perf_core and opencv_perf_imgproc."
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Multimedia
+  requirements:
+    - PR78020
+
+params:
+  BUILD_DIR: "."
+  TESTDATA_PATH: ""
+  TIMEOUT_SECS: "600"
+  SAMPLES: "10"
+  MAX_MEDIAN_MS: ""
+  DEADLINE_SECS: "600"
+  FUNCTIONS: "arithm convertTo resize warpAffine GaussianBlur Sobel threshold remap"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/OpenCV_FastCV_HAL_KPI
+    - GOAL=""
+    - if [ -n "${MAX_MEDIAN_MS}" ]; then GOAL="--max-median-ms ${MAX_MEDIAN_MS}"; fi
+    - ./run.sh --build-dir "${BUILD_DIR}" --testdata "${TESTDATA_PATH}" --timeout "${TIMEOUT_SECS}" --samples "${SAMPLES}" --deadline "${DEADLINE_SECS}" --functions "${FUNCTIONS}" ${GOAL} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh OpenCV_FastCV_HAL_KPI.res || true
