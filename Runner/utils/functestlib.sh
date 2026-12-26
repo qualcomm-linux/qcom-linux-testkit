@@ -18300,6 +18300,46 @@ cpu_hotplug_scan_kernel_faults() {
     [ -s "$2" ]
 }
 
+# numeric_compare <a> <lt|le|eq|ge|gt> <b>
+# Return 0 when the decimal comparison holds, 1 when it does not and 2 when
+# an operand is not a decimal number or the operator is unknown. Unlike
+# decimal_greater_than it accepts negative values, every operator, and
+# tells a malformed operand apart from a comparison that does not hold.
+numeric_compare() {
+    for nc_value in "$1" "$3"; do
+        printf '%s\n' "$nc_value" | grep -Eq '^-?[0-9]+(\.[0-9]+)?$' || return 2
+    done
+    case "$2" in
+        lt|le|eq|ge|gt) ;;
+        *) return 2 ;;
+    esac
+    awk -v a="$1" -v op="$2" -v b="$3" 'BEGIN {
+        a += 0; b += 0
+        if (op == "lt") r = (a < b)
+        else if (op == "le") r = (a <= b)
+        else if (op == "eq") r = (a == b)
+        else if (op == "ge") r = (a >= b)
+        else r = (a > b)
+        exit r ? 0 : 1
+    }'
+}
+
+# field_count <separator> <string>
+# Prints the number of <separator>-separated fields in <string>, empty
+# fields included ("a::b" has 3, an empty string 0). <separator> is one
+# literal character other than space, "]", "^" or "\". Splits without
+# changing IFS, so callers need no global IFS assignment.
+field_count() {
+  printf '%s\n' "$2" | awk -F "[$1]" '{ print NF }'
+}
+
+# field_get <separator> <string> <n>
+# Prints field <n> (1-based) of the <separator>-separated <string>, nothing
+# when it has fewer fields. Same separator rules as field_count.
+field_get() {
+  printf '%s\n' "$2" | awk -F "[$1]" -v n="$3" '{ if (n <= NF) print $n }'
+}
+
 # numeric_min_median_max <file>
 # Print "<count> <min> <median> <max>" for the numbers in <file>, one per line,
 # with three decimals. Returns 1 when the file has no number.
@@ -22512,17 +22552,19 @@ system_resource_series_from() {
 # intervals and the trimmed mean when it shows in more than one. A second
 # step of another kernel user does enter the trimmed mean. Samples with an
 # unreadable counter (not an unsigned number, such as -1) are skipped and
-# do not count as intervals. Returns 1 when fewer than 2 intervals remain.
+# do not count as intervals. An optional third argument replaces the 1024
+# bytes-per-kB scale, 1 gives plain counts per count for object counters.
+# Returns 1 when fewer than 2 intervals remain.
 # shellcheck disable=SC2317
 system_resource_step_rate() {
-    awk -v c="$1" '
+    awk -v c="$1" -v scale="${3:-1024}" '
         $1 ~ /^[0-9]+$/ {
             for (f = 2; f <= NF; f++) {
                 if (split($f, kv, "=") == 2 && kv[1] == c) {
                     if (kv[2] !~ /^[0-9]+$/) break
                     if (have && $1 > px) {
                         n++
-                        dy[n] = (kv[2] - py) * 1024
+                        dy[n] = (kv[2] - py) * scale
                         dx[n] = $1 - px
                         r[n] = dy[n] / dx[n]
                         sy += dy[n]
@@ -22604,6 +22646,27 @@ system_resource_series_count_rate() {
             if (n < 2 || m1 <= m0) exit 1
             printf "%.3f\n", (c1 - c0) * 1000 / (m1 - m0)
         }' "$1"
+}
+
+# system_resource_count_trend_growth <counter> <series-file> <limit> [unit]
+# The object-count sibling of system_resource_trend_growth, for counters
+# that are plain numbers such as a dma-buf object count sampled after every
+# iteration. The growth is steady when the median and the trimmed mean
+# increment per count, scaled over the count span, both exceed <limit>
+# objects. Prints "median <m> and trimmed mean <t> per <unit>, <M> and <T>
+# over <span> <unit>s (<n> increments)". Returns 0 within the limit, 1 for
+# steady growth, 2 when fewer than 2 increments are readable and 3 for an
+# invalid limit.
+system_resource_count_trend_growth() {
+    is_unsigned_number "${3:-}" || return 3
+    srctg_rate=$(system_resource_step_rate "$1" "$2" 1) || return 2
+    printf '%s\n' "$srctg_rate" | awk -v l="$3" -v u="${4:-count}" '
+        {
+            m = $1 * $4
+            t = $2 * $4
+            printf "median %.2f and trimmed mean %.2f per %s, %.1f and %.1f over %d %ss (%d increments)\n", $1, $2, u, m, t, $4, u, $3
+            exit (m > l + 0 && t > l + 0) ? 1 : 0
+        }'
 }
 
 # system_resource_series_field <series-file> <counter>
