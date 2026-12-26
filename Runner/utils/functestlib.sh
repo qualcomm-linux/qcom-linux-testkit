@@ -20455,6 +20455,289 @@ process_saved_alive() {
     printf '%s\n' "$psa_n"
 }
 
+# stress_ng_verify_result [--stopped] <log> [stressor...]
+# Decide a stress-ng run from its own report in <log>, which must hold the
+# stdout and stderr of a run started with --verify (for the stressors that
+# verify on request) and --metrics-brief or --metrics, without --log-brief.
+# stress-ng logs to stdout unless --stderr is given (core-log.c pr_fd(),
+# 0.15.08 and later; older builds log to stderr), so capture both. Every
+# message reads "stress-ng: <type>: [<pid>] ...", and pr_fail() writes the
+# "fail:" type for verification and stressor errors. At the end of a run
+# stress-ng prints the metrics table ("metrc:" lines of stress_metrics_dump();
+# --metrics-brief leaves out a stressor with no bogo-ops that did not run
+# successfully), the status counts of stress_exit_status_summary()
+# ("passed:", "failed:" and "skipped:" from 0.15.07, "metrics untrustworthy:"
+# from 0.16.00) and "successful run completed" or "unsuccessful run
+# completed". The counter check stress_metrics_check() reports corruption as
+# a "metrics-check:" fail: line.
+# A fail: line or a "stressor terminated with unexpected" signal report
+# anywhere in the log fails the result. Each completed run also fails on a
+# "failed:" or "metrics untrustworthy:" count above 0, an untrustworthy
+# bogo-ops warning, an unsuccessful run, and a requested [stressor] (every
+# listed stressor when none is named) with 0 bogo-ops or missing from the
+# metrics table. For hdd, whose bogo-ops count written chunks, the run also
+# fails when the --metrics "miscellaneous metrics" section shows a read rate
+# of 0 (no data read back, so --verify checked nothing); with --metrics-brief
+# that section is not printed, the read pass cannot be shown and a note line
+# says so. The log may hold several runs. --stopped means the caller
+# ended the last run with a signal: that run is judged on its fail: lines
+# only, because a signal can end it unsuccessfully or before its counters
+# are ready.
+# Prints the parsed summary as "stress-ng verify:" lines and sets
+# STRESS_NG_VERIFY_REASON (the decisive reason) and STRESS_NG_VERIFY_SUMMARY.
+# Returns 0 when no failure was reported and at least one run was judged
+# with its metrics table, 1 when stress-ng reported a failure, 2 when it
+# reported none but no judged run summary or metrics table is in the log
+# (with --stopped: only the stopped run is there), 3 when <log> cannot be read.
+# shellcheck disable=SC2034 # STRESS_NG_VERIFY_SUMMARY is read by callers.
+stress_ng_verify_result() {
+    snvr_mode=full
+    if [ "${1:-}" = --stopped ]; then
+        snvr_mode=stopped
+        shift
+    fi
+    STRESS_NG_VERIFY_REASON=""
+    STRESS_NG_VERIFY_SUMMARY=""
+    snvr_log=${1:-}
+    if [ -z "$snvr_log" ] || [ ! -r "$snvr_log" ]; then
+        STRESS_NG_VERIFY_REASON="the stress-ng log ${snvr_log:-(none)} is not readable"
+        printf 'stress-ng verify: ERROR %s\n' "$STRESS_NG_VERIFY_REASON"
+        return 3
+    fi
+    shift
+    snvr_out=$(awk -v mode="$snvr_mode" -v want="$*" '
+        # Return the message after "stress-ng: [<time> ]<type>: [<pid>] "
+        # and set T to the type, or "" for a line stress-ng did not log.
+        function body(s,    p) {
+            T = ""
+            if (match(s, /^[^ :]+: ([0-9x][0-9x:.-]* )?(info|fail|warn|metrc|error|debug): *\[[0-9]+\] */)) {
+                p = substr(s, RSTART, RLENGTH)
+                if (p ~ /fail:/) T = "fail"
+                else if (p ~ /metrc:/) T = "metrc"
+                else if (p ~ /warn:/) T = "warn"
+                else if (p ~ /error:/) T = "error"
+                else if (p ~ /info:/) T = "info"
+                else T = "debug"
+                return substr(s, RLENGTH + 1)
+            }
+            return s
+        }
+        # First number after "name: ".
+        function count(s) {
+            sub(/^[^:]*:[[:space:]]*/, "", s)
+            sub(/[^0-9].*$/, "", s)
+            return s + 0
+        }
+        function reset(    k) {
+            b_failed = 0
+            b_untrust = 0
+            b_warn = 0
+            b_skipped = 0
+            b_table = 0
+            b_lines = 0
+            b_misc = 0
+            intable = 0
+            for (k in rows) delete rows[k]
+            for (k in rdrate) delete rdrate[k]
+        }
+        # Record the checks of the run that just completed as run n.
+        function close_run(ok,    i, w, z, p) {
+            n++
+            p = ""
+            if (!ok) p = p "; stress-ng reported an unsuccessful run"
+            if (b_failed > 0) p = p "; stress-ng counted " b_failed " failed stressor instance(s) (failed: " b_failed ")"
+            if (b_untrust > 0) p = p "; stress-ng counted " b_untrust " instance(s) with untrustworthy metrics (metrics untrustworthy: " b_untrust ")"
+            else if (b_warn > 0) p = p "; stress-ng warned that the bogo-ops metrics are untrustworthy"
+            z = ""
+            if (b_table && nwant > 0) {
+                for (i = 1; i <= nwant; i++) {
+                    w = wl[i]
+                    if (!(w in rows)) z = z " " w "=0 (not in the metrics table" (b_skipped > 0 ? ", skipped: " b_skipped : "") ")"
+                    else if (rows[w] + 0 == 0) z = z " " w "=0"
+                }
+            } else if (b_table) {
+                for (w in rows) if (rows[w] + 0 == 0) z = z " " w "=0"
+            }
+            if (z != "") p = p "; stress-ng reported 0 bogo-ops for a requested stressor:" z
+            # hdd counts a bogo-op per written chunk, so bogo-ops do not show
+            # that the read and verify pass ran; its read rate does, and it
+            # is only printed in the --metrics miscellaneous section.
+            if (("hdd" in rows) && (nwant == 0 || (" " want " ") ~ / hdd /)) {
+                if (!b_misc) hddnote = 1
+                else if (!("hdd" in rdrate) || rdrate["hdd"] + 0 <= 0)
+                    p = p "; stress-ng hdd read no data back (MB/sec read rate " (("hdd" in rdrate) ? rdrate["hdd"] : "missing") "), so its --verify pass did not run"
+            }
+            problems[n] = substr(p, 3)
+            table[n] = b_table
+            bogo[n] = ""
+            for (w in rows) bogo[n] = bogo[n] " " w "=" rows[w]
+            reset()
+        }
+        BEGIN {
+            nwant = split(want, wl, " ")
+            reset()
+        }
+        {
+            m = body($0)
+            if (T != "") b_lines++
+            if (T == "fail") {
+                nfail++
+                if (firstfail == "") firstfail = $0
+                if (m ~ /metrics-check:/) ncheck++
+            } else if (m ~ /stressor terminated with unexpected/) {
+                nfail++
+                if (firstfail == "") firstfail = $0
+            }
+            if (T == "info" && m ~ /^failed: [0-9]/) b_failed += count(m)
+            else if (T == "info" && m ~ /^metrics untrustworthy: [0-9]/) b_untrust += count(m)
+            else if (T == "info" && m ~ /^skipped: [0-9]/) b_skipped += count(m)
+            if (m ~ /metrics are untrustworthy/) b_warn++
+            if (T == "metrc") {
+                if (m ~ /^stressor[[:space:]]+bogo ops/) {
+                    b_table = 1
+                    intable = 1
+                    next
+                }
+                if (m ~ /^miscellaneous metrics/) {
+                    intable = 0
+                    b_misc = 1
+                }
+                if (intable && split(m, f, " ") >= 7 && f[2] ~ /^[0-9]+$/) rows[f[1]] = f[2]
+                if (!intable && m ~ /^[^ ]+[[:space:]]+[-+0-9.eE]+ MB\/sec read rate/) {
+                    split(m, f, " ")
+                    rdrate[f[1]] = f[2]
+                }
+            } else if (T != "") {
+                intable = 0
+            }
+            if (m ~ /^(successful|unsuccessful) run completed/) close_run(m ~ /^successful/)
+        }
+        END {
+            trailing = (b_lines > 0)
+            # The stopped run is the last one, with or without a summary.
+            skip = (mode == "stopped" && !trailing) ? n : 0
+            first = ""
+            for (i = 1; i <= n; i++) {
+                if (i == skip) continue
+                judged++
+                if (problems[i] != "" && first == "") first = problems[i]
+                if (!table[i]) nometrics++
+                if (bogo[i] != "") lastbogo = bogo[i]
+            }
+            printf "P summary mode=%s runs=%d%s judged=%d fail_lines=%d metrics_check_fail_lines=%d\n", mode, n, (trailing ? "+1 without summary" : ""), judged, nfail, ncheck
+            if (lastbogo != "") printf "P bogo-ops of the last judged run:%s\n", lastbogo
+            if (hddnote) printf "P note: hdd ran without --metrics, so its read rate is not in the log and the helper cannot show that the read and verify pass ran\n"
+            if (firstfail != "") printf "P first fail line: %s\n", firstfail
+            if (nfail > 0) {
+                printf "V 1 %d fail: line(s), first: %s%s\n", nfail, firstfail, (first != "" ? "; " first : "")
+            } else if (first != "") {
+                printf "V 1 %s\n", first
+            } else if (judged == 0 && mode == "stopped") {
+                printf "V 2 only the stopped run is in the log, and it logged no fail: line\n"
+            } else if (judged == 0) {
+                printf "V 2 no completed run summary (successful run completed) in the log\n"
+            } else if (mode == "full" && trailing) {
+                printf "V 2 the last run in the log has no completed run summary\n"
+            } else if (nometrics > 0) {
+                printf "V 2 a completed run printed no metrics table, run stress-ng with --metrics-brief\n"
+            } else {
+                printf "V 0 %d judged run(s) without a failure%s\n", judged, (nwant > 0 ? ", bogo-ops above 0 for: " want : "")
+            }
+        }
+    ' "$snvr_log")
+    printf '%s\n' "$snvr_out" | sed -n 's/^P /stress-ng verify: /p'
+    snvr_verdict=$(printf '%s\n' "$snvr_out" | sed -n 's/^V //p')
+    snvr_rc=${snvr_verdict%% *}
+    STRESS_NG_VERIFY_REASON=${snvr_verdict#* }
+    STRESS_NG_VERIFY_SUMMARY=$(printf '%s\n' "$snvr_out" | sed -n 's/^P summary //p')
+    case "$snvr_rc" in
+        0) printf 'stress-ng verify: PASS %s\n' "$STRESS_NG_VERIFY_REASON" ;;
+        1) printf 'stress-ng verify: FAIL %s\n' "$STRESS_NG_VERIFY_REASON" ;;
+        2) printf 'stress-ng verify: INCOMPLETE %s\n' "$STRESS_NG_VERIFY_REASON" ;;
+        *)
+            STRESS_NG_VERIFY_REASON="the stress-ng log $snvr_log could not be parsed"
+            printf 'stress-ng verify: ERROR %s\n' "$STRESS_NG_VERIFY_REASON"
+            return 3
+            ;;
+    esac
+    return "$snvr_rc"
+}
+
+# stressapptest_verify_result <log>
+# Decide a stressapptest run from its own report in <log> (stdout and stderr).
+# Sat::PrintResults() ends a run with "Status: PASS - please verify no
+# corrected errors" or "Status: FAIL - ...", after "Stats: Found <N> hardware
+# incidents" (Sat::Run()). A data miscompare is logged as "Hardware Error:
+# miscompare on CPU ..." (WorkerThread::ProcessError()) and "Report Error:
+# miscompare : <part> : <count> : <time>" (OsLayer::ErrorReport()); setup and
+# procedural failures as "Process Error:". The file threads log "Log: file
+# miscompare" and "Log: file sector miscompare", and at verbosity 9 each
+# network slave logs "Log: Slave Thread N found <count> miscompares", also
+# with a count of 0. Requires "Status: PASS" with no "Status: FAIL", 0
+# hardware incidents, and no Hardware Error, Report Error or Process Error
+# line, no "<message>: miscompare on" or file miscompare line and no
+# "found <count> miscompares" with a nonzero count; other "Log:" lines,
+# such as "but no miscompares found", are not counted. Prints the parsed summary as
+# "stressapptest verify:" lines and sets STRESSAPPTEST_VERIFY_REASON.
+# Returns 0 for a verified PASS, 1 when stressapptest reported a failure, 2
+# when the log has no Status line (the run did not finish), 3 when <log>
+# cannot be read.
+stressapptest_verify_result() {
+    STRESSAPPTEST_VERIFY_REASON=""
+    savr_log=${1:-}
+    if [ -z "$savr_log" ] || [ ! -r "$savr_log" ]; then
+        STRESSAPPTEST_VERIFY_REASON="the stressapptest log ${savr_log:-(none)} is not readable"
+        printf 'stressapptest verify: ERROR %s\n' "$STRESSAPPTEST_VERIFY_REASON"
+        return 3
+    fi
+    savr_out=$(awk '
+        function note(s) { if (first == "") first = s }
+        /Status: PASS/ { pass++ }
+        /Status: FAIL/ { fail++; note($0) }
+        /Stats: Found [0-9]+ hardware incidents/ {
+            s = $0
+            sub(/.*Stats: Found /, "", s)
+            incidents += s + 0
+            found = 1
+        }
+        /Hardware Error:/ { hw++; note($0) }
+        /Report Error:/ { rep++; note($0) }
+        /: miscompare on |Report Error: miscompare|Log: file (sector )?miscompare/ { mis++; note($0) }
+        /found [0-9]+ miscompares/ {
+            s = $0
+            sub(/.*found /, "", s)
+            if (s + 0 > 0) { mis++; note($0) }
+        }
+        /Process Error:/ { proc++; note($0) }
+        END {
+            printf "P summary status_pass=%d status_fail=%d hardware_incidents=%s hardware_error_lines=%d report_error_lines=%d miscompare_lines=%d process_error_lines=%d\n", pass, fail, (found ? incidents : "not reported"), hw, rep, mis, proc
+            if (first != "") printf "P first failure line: %s\n", first
+            if (fail || hw || rep || mis || proc || incidents > 0) {
+                printf "V 1 stressapptest reported %s%d hardware incident(s), %d miscompare line(s), %d Hardware Error and %d Process Error line(s)%s\n", (fail ? "Status: FAIL, " : ""), incidents, mis, hw, proc, (first != "" ? ", first: " first : "")
+            } else if (!pass) {
+                printf "V 2 no Status line in the log, stressapptest did not finish its run\n"
+            } else {
+                printf "V 0 Status: PASS with 0 hardware incidents and no miscompare\n"
+            }
+        }
+    ' "$savr_log")
+    printf '%s\n' "$savr_out" | sed -n 's/^P /stressapptest verify: /p'
+    savr_verdict=$(printf '%s\n' "$savr_out" | sed -n 's/^V //p')
+    savr_rc=${savr_verdict%% *}
+    STRESSAPPTEST_VERIFY_REASON=${savr_verdict#* }
+    case "$savr_rc" in
+        0) printf 'stressapptest verify: PASS %s\n' "$STRESSAPPTEST_VERIFY_REASON" ;;
+        1) printf 'stressapptest verify: FAIL %s\n' "$STRESSAPPTEST_VERIFY_REASON" ;;
+        2) printf 'stressapptest verify: INCOMPLETE %s\n' "$STRESSAPPTEST_VERIFY_REASON" ;;
+        *)
+            STRESSAPPTEST_VERIFY_REASON="the stressapptest log $savr_log could not be parsed"
+            printf 'stressapptest verify: ERROR %s\n' "$STRESSAPPTEST_VERIFY_REASON"
+            return 3
+            ;;
+    esac
+    return "$savr_rc"
+}
+
 # memory_load_workers_start <bandwidth|latency|chase> <seconds> <workers> <size-MiB> <dir> [cpu-list]
 # Start <workers> background memory load workers. Each repeats one run of an
 # image-provided tool on a <size-MiB> buffer until a monotonic deadline
