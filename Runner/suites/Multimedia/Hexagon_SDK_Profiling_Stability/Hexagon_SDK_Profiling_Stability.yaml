@@ -1,0 +1,31 @@
+metadata:
+  name: hexagon-sdk-profiling-stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Sustained repetition of the Hexagon SDK profiling example (default, powerboost, uncached) per domain and PD, checking every iteration and FastRPC fd and kernel slab health. Config 2/overlay build required; SDK payload must be present or the suite SKIPs."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Multimedia
+  requirements:
+    - PR54670
+    - PR54674
+
+params:
+  SDK_EXAMPLES_DIR: "/opt/hexagon-sdk-examples"
+  SDK_EXAMPLES_URL: ""
+  EXAMPLE_NAME: "profiling"
+  SKEL_NAME: "libprofiling_skel.so"
+  DOMAIN_NAME: ""
+  PD_MODE: "both"
+  TIMEOUT: "120"
+  ITERATIONS: "20"
+  MAX_MEM_DROP_KB: "65536"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Hexagon_SDK_Profiling_Stability
+    - ./run.sh --sdk-dir "${SDK_EXAMPLES_DIR}" --sdk-url "${SDK_EXAMPLES_URL}" --example "${EXAMPLE_NAME}" --skel "${SKEL_NAME}" --domain-name "${DOMAIN_NAME}" --pd-mode "${PD_MODE}" --timeout "${TIMEOUT}" --iterations "${ITERATIONS}" --max-mem-drop-kb "${MAX_MEM_DROP_KB}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Hexagon_SDK_Profiling_Stability.res
