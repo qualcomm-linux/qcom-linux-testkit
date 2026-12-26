@@ -1,0 +1,27 @@
+metadata:
+  name: PCIe_Endpoint_Rebind_Latency_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Measure PCIe endpoint re-enumeration latency (rescan after remove until same ids, driver and link) and driver rebind latency per safe endpoint with warm-up, SAMPLES samples and median/min/max in ms, written to results/kpi_results.tsv. Samples run in rounds over the endpoints and a TIME_BUDGET guard stops starting rounds and publishes FAIL with the samples taken. Optional goals MAX_REENUM_MS and MAX_REBIND_MS. Base build"
+  os:
+    - linux
+  scope:
+    - functional
+    - performance
+
+params:
+  SAMPLES: "10"
+  WARMUP: "1"
+  TIMEOUT: "20"
+  TIME_BUDGET: "840"
+  MAX_REENUM_MS: null
+  MAX_REBIND_MS: null
+  BDFS: null
+  EXCLUDE: null
+  ALLOW_STORAGE: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/PCIe_Endpoint_Rebind_Latency_KPI
+    - ./run.sh --samples "${SAMPLES}" --warmup "${WARMUP}" --timeout "${TIMEOUT}" --time-budget "${TIME_BUDGET}" ${MAX_REENUM_MS:+--max-reenum-ms "${MAX_REENUM_MS}"} ${MAX_REBIND_MS:+--max-rebind-ms "${MAX_REBIND_MS}"} ${BDFS:+--bdfs "${BDFS}"} ${EXCLUDE:+--exclude "${EXCLUDE}"} --allow-storage "${ALLOW_STORAGE}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh PCIe_Endpoint_Rebind_Latency_KPI.res || true

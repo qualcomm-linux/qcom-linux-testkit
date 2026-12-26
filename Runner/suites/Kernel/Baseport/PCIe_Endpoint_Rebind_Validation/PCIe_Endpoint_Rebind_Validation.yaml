@@ -1,0 +1,22 @@
+metadata:
+  name: PCIe_Endpoint_Rebind_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate PCIe endpoint driver unbind/bind and remove + rescan cycles on every endpoint that does not carry the root file system or the default network link: same BDF, vendor:device, class, driver bound again, link speed and width not lower than before, an idempotent rescan changing nothing, and no new AER, SMMU fault or oops in the kernel log. Reports whether each qcom PCIe controller driver offers unbind. Disruptive to the endpoint only. Base build"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  CYCLES: "3"
+  TIMEOUT: "20"
+  BDFS: null
+  EXCLUDE: null
+  ALLOW_STORAGE: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/PCIe_Endpoint_Rebind_Validation
+    - ./run.sh --cycles "${CYCLES}" --timeout "${TIMEOUT}" ${BDFS:+--bdfs "${BDFS}"} ${EXCLUDE:+--exclude "${EXCLUDE}"} --allow-storage "${ALLOW_STORAGE}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh PCIe_Endpoint_Rebind_Validation.res || true
