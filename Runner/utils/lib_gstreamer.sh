@@ -4909,6 +4909,101 @@ gstreamer_tensor_regions_check() {
   return 0
 }
 
+# gstreamer_mlvconverter_operation <operation> <tolerance> <source-options>
+# One qtimlvconverter conversion with exactly known tensor values, shared by
+# the concurrency, stability and KPI tests. The input is a videotestsrc
+# solid colour 0x2080C0 (R G B 32 128 192) in RGBA, so no software reference
+# is needed:
+#   layout:      320x240 to UINT8 NCHW <<1,3,192,256>> with subpixel-layout
+#                reverse, every value B G R 192 128 32.
+#   disposition: a 160x160 square with white bars to 320x160, to UINT8
+#                <<1,224,224,3>> with image-disposition centre, the image in
+#                rows 56 to 167 and zero elsewhere.
+#   normalize:   320x240 to FLOAT32 <<1,192,256,3>> with mean 0.5 and sigma
+#                2, values (x / 255 - 0.5) * 2.
+#   batch:       320x240 to UINT8 <<2,96,128,3>> in image-batch-non-cumulative
+#                mode, slot 0 the colour and slot 1 zero.
+# <tolerance> is the largest value difference on the 0-255 input scale and
+# <source-options> are videotestsrc options such as "num-buffers=30".
+# Sets ML_OP_SRC (the input branch), ML_OP_PROPS (qtimlvconverter
+# properties), ML_OP_CAPS (the tensor caps), ML_OP_TYPE, ML_OP_LAYOUT,
+# ML_OP_W, ML_OP_H, ML_OP_C, ML_OP_N, ML_OP_TOL, ML_OP_BORDER, ML_OP_DEFAULT
+# and ML_OP_REGIONS (space-separated, the arguments of
+# gstreamer_tensor_regions_check), ML_OP_BYTES (bytes per tensor) and
+# ML_OP_WHAT (the expected content). Returns 1 for an unknown operation.
+# shellcheck disable=SC2034 # The ML_OP_* values are read by the caller.
+gstreamer_mlvconverter_operation() {
+  gmo_src="videotestsrc $3 pattern=solid-color foreground-color=0xFF2080C0"
+  gmo_caps="video/x-raw,format=RGBA,width=320,height=240,framerate=30/1"
+  ML_OP_TOL=$2
+  ML_OP_BORDER=0
+  ML_OP_REGIONS=""
+  ML_OP_N=1
+  ML_OP_C=3
+  case "$1" in
+    layout)
+      ML_OP_SRC="$gmo_src ! $gmo_caps"
+      ML_OP_PROPS="subpixel-layout=reverse"
+      ML_OP_TYPE=u8; ML_OP_LAYOUT=nchw; ML_OP_W=256; ML_OP_H=192
+      ML_OP_CAPS="neural-network/tensors,type=UINT8,dimensions=<<1,3,192,256>>"
+      ML_OP_DEFAULT=192/128/32
+      ML_OP_WHAT="NCHW planes B G R 192 128 32" ;;
+    disposition)
+      ML_OP_SRC="$gmo_src ! video/x-raw,format=RGBA,width=160,height=160,framerate=30/1 ! videobox left=-80 right=-80 fill=white ! video/x-raw,width=320,height=160"
+      ML_OP_PROPS="image-disposition=centre"
+      ML_OP_TYPE=u8; ML_OP_LAYOUT=nhwc; ML_OP_W=224; ML_OP_H=224
+      ML_OP_CAPS="neural-network/tensors,type=UINT8,dimensions=<<1,224,224,3>>"
+      ML_OP_BORDER=2
+      ML_OP_DEFAULT=0/0/0
+      ML_OP_REGIONS="0,56,224,112=255/255/255 56,56,112,112=32/128/192"
+      ML_OP_WHAT="the centred image in rows 56 to 167, zero elsewhere" ;;
+    normalize)
+      ML_OP_SRC="$gmo_src ! $gmo_caps"
+      ML_OP_PROPS="mean=\"<(double)0.5,(double)0.5,(double)0.5>\" sigma=\"<(double)2.0,(double)2.0,(double)2.0>\""
+      ML_OP_TYPE=f32; ML_OP_LAYOUT=nhwc; ML_OP_W=256; ML_OP_H=192
+      ML_OP_CAPS="neural-network/tensors,type=FLOAT32,dimensions=<<1,192,256,3>>"
+      ML_OP_DEFAULT=$(awk 'BEGIN { printf "%.6f/%.6f/%.6f", (32 / 255 - 0.5) * 2, (128 / 255 - 0.5) * 2, (192 / 255 - 0.5) * 2 }')
+      ML_OP_TOL=$(awk -v t="$2" 'BEGIN { printf "%.6f", t / 255 * 2 + 0.000001 }')
+      ML_OP_WHAT="FLOAT32 (x / 255 - 0.5) * 2 = $ML_OP_DEFAULT" ;;
+    batch)
+      ML_OP_SRC="$gmo_src ! $gmo_caps"
+      ML_OP_PROPS="mode=image-batch-non-cumulative"
+      ML_OP_TYPE=u8; ML_OP_LAYOUT=nhwc; ML_OP_W=128; ML_OP_H=96; ML_OP_N=2
+      ML_OP_CAPS="neural-network/tensors,type=UINT8,dimensions=<<2,96,128,3>>"
+      ML_OP_DEFAULT=0/0/0
+      ML_OP_REGIONS="0,0,128,96=32/128/192"
+      ML_OP_WHAT="batch slot 0 the colour, slot 1 zero" ;;
+    *) return 1 ;;
+  esac
+  gmo_size=1
+  [ "$ML_OP_TYPE" = f32 ] && gmo_size=4
+  ML_OP_BYTES=$((ML_OP_W * ML_OP_H * ML_OP_C * ML_OP_N * gmo_size))
+  return 0
+}
+
+# gstreamer_mlvconverter_operations_supported <inspect-file>
+# True when the qtimlvconverter build described by <inspect-file> offers
+# every setting gstreamer_mlvconverter_operation uses: subpixel-layout
+# reverse, image-disposition centre, mode image-batch-non-cumulative and the
+# mean and sigma properties. Otherwise sets GSTREAMER_MLOP_REASON to the
+# missing settings and returns 1.
+gstreamer_mlvconverter_operations_supported() {
+  GSTREAMER_MLOP_REASON=""
+  for gmos_pair in subpixel-layout=reverse image-disposition=centre mode=image-batch-non-cumulative; do
+    gmos_prop=${gmos_pair%%=*}
+    gmos_nick=${gmos_pair#*=}
+    if ! gstreamer_inspect_enum_nicks "$1" "$gmos_prop" | grep -qx -- "$gmos_nick"; then
+      GSTREAMER_MLOP_REASON="$GSTREAMER_MLOP_REASON, $gmos_prop '$gmos_nick'"
+    fi
+  done
+  for gmos_prop in mean sigma; do
+    gstreamer_inspect_has_property "$1" "$gmos_prop" ||
+      GSTREAMER_MLOP_REASON="$GSTREAMER_MLOP_REASON, property $gmos_prop"
+  done
+  GSTREAMER_MLOP_REASON=${GSTREAMER_MLOP_REASON#, }
+  [ -z "$GSTREAMER_MLOP_REASON" ]
+}
+
 # gstreamer_vtransform_operation <operation> <width> <height>
 # One qtivtransform operation on a <width>x<height> input, shared by the
 # concurrency and stability tests: rotate (90CW, RGBA), flip (horizontal,
