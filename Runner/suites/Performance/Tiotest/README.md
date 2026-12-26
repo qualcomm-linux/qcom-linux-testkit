@@ -92,6 +92,23 @@ thread there, so it stays inside the region the sequential KPI runs use.
 
 ---
 
+## Random runs
+
+`tiotest -k N` skips test N (0 Write, 1 Random Write, 2 Read, 3 Random
+Read). The random runs use `-k 2`: the sequential Write fills each thread's
+`--rnd-file-mb` file first, so the random tests work on written data, then
+Random Write and Random Read run `--rnd-ops` operations of `--rnd-block`
+bytes per thread. `rndwr` and `rndrd` come from the Random Write and Random
+Read rows; the Write row of that run is not reported.
+
+Earlier versions ran the random pair with `-k 1 -k 3`, which skips both
+random tests, so `rndwr` and `rndrd` were the sequential Write and Read
+rates of a 1 MB file. The `rndwr_*` and `rndrd_*` KPIs now measure random
+I/O and are expected to be lower; compare them with earlier results and
+the `tiotest_baseline.conf` values with this in mind.
+
+---
+
 ## Tool failures and data integrity
 
 Each tiotest log is checked after its run. A `consistency check failed`
@@ -99,8 +116,8 @@ line, an I/O error line (`Error pread()ing to file`, `Tried to read|write N
 bytes ... but only ...`), a data file open failure (`<error>: <file>`),
 `Unable to start N threads` or `Specified file size too large` makes the
 suite FAIL, with the run, the first such line and the log path in the
-console. The sequential runs must also print the Write and Read rows with a
-nonzero rate.
+console. The sequential runs must print the Write and Read rows, and the
+random runs the Random Write and Random Read rows, with a nonzero rate.
 
 After the KPI runs, one sequential write+read pass runs with `-c`. tiotest
 fills each thread's block with random bytes once and keeps its CRC, then
