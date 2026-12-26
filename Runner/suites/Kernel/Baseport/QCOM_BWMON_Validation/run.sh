@@ -96,6 +96,7 @@ start_memory_workload() {
             --vm 1 \
             --vm-bytes 64M \
             --verify \
+            --metrics-brief \
             --timeout "${LOAD_SECONDS}s" \
             >"$workload_log" 2>&1 &
         WORKLOAD_PID=$!
@@ -266,8 +267,39 @@ if start_memory_workload; then
     wait "$WORKLOAD_PID"
     workload_rc=$?
     WORKLOAD_PID=""
+    # A zero exit is not enough: read what the tool itself reported.
+    workload_why=""
     if [ "$workload_rc" -eq 0 ]; then
+        workload_vrc=0
+        case "$WORKLOAD_NAME" in
+            stress-ng)
+                stress_ng_verify_result "$workload_log" vm >"$workload_log.verify"
+                workload_vrc=$?
+                workload_reason=$STRESS_NG_VERIFY_REASON
+                ;;
+            stressapptest)
+                stressapptest_verify_result "$workload_log" >"$workload_log.verify"
+                workload_vrc=$?
+                workload_reason=$STRESSAPPTEST_VERIFY_REASON
+                ;;
+            *)
+                : >"$workload_log.verify"
+                ;;
+        esac
+        log_file_with_label workload-verify "$workload_log.verify"
+        # 1: the tool reported a failure. 2 or 3: its report is incomplete
+        # or unreadable (no run summary or no Status line), so the workload
+        # cannot be shown to have run cleanly.
+        if [ "$workload_vrc" -eq 1 ]; then
+            workload_why="reported a failure: $workload_reason"
+        elif [ "$workload_vrc" -ne 0 ]; then
+            workload_why="report incomplete: $workload_reason"
+        fi
+    fi
+    if [ "$workload_rc" -eq 0 ] && [ -z "$workload_why" ]; then
         test_result_record "PASS" "BWMON workload completed successfully"
+    elif [ "$workload_rc" -eq 0 ]; then
+        test_result_record "FAIL" "BWMON workload: $WORKLOAD_NAME $workload_why, see $workload_log"
     else
         test_result_record "FAIL" "BWMON workload failed: tool=$WORKLOAD_NAME status=$workload_rc"
     fi

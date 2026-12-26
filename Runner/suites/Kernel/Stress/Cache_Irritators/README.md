@@ -53,6 +53,12 @@ package-version gates:
 
 An outer managed watchdog always bounds each stressor.
 
+After a zero exit, each stressor log is also checked with
+`stress_ng_verify_result`. A `fail:` line, a failed or untrustworthy instance,
+or 0 bogo-ops for `cache` or `tlb-shootdown` FAILs that subcheck. When
+`--metrics-brief` is advertised, a log without a completed run summary or
+metrics table FAILs too; without it, only a warning is printed.
+
 ## Usage
 
 ```text

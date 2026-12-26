@@ -39,6 +39,16 @@ parameters (`DURATION`, `SAMPLES`, `LATENCY_CPUS`, `MAX_LATENCY_GOAL_US`,
 - A sample counts only when every thread reported, ran SCHED_FIFO on its
   pinned CPU and completed at least 90% of its wakeups, and, under load, the
   load kept running with every CPU at least 80% busy. Otherwise it FAILs.
+- After the load scenario, once the load is stopped, its tools' own reports are checked
+  (`rt_mixed_load_verify`). `stress-ng --vm` runs with `--verify --metrics-brief`,
+  and any `fail:` line in its log (stress-ng reports memory bit errors this way)
+  is a FAIL. An iperf3 or hackbench run that exited with status 1 to 128 is a
+  FAIL. Not counted: iperf3 refusing a client because the loopback server is
+  busy, a run that ended after the stop began (the load stops clients before
+  servers and marks the stop first, so a client that sees its server go away
+  is not a failure), and a run ended by a signal (status above 128, or
+  iperf3 `interrupt - `). Each component's report is logged as
+  `[load-report] ...`.
 
 ## Results
 

@@ -48,7 +48,10 @@ params:
   VERBOSE: "0"
 
   # ---------------- FileIO (storage-backed) ----------------
-  FILEIO_DIR: "/var/tmp/sysbench_fileio"
+  # Empty: run.sh picks /var/tmp/sysbench_fileio when it is on storage with
+  # room, else sysbench_fileio under the suite directory (on Yocto /var/tmp
+  # is tmpfs). A directory set here is used as given.
+  FILEIO_DIR: ""
   FILEIO_TOTAL_SIZE: "1G"
   FILEIO_NUM: "64"
   FILEIO_BLOCK_SIZE: "4K"

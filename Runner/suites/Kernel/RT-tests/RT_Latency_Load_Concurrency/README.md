@@ -42,6 +42,16 @@ priorities, so higher ones preempt lower ones while the load competes.
 - The load kept running and its counted components (dd, storage, iperf3,
   hackbench) progressed during the measurement, and every online CPU was at
   least 80% busy (`/proc/stat`), so latency was measured under real load.
+- After the load is stopped, its tools' own reports are checked
+  (`rt_mixed_load_verify`). `stress-ng --vm` runs with `--verify --metrics-brief`,
+  and any `fail:` line in its log (stress-ng reports memory bit errors this way)
+  is a FAIL. An iperf3 or hackbench run that exited with status 1 to 128 is a
+  FAIL. Not counted: iperf3 refusing a client because the loopback server is
+  busy, a run that ended after the stop began (the load stops clients before
+  servers and marks the stop first, so a client that sees its server go away
+  is not a failure), and a run ended by a signal (status above 128, or
+  iperf3 `interrupt - `). Each component's report is logged as
+  `[load-report] ...`.
 - The kernel log of the run has no RT throttling, atomic-context bug, RCU
   stall, soft or hard lockup, hung task, workqueue lockup, hrtimer
   interrupt overrun or OOM kill. "RT throttling activated" exists only with

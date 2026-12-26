@@ -34,6 +34,12 @@ distort scheduling, evade reliable cleanup, or provide misleading load proof.
 Images without `stress-ng` retain full read-only thermal readiness coverage and
 skip only the optional controlled-load subcheck.
 
+The controlled load runs `stress-ng --cpu --verify --metrics-brief`, so the
+cpu stressor methods check their own results. Its log is then checked with
+`stress_ng_verify_result`: a `fail:` line, a failed or untrustworthy instance,
+or 0 bogo-ops for `cpu` FAILs the load subcheck even when stress-ng exited 0,
+and the FAIL line names what stress-ng reported.
+
 ```sh
 ./run.sh
 ./run.sh --load-enable 1 --load-seconds 20 --load-workers 2

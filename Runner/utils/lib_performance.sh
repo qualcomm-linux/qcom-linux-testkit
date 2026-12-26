@@ -1136,6 +1136,47 @@ perf_sysbench_extract_memory_mbps() {
     fi
 }
 
+# perf_sysbench_verify_result <log> <exit-status> [validate]
+# Decide one sysbench run from its exit status and its own report in <log>.
+# sysbench prefixes fatal errors with "FATAL: " (sb_logger.c
+# get_msg_prefix()) and exits nonzero when a worker event fails
+# (sb_globals.error in sysbench.c), for example "Failed to read file!", or,
+# with --validate=on, "Checksum mismatch in block with offset", "Offset
+# mismatch in block" and "Validation failed on file" from fileio
+# file_validate_buffer() and file_execute_event(). With [validate] the log
+# must also show that validation was on ("Using checksums validation." from
+# fileio print_mode(), or "Validation checks: on.") and a nonzero reads/s,
+# so blocks were read back and checked. Prints a "sysbench verify:" line and
+# sets PERF_SYSBENCH_VERIFY_REASON. Returns 0 when the run passed, 1 when
+# sysbench aborted or reported a failure, 3 when <log> cannot be read.
+# shellcheck disable=SC2034 # PERF_SYSBENCH_VERIFY_REASON is read by callers.
+perf_sysbench_verify_result() {
+    PERF_SYSBENCH_VERIFY_REASON=""
+    if [ -z "${1:-}" ] || [ ! -r "$1" ]; then
+        PERF_SYSBENCH_VERIFY_REASON="the sysbench log ${1:-(none)} is not readable"
+        printf 'sysbench verify: ERROR %s\n' "$PERF_SYSBENCH_VERIFY_REASON"
+        return 3
+    fi
+    psvr_line=$(awk -v rc="${2:-0}" -v want="${3:-}" '
+        /^FATAL: / { fatal++; if (first == "") first = $0 }
+        /Using checksums validation|Validation checks: on/ { validated = 1 }
+        /^[[:space:]]*reads\/s:/ { reads = $2 + 0; have_reads = 1 }
+        END {
+            r = ""
+            if (rc != 0) r = r "; sysbench exited " rc
+            if (fatal > 0) r = r "; " fatal " FATAL line(s), first: " first
+            if (want != "" && !validated) r = r "; the log does not show --validate=on in effect"
+            if (want != "" && r == "" && !(reads > 0)) r = r "; no blocks were read back for validation (reads/s " (have_reads ? reads : "missing") ")"
+            printf "%s\t%d\t%s\t%s\n", (r == "" ? "PASS" : "FAIL"), fatal, (want == "" ? "off" : (validated ? "on" : "not shown")), substr(r, 3)
+        }' "$1")
+    psvr_verdict=$(printf '%s\n' "$psvr_line" | cut -f1)
+    PERF_SYSBENCH_VERIFY_REASON=$(printf '%s\n' "$psvr_line" | cut -f4)
+    printf 'sysbench verify: %s rc=%s fatal_lines=%s validation=%s%s\n' "$psvr_verdict" "${2:-0}" \
+        "$(printf '%s\n' "$psvr_line" | cut -f2)" "$(printf '%s\n' "$psvr_line" | cut -f3)" \
+        "${PERF_SYSBENCH_VERIFY_REASON:+ reason=$PERF_SYSBENCH_VERIFY_REASON}"
+    [ "$psvr_verdict" = PASS ]
+}
+
 perf_sysbench_cmd_prefix() {
     core_list=$1
     if [ -n "$core_list" ]; then
@@ -1949,67 +1990,96 @@ perf_sysbench_parse_fileio_mibps() {
     printf '%s' "$v"
 }
 
-# Return filesystem type of the mount backing a path (best-effort)
-perf_path_fstype() {
-    p=$1
-    [ -n "$p" ] || { echo "unknown"; return 0; }
-
-    # Normalize path
-    case "$p" in
-        /*) : ;;
-        *) p="/$p" ;;
-    esac
-
-    # Pick the longest mountpoint prefix match from /proc/mounts
-    awk -v P="$p" '
-      function is_prefix(mp, path) {
-        if (mp == "/") return 1
-        return (index(path, mp "/") == 1 || path == mp)
-      }
-      {
-        mp=$2; fs=$3
-        if (is_prefix(mp, P)) {
-          if (length(mp) > bestlen) { bestlen=length(mp); bestfs=fs; bestmp=mp }
-        }
-      }
-      END {
-        if (bestfs == "") bestfs="unknown"
-        print bestfs
-      }
-    ' /proc/mounts 2>/dev/null
+# perf_size_to_bytes <size>
+# Print <size> in bytes. <size> is a whole number of bytes or a number with
+# a K, M, G or T suffix (binary, upper or lower case, an optional trailing
+# "B" or "iB"), as sysbench and tiotest options take them. Returns 1 when
+# <size> is not in that form.
+perf_size_to_bytes() {
+    printf '%s\n' "${1:-}" | awk '
+        {
+            v = toupper($0)
+            sub(/I?B$/, "", v)
+            if (v !~ /^[0-9]+(\.[0-9]+)?[KMGT]?$/) exit 1
+            u = substr(v, length(v), 1)
+            n = v + 0
+            if (u == "K") n *= 1024
+            else if (u == "M") n *= 1048576
+            else if (u == "G") n *= 1073741824
+            else if (u == "T") n *= 1099511627776
+            printf "%.0f\n", n
+        }'
 }
 
+# Return filesystem type of the mount backing a path (best-effort)
+# path_fs_type (functestlib) resolves symlinks, matches /proc/mounts with
+# \040 escapes and takes the last of stacked mounts; it needs an existing
+# directory, so a path that does not exist yet is looked up through its
+# deepest existing directory (a missing tail cannot be a mount point).
+# Relative paths are taken from the current directory. Prints "unknown"
+# when the type cannot be read.
+perf_path_fstype() {
+    ppf_dir=${1:-}
+    [ -n "$ppf_dir" ] || { echo "unknown"; return 0; }
+    while [ ! -d "$ppf_dir" ]; do
+        ppf_next=${ppf_dir%/*}
+        [ "$ppf_next" != "$ppf_dir" ] || ppf_next=.
+        ppf_dir=${ppf_next:-/}
+    done
+    path_fs_type "$ppf_dir" 2>/dev/null || echo "unknown"
+}
+
+# perf_is_tmpfs_path <path>
+# Return 0 when <path> is not on a file system backed by a storage device:
+# tmpfs or ramfs (RAM), overlay, squashfs, or a type that cannot be read.
+# These are the types storage_target_describe rejects for storage I/O.
 perf_is_tmpfs_path() {
-    p=$1
-    fs=$(perf_path_fstype "$p")
-    case "$fs" in
-        tmpfs|ramfs) return 0 ;;
+    case "$(perf_path_fstype "$1")" in
+        tmpfs|ramfs|overlay|squashfs|unknown) return 0 ;;
     esac
     return 1
 }
 
-# Choose a writable directory that is NOT on tmpfs/ramfs.
-# Echoes chosen dir (creates it).
-perf_pick_fileio_dir() {
-    # Candidates (prefer real disk)
-    for d in \
-        "/var/tmp/sysbench_fileio" \
-        "/root/sysbench_fileio" \
-        "/home/root/sysbench_fileio" \
-        "/sysbench_fileio"
-    do
-        mkdir -p "$d" 2>/dev/null || continue
-        if ! perf_is_tmpfs_path "$d"; then
-            echo "$d"
+# perf_storage_dir_pick NEED-KB DIR...
+# Pick the first DIR that is on a storage file system (not one that
+# perf_is_tmpfs_path rejects; symlinks are followed, a relative DIR is taken
+# from the current directory) and whose nearest existing directory is writable
+# with at least NEED-KB free (dir_free_kb; a DIR whose free space df cannot
+# report is accepted). DIR need not exist and is not created. Sets
+# PERF_STORAGE_DIR to it and returns 0. Returns 1 when no DIR qualifies;
+# PERF_STORAGE_DIR_WHY then lists each DIR with the reason it was passed
+# over, for the caller's log or SKIP line.
+# shellcheck disable=SC2034 # PERF_STORAGE_DIR is read by callers.
+perf_storage_dir_pick() {
+    psdp_need=$1
+    shift
+    PERF_STORAGE_DIR=""
+    PERF_STORAGE_DIR_WHY=""
+    for psdp_dir in "$@"; do
+        [ -n "$psdp_dir" ] || continue
+        psdp_fs=$(perf_path_fstype "$psdp_dir")
+        psdp_why=""
+        perf_is_tmpfs_path "$psdp_dir" && psdp_why="on $psdp_fs"
+        if [ -z "$psdp_why" ]; then
+            psdp_base=$psdp_dir
+            while [ ! -d "$psdp_base" ]; do
+                psdp_next=${psdp_base%/*}
+                [ "$psdp_next" != "$psdp_base" ] || psdp_next=.
+                psdp_base=${psdp_next:-/}
+            done
+            if [ ! -w "$psdp_base" ]; then
+                psdp_why="$psdp_base is not writable"
+            elif psdp_free=$(dir_free_kb "$psdp_base") && [ "$psdp_free" -lt "$psdp_need" ]; then
+                psdp_why="$psdp_fs with $((psdp_free / 1024)) MiB free"
+            fi
+        fi
+        if [ -z "$psdp_why" ]; then
+            PERF_STORAGE_DIR=$psdp_dir
             return 0
         fi
+        PERF_STORAGE_DIR_WHY="${PERF_STORAGE_DIR_WHY:+$PERF_STORAGE_DIR_WHY; }$psdp_dir: $psdp_why"
     done
-
-    # Last resort (will be tmpfs on many systems)
-    d="/tmp/sysbench_fileio"
-    mkdir -p "$d" 2>/dev/null || true
-    echo "$d"
-    return 0
+    return 1
 }
 
 # Sysbench default threads is 1. Only pass --threads for non-1 to keep behavior consistent.
@@ -2050,36 +2120,6 @@ perf_sysbench_gate_eval_line_safe() {
 ###############################################################################
 # Tiotest helpers (Storage_Tiotest)
 ###############################################################################
-tiotest_is_tmpfs_path() {
-  # Best-effort: detect if a path is on tmpfs
-  # Usage: tiotest_is_tmpfs_path /path ; returns 0 if tmpfs, 1 otherwise
-  p=$1
-  [ -z "$p" ] && return 1
-  if command -v df >/dev/null 2>&1; then
-    # BusyBox df prints "Filesystem" and type may not be available.
-    # Use /proc/mounts as primary.
-    :
-  fi
-  if [ -r /proc/mounts ]; then
-    # Find the mountpoint for p and check fstype
-    # Simple heuristic: if any mount entry matches prefix and fstype=tmpfs
-    mp=""
-    while read -r _dev mnt fstype rest; do
-      case "$p" in
-        "$mnt"|"$mnt"/*)
-          # pick longest matching mountpoint
-          if [ -z "$mp" ] || [ "${#mnt}" -gt "${#mp}" ]; then
-            mp="$mnt"
-            mpfstype="$fstype"
-          fi
-          ;;
-      esac
-    done </proc/mounts
-    [ "${mpfstype:-}" = "tmpfs" ] && return 0
-  fi
-  return 1
-}
-
 tiotest_drop_caches_best_effort() {
   # Avoid SC2015; best-effort only
   if command -v perf_drop_caches >/dev/null 2>&1; then
@@ -2095,14 +2135,31 @@ tiotest_drop_caches_best_effort() {
   return 1
 }
 
+# tiotest_terse_key <row>
+# Print the -T (terse) line key of a result row: write, rwrite, read or
+# rread for "Write", "Random Write", "Read" or "Random Read".
+tiotest_terse_key() {
+  case "$1" in
+    "Write") echo write ;;
+    "Random Write") echo rwrite ;;
+    "Read") echo read ;;
+    "Random Read") echo rread ;;
+    *) return 1 ;;
+  esac
+}
+
 tiotest_extract_mbps() {
   # Extract MB/s rate from tiotest tables; returns the LAST matching row.
   # Args: <logfile> <label_regex>   (ex: "Write" or "Read")
+  # With -T (terse), tiotest prints "<key>:MB,seconds,..." lines instead of
+  # the table (tiotest.c print_results()); the rate is then MB / seconds,
+  # for the row named exactly <label>.
   logf=$1
   lbl=$2
- 
-  awk -v lbl="$lbl" '
-    BEGIN{v=""}
+  tkey=$(tiotest_terse_key "$lbl" 2>/dev/null || true)
+
+  awk -v lbl="$lbl" -v tkey="$tkey" '
+    BEGIN{v=""; t=""}
     /^[[:space:]]*\|/ && $0 ~ lbl {
       if (match($0, /[0-9]+(\.[0-9]+)?[[:space:]]*MB\/s/)) {
         s=substr($0, RSTART, RLENGTH)
@@ -2110,7 +2167,12 @@ tiotest_extract_mbps() {
         v=s
       }
     }
+    tkey != "" && index($0, tkey ":") == 1 {
+      split(substr($0, length(tkey) + 2), f, ",")
+      if (f[1] + 0 > 0 && f[2] + 0 > 0) t = sprintf("%.3f", f[1] / f[2]); else t = ""
+    }
     END{
+      if (v=="") v=t
       if (v=="") exit 1
       print v
     }
@@ -2143,39 +2205,41 @@ tiotest_extract_iops() {
   ' "$logf" 2>/dev/null
 }
 
+# tiotest_extract_latency_block <log> <item>
+# Print "avg<TAB>max<TAB>pct>2s<TAB>pct>10s" for the <item> row ("Write",
+# "Read", "Random Write" or "Random Read") of the "Tiotest latency results"
+# table. The row name must match exactly, so "Write" does not pick up the
+# "Random Write" or "Total" row. With -T (terse) the values come from fields
+# 5 to 8 of the "<key>:" line when that test ran. Fields are empty when the
+# table or the row is missing (for example with -L).
 tiotest_extract_latency_block() {
-  logf=$1
-  item=$2   # "Write" / "Read" / "Random Write" / "Random Read"
- 
-  awk -v item="$item" '
-    BEGIN { inblk=0; la=""; lm=""; p2=""; p10="" }
- 
-    /^Tiotest latency results/ { inblk=1; next }
-    inblk==1 && /^`/ { inblk=0 }                  # end of ascii table (best-effort)
- 
-    # Match the latency row for the requested item
-    inblk==1 && $0 ~ /^\|/ && $0 ~ ("|[[:space:]]*" item "[[:space:]]*\\|") {
-      # Extract numbers that appear *after* the item label.
-      # Latency rows look like:
-      # | Write | 0.002 ms | 0.022 ms | 0.00000 | 0.00000 |
-      # We collect numeric tokens only, ignoring "ms" and pipes.
-      n=0
-      for (i=1; i<=NF; i++) {
+  awk -v item="$2" -v tkey="$(tiotest_terse_key "$2" 2>/dev/null || true)" '
+    BEGIN { inblk = 0; la = ""; lm = ""; p2 = ""; p10 = "" }
+    tkey != "" && index($0, tkey ":") == 1 {
+      split(substr($0, length(tkey) + 2), f, ",")
+      if (f[1] + 0 > 0) { la = f[5]; lm = f[6]; p2 = f[7]; p10 = f[8] }
+      next
+    }
+    /^Tiotest latency results/ { inblk = 1; next }
+    inblk == 1 && /^`/ { inblk = 0 }
+    inblk == 1 && /^\|/ {
+      split($0, col, "|")
+      name = col[2]
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", name)
+      if (name != item) next
+      n = 0
+      for (i = 1; i <= NF; i++) {
         if ($i ~ /^[0-9]+(\.[0-9]+)?$/) {
           n++
-          if (n==1) la=$i
-          else if (n==2) lm=$i
-          else if (n==3) p2=$i
-          else if (n==4) p10=$i
+          if (n == 1) la = $i
+          else if (n == 2) lm = $i
+          else if (n == 3) p2 = $i
+          else if (n == 4) p10 = $i
         }
       }
     }
- 
-    END {
-      # Print only numeric fields; empty means "not found"
-      printf "%s\t%s\t%s\t%s\n", la, lm, p2, p10
-    }
-  ' "$logf" 2>/dev/null
+    END { printf "%s\t%s\t%s\t%s\n", la, lm, p2, p10 }
+  ' "$1" 2>/dev/null
 }
 
 tiotest_metrics_append() {
@@ -2235,6 +2299,137 @@ tiotest_build_common_args() {
   echo "$args"
 }
 
+# perf_tiotest_verify_result <log> [rows] [test-path]
+# Check one tiotest run log for the failures tiotest reports on stderr before
+# it exits. Current tiobench (tiotest.c): "consistency check failed" (-c,
+# do_pread_operation() and the mmap check), "Error <call>()ing to file"
+# (perror() after a failed pread or pwrite), "Tried to read|write N bytes ...
+# but only ..." (a short transfer), "Unable to start N threads", "Specified
+# file size too large", "<call>() failed" (ftruncate), "Error from
+# pthread_create()". tiobench 0.3.3, which meta-oe ships: "io error: crc read
+# error" and "io error: crc seek/read error" (-c mismatch, exit 10 or 11),
+# "Error writing to file", "Error read from file", "Error in seek",
+# "Error in randomwrite", "Error allocating memory", "Error creating
+# threads". Both print the open failure "<strerror>: <file>" before they drop
+# the thread's result. A file is a tiotest data file (<dir>/_tiotest_pidN.thrN,
+# or <dir>/_N_tiotest.N in 0.3.3) or, when [test-path] is given, any name
+# starting with it (the -d directory or the -R block device).
+# A "# tiotest exit status: N" line, which perf_tiotest_run_seq_pair and
+# perf_tiotest_run_rnd_pair write after each run, fails the run when N is not
+# 0; tiobench 0.3.3 exits 10 or 11 after a crc mismatch or a timer error.
+# [rows] lists the result rows the run must print with a nonzero MB/s rate,
+# space separated, with "_" for a space: "Write Read" for -k 1 -k 3, or
+# "Random_Write Random_Read". Without it, rows are not checked. With -T
+# (terse) the rows are the "write:", "rwrite:", "read:" and "rread:" lines,
+# whose MB and seconds fields give the rate.
+# Prints a "tiotest verify:" line and sets PERF_TIOTEST_VERIFY_REASON. Returns 0 when the run
+# is clean, 1 when tiotest reported a failure or a required row is missing or
+# zero, 3 when <log> cannot be read.
+# shellcheck disable=SC2034 # PERF_TIOTEST_VERIFY_REASON is read by callers.
+perf_tiotest_verify_result() {
+    PERF_TIOTEST_VERIFY_REASON=""
+    if [ -z "${1:-}" ] || [ ! -r "$1" ]; then
+        PERF_TIOTEST_VERIFY_REASON="the tiotest log ${1:-(none)} is not readable"
+        printf 'tiotest verify: ERROR %s\n' "$PERF_TIOTEST_VERIFY_REASON"
+        return 3
+    fi
+    ptvr_line=$(awk -v rows="${2:-}" -v path="${3:-}" '
+        function note(kind) {
+            if (kind == "cons") cons++; else io++
+            if (first == "") first = $0
+        }
+        /^# tiotest exit status: / {
+            rc = $NF + 0
+            if (rc != 0) {
+                st++
+                if (firstrc == "") firstrc = rc
+            }
+            next
+        }
+        /consistency check failed|io error: crc (read|seek\/read) error/ { note("cons"); next }
+        /Error [[:alnum:]_]+\(\)ing|Tried to (read|write) [0-9]+ bytes|Unable to start [0-9]+ threads|Specified file size too large|[[:alnum:]_]+\(\) failed|Error from pthread_create|Error in timer_/ {
+            note("io"); next
+        }
+        /Error (writing to|read from) file|Error in (seek|randomwrite|gettimeofday|getrusage)|Error allocating memory|Error creating threads/ {
+            note("io"); next
+        }
+        /^[^:|]+: .*\/(_tiotest_pid[0-9]+\.thr[0-9]+|_[0-9]+_tiotest\.[0-9]+)[[:space:]]*$/ { note("io"); next }
+        path != "" {
+            p = index($0, ": " path)
+            if (p > 1 && substr($0, 1, p - 1) !~ /[:|]/) { note("io"); next }
+        }
+        /^(write|rwrite|read|rread):[0-9]/ {
+            k = substr($0, 1, index($0, ":") - 1)
+            split(substr($0, length(k) + 2), f, ",")
+            for (i in want) {
+                if (tk[i] != k) continue
+                seen[i] = 1
+                if (f[1] + 0 > 0 && f[2] + 0 > 0) good[i] = 1; else zero[i] = (f[2] + 0 > 0 ? sprintf("%.3f", f[1] / f[2]) : "0")
+            }
+            next
+        }
+        /^\|/ {
+            for (i in want) {
+                if ($0 ~ ("^\\|[[:space:]]*" want[i] "[[:space:]]+[0-9]")) {
+                    rate = ""
+                    if (match($0, /[0-9]+(\.[0-9]+)?[[:space:]]*MB\/s/)) {
+                        rate = substr($0, RSTART, RLENGTH)
+                        sub(/[[:space:]]*MB\/s/, "", rate)
+                    }
+                    seen[i] = 1
+                    if (rate + 0 > 0) good[i] = 1; else zero[i] = (rate == "" ? "unparsed" : rate)
+                }
+            }
+        }
+        BEGIN {
+            n = split(rows, want, " ")
+            for (i = 1; i <= n; i++) {
+                gsub(/_/, " ", want[i])
+                tk[i] = ""
+                if (want[i] == "Write") tk[i] = "write"
+                else if (want[i] == "Random Write") tk[i] = "rwrite"
+                else if (want[i] == "Read") tk[i] = "read"
+                else if (want[i] == "Random Read") tk[i] = "rread"
+            }
+        }
+        END {
+            bad = ""
+            for (i = 1; i <= n; i++) {
+                if (good[i]) continue
+                sep = (bad == "") ? "" : ", "
+                if (!seen[i]) bad = bad sep want[i] " row missing"
+                else bad = bad sep want[i] " row at " zero[i] " MB/s"
+            }
+            printf "%d\t%d\t%s\t%s\t%d\t%s\n", cons, io, bad, first, st, firstrc
+        }' "$1")
+    ptvr_cons=$(printf '%s\n' "$ptvr_line" | cut -f1)
+    ptvr_io=$(printf '%s\n' "$ptvr_line" | cut -f2)
+    ptvr_rows=$(printf '%s\n' "$ptvr_line" | cut -f3)
+    ptvr_first=$(printf '%s\n' "$ptvr_line" | cut -f4)
+    ptvr_st=$(printf '%s\n' "$ptvr_line" | cut -f5)
+    ptvr_rc=$(printf '%s\n' "$ptvr_line" | cut -f6)
+    if [ "$ptvr_cons" -gt 0 ] || [ "$ptvr_io" -gt 0 ]; then
+        PERF_TIOTEST_VERIFY_REASON="$ptvr_cons consistency check failure(s) and $ptvr_io I/O error line(s), first: $ptvr_first"
+    fi
+    if [ -n "$ptvr_rows" ]; then
+        PERF_TIOTEST_VERIFY_REASON="${PERF_TIOTEST_VERIFY_REASON:+$PERF_TIOTEST_VERIFY_REASON; }no valid result: $ptvr_rows"
+    fi
+    if [ "${ptvr_st:-0}" -gt 0 ]; then
+        case "$ptvr_rc" in
+            10|11) ptvr_why=" (tiobench 0.3.3: crc mismatch or timer error)" ;;
+            *) ptvr_why="" ;;
+        esac
+        PERF_TIOTEST_VERIFY_REASON="${PERF_TIOTEST_VERIFY_REASON:+$PERF_TIOTEST_VERIFY_REASON; }tiotest exited $ptvr_rc$ptvr_why"
+    fi
+    if [ -n "$PERF_TIOTEST_VERIFY_REASON" ]; then
+        printf 'tiotest verify: FAIL %s (log %s)\n' "$PERF_TIOTEST_VERIFY_REASON" "$1"
+        return 1
+    fi
+    printf 'tiotest verify: PASS no consistency or I/O error line%s (log %s)\n' \
+        "${2:+, rows with a nonzero rate: $2}" "$1"
+    return 0
+}
+
 perf_tiotest_run_seq_pair() {
   # Run sequential Write+Read in ONE invocation and collect:
   #  - MB/s for Write and Read
@@ -2256,7 +2451,9 @@ perf_tiotest_run_seq_pair() {
  
   log_info "RUN: $bin $common -k 1 -k 3"
   # shellcheck disable=SC2086
-  "$bin" $common -k 1 -k 3 >>"$logf" 2>&1 || true
+  "$bin" $common -k 1 -k 3 >>"$logf" 2>&1
+  # perf_tiotest_verify_result reads this line.
+  echo "# tiotest exit status: $?" >>"$logf" 2>/dev/null || true
  
   # ---------------- MB/s ----------------
   seqwr_mbps=$(tiotest_extract_mbps "$logf" "Write" 2>/dev/null || true)
@@ -2275,70 +2472,25 @@ perf_tiotest_run_seq_pair() {
   fi
  
   # ---------------- Latency (best-effort) ----------------
-  # Strictly parse numeric columns from:
-  # | Write | <avg> ms | <max> ms | <pct2> | <pct10> |
-  # | Read  | <avg> ms | <max> ms | <pct2> | <pct10> |
-  # Ensures we never output "Write"/"|" into metrics.tsv.
+  # From the "| Write |" and "| Read |" rows of the latency table, if shown.
   seqwr_latavg=""; seqwr_latmax=""; seqwr_pct2=""; seqwr_pct10=""
   seqrd_latavg=""; seqrd_latmax=""; seqrd_pct2=""; seqrd_pct10=""
- 
-  row=$(awk '
-    BEGIN { inlat=0; la=""; lm=""; p2=""; p10="" }
-    /^Tiotest latency results/ { inlat=1; next }
-    inlat==1 && $0 ~ /^\|/ && $0 ~ /|[[:space:]]*Write[[:space:]]*\|/ {
-      n=0
-      for (i=1;i<=NF;i++){
-        if ($i ~ /^[0-9]+(\.[0-9]+)?$/) {
-          n++
-          if (n==1) la=$i
-          else if (n==2) lm=$i
-          else if (n==3) p2=$i
-          else if (n==4) p10=$i
-        }
-      }
-    }
-    END {
-      if (la=="") exit 1
-      printf "%s\t%s\t%s\t%s\n", la, lm, p2, p10
-    }
-  ' "$logf" 2>/dev/null || true)
- 
+
+  row=$(tiotest_extract_latency_block "$logf" "Write")
   if [ -n "$row" ]; then
-    # split by tabs
     seqwr_latavg=$(printf '%s' "$row" | awk -F'\t' '{print $1}')
     seqwr_latmax=$(printf '%s' "$row" | awk -F'\t' '{print $2}')
     seqwr_pct2=$(printf '%s' "$row" | awk -F'\t' '{print $3}')
     seqwr_pct10=$(printf '%s' "$row" | awk -F'\t' '{print $4}')
   fi
- 
-  row=$(awk '
-    BEGIN { inlat=0; la=""; lm=""; p2=""; p10="" }
-    /^Tiotest latency results/ { inlat=1; next }
-    inlat==1 && $0 ~ /^\|/ && $0 ~ /|[[:space:]]*Read[[:space:]]*\|/ {
-      n=0
-      for (i=1;i<=NF;i++){
-        if ($i ~ /^[0-9]+(\.[0-9]+)?$/) {
-          n++
-          if (n==1) la=$i
-          else if (n==2) lm=$i
-          else if (n==3) p2=$i
-          else if (n==4) p10=$i
-        }
-      }
-    }
-    END {
-      if (la=="") exit 1
-      printf "%s\t%s\t%s\t%s\n", la, lm, p2, p10
-    }
-  ' "$logf" 2>/dev/null || true)
- 
+  row=$(tiotest_extract_latency_block "$logf" "Read")
   if [ -n "$row" ]; then
     seqrd_latavg=$(printf '%s' "$row" | awk -F'\t' '{print $1}')
     seqrd_latmax=$(printf '%s' "$row" | awk -F'\t' '{print $2}')
     seqrd_pct2=$(printf '%s' "$row" | awk -F'\t' '{print $3}')
     seqrd_pct10=$(printf '%s' "$row" | awk -F'\t' '{print $4}')
   fi
- 
+
   # ---------------- Emit metrics (8 columns) ----------------
   tiotest_metrics_append "$metrics" "seqwr" "$tt" "$seqwr_mbps" "$seqwr_iops" \
     "$seqwr_latavg" "$seqwr_latmax" "$seqwr_pct2" "$seqwr_pct10"
@@ -2353,9 +2505,16 @@ perf_tiotest_run_seq_pair() {
 }
 
 perf_tiotest_run_rnd_pair() {
-  # Random pair runner with robust rndwr + rndrd capture and clean 8-column TSV emission.
-  # Primary: run BOTH (Write+Read) using -k 1 -k 3 (matches your proven manual command).
-  # Fallback: legacy probing if Read doesn't appear (some builds behave oddly / pid-file issues).
+  # Run the random tests in ONE invocation and collect rndwr and rndrd:
+  #  - MB/s of the "Random Write" and "Random Read" rows
+  #  - IOPS (estimated from MB/s and block size)
+  #  - latency of the same rows if present, otherwise empty
+  #
+  # tiotest -k N skips test N (0 Write, 1 Random Write, 2 Read, 3 Random
+  # Read). The run uses -k 2: the sequential Write fills each thread's file,
+  # which tiotest creates and truncates to size, so the random tests read
+  # and rewrite written data rather than holes; its Write row is not a KPI.
+  # The file is removed only when tiotest exits.
   #
   # Args:
   # bin threads dir use_raw rnd_block rnd_file_mb rnd_ops hide_lat terse W S c debug offset_mb offset_first logf metrics
@@ -2364,161 +2523,39 @@ perf_tiotest_run_rnd_pair() {
   hide_lat=$8; terse=$9; wphase=${10}; syncw=${11}; cons=${12}; dbg=${13}
   offmb=${14}; ofirst=${15}
   logf=${16}; metrics=${17}
- 
+
   : >"$logf" 2>/dev/null || true
- 
+
   common=$(tiotest_build_common_args "$tt" "$dir" "$use_raw" "$bs" "$fmb" "$rops" \
     "$hide_lat" "$terse" "$wphase" "$syncw" "$cons" "$dbg" "$offmb" "$ofirst")
- 
-  tmp_both="${logf}.rndboth.tmp"
-  tmp_wr="${logf}.rndwr.tmp"
-  tmp_rd="${logf}.rndrd.tmp"
-  : >"$tmp_both" 2>/dev/null || true
-  : >"$tmp_wr" 2>/dev/null || true
-  : >"$tmp_rd" 2>/dev/null || true
- 
-  rndwr_mbps=""; rndwr_iops=""; rndwr_latavg=""; rndwr_latmax=""; rndwr_pct2=""; rndwr_pct10=""
-  rndrd_mbps=""; rndrd_iops=""; rndrd_latavg=""; rndrd_latmax=""; rndrd_pct2=""; rndrd_pct10=""
- 
-  # ---------------- Primary: BOTH random write + random read ----------------
-  log_info "RUN (rnd both): $bin $common -k 1 -k 3"
+
+  rndwr_iops=""; rndwr_latavg=""; rndwr_latmax=""; rndwr_pct2=""; rndwr_pct10=""
+  rndrd_iops=""; rndrd_latavg=""; rndrd_latmax=""; rndrd_pct2=""; rndrd_pct10=""
+
+  log_info "RUN: $bin $common -k 2"
   # shellcheck disable=SC2086
-  "$bin" $common -k 1 -k 3 >"$tmp_both" 2>&1 || true
-  cat "$tmp_both" >>"$logf" 2>/dev/null || true
- 
-  rndwr_mbps=$(tiotest_extract_mbps "$tmp_both" "Write" 2>/dev/null || true)
-  rndrd_mbps=$(tiotest_extract_mbps "$tmp_both" "Read" 2>/dev/null || true)
- 
-  # Latency parsing (best-effort): strict match "| Write |" and "| Read |"
-  row=$(awk '
-    BEGIN { inlat=0; la=""; lm=""; p2=""; p10="" }
-    /^Tiotest latency results/ { inlat=1; next }
-    inlat==1 && $0 ~ /^\|/ && $0 ~ /|[[:space:]]*Write[[:space:]]*\|/ {
-      n=0
-      for (i=1;i<=NF;i++){
-        if ($i ~ /^[0-9]+(\.[0-9]+)?$/) {
-          n++
-          if (n==1) la=$i
-          else if (n==2) lm=$i
-          else if (n==3) p2=$i
-          else if (n==4) p10=$i
-        }
-      }
-    }
-    END {
-      if (la=="") exit 1
-      printf "%s\t%s\t%s\t%s\n", la, lm, p2, p10
-    }
-  ' "$tmp_both" 2>/dev/null || true)
+  "$bin" $common -k 2 >>"$logf" 2>&1
+  # perf_tiotest_verify_result reads this line.
+  echo "# tiotest exit status: $?" >>"$logf" 2>/dev/null || true
+
+  rndwr_mbps=$(tiotest_extract_mbps "$logf" "Random Write" 2>/dev/null || true)
+  rndrd_mbps=$(tiotest_extract_mbps "$logf" "Random Read" 2>/dev/null || true)
+
+  row=$(tiotest_extract_latency_block "$logf" "Random Write")
   if [ -n "$row" ]; then
     rndwr_latavg=$(printf '%s' "$row" | awk -F'\t' '{print $1}')
     rndwr_latmax=$(printf '%s' "$row" | awk -F'\t' '{print $2}')
     rndwr_pct2=$(printf '%s' "$row" | awk -F'\t' '{print $3}')
     rndwr_pct10=$(printf '%s' "$row" | awk -F'\t' '{print $4}')
   fi
- 
-  row=$(awk '
-    BEGIN { inlat=0; la=""; lm=""; p2=""; p10="" }
-    /^Tiotest latency results/ { inlat=1; next }
-    inlat==1 && $0 ~ /^\|/ && $0 ~ /|[[:space:]]*Read[[:space:]]*\|/ {
-      n=0
-      for (i=1;i<=NF;i++){
-        if ($i ~ /^[0-9]+(\.[0-9]+)?$/) {
-          n++
-          if (n==1) la=$i
-          else if (n==2) lm=$i
-          else if (n==3) p2=$i
-          else if (n==4) p10=$i
-        }
-      }
-    }
-    END {
-      if (la=="") exit 1
-      printf "%s\t%s\t%s\t%s\n", la, lm, p2, p10
-    }
-  ' "$tmp_both" 2>/dev/null || true)
+  row=$(tiotest_extract_latency_block "$logf" "Random Read")
   if [ -n "$row" ]; then
     rndrd_latavg=$(printf '%s' "$row" | awk -F'\t' '{print $1}')
     rndrd_latmax=$(printf '%s' "$row" | awk -F'\t' '{print $2}')
     rndrd_pct2=$(printf '%s' "$row" | awk -F'\t' '{print $3}')
     rndrd_pct10=$(printf '%s' "$row" | awk -F'\t' '{print $4}')
   fi
- 
-  # If Read missing, fallback to legacy probing
-  if [ -z "$rndrd_mbps" ]; then
-    log_info "rndrd missing in primary run; falling back to legacy probing"
- 
-    # Phase 1: try to collect write
-    log_info "RUN (rndwr fallback): $bin $common -k 0 -k 2 -k 3"
-    # shellcheck disable=SC2086
-    "$bin" $common -k 0 -k 2 -k 3 >"$tmp_wr" 2>&1 || true
-    cat "$tmp_wr" >>"$logf" 2>/dev/null || true
-    [ -z "$rndwr_mbps" ] && rndwr_mbps=$(tiotest_extract_mbps "$tmp_wr" "Write" 2>/dev/null || true)
- 
-    # Phase 2: prep + attempt read (best-effort)
-    log_info "RUN (rndrd+prep fallback): $bin -t $tt -d $dir -b $bs -f $fmb -k 1 -k 2 -k 3 ; then $bin $common -k 0 -k 1 -k 2"
-    "$bin" -t "$tt" -d "$dir" -b "$bs" -f "$fmb" -k 1 -k 2 -k 3 >>"$tmp_rd" 2>&1 || true
-    # shellcheck disable=SC2086
-    "$bin" $common -k 0 -k 1 -k 2 >>"$tmp_rd" 2>&1 || true
-    cat "$tmp_rd" >>"$logf" 2>/dev/null || true
- 
-    [ -z "$rndwr_mbps" ] && rndwr_mbps=$(tiotest_extract_mbps "$tmp_rd" "Write" 2>/dev/null || true)
-    rndrd_mbps=$(tiotest_extract_mbps "$tmp_rd" "Read" 2>/dev/null || true)
- 
-    # Latency from fallback read log (if any)
-    if [ -z "$rndwr_latavg" ]; then
-      row=$(awk '
-        BEGIN { inlat=0; la=""; lm=""; p2=""; p10="" }
-        /^Tiotest latency results/ { inlat=1; next }
-        inlat==1 && $0 ~ /^\|/ && $0 ~ /|[[:space:]]*Write[[:space:]]*\|/ {
-          n=0
-          for (i=1;i<=NF;i++){
-            if ($i ~ /^[0-9]+(\.[0-9]+)?$/) {
-              n++
-              if (n==1) la=$i
-              else if (n==2) lm=$i
-              else if (n==3) p2=$i
-              else if (n==4) p10=$i
-            }
-          }
-        }
-        END { if (la=="") exit 1; printf "%s\t%s\t%s\t%s\n", la, lm, p2, p10 }
-      ' "$tmp_rd" 2>/dev/null || true)
-      if [ -n "$row" ]; then
-        rndwr_latavg=$(printf '%s' "$row" | awk -F'\t' '{print $1}')
-        rndwr_latmax=$(printf '%s' "$row" | awk -F'\t' '{print $2}')
-        rndwr_pct2=$(printf '%s' "$row" | awk -F'\t' '{print $3}')
-        rndwr_pct10=$(printf '%s' "$row" | awk -F'\t' '{print $4}')
-      fi
-    fi
- 
-    if [ -z "$rndrd_latavg" ]; then
-      row=$(awk '
-        BEGIN { inlat=0; la=""; lm=""; p2=""; p10="" }
-        /^Tiotest latency results/ { inlat=1; next }
-        inlat==1 && $0 ~ /^\|/ && $0 ~ /|[[:space:]]*Read[[:space:]]*\|/ {
-          n=0
-          for (i=1;i<=NF;i++){
-            if ($i ~ /^[0-9]+(\.[0-9]+)?$/) {
-              n++
-              if (n==1) la=$i
-              else if (n==2) lm=$i
-              else if (n==3) p2=$i
-              else if (n==4) p10=$i
-            }
-          }
-        }
-        END { if (la=="") exit 1; printf "%s\t%s\t%s\t%s\n", la, lm, p2, p10 }
-      ' "$tmp_rd" 2>/dev/null || true)
-      if [ -n "$row" ]; then
-        rndrd_latavg=$(printf '%s' "$row" | awk -F'\t' '{print $1}')
-        rndrd_latmax=$(printf '%s' "$row" | awk -F'\t' '{print $2}')
-        rndrd_pct2=$(printf '%s' "$row" | awk -F'\t' '{print $3}')
-        rndrd_pct10=$(printf '%s' "$row" | awk -F'\t' '{print $4}')
-      fi
-    fi
-  fi
- 
+
   # ---------------- IOPS estimation ----------------
   if [ -n "$bs" ] && [ "$bs" -gt 0 ] 2>/dev/null; then
     if [ -n "$rndwr_mbps" ]; then
@@ -2528,16 +2565,14 @@ perf_tiotest_run_rnd_pair() {
       rndrd_iops=$(awk -v mbps="$rndrd_mbps" -v b="$bs" 'BEGIN{ if (b>0) printf "%.0f", (mbps*1024*1024)/b }' 2>/dev/null)
     fi
   fi
- 
+
   # ---------------- Emit metrics (8 columns) ----------------
   tiotest_metrics_append "$metrics" "rndwr" "$tt" "$rndwr_mbps" "$rndwr_iops" \
     "$rndwr_latavg" "$rndwr_latmax" "$rndwr_pct2" "$rndwr_pct10"
- 
+
   tiotest_metrics_append "$metrics" "rndrd" "$tt" "$rndrd_mbps" "$rndrd_iops" \
     "$rndrd_latavg" "$rndrd_latmax" "$rndrd_pct2" "$rndrd_pct10"
- 
-  rm -f "$tmp_both" "$tmp_wr" "$tmp_rd" 2>/dev/null || true
- 
+
   # Success if we got rndwr or rndrd
   [ -n "$rndwr_mbps" ] && return 0
   [ -n "$rndrd_mbps" ] && return 0
