@@ -2304,9 +2304,16 @@ perf_tiotest_run_seq_pair() {
 }
 
 perf_tiotest_run_rnd_pair() {
-  # Random pair runner with robust rndwr + rndrd capture and clean 8-column TSV emission.
-  # Primary: run BOTH (Write+Read) using -k 1 -k 3 (matches your proven manual command).
-  # Fallback: legacy probing if Read doesn't appear (some builds behave oddly / pid-file issues).
+  # Run the random tests in ONE invocation and collect rndwr and rndrd:
+  #  - MB/s of the "Random Write" and "Random Read" rows
+  #  - IOPS (estimated from MB/s and block size)
+  #  - latency of the same rows if present, otherwise empty
+  #
+  # tiotest -k N skips test N (0 Write, 1 Random Write, 2 Read, 3 Random
+  # Read). The run uses -k 2: the sequential Write fills each thread's file,
+  # which tiotest creates and truncates to size, so the random tests read
+  # and rewrite written data rather than holes; its Write row is not a KPI.
+  # The file is removed only when tiotest exits.
   #
   # Args:
   # bin threads dir use_raw rnd_block rnd_file_mb rnd_ops hide_lat terse W S c debug offset_mb offset_first logf metrics
@@ -2315,161 +2322,37 @@ perf_tiotest_run_rnd_pair() {
   hide_lat=$8; terse=$9; wphase=${10}; syncw=${11}; cons=${12}; dbg=${13}
   offmb=${14}; ofirst=${15}
   logf=${16}; metrics=${17}
- 
+
   : >"$logf" 2>/dev/null || true
- 
+
   common=$(tiotest_build_common_args "$tt" "$dir" "$use_raw" "$bs" "$fmb" "$rops" \
     "$hide_lat" "$terse" "$wphase" "$syncw" "$cons" "$dbg" "$offmb" "$ofirst")
- 
-  tmp_both="${logf}.rndboth.tmp"
-  tmp_wr="${logf}.rndwr.tmp"
-  tmp_rd="${logf}.rndrd.tmp"
-  : >"$tmp_both" 2>/dev/null || true
-  : >"$tmp_wr" 2>/dev/null || true
-  : >"$tmp_rd" 2>/dev/null || true
- 
-  rndwr_mbps=""; rndwr_iops=""; rndwr_latavg=""; rndwr_latmax=""; rndwr_pct2=""; rndwr_pct10=""
-  rndrd_mbps=""; rndrd_iops=""; rndrd_latavg=""; rndrd_latmax=""; rndrd_pct2=""; rndrd_pct10=""
- 
-  # ---------------- Primary: BOTH random write + random read ----------------
-  log_info "RUN (rnd both): $bin $common -k 1 -k 3"
+
+  rndwr_iops=""; rndwr_latavg=""; rndwr_latmax=""; rndwr_pct2=""; rndwr_pct10=""
+  rndrd_iops=""; rndrd_latavg=""; rndrd_latmax=""; rndrd_pct2=""; rndrd_pct10=""
+
+  log_info "RUN: $bin $common -k 2"
   # shellcheck disable=SC2086
-  "$bin" $common -k 1 -k 3 >"$tmp_both" 2>&1 || true
-  cat "$tmp_both" >>"$logf" 2>/dev/null || true
- 
-  rndwr_mbps=$(tiotest_extract_mbps "$tmp_both" "Write" 2>/dev/null || true)
-  rndrd_mbps=$(tiotest_extract_mbps "$tmp_both" "Read" 2>/dev/null || true)
- 
-  # Latency parsing (best-effort): strict match "| Write |" and "| Read |"
-  row=$(awk '
-    BEGIN { inlat=0; la=""; lm=""; p2=""; p10="" }
-    /^Tiotest latency results/ { inlat=1; next }
-    inlat==1 && $0 ~ /^\|/ && $0 ~ /|[[:space:]]*Write[[:space:]]*\|/ {
-      n=0
-      for (i=1;i<=NF;i++){
-        if ($i ~ /^[0-9]+(\.[0-9]+)?$/) {
-          n++
-          if (n==1) la=$i
-          else if (n==2) lm=$i
-          else if (n==3) p2=$i
-          else if (n==4) p10=$i
-        }
-      }
-    }
-    END {
-      if (la=="") exit 1
-      printf "%s\t%s\t%s\t%s\n", la, lm, p2, p10
-    }
-  ' "$tmp_both" 2>/dev/null || true)
+  "$bin" $common -k 2 >>"$logf" 2>&1 || true
+
+  rndwr_mbps=$(tiotest_extract_mbps "$logf" "Random Write" 2>/dev/null || true)
+  rndrd_mbps=$(tiotest_extract_mbps "$logf" "Random Read" 2>/dev/null || true)
+
+  row=$(tiotest_extract_latency_block "$logf" "Random Write")
   if [ -n "$row" ]; then
     rndwr_latavg=$(printf '%s' "$row" | awk -F'\t' '{print $1}')
     rndwr_latmax=$(printf '%s' "$row" | awk -F'\t' '{print $2}')
     rndwr_pct2=$(printf '%s' "$row" | awk -F'\t' '{print $3}')
     rndwr_pct10=$(printf '%s' "$row" | awk -F'\t' '{print $4}')
   fi
- 
-  row=$(awk '
-    BEGIN { inlat=0; la=""; lm=""; p2=""; p10="" }
-    /^Tiotest latency results/ { inlat=1; next }
-    inlat==1 && $0 ~ /^\|/ && $0 ~ /|[[:space:]]*Read[[:space:]]*\|/ {
-      n=0
-      for (i=1;i<=NF;i++){
-        if ($i ~ /^[0-9]+(\.[0-9]+)?$/) {
-          n++
-          if (n==1) la=$i
-          else if (n==2) lm=$i
-          else if (n==3) p2=$i
-          else if (n==4) p10=$i
-        }
-      }
-    }
-    END {
-      if (la=="") exit 1
-      printf "%s\t%s\t%s\t%s\n", la, lm, p2, p10
-    }
-  ' "$tmp_both" 2>/dev/null || true)
+  row=$(tiotest_extract_latency_block "$logf" "Random Read")
   if [ -n "$row" ]; then
     rndrd_latavg=$(printf '%s' "$row" | awk -F'\t' '{print $1}')
     rndrd_latmax=$(printf '%s' "$row" | awk -F'\t' '{print $2}')
     rndrd_pct2=$(printf '%s' "$row" | awk -F'\t' '{print $3}')
     rndrd_pct10=$(printf '%s' "$row" | awk -F'\t' '{print $4}')
   fi
- 
-  # If Read missing, fallback to legacy probing
-  if [ -z "$rndrd_mbps" ]; then
-    log_info "rndrd missing in primary run; falling back to legacy probing"
- 
-    # Phase 1: try to collect write
-    log_info "RUN (rndwr fallback): $bin $common -k 0 -k 2 -k 3"
-    # shellcheck disable=SC2086
-    "$bin" $common -k 0 -k 2 -k 3 >"$tmp_wr" 2>&1 || true
-    cat "$tmp_wr" >>"$logf" 2>/dev/null || true
-    [ -z "$rndwr_mbps" ] && rndwr_mbps=$(tiotest_extract_mbps "$tmp_wr" "Write" 2>/dev/null || true)
- 
-    # Phase 2: prep + attempt read (best-effort)
-    log_info "RUN (rndrd+prep fallback): $bin -t $tt -d $dir -b $bs -f $fmb -k 1 -k 2 -k 3 ; then $bin $common -k 0 -k 1 -k 2"
-    "$bin" -t "$tt" -d "$dir" -b "$bs" -f "$fmb" -k 1 -k 2 -k 3 >>"$tmp_rd" 2>&1 || true
-    # shellcheck disable=SC2086
-    "$bin" $common -k 0 -k 1 -k 2 >>"$tmp_rd" 2>&1 || true
-    cat "$tmp_rd" >>"$logf" 2>/dev/null || true
- 
-    [ -z "$rndwr_mbps" ] && rndwr_mbps=$(tiotest_extract_mbps "$tmp_rd" "Write" 2>/dev/null || true)
-    rndrd_mbps=$(tiotest_extract_mbps "$tmp_rd" "Read" 2>/dev/null || true)
- 
-    # Latency from fallback read log (if any)
-    if [ -z "$rndwr_latavg" ]; then
-      row=$(awk '
-        BEGIN { inlat=0; la=""; lm=""; p2=""; p10="" }
-        /^Tiotest latency results/ { inlat=1; next }
-        inlat==1 && $0 ~ /^\|/ && $0 ~ /|[[:space:]]*Write[[:space:]]*\|/ {
-          n=0
-          for (i=1;i<=NF;i++){
-            if ($i ~ /^[0-9]+(\.[0-9]+)?$/) {
-              n++
-              if (n==1) la=$i
-              else if (n==2) lm=$i
-              else if (n==3) p2=$i
-              else if (n==4) p10=$i
-            }
-          }
-        }
-        END { if (la=="") exit 1; printf "%s\t%s\t%s\t%s\n", la, lm, p2, p10 }
-      ' "$tmp_rd" 2>/dev/null || true)
-      if [ -n "$row" ]; then
-        rndwr_latavg=$(printf '%s' "$row" | awk -F'\t' '{print $1}')
-        rndwr_latmax=$(printf '%s' "$row" | awk -F'\t' '{print $2}')
-        rndwr_pct2=$(printf '%s' "$row" | awk -F'\t' '{print $3}')
-        rndwr_pct10=$(printf '%s' "$row" | awk -F'\t' '{print $4}')
-      fi
-    fi
- 
-    if [ -z "$rndrd_latavg" ]; then
-      row=$(awk '
-        BEGIN { inlat=0; la=""; lm=""; p2=""; p10="" }
-        /^Tiotest latency results/ { inlat=1; next }
-        inlat==1 && $0 ~ /^\|/ && $0 ~ /|[[:space:]]*Read[[:space:]]*\|/ {
-          n=0
-          for (i=1;i<=NF;i++){
-            if ($i ~ /^[0-9]+(\.[0-9]+)?$/) {
-              n++
-              if (n==1) la=$i
-              else if (n==2) lm=$i
-              else if (n==3) p2=$i
-              else if (n==4) p10=$i
-            }
-          }
-        }
-        END { if (la=="") exit 1; printf "%s\t%s\t%s\t%s\n", la, lm, p2, p10 }
-      ' "$tmp_rd" 2>/dev/null || true)
-      if [ -n "$row" ]; then
-        rndrd_latavg=$(printf '%s' "$row" | awk -F'\t' '{print $1}')
-        rndrd_latmax=$(printf '%s' "$row" | awk -F'\t' '{print $2}')
-        rndrd_pct2=$(printf '%s' "$row" | awk -F'\t' '{print $3}')
-        rndrd_pct10=$(printf '%s' "$row" | awk -F'\t' '{print $4}')
-      fi
-    fi
-  fi
- 
+
   # ---------------- IOPS estimation ----------------
   if [ -n "$bs" ] && [ "$bs" -gt 0 ] 2>/dev/null; then
     if [ -n "$rndwr_mbps" ]; then
@@ -2479,16 +2362,14 @@ perf_tiotest_run_rnd_pair() {
       rndrd_iops=$(awk -v mbps="$rndrd_mbps" -v b="$bs" 'BEGIN{ if (b>0) printf "%.0f", (mbps*1024*1024)/b }' 2>/dev/null)
     fi
   fi
- 
+
   # ---------------- Emit metrics (8 columns) ----------------
   tiotest_metrics_append "$metrics" "rndwr" "$tt" "$rndwr_mbps" "$rndwr_iops" \
     "$rndwr_latavg" "$rndwr_latmax" "$rndwr_pct2" "$rndwr_pct10"
- 
+
   tiotest_metrics_append "$metrics" "rndrd" "$tt" "$rndrd_mbps" "$rndrd_iops" \
     "$rndrd_latavg" "$rndrd_latmax" "$rndrd_pct2" "$rndrd_pct10"
- 
-  rm -f "$tmp_both" "$tmp_wr" "$tmp_rd" 2>/dev/null || true
- 
+
   # Success if we got rndwr or rndrd
   [ -n "$rndwr_mbps" ] && return 0
   [ -n "$rndrd_mbps" ] && return 0
