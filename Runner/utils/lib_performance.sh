@@ -8048,6 +8048,49 @@ cpufreq_level_tolerance_pct() {
         }'
 }
 
+# cpufreq_known_defect_note <policy-path> [observed-kHz] [request-kHz]
+# Print, with a leading space and in parentheses for a FAIL message, the
+# open kernel issue or posted fix that matches a frequency not following a
+# request on this SoC and driver (platform_identity_matches); nothing
+# otherwise:
+# - qualcomm-linux/kernel#1763, qcom-cpufreq-hw on QCM2290 (RB1), when the
+#   highest reading [observed-kHz] is above cpuinfo_max_freq;
+# - qualcomm-linux/kernel#1793, qcom-cpufreq-hw on QCS6490 (RB3 Gen 2),
+#   when [observed-kHz] is above the request [request-kHz]
+#   (scaling_cur_freq) but inside the cpuinfo range;
+# - qcom-cpufreq-hw on any SoC, when [observed-kHz] is [request-kHz]
+#   rounded down to a multiple of the 19.2 MHz XO: the GPLL0 row (300000
+#   kHz) read back as its L value times XO (288000 kHz), recorded on
+#   qualcomm-linux/kernel#1793, which the posted "cpufreq: qcom-cpufreq-hw:
+#   report the GPLL0 row at its real frequency" (Message-Id
+#   20261223-qcom-cpufreq-hw-fixes-v1-3-5ac11efbcc23@oss.qualcomm.com)
+#   fixes for SM8250, SM8350 and SC7280;
+# - qualcomm-linux/kernel#1764, scmi-cpufreq on SM8750, where requests are
+#   not applied.
+# Read-only.
+cpufreq_known_defect_note() {
+    ckdn_max=$(read_first_line "${1:-}/cpuinfo_max_freq" 2>/dev/null)
+    is_unsigned_number "${2:-}" && is_unsigned_number "$ckdn_max" || ckdn_max=""
+    case "$(read_first_line "${1:-}/scaling_driver" 2>/dev/null)" in
+        qcom-cpufreq-hw)
+            [ -n "$ckdn_max" ] || return 0
+            if [ "$2" -gt "$ckdn_max" ]; then
+                platform_identity_matches qcom,qcm2290 || return 0
+                printf ' (qualcomm-linux/kernel#1763: on QCM2290/RB1 qcom-cpufreq-hw reports cpuinfo_cur_freq above cpuinfo_max_freq %s kHz)' "$ckdn_max"
+            elif is_unsigned_number "${3:-}" && [ "$2" -gt "$3" ]; then
+                platform_identity_matches qcom,qcs6490 || return 0
+                printf ' (qualcomm-linux/kernel#1793: on QCS6490/RB3 Gen 2 qcom-cpufreq-hw (epss) cpuinfo_cur_freq reads above the request %s kHz)' "$3"
+            elif is_unsigned_number "${3:-}" && [ "$2" -lt "$3" ] && [ $(($3 - $2)) -lt 19200 ] && [ $(($2 % 19200)) -eq 0 ]; then
+                printf ' (qcom-cpufreq-hw reports the GPLL0 row %s kHz as its L value times the 19.2 MHz XO, %s kHz, recorded on qualcomm-linux/kernel#1793; fix posted upstream: "cpufreq: qcom-cpufreq-hw: report the GPLL0 row at its real frequency", Message-Id 20261223-qcom-cpufreq-hw-fixes-v1-3-5ac11efbcc23@oss.qualcomm.com)' "$3" "$2"
+            fi
+            ;;
+        scmi*)
+            platform_identity_matches qcom,sm8750 || return 0
+            printf ' (qualcomm-linux/kernel#1764: scmi-cpufreq requests are not applied on SM8750)'
+            ;;
+    esac
+}
+
 # cpufreq_concurrency_overlap <concurrency-log> [policy]
 # Summarize the client lines cpufreq_concurrency_run printed, over every
 # client that ran (rc other than 5) or those of [policy]: print
