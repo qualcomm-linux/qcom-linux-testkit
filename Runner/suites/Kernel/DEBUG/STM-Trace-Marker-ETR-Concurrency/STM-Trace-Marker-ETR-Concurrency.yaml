@@ -1,0 +1,26 @@
+metadata:
+  name: STM-Trace-Marker-ETR-Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of the ftrace to STM export under concurrent trace_marker writers into the ETF and every ETR: all writers must complete and each sink must read back STM trace ID data above the minimum size. Requires the debug build (debug.config and qcom_debug.config)."
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: Kernel/DEBUG
+  requirements:
+    - PR40243
+
+params:
+  WORKERS: ""    # concurrent writer processes, runner default online CPUs within 2..8
+  MARKERS: ""    # total trace_marker lines per sink, runner default 2000
+  SETTLE: ""     # seconds to let ftrace export, runner default 5
+  MIN_BYTES: ""  # smallest passing sink read in bytes, runner default 65536
+  SINK: ""       # test only this sink
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/STM-Trace-Marker-ETR-Concurrency
+    - ./run.sh ${WORKERS:+--workers "${WORKERS}"} ${MARKERS:+--markers "${MARKERS}"} ${SETTLE:+--settle "${SETTLE}"} ${MIN_BYTES:+--min-bytes "${MIN_BYTES}"} ${SINK:+--sink "${SINK}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh STM-Trace-Marker-ETR-Concurrency.res || true
