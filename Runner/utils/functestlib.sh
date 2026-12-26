@@ -12362,6 +12362,7 @@ kernel_log_filter_faults() (
                 ;;
             in_atomic\(\):*|preempt_count:*|RCU\ nest\ depth:*|\
             Preemption\ disabled\ at:*|CPU:*|Hardware\ name:*|\
+            Tainted:*|Workqueue:*|Stopper:*|Read\ of\ size*|Write\ of\ size*|\
             Modules\ linked\ in:*|pstate:*|sp\ :*|x[0-9]*|r[0-9]*|\
             Mem\ abort\ info:*|ESR\ =*|EC\ =*|SET\ =*|FSC\ =*|\
             ISV\ =*|ISS\ =*|CM\ =*|user\ pgtable:*|'<TASK>'|'</TASK>')
@@ -12420,6 +12421,30 @@ $kff_raw"
     fi
     exit 0
 )
+
+# kernel_log_split_faults <kernel-log> <module-regex> <attributed-out> <other-out>
+# Split the fault blocks of <kernel-log> (kernel_log_filter_faults) into those
+# attributed to <module-regex> through their header or stack symbols, written
+# to <attributed-out>, and every other fault block, written to <other-out>, so
+# a suite can fail on faults in the paths it exercises and report unrelated
+# ones without counting them. Returns 1 when an attributed fault was found,
+# 2 when the log is unreadable, 0 otherwise.
+# shellcheck disable=SC2317
+kernel_log_split_faults() {
+    : >"$3"
+    : >"$4"
+    [ -r "$1" ] || return 2
+    kernel_log_filter_faults "$1" "$2" >"$3" 2>/dev/null || :
+    kernel_log_filter_faults "$1" '.' >"$4.all" 2>/dev/null || :
+    if [ -s "$3" ]; then
+        grep -vxFf "$3" "$4.all" >"$4" 2>/dev/null || :
+    else
+        cp "$4.all" "$4"
+    fi
+    rm -f "$4.all"
+    [ -s "$3" ] && return 1
+    return 0
+}
 
 # kernel_log_filter_instance_faults <snapshot> <module-regex> <identity-regex> <selected-id>
 # Reuse captured fault blocks, excluding only blocks explicitly owned by siblings.
@@ -20565,4 +20590,115 @@ thread_count_outside_sessions() {
             print total + 0
         }
     '
+}
+
+# proc_vmstat_value <key>
+# Print one /proc/vmstat counter such as cma_alloc_success. Returns 1 when the
+# kernel does not export the counter.
+proc_vmstat_value() {
+    awk -v k="$1" '$1 == k { print $2; found = 1; exit } END { exit !found }' /proc/vmstat 2>/dev/null
+}
+
+# mem_pressure_start <work-dir> <workers> <mb-per-worker> <hold-seconds> [verify-interval]
+# Start <workers> concurrent memory_pressure_client.py processes that each
+# fill <mb-per-worker> MiB of anonymous memory with a per-page pattern, hold
+# it until mem_pressure_stop or <hold-seconds>, re-verify every page each
+# [verify-interval] seconds (default 0, only at the end) and verify it once
+# more on release. Sets MEM_PRESSURE_DIR and MEM_PRESSURE_PIDS. Returns 2
+# when python3 or the client is unavailable, 1 when the work directory
+# cannot be created.
+mem_pressure_start() {
+    MEM_PRESSURE_DIR="$1"
+    MEM_PRESSURE_PIDS=""
+    MEM_PRESSURE_WORKERS="$2"
+    command -v python3 >/dev/null 2>&1 && [ -r "$TOOLS/memory_pressure_client.py" ] || return 2
+    rm -rf "$MEM_PRESSURE_DIR"
+    mkdir -p "$MEM_PRESSURE_DIR" || return 1
+    mps_i=1
+    while [ "$mps_i" -le "$2" ]; do
+        python3 "$TOOLS/memory_pressure_client.py" --id "$mps_i" --mb "$3" --hold "$4" \
+            --verify-interval "${5:-0}" --dir "$MEM_PRESSURE_DIR" >"$MEM_PRESSURE_DIR/worker-$mps_i.log" 2>&1 &
+        MEM_PRESSURE_PIDS="$MEM_PRESSURE_PIDS $!"
+        mps_i=$((mps_i + 1))
+    done
+    return 0
+}
+
+# mem_pressure_alive
+# Return 0 while every client started by mem_pressure_start still runs.
+mem_pressure_alive() {
+    [ -n "${MEM_PRESSURE_PIDS:-}" ] || return 1
+    for mpa_pid in $MEM_PRESSURE_PIDS; do
+        kill -0 "$mpa_pid" 2>/dev/null || return 1
+    done
+    return 0
+}
+
+# mem_pressure_ready <timeout-seconds>
+# Wait until every client filled its memory. Returns 1 on timeout or when a
+# client exited before it was ready.
+mem_pressure_ready() {
+    mpr_start=$(get_monotonic_seconds)
+    mpr_deadline=$((mpr_start + $1))
+    mpr_tick=0
+    while :; do
+        mpr_n=0
+        for mpr_f in "$MEM_PRESSURE_DIR"/worker-*.ready; do
+            [ -e "$mpr_f" ] && mpr_n=$((mpr_n + 1))
+        done
+        # Progress on the console every second for the first 10 s, then
+        # every 5 s, so a reset or OOM during the fill still shows how far
+        # memory got.
+        if [ "$mpr_n" -ge "$MEM_PRESSURE_WORKERS" ] || [ "$mpr_tick" -lt 10 ] || [ $((mpr_tick % 5)) -eq 0 ]; then
+            log_info "[PRESSURE] t=$(($(get_monotonic_seconds) - mpr_start))s ready=$mpr_n/$MEM_PRESSURE_WORKERS MemAvailable=$(meminfo_kb MemAvailable 2>/dev/null) MemFree=$(meminfo_kb MemFree 2>/dev/null) CmaFree=$(meminfo_kb CmaFree 2>/dev/null) SwapFree=$(meminfo_kb SwapFree 2>/dev/null) kB"
+        fi
+        [ "$mpr_n" -ge "$MEM_PRESSURE_WORKERS" ] && return 0
+        if ! mem_pressure_alive; then
+            log_info "[PRESSURE] a memory client exited before it was ready, see $MEM_PRESSURE_DIR"
+            return 1
+        fi
+        [ "$(get_monotonic_seconds)" -lt "$mpr_deadline" ] || return 1
+        mpr_tick=$((mpr_tick + 1))
+        sleep 1
+    done
+}
+
+# mem_pressure_stop <timeout-seconds>
+# Ask the clients to verify and exit, wait for each of them with
+# wait_pids_bounded and print one line per client that did not report an
+# intact read-back ("worker <n>: <result or exit status>"). Returns 1 when any
+# client failed, 0 when all were intact or none was started.
+mem_pressure_stop() {
+    [ -n "${MEM_PRESSURE_PIDS:-}" ] || return 0
+    : >"$MEM_PRESSURE_DIR/stop"
+    # shellcheck disable=SC2086 # One word per pid.
+    wait_pids_bounded "$1" "$MEM_PRESSURE_DIR/exit-status" $MEM_PRESSURE_PIDS
+    MEM_PRESSURE_PIDS=""
+    mpt_bad=0
+    mpt_i=0
+    while read -r _mpt_pid mpt_rc; do
+        mpt_i=$((mpt_i + 1))
+        mpt_res=$(cat "$MEM_PRESSURE_DIR/worker-$mpt_i.res" 2>/dev/null)
+        case "$mpt_rc:$mpt_res" in
+            0:ok*) ;;
+            *)
+                printf 'worker %s: exit %s, %s\n' "$mpt_i" "$mpt_rc" "${mpt_res:-no result (killed or out of memory?)}"
+                mpt_bad=1
+                ;;
+        esac
+    done <"$MEM_PRESSURE_DIR/exit-status"
+    [ "$mpt_bad" -eq 0 ]
+}
+
+# mem_pressure_report
+# Log each client's exit status and read-back result from the last
+# mem_pressure_stop on the console. Prints nothing to stdout for callers.
+mem_pressure_report() {
+    [ -n "${MEM_PRESSURE_DIR:-}" ] && [ -r "$MEM_PRESSURE_DIR/exit-status" ] || return 0
+    mpp_i=0
+    while read -r _mpp_pid mpp_rc; do
+        mpp_i=$((mpp_i + 1))
+        log_info "[PRESSURE] worker $mpp_i: exit $mpp_rc, $(cat "$MEM_PRESSURE_DIR/worker-$mpp_i.res" 2>/dev/null || printf 'no result')"
+    done <"$MEM_PRESSURE_DIR/exit-status"
+    return 0
 }

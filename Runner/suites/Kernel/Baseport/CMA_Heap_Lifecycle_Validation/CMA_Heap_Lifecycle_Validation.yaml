@@ -1,0 +1,20 @@
+metadata:
+  name: CMA_Heap_Lifecycle_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional validation of the CMA areas through every CMA DMA-BUF heap: boot records against CmaTotal, System RAM and no-map carveouts, EINVAL for invalid allocation requests without touching the area, ENOMEM for an oversized request, exhaustion with zeroed non-overlapping buffers, and full reuse after release in every cycle"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  BUFFER_KB: "1024"  # Buffer size of the exhaustion cycles in KiB, a page multiple
+  CYCLES: "3"  # Exhaust and release cycles per heap
+  HEAP: null  # Optional /dev/dma_heap name, default every CMA heap
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/CMA_Heap_Lifecycle_Validation
+    - ./run.sh --buffer-kb "${BUFFER_KB}" --cycles "${CYCLES}" ${HEAP:+--heap "$HEAP"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CMA_Heap_Lifecycle_Validation.res || true
