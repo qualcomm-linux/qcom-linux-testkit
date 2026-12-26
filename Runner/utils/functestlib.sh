@@ -23585,3 +23585,255 @@ path_block_device() {
     [ -n "$pbd_sys" ] && [ -e "$pbd_sys" ] || return 1
     printf '%s\n' "${pbd_sys##*/}"
 }
+
+# proc_vmstat_value <key>
+# Print one /proc/vmstat counter such as cma_alloc_success. Returns 1 when the
+# kernel does not export the counter.
+proc_vmstat_value() {
+    awk -v k="$1" '$1 == k { print $2; found = 1; exit } END { exit !found }' /proc/vmstat 2>/dev/null
+}
+
+# proc_vmstat_stall_counters [before]
+# Print the /proc/vmstat counters that show a task blocked in the page
+# allocator: "pgmigrate_fail=N compact_stall=N allocstall=N" (allocstall sums
+# the per-zone allocstall_* counters). With [before], a line printed earlier
+# by this function, print the growth since then instead ("pgmigrate_fail=+N
+# ..."). A counter the kernel does not export prints "na".
+proc_vmstat_stall_counters() {
+    awk -v before="${1:-}" '
+        $1 == "pgmigrate_fail" || $1 == "compact_stall" { v[$1] = $2; seen[$1] = 1 }
+        $1 ~ /^allocstall/ { v["allocstall"] += $2; seen["allocstall"] = 1 }
+        END {
+            n = split(before, f, " ")
+            for (i = 1; i <= n; i++) { split(f[i], kv, "="); b[kv[1]] = kv[2] }
+            out = ""
+            split("pgmigrate_fail compact_stall allocstall", keys, " ")
+            for (i = 1; i <= 3; i++) {
+                k = keys[i]
+                if (!seen[k]) val = "na"
+                else if (before == "") val = v[k]
+                else if (b[k] == "na" || b[k] == "") val = "na"
+                else val = "+" (v[k] - b[k])
+                out = out (i > 1 ? " " : "") k "=" val
+            }
+            print out
+        }' /proc/vmstat 2>/dev/null
+}
+
+# mem_pressure_start <work-dir> <workers> <mb-per-worker> <hold-seconds> [verify-interval] [python]
+# Start <workers> concurrent memory_pressure_client.py processes that each
+# fill <mb-per-worker> MiB of anonymous memory with a per-page pattern, hold
+# it until mem_pressure_stop or <hold-seconds>, re-verify every page each
+# [verify-interval] seconds (default 0, only at the end) and verify it once
+# more on release. [python] is the interpreter the caller selected (default
+# python3 from PATH). Logs one "[RUN] memory-client <n>" line per client with
+# the rerunnable command, its log and its PID. Sets MEM_PRESSURE_DIR and
+# MEM_PRESSURE_PIDS. Returns 2 when the interpreter or the client is
+# unavailable, 1 when the work directory cannot be created; either way
+# MEM_PRESSURE_START_ERROR names what was missing.
+mem_pressure_start() {
+    MEM_PRESSURE_DIR="$1"
+    MEM_PRESSURE_PIDS=""
+    MEM_PRESSURE_WORKERS="$2"
+    MEM_PRESSURE_START_ERROR=""
+    mps_py=${6:-python3}
+    if ! mps_py=$(command -v "$mps_py" 2>/dev/null); then
+        MEM_PRESSURE_START_ERROR="interpreter ${6:-python3} not found in PATH"
+        log_warn "[PRESSURE] memory clients not started: $MEM_PRESSURE_START_ERROR"
+        return 2
+    fi
+    if [ ! -r "$TOOLS/memory_pressure_client.py" ]; then
+        MEM_PRESSURE_START_ERROR="$TOOLS/memory_pressure_client.py is missing or unreadable"
+        log_warn "[PRESSURE] memory clients not started: $MEM_PRESSURE_START_ERROR"
+        return 2
+    fi
+    rm -rf "$MEM_PRESSURE_DIR"
+    if ! mkdir -p "$MEM_PRESSURE_DIR"; then
+        MEM_PRESSURE_START_ERROR="cannot create $MEM_PRESSURE_DIR"
+        log_warn "[PRESSURE] memory clients not started: $MEM_PRESSURE_START_ERROR"
+        return 1
+    fi
+    mps_i=1
+    while [ "$mps_i" -le "$2" ]; do
+        "$mps_py" "$TOOLS/memory_pressure_client.py" --id "$mps_i" --mb "$3" --hold "$4" \
+            --verify-interval "${5:-0}" --dir "$MEM_PRESSURE_DIR" >"$MEM_PRESSURE_DIR/worker-$mps_i.log" 2>&1 &
+        MEM_PRESSURE_PIDS="$MEM_PRESSURE_PIDS $!"
+        log_info "[RUN] memory-client $mps_i pid=$! cwd=$(pwd): $mps_py $TOOLS/memory_pressure_client.py --id $mps_i --mb $3 --hold $4 --verify-interval ${5:-0} --dir $MEM_PRESSURE_DIR >$MEM_PRESSURE_DIR/worker-$mps_i.log 2>&1 &"
+        mps_i=$((mps_i + 1))
+    done
+    return 0
+}
+
+# mem_pressure_alive
+# Return 0 while every client started by mem_pressure_start still runs.
+mem_pressure_alive() {
+    [ -n "${MEM_PRESSURE_PIDS:-}" ] || return 1
+    for mpa_pid in $MEM_PRESSURE_PIDS; do
+        kill -0 "$mpa_pid" 2>/dev/null || return 1
+    done
+    return 0
+}
+
+# mem_pressure_ready <timeout-seconds>
+# Wait until every client filled its memory. Returns 1 on timeout or when a
+# client exited before it was ready. Sets MEM_PRESSURE_READY_STATE to the
+# last ready count and memory levels, for the caller's FAIL text.
+mem_pressure_ready() {
+    MEM_PRESSURE_READY_STATE=""
+    mpr_start=$(get_monotonic_seconds)
+    mpr_deadline=$((mpr_start + $1))
+    mpr_tick=0
+    while :; do
+        mpr_n=0
+        for mpr_f in "$MEM_PRESSURE_DIR"/worker-*.ready; do
+            [ -e "$mpr_f" ] && mpr_n=$((mpr_n + 1))
+        done
+        # Progress on the console every second for the first 10 s, then
+        # every 5 s, so a reset or OOM during the fill still shows how far
+        # memory got.
+        MEM_PRESSURE_READY_STATE="t=$(($(get_monotonic_seconds) - mpr_start))s ready=$mpr_n/$MEM_PRESSURE_WORKERS MemAvailable=$(meminfo_kb MemAvailable 2>/dev/null) MemFree=$(meminfo_kb MemFree 2>/dev/null) CmaFree=$(meminfo_kb CmaFree 2>/dev/null) SwapFree=$(meminfo_kb SwapFree 2>/dev/null) kB"
+        if [ "$mpr_n" -ge "$MEM_PRESSURE_WORKERS" ] || [ "$mpr_tick" -lt 10 ] || [ $((mpr_tick % 5)) -eq 0 ]; then
+            log_info "[PRESSURE] $MEM_PRESSURE_READY_STATE"
+        fi
+        [ "$mpr_n" -ge "$MEM_PRESSURE_WORKERS" ] && return 0
+        if ! mem_pressure_alive; then
+            log_info "[PRESSURE] a memory client exited before it was ready, see $MEM_PRESSURE_DIR"
+            MEM_PRESSURE_READY_STATE="a client exited early, $MEM_PRESSURE_READY_STATE"
+            return 1
+        fi
+        [ "$(get_monotonic_seconds)" -lt "$mpr_deadline" ] || return 1
+        mpr_tick=$((mpr_tick + 1))
+        sleep 1
+    done
+}
+
+# mem_pressure_stop_budget <minimum-seconds>
+# Print the stop deadline for the clients of mem_pressure_start: the larger of
+# <minimum-seconds> and 3 x the slowest fill or complete verify pass any client
+# measured (worker-<n>.ready fill_ms, worker-<n>.pass max_pass_ms) plus 30 s,
+# bounded to 600 s. After the stop request a client finishes at most one
+# verify pass, so a slow CPU gets a deadline that fits its own measured speed.
+mem_pressure_stop_budget() {
+    mpb_ms=$(cat "$MEM_PRESSURE_DIR"/worker-*.ready "$MEM_PRESSURE_DIR"/worker-*.pass 2>/dev/null |
+        awk -F= '$1 == "fill_ms" || $1 == "max_pass_ms" { if ($2 + 0 > m) m = $2 + 0 } END { print m + 0 }')
+    mpb_s=$((3 * (mpb_ms + 999) / 1000 + 30))
+    [ "$mpb_s" -le 600 ] || mpb_s=600
+    [ "$mpb_s" -ge "$1" ] || mpb_s=$1
+    printf '%s %s\n' "$mpb_s" "$mpb_ms"
+}
+
+# mem_pressure_stop <minimum-timeout-seconds>
+# Ask the clients to verify and exit, wait for each of them at most the
+# mem_pressure_stop_budget deadline in total and print one line per client
+# that did not report an intact read-back ("worker <n>: <result or exit
+# status>"). A client still running near the deadline has its state recorded
+# (mem_pressure_record_stuck) before wait_pids_bounded stops it with exit
+# status 124; its line says so and gives the recorded state. Sets
+# MEM_PRESSURE_STOP_BUDGET and MEM_PRESSURE_SLOWEST_MS for
+# mem_pressure_report. Returns 1 when any client failed, 0 when all were
+# intact or none was started.
+mem_pressure_stop() {
+    [ -n "${MEM_PRESSURE_PIDS:-}" ] || return 0
+    : >"$MEM_PRESSURE_DIR/stop"
+    rm -f "$MEM_PRESSURE_DIR"/stuck-*.txt
+    read -r MEM_PRESSURE_STOP_BUDGET MEM_PRESSURE_SLOWEST_MS <<EOF
+$(mem_pressure_stop_budget "$1")
+EOF
+    mpt_budget=$MEM_PRESSURE_STOP_BUDGET
+    # Wait most of the budget here, so that a client that has not exited can
+    # be recorded before wait_pids_bounded stops it.
+    mpt_grace=$((mpt_budget > 4 ? mpt_budget - 3 : mpt_budget))
+    mpt_deadline=$(($(get_monotonic_seconds) + mpt_grace))
+    while :; do
+        mpt_late=0
+        for mpt_pid in $MEM_PRESSURE_PIDS; do
+            kill -0 "$mpt_pid" 2>/dev/null && mpt_late=1
+        done
+        [ "$mpt_late" -eq 1 ] || break
+        if [ "$(get_monotonic_seconds)" -ge "$mpt_deadline" ]; then
+            mem_pressure_record_stuck
+            break
+        fi
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+    # shellcheck disable=SC2086 # One word per pid.
+    wait_pids_bounded $((mpt_budget - mpt_grace)) "$MEM_PRESSURE_DIR/exit-status" $MEM_PRESSURE_PIDS
+    MEM_PRESSURE_PIDS=""
+    mpt_bad=0
+    mpt_i=0
+    while read -r _mpt_pid mpt_rc; do
+        mpt_i=$((mpt_i + 1))
+        mpt_res=$(cat "$MEM_PRESSURE_DIR/worker-$mpt_i.res" 2>/dev/null)
+        case "$mpt_rc:$mpt_res" in
+            0:ok*) ;;
+            124:)
+                mpt_state=$(sed -n 's/^summary //p' "$MEM_PRESSURE_DIR/stuck-$mpt_i.txt" 2>/dev/null)
+                printf 'worker %s: still running at the %s s stop deadline (slowest measured fill or verify pass %s ms; %s)\n' \
+                    "$mpt_i" "$mpt_budget" "$MEM_PRESSURE_SLOWEST_MS" "${mpt_state:-state not recorded}"
+                mpt_bad=1
+                ;;
+            *)
+                printf 'worker %s: exit %s, %s\n' "$mpt_i" "$mpt_rc" "${mpt_res:-no result (killed or out of memory?)}"
+                mpt_bad=1
+                ;;
+        esac
+    done <"$MEM_PRESSURE_DIR/exit-status"
+    [ "$mpt_bad" -eq 0 ]
+}
+
+# mem_pressure_record_stuck
+# For every client of mem_pressure_start that still runs, write its process
+# state, kernel wait channel and kernel stack (root only) and the system
+# memory state to $MEM_PRESSURE_DIR/stuck-<n>.txt, for mem_pressure_report.
+# shellcheck disable=SC2317
+mem_pressure_record_stuck() {
+    mprs_i=0
+    for mprs_pid in $MEM_PRESSURE_PIDS; do
+        mprs_i=$((mprs_i + 1))
+        kill -0 "$mprs_pid" 2>/dev/null || continue
+        {
+            # /proc/<pid>/stat after the comm field: $1 state, $12 utime,
+            # $37 processor (fields 3, 14 and 39).
+            awk -v hz="$(getconf CLK_TCK 2>/dev/null || printf '100')" '{
+                sub(/^.*\) /, "")
+                printf "summary State=%s utime=%.1fs last_cpu=%s\n", $1, $12 / (hz > 0 ? hz : 100), $37
+            }' "/proc/$mprs_pid/stat" 2>/dev/null
+            printf 'pid %s still running at the stop deadline\n' "$mprs_pid"
+            grep -E '^(State|VmRSS|VmSwap|Threads|voluntary_ctxt_switches|nonvoluntary_ctxt_switches):' \
+                "/proc/$mprs_pid/status" 2>/dev/null
+            for mprs_task in "/proc/$mprs_pid"/task/*; do
+                [ -d "$mprs_task" ] || continue
+                printf 'task %s state=%s wchan=%s\n' "${mprs_task##*/}" \
+                    "$(awk '{ print $3 }' "$mprs_task/stat" 2>/dev/null)" "$(cat "$mprs_task/wchan" 2>/dev/null)"
+                sed 's/^/  stack: /' "$mprs_task/stack" 2>/dev/null
+            done
+            grep -E '^(MemAvailable|MemFree|SwapFree|Dirty|Writeback|CmaFree):' /proc/meminfo 2>/dev/null
+            grep -E '^(some|full) ' /proc/pressure/memory 2>/dev/null | sed 's/^/memory pressure /'
+        } >"$MEM_PRESSURE_DIR/stuck-$mprs_i.txt" 2>&1
+    done
+    return 0
+}
+
+# mem_pressure_report
+# Log each client's exit status and read-back result from the last
+# mem_pressure_stop on the console. For a client that did not report an
+# intact read-back, also log the end of its own log and, when it had to be
+# stopped, its recorded process state. Prints nothing to stdout for callers.
+mem_pressure_report() {
+    [ -n "${MEM_PRESSURE_DIR:-}" ] && [ -r "$MEM_PRESSURE_DIR/exit-status" ] || return 0
+    log_info "[PRESSURE] stop deadline ${MEM_PRESSURE_STOP_BUDGET:-?} s, slowest measured fill or verify pass ${MEM_PRESSURE_SLOWEST_MS:-?} ms"
+    mpp_i=0
+    while read -r _mpp_pid mpp_rc; do
+        mpp_i=$((mpp_i + 1))
+        mpp_res=$(cat "$MEM_PRESSURE_DIR/worker-$mpp_i.res" 2>/dev/null)
+        log_info "[PRESSURE] worker $mpp_i: exit $mpp_rc, ${mpp_res:-no result}"
+        case "$mpp_rc:$mpp_res" in
+            0:ok*) ;;
+            *)
+                log_file_tail_with_label "worker-$mpp_i-log" "$MEM_PRESSURE_DIR/worker-$mpp_i.log" 20
+                log_file_with_label "worker-$mpp_i-stuck" "$MEM_PRESSURE_DIR/stuck-$mpp_i.txt" 80
+                ;;
+        esac
+    done <"$MEM_PRESSURE_DIR/exit-status"
+    return 0
+}
