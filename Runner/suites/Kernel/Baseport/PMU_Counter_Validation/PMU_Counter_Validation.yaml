@@ -1,0 +1,19 @@
+metadata:
+  name: PMU_Counter_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate the Arm PMU through perf_event_open: cycle and instruction counting, enabled/running time, disable, reset, re-enable, exclude_kernel, invalid type/pid-cpu/cpu errors and per-CPU counting on every online CPU"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  LOOPS: "2000000"
+  MIN_COUNT: "100000"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/PMU_Counter_Validation
+    - ./run.sh --loops "${LOOPS}" --min-count "${MIN_COUNT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh PMU_Counter_Validation.res || true
