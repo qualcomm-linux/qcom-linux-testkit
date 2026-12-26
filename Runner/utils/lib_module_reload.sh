@@ -2420,6 +2420,346 @@ mrv_qcom_gpu_validate_boot_mode() {
     return 1
 }
 
+# Report the boot-time setting of the msm skip_gpu parameter.
+#
+# Arguments:
+#   $1 - msm module name, default msm
+#
+# The kernel command line is checked first because modprobe appends its
+# options after modprobe.d options. modprobe.d files follow modprobe
+# precedence: /etc, /run, /usr/local/lib, /usr/lib, then /lib, the first file
+# with a given name hides later ones, and files apply in name order.
+#
+# Output: "<value> <source>" on one line, where value is 1, 0 or the raw
+# setting and source is "cmdline" or the modprobe.d file path.
+# Return: 0 when a setting is found, 1 otherwise.
+mrv_qcom_gpu_skip_gpu_setting() {
+    mqgsgs_msm="${1:-msm}"
+    mqgsgs_cmdline="${MRV_QCOM_GPU_CMDLINE_FILE:-/proc/cmdline}"
+    mqgsgs_dirs="${MRV_QCOM_GPU_MODPROBE_DIRS:-/etc/modprobe.d /run/modprobe.d /usr/local/lib/modprobe.d /usr/lib/modprobe.d /lib/modprobe.d}"
+    mqgsgs_value=""
+    mqgsgs_source=""
+
+    if [ -r "$mqgsgs_cmdline" ]; then
+        mqgsgs_value="$(
+            tr ' ' '\n' <"$mqgsgs_cmdline" 2>/dev/null |
+                sed -n "s/^${mqgsgs_msm}[.]skip_gpu=//p" |
+                tail -n 1
+        )"
+        [ -n "$mqgsgs_value" ] && mqgsgs_source="cmdline"
+    fi
+
+    if [ -z "$mqgsgs_source" ]; then
+        mqgsgs_seen=" "
+        mqgsgs_files=""
+
+        for mqgsgs_dir in $mqgsgs_dirs; do
+            for mqgsgs_file in "$mqgsgs_dir"/*.conf; do
+                [ -f "$mqgsgs_file" ] || continue
+
+                mqgsgs_base="${mqgsgs_file##*/}"
+                case "$mqgsgs_seen" in
+                    *" $mqgsgs_base "*)
+                        continue
+                        ;;
+                esac
+
+                mqgsgs_seen="${mqgsgs_seen}${mqgsgs_base} "
+                mqgsgs_files="${mqgsgs_files}${mqgsgs_base} ${mqgsgs_file}
+"
+            done
+        done
+
+        mqgsgs_found="$(
+            printf '%s' "$mqgsgs_files" |
+                sort |
+                while read -r mqgsgs_base mqgsgs_file; do
+                    [ -n "$mqgsgs_file" ] || continue
+
+                    mqgsgs_file_value="$(
+                        awk -v mod="$mqgsgs_msm" '
+                            $1 == "options" {
+                                name = $2
+                                gsub(/-/, "_", name)
+                                want = mod
+                                gsub(/-/, "_", want)
+                                if (name != want) {
+                                    next
+                                }
+                                for (i = 3; i <= NF; i++) {
+                                    if ($i ~ /^#/) {
+                                        break
+                                    }
+                                    if ($i ~ /^skip_gpu=/) {
+                                        found = substr($i, 10)
+                                    }
+                                }
+                            }
+                            END {
+                                if (found != "") {
+                                    print found
+                                }
+                            }
+                        ' "$mqgsgs_file" 2>/dev/null
+                    )"
+
+                    if [ -n "$mqgsgs_file_value" ]; then
+                        printf '%s %s\n' "$mqgsgs_file_value" "$mqgsgs_file"
+                    fi
+                done |
+                tail -n 1
+        )"
+
+        if [ -n "$mqgsgs_found" ]; then
+            mqgsgs_value="${mqgsgs_found%% *}"
+            mqgsgs_source="${mqgsgs_found#* }"
+        fi
+    fi
+
+    [ -n "$mqgsgs_source" ] || return 1
+
+    case "$mqgsgs_value" in
+        1|y|Y|on|ON|true)
+            mqgsgs_value=1
+            ;;
+        0|n|N|off|OFF|false)
+            mqgsgs_value=0
+            ;;
+    esac
+
+    printf '%s %s\n' "$mqgsgs_value" "$mqgsgs_source"
+    return 0
+}
+
+# Return success when a file was written during the current boot.
+#
+# Arguments:
+#   $1 - file path
+#
+# A "# boot_id=<id>" line in the file is authoritative when the kernel boot
+# ID is available, otherwise the file modification time is compared with the
+# boot time from /proc/stat.
+# Return: 0 when written during this boot, 1 when it predates this boot or
+# cannot be dated.
+mrv_file_written_this_boot() {
+    mfwtb_path="$1"
+    mfwtb_boot_id=""
+    mfwtb_file_boot_id=""
+
+    [ -f "$mfwtb_path" ] || return 1
+
+    if [ -r /proc/sys/kernel/random/boot_id ]; then
+        mfwtb_boot_id="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
+    fi
+
+    mfwtb_file_boot_id="$(sed -n 's/^#[[:space:]]*boot_id=//p' "$mfwtb_path" 2>/dev/null | sed -n '1p')"
+
+    if [ -n "$mfwtb_boot_id" ] && [ -n "$mfwtb_file_boot_id" ]; then
+        [ "$mfwtb_boot_id" = "$mfwtb_file_boot_id" ]
+        return $?
+    fi
+
+    mfwtb_btime="$(awk '$1 == "btime" { print $2 }' /proc/stat 2>/dev/null || true)"
+    mfwtb_mtime="$(stat -c %Y "$mfwtb_path" 2>/dev/null || true)"
+
+    case "$mfwtb_btime:$mfwtb_mtime" in
+        *[!0-9:]*|:*|*:)
+            return 1
+            ;;
+    esac
+
+    [ "$mfwtb_mtime" -ge "$mfwtb_btime" ]
+}
+
+# Select KGSL GPU ownership for the next boot on a kernel that ships the KGSL
+# module in-tree.
+#
+# Arguments:
+#   $1 - in-tree KGSL module path, recorded in the written policy
+#   $2 - KGSL module name, default msm_kgsl
+#   $3 - msm module name, default msm
+#
+# Without an existing skip_gpu setting, writes MRV_QCOM_GPU_KGSL_MODPROBE_CONF
+# (default /etc/modprobe.d/qcom-testkit-kgsl.conf) with "options msm
+# skip_gpu=1" and "softdep msm post: <kgsl module>", writes a kgsl-3d0 udev
+# access rule when no rule grants it, and refreshes the initramfs when it
+# contains msm. An existing setting is never overridden.
+#
+# Sets MRV_QCOM_GPU_KGSL_POLICY_SOURCE (cmdline or file) and
+# MRV_QCOM_GPU_KGSL_POLICY_VALUE (configured skip_gpu value).
+#
+# Return values:
+#   0 - KGSL is configured for the next boot, reboot required
+#   1 - preparation failed, details logged
+#   2 - an existing setting keeps msm skip_gpu disabled, not overridden
+#   3 - a KGSL setting was already active at boot, but KGSL does not own the GPU
+mrv_qcom_gpu_select_kgsl_boot() {
+    mqgskb_path="${1:-unknown}"
+    mqgskb_kgsl_module="${2:-msm_kgsl}"
+    mqgskb_msm_module="${3:-msm}"
+    mqgskb_kernel="$(uname -r 2>/dev/null || true)"
+    mqgskb_conf="${MRV_QCOM_GPU_KGSL_MODPROBE_CONF:-/etc/modprobe.d/qcom-testkit-kgsl.conf}"
+    mqgskb_rule="${MRV_QCOM_GPU_KGSL_UDEV_RULE:-/etc/udev/rules.d/60-qcom-testkit-kgsl.rules}"
+    mqgskb_rule_dirs="${MRV_QCOM_GPU_UDEV_RULE_DIRS:-/etc/udev/rules.d /run/udev/rules.d /usr/lib/udev/rules.d /lib/udev/rules.d}"
+    mqgskb_boot_id=""
+    mqgskb_setting=""
+
+    MRV_QCOM_GPU_KGSL_POLICY_SOURCE=""
+    MRV_QCOM_GPU_KGSL_POLICY_VALUE=""
+
+    mqgskb_setting="$(mrv_qcom_gpu_skip_gpu_setting "$mqgskb_msm_module" 2>/dev/null || true)"
+
+    if [ -n "$mqgskb_setting" ]; then
+        MRV_QCOM_GPU_KGSL_POLICY_VALUE="${mqgskb_setting%% *}"
+        MRV_QCOM_GPU_KGSL_POLICY_SOURCE="${mqgskb_setting#* }"
+
+        log_info "Existing $mqgskb_msm_module skip_gpu setting, value=$MRV_QCOM_GPU_KGSL_POLICY_VALUE source=$MRV_QCOM_GPU_KGSL_POLICY_SOURCE"
+
+        if [ "$MRV_QCOM_GPU_KGSL_POLICY_VALUE" != "1" ]; then
+            return 2
+        fi
+
+        if [ "$MRV_QCOM_GPU_KGSL_POLICY_SOURCE" != "cmdline" ] &&
+           mrv_file_written_this_boot "$MRV_QCOM_GPU_KGSL_POLICY_SOURCE"; then
+            log_info "KGSL boot policy was written during this boot, reboot still pending: $MRV_QCOM_GPU_KGSL_POLICY_SOURCE"
+            return 0
+        fi
+
+        return 3
+    fi
+
+    if mrv_module_builtin "$mqgskb_msm_module"; then
+        log_error "$mqgskb_msm_module is built into kernel $mqgskb_kernel, modprobe.d cannot set skip_gpu. Add $mqgskb_msm_module.skip_gpu=1 to the kernel command line"
+        return 1
+    fi
+
+    if [ -r /proc/sys/kernel/random/boot_id ]; then
+        mqgskb_boot_id="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
+    fi
+
+    if ! mkdir -p "$(dirname "$mqgskb_conf")" ||
+       ! {
+           printf '%s\n' \
+               "# Written by qcom-linux-testkit for KGSL overlay validation." \
+               "# Kernel $mqgskb_kernel ships $mqgskb_kgsl_module in-tree at $mqgskb_path." \
+               "# KGSL owns the Adreno GPU instead of msm/freedreno from the next boot." \
+               "# To restore msm GPU ownership, remove this file, refresh the initramfs" \
+               "# and reboot, or run the graphics suite with --base, which removes it." \
+               "# boot_id=$mqgskb_boot_id" \
+               "options $mqgskb_msm_module skip_gpu=1" \
+               "softdep $mqgskb_msm_module post: $mqgskb_kgsl_module"
+       } >"$mqgskb_conf.tmp.$$" ||
+       ! mv -f "$mqgskb_conf.tmp.$$" "$mqgskb_conf"; then
+        rm -f "$mqgskb_conf.tmp.$$" 2>/dev/null || true
+        log_error "Failed to write KGSL boot policy: $mqgskb_conf"
+        return 1
+    fi
+
+    MRV_QCOM_GPU_KGSL_POLICY_SOURCE="$mqgskb_conf"
+    MRV_QCOM_GPU_KGSL_POLICY_VALUE=1
+    log_pass "Wrote KGSL boot policy: $mqgskb_conf ($mqgskb_msm_module skip_gpu=1, softdep post: $mqgskb_kgsl_module)"
+
+    mqgskb_existing_rule=""
+    mqgskb_wrote_rule=0
+    for mqgskb_dir in $mqgskb_rule_dirs; do
+        for mqgskb_file in "$mqgskb_dir"/*.rules; do
+            [ -f "$mqgskb_file" ] || continue
+
+            if grep -Eq '(KERNEL|SUBSYSTEM)=="kgsl[^"]*".*(GROUP|MODE)=' "$mqgskb_file" 2>/dev/null; then
+                mqgskb_existing_rule="$mqgskb_file"
+                break 2
+            fi
+        done
+    done
+
+    if [ -n "$mqgskb_existing_rule" ]; then
+        log_info "Existing udev rule grants KGSL device access: $mqgskb_existing_rule"
+    elif ! mkdir -p "$(dirname "$mqgskb_rule")" ||
+         ! printf '%s\n' \
+             "# Written by qcom-linux-testkit for KGSL overlay validation." \
+             "# Grants the video group access to the KGSL GPU node. Remove this file" \
+             "# to drop the rule." \
+             'ACTION=="add", SUBSYSTEM=="kgsl", KERNEL=="kgsl-3d0", OWNER="root", GROUP="video", MODE="0660"' \
+             >"$mqgskb_rule"; then
+        log_error "Failed to write KGSL udev rule: $mqgskb_rule"
+        mrv_qcom_gpu_rollback_kgsl_boot "$mqgskb_conf" "$mqgskb_rule" 1
+        return 1
+    else
+        mqgskb_wrote_rule=1
+        log_pass "Wrote KGSL udev access rule: $mqgskb_rule"
+    fi
+
+    mqgskb_initrd=""
+    mqgskb_list=""
+    mqgskb_list_tool=""
+
+    if command -v lsinitramfs >/dev/null 2>&1; then
+        mqgskb_initrd="/boot/initrd.img-$mqgskb_kernel"
+        mqgskb_list_tool="lsinitramfs"
+    elif command -v lsinitrd >/dev/null 2>&1; then
+        mqgskb_initrd="/boot/initramfs-$mqgskb_kernel.img"
+        mqgskb_list_tool="lsinitrd"
+    fi
+
+    if [ -z "$mqgskb_list_tool" ] || [ ! -r "$mqgskb_initrd" ]; then
+        log_info "Initramfs refresh skipped, no readable initramfs listing for kernel $mqgskb_kernel"
+        return 0
+    fi
+
+    if ! mqgskb_list="$("$mqgskb_list_tool" "$mqgskb_initrd" 2>/dev/null)"; then
+        log_error "Failed to list initramfs $mqgskb_initrd with $mqgskb_list_tool"
+        mrv_qcom_gpu_rollback_kgsl_boot "$mqgskb_conf" "$mqgskb_rule" "$mqgskb_wrote_rule"
+        return 1
+    fi
+
+    if ! printf '%s\n' "$mqgskb_list" |
+        grep -Eq "(^|/)${mqgskb_msm_module}[.]ko([.][a-z0-9]+)?$"; then
+        log_info "Initramfs refresh skipped, $mqgskb_initrd does not contain $mqgskb_msm_module"
+        return 0
+    fi
+
+    log_info "Refreshing initramfs for kernel $mqgskb_kernel, it loads $mqgskb_msm_module"
+
+    if [ "$mqgskb_list_tool" = "lsinitramfs" ]; then
+        if ! update-initramfs -u -k "$mqgskb_kernel"; then
+            log_error "Failed to refresh initramfs for $mqgskb_kernel"
+            mrv_qcom_gpu_rollback_kgsl_boot "$mqgskb_conf" "$mqgskb_rule" "$mqgskb_wrote_rule"
+            return 1
+        fi
+    elif ! dracut -f "$mqgskb_initrd" "$mqgskb_kernel"; then
+        log_error "Failed to refresh initramfs for $mqgskb_kernel"
+        mrv_qcom_gpu_rollback_kgsl_boot "$mqgskb_conf" "$mqgskb_rule" "$mqgskb_wrote_rule"
+        return 1
+    fi
+
+    return 0
+}
+
+# Remove a KGSL boot policy that mrv_qcom_gpu_select_kgsl_boot wrote before a
+# later preparation step failed, so the next run retries the full preparation.
+#
+# Arguments:
+#   $1 - modprobe policy file
+#   $2 - udev rule file
+#   $3 - 1 when the udev rule was written by this preparation
+mrv_qcom_gpu_rollback_kgsl_boot() {
+    mqgrkb_conf="$1"
+    mqgrkb_rule="$2"
+    mqgrkb_wrote_rule="${3:-0}"
+
+    if [ -n "$mqgrkb_conf" ] && ! rm -f "$mqgrkb_conf"; then
+        log_warn "Failed to remove incomplete KGSL boot policy: $mqgrkb_conf"
+    fi
+
+    if [ "$mqgrkb_wrote_rule" = "1" ] && [ -n "$mqgrkb_rule" ] &&
+       ! rm -f "$mqgrkb_rule"; then
+        log_warn "Failed to remove incomplete KGSL udev rule: $mqgrkb_rule"
+    fi
+
+    MRV_QCOM_GPU_KGSL_POLICY_SOURCE=""
+    MRV_QCOM_GPU_KGSL_POLICY_VALUE=""
+}
+
 # Remove stale KGSL boot policy after kgsl-dkms has been removed and rebuild
 # the boot metadata that can retain msm skip_gpu=1 or msm_kgsl.
 #
@@ -2452,8 +2792,11 @@ mrv_qcom_gpu_cleanup_kgsl_boot_artifacts() {
         fi
     fi
  
-    # Remove only known KGSL-specific configuration files.
+    # Remove only known KGSL-specific configuration files, including the
+    # policy written by mrv_qcom_gpu_select_kgsl_boot for in-tree KGSL.
     for mqgc_path in \
+        "${MRV_QCOM_GPU_KGSL_MODPROBE_CONF:-/etc/modprobe.d/qcom-testkit-kgsl.conf}" \
+        "${MRV_QCOM_GPU_KGSL_UDEV_RULE:-/etc/udev/rules.d/60-qcom-testkit-kgsl.rules}" \
         /etc/modprobe.d/kgsl-dkms.conf \
         /usr/lib/modprobe.d/kgsl-dkms.conf \
         /lib/modprobe.d/kgsl-dkms.conf \

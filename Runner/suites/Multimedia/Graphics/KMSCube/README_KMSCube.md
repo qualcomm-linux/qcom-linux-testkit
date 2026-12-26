@@ -331,3 +331,11 @@ When the requested GPU stack has been installed but the running kernel still
 uses the opposite `msm.skip_gpu` policy, the suite reports SKIP with a reboot
 requirement. For example, overlay mode with `msm skip_gpu=N` requires a reboot
 before KGSL and `/dev/kgsl-3d0` can be validated.
+
+When the running kernel ships `msm_kgsl` in-tree, for example Ubuntu
+`7.0.0-1019-qcom` and later, overlay mode does not install `kgsl-dkms`. It
+writes `/etc/modprobe.d/qcom-testkit-kgsl.conf` (`options msm skip_gpu=1`),
+refreshes the initramfs when it loads `msm`, and reports SKIP asking for one
+reboot. An existing `msm skip_gpu` setting is not overridden, and base mode
+removes the Testkit file. Package recovery reports FAIL, without changing
+packages, when an apt transaction would remove the running kernel.
