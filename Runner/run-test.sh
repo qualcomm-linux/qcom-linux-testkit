@@ -134,8 +134,12 @@ print_usage() {
 Usage:
   "${0##*/}" all
   "${0##*/}" <testcase_name> [arg1 arg2 ...]
+  "${0##*/}" <suite path under suites/> [arg1 arg2 ...]
 
 Notes:
+  - A name selects the first suite directory of that name with a run.sh. When
+    several directories share a name, give the path, for example
+    Multimedia/GSTreamer/AI_ML.
   - Extra args are forwarded only when a single <testcase_name> is specified.
   - 'all' runs every test and does not accept additional args.
   - Each test captures stdout/stderr next to its .res file as:
