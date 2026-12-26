@@ -287,7 +287,7 @@ KPI="$OUT_DIR/kpi.tsv"
 printf 'metric\tunit\tsamples\tmedian\tmin\tmax\n' >"$KPI"
 printf 'sink\tsample\tworkload\tbytes\twindow_us\tkbps\n' >"$OUT_DIR/samples.tsv"
 printf 'sink\tcapacity\tworkload\tnote\n' >"$OUT_DIR/sinks.tsv"
-discarded=0
+discarded_all=0
 
 # Every online CPU stays out of power-down idle for all captures, so the TMC
 # ready timeouts the maintainers attribute to trace throughput
@@ -328,6 +328,8 @@ for sink in $SINKS; do
     run=0
     sink_ok=1
     full=0
+    nfull=0
+    discarded=0
     while [ "$meas" -lt "$SAMPLES" ]; do
         run=$((run + 1))
         cap="$OUT_DIR/$sink-$run"
@@ -351,31 +353,29 @@ for sink in $SINKS; do
         id=$(awk 'NR == 1 { print $2 }' "$cap/sources.txt")
         # A wrapped buffer holds only its capacity, not the bytes traced.
         if [ "$capacity" -gt 0 ] && [ "$bytes" -ge "$capacity" ]; then
-            if [ "$full" -eq 0 ] && [ "$meas" -eq 0 ] && [ "$loops" -gt 100 ]; then
+            if [ "$full" -eq 0 ] && [ "$loops" -gt 100 ]; then
+                # Measure again from the warm-up with a smaller workload.
                 rm -f "$cap/$sink.bin"
                 window -
                 loops=$((loops / 4))
                 [ "$loops" -ge 100 ] || loops=100
-                log_info "$sink filled its $capacity-byte buffer, reducing the workload to $loops iterations"
+                log_info "$sink filled its $capacity-byte buffer, reducing the workload to $loops iterations and starting its warm-up again"
+                : >"$OUT_DIR/$sink-bytes.txt"
+                : >"$OUT_DIR/$sink-kbps.txt"
                 warm=0
+                meas=0
                 continue
-            fi
-            if [ "$full" -eq 0 ] && [ "$meas" -eq 0 ]; then
-                # The buffer fills within the minimum workload: every
-                # sample is then a full buffer, which bounds the
-                # throughput from below by capacity over the window.
-                full=1
-                note="lower bound"
-                warm=0
-                log_info "$sink fills its $capacity-byte buffer within $loops workload iterations, measuring a lower bound of its throughput from full-buffer captures"
             fi
             if [ "$full" -eq 0 ]; then
-                rm -f "$cap/$sink.bin"
-                window -
-                discarded=$((discarded + 1))
-                log_warn "Capture $run into $sink discarded: it filled the $capacity-byte buffer"
-                [ "$discarded" -le $((SAMPLES * 2)) ] || break
-                continue
+                # The buffer fills within the minimum workload, always or
+                # only in some captures (a capture size close to a small
+                # ETF): a full buffer bounds the throughput from below by
+                # capacity over the window, and a capture that does not
+                # fill it measures the throughput exactly, which is also a
+                # lower bound. Samples already measured are kept.
+                full=1
+                note="lower bound"
+                log_info "$sink fills its $capacity-byte buffer within $loops workload iterations, measuring a lower bound of its throughput"
             fi
             if ! verify_tail "$cap/$sink.bin" "$id" "Full capture $run into $sink"; then
                 window 0
@@ -383,13 +383,6 @@ for sink in $SINKS; do
                 break
             fi
             rm -f "$cap/$sink.bin"
-        elif [ "$full" -eq 1 ]; then
-            rm -f "$cap/$sink.bin"
-            window -
-            discarded=$((discarded + 1))
-            log_warn "Capture $run into $sink discarded: $bytes bytes did not fill the $capacity-byte buffer in lower-bound mode"
-            [ "$discarded" -le $((SAMPLES * 2)) ] || break
-            continue
         else
             if ! verify_head "$cap/$sink.bin" "$id" "Capture $run into $sink"; then
                 window 0
@@ -407,11 +400,15 @@ for sink in $SINKS; do
         if ! win=$(clock_ns_interval "$c0" "$c1" "$u0" "$u1") || [ "$win" -le 0 ]; then
             window 1
             discarded=$((discarded + 1))
+            discarded_all=$((discarded_all + 1))
             log_warn "Capture $run into $sink discarded: the wall clock moved differently from /proc/uptime (clock step)"
             [ "$discarded" -le $((SAMPLES * 2)) ] || break
             continue
         fi
         meas=$((meas + 1))
+        if [ "$capacity" -gt 0 ] && [ "$bytes" -ge "$capacity" ]; then
+            nfull=$((nfull + 1))
+        fi
         kbps=$(awk -v b="$bytes" -v w="$win" 'BEGIN { printf "%.1f", b / 1024 / (w / 1000000000) }')
         window 1 "$(awk -v b="$bytes" -v w="$win" 'BEGIN { printf "%.0f", b / (w / 1000000000) }')"
         printf '%s\t%d\t%d\t%d\t%.0f\t%s\n' "$sink" "$meas" "$loops" "$bytes" "$(awk -v w="$win" 'BEGIN { print w / 1000 }')" "$kbps" >>"$OUT_DIR/samples.tsv"
@@ -428,7 +425,7 @@ for sink in $SINKS; do
             test_result_record FAIL "Fewer than 3 valid full-buffer samples into $sink ($discarded discarded so far), see $OUT_DIR/samples.tsv"
             continue
         fi
-        test_result_record PASS "$SOURCE into $sink: every one of $n captures at $loops workload iterations filled the $capacity-byte buffer with $SOURCE trace, throughput into $sink is at least $(median_of "$KPI" "$sink throughput-lower-bound") KiB/s (median capacity over capture window)"
+        test_result_record PASS "$SOURCE into $sink: $n captures at $loops workload iterations, $nfull of them filling the $capacity-byte buffer, all with $SOURCE trace, throughput into $sink is at least $(median_of "$KPI" "$sink throughput-lower-bound") KiB/s (median capacity over capture window)"
         continue
     fi
     kpi_row "$sink capture-bytes" bytes "$OUT_DIR/$sink-bytes.txt"
@@ -453,6 +450,7 @@ done
 # it within half of the timeout.
 if [ "$FILL_SAMPLES" -gt 0 ]; then
     for sink in $SINKS; do
+        discarded=0
         sdir="$CS_ROOT/$sink"
         [ -e "$sdir/buf_modes_available" ] || continue
         med=$(median_of "$KPI" "$sink throughput")
@@ -550,6 +548,7 @@ if [ "$FILL_SAMPLES" -gt 0 ]; then
             read -r c0 c1 u0 u1 <"$fdir/fill.txt" || c0=""
             if ! fill=$(clock_ns_interval "$c0" "$c1" "$u0" "$u1") || [ "$fill" -le 0 ]; then
                 discarded=$((discarded + 1))
+                discarded_all=$((discarded_all + 1))
                 log_warn "Fill sample $s of $sink discarded: the wall clock moved differently from /proc/uptime (clock step)"
                 continue
             fi
@@ -584,7 +583,7 @@ if [ "$FILL_SAMPLES" -gt 0 ]; then
     done
 fi
 
-log_info "Provenance: kernel $(uname -r), source $SOURCE (CPU $(awk -v n="$SOURCE" '$1 == n { print $2 }' "$OUT_DIR/cpu-sources.txt")), clock $(date +%s%N 2>/dev/null | grep -q '^[0-9]*$' && printf 'date +%%s%%N' || printf '/proc/uptime'), $WARMUP warm-up captures per sink, $discarded samples discarded"
+log_info "Provenance: kernel $(uname -r), source $SOURCE (CPU $(awk -v n="$SOURCE" '$1 == n { print $2 }' "$OUT_DIR/cpu-sources.txt")), clock $(date +%s%N 2>/dev/null | grep -q '^[0-9]*$' && printf 'date +%%s%%N' || printf '/proc/uptime'), $WARMUP warm-up captures per sink, $discarded_all samples discarded"
 log_info "Sinks (capacity bytes, workload iterations):"
 while IFS= read -r row; do
     log_info "  $row"

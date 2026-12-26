@@ -1,0 +1,19 @@
+metadata:
+  name: TPDA-Control-Interface
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of the TPDA sysfs control interface on one TPDM to TPDA route: trigger and channel options store booleans and reject non-numeric input, syncr_count rejects values above 4095, flush requests and SYNC registers are refused while the TPDA is idle, SYNC mode and count set before enable are programmed on enable (count 0 as the maximum), global and port flush requests complete while enabled, and TPDM test data still reaches the sink with every option set; settings are restored and the CoreSight kernel log stays clean"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  TPDM: null
+  SYNC_COUNT: "256"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TPDA-Control-Interface
+    - ./run.sh --sync-count "${SYNC_COUNT}" ${TPDM:+--tpdm "$TPDM"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TPDA-Control-Interface.res || true

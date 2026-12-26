@@ -137,25 +137,34 @@ coresight_find_pair() (
 )
 
 # coresight_write <attribute> <value>
-# Write/read back an enable flag. No stdout, return nonzero on failure.
+# Write/read back an enable flag. No stdout, return nonzero on failure. With
+# CORESIGHT_WRITE_LOG=1 each write is logged to stderr with its status, the
+# kernel's error and the value read back, so a console log shows every step.
 coresight_write() (
     cs_attribute="$1"
     cs_setting="$2"
+    cs_status=0
+    cs_err=""
     case "$cs_attribute" in
         */enable_sink)
             cs_component=${cs_attribute%/*}
             CS_BASE=${cs_component%/*}
             if [ "$cs_setting" = 1 ]; then
-                cs_enable_sink "${cs_component##*/}" || exit 1
+                cs_err=$(cs_enable_sink "${cs_component##*/}" 2>&1) || cs_status=1
             else
-                cs_disable_sink "${cs_component##*/}" || exit 1
+                cs_err=$(cs_disable_sink "${cs_component##*/}" 2>&1) || cs_status=1
             fi
             ;;
         *)
-            printf '%s\n' "$cs_setting" >"$cs_attribute" || exit 1
+            cs_err=$( (printf '%s\n' "$cs_setting" >"$cs_attribute") 2>&1) || cs_status=1
             ;;
     esac
-    [ "$(cat "$cs_attribute")" = "$cs_setting" ]
+    cs_read=$(cat "$cs_attribute" 2>/dev/null) || cs_read=unreadable
+    if [ "${CORESIGHT_WRITE_LOG:-0}" = 1 ]; then
+        cs_err=$(printf '%s\n' "$cs_err" | sed '$!d; s/.*: //')
+        log_info "[sysfs] ${cs_attribute#/sys/bus/coresight/devices/} <- $cs_setting: status $cs_status${cs_err:+ ($cs_err)}, reads back $cs_read" >&2
+    fi
+    [ "$cs_status" -eq 0 ] && [ "$cs_read" = "$cs_setting" ]
 )
 
 # coresight_restore
@@ -455,6 +464,130 @@ coresight_tpdm_capture() (
     }
     echo "Captured $(wc -c <"$cs_out/trace.bin") bytes, raw trace retained at $cs_out/trace.bin"
 )
+
+# coresight_tpdm_grown_id <sysfs-root> <dev-root> <tpdm-dir> <sink-dir> <outdir> <min-bytes>
+# Find the trace ID that carries a TPDM's integration-test data through
+# <sink-dir> on a route that does not export it, such as one through a TPDA.
+# A control capture with no integration_test writes goes to
+# <outdir>/control, then test captures with value 1 (64-bit) and, when that
+# delivers nothing, value 2 (32-bit) go to <outdir>/value<N>. The test data
+# is the one trace ID that grew by at least <min-bytes> over the control.
+# Print "<value> <id> <test-bytes> <control-bytes>". Capture logs and the
+# per-value result are kept in <outdir>. Return 0 when exactly one ID grew,
+# 3 when none or several did (summary in <outdir>/tried.txt), 4 when the
+# route is busy and 1 when a capture failed (reason in <outdir>/reason.txt).
+coresight_tpdm_grown_id() {
+    ctgi_out=$5
+    mkdir -p "$ctgi_out/control" || return 1
+    : >"$ctgi_out/tried.txt"
+    coresight_tpdm_capture "$1" "$2" "$3" "$4" "$ctgi_out/control" 0 >"$ctgi_out/control.log" 2>&1
+    ctgi_rc=$?
+    case "$ctgi_rc" in
+        0) ;;
+        4) return 4 ;;
+        *)
+            printf 'control capture through %s failed: %s\n' "${4##*/}" "$(tail -n 1 "$ctgi_out/control.log")" >"$ctgi_out/reason.txt"
+            return 1
+            ;;
+    esac
+    coresight_frame_id_bytes "$ctgi_out/control/trace.bin" >"$ctgi_out/control/trace-ids.txt"
+    for ctgi_mode in 1 2; do
+        ctgi_dir="$ctgi_out/value$ctgi_mode"
+        mkdir -p "$ctgi_dir" || return 1
+        if ! coresight_tpdm_capture "$1" "$2" "$3" "$4" "$ctgi_dir" "" "$ctgi_mode" >"$ctgi_dir/capture.log" 2>&1; then
+            printf 'integration_test=%s capture through %s failed: %s\n' "$ctgi_mode" "${4##*/}" "$(tail -n 1 "$ctgi_dir/capture.log")" >"$ctgi_out/reason.txt"
+            return 1
+        fi
+        coresight_frame_id_bytes "$ctgi_dir/trace.bin" >"$ctgi_dir/trace-ids.txt"
+        coresight_grown_ids "$ctgi_out/control/trace-ids.txt" "$ctgi_dir/trace-ids.txt" "$6" >"$ctgi_dir/grown-ids.txt"
+        ctgi_n=$(awk 'END { print NR }' "$ctgi_dir/grown-ids.txt")
+        if [ "$ctgi_n" -eq 1 ]; then
+            read -r ctgi_id ctgi_test ctgi_ctl <"$ctgi_dir/grown-ids.txt"
+            printf '%s %s %s %s\n' "$ctgi_mode" "$ctgi_id" "$ctgi_test" "$ctgi_ctl"
+            return 0
+        fi
+        printf 'integration_test=%s: %s IDs grew (IDs seen: %s; control: %s)\n' "$ctgi_mode" "$ctgi_n" \
+            "$(tr '\n' ';' <"$ctgi_dir/trace-ids.txt")" "$(tr '\n' ';' <"$ctgi_out/control/trace-ids.txt")" \
+            >>"$ctgi_out/tried.txt"
+    done
+    return 3
+}
+
+# coresight_module_load <module> <config-symbol> <reason-file>
+# Load a CoreSight driver module that is built as a module (or whose build
+# is unknown) and not loaded yet, so devices it drives register on the bus,
+# through kernel_module_ensure_loaded. Modules this call loaded are appended
+# to CORESIGHT_LOADED_MODULES for coresight_module_unload, so call it in the
+# current shell, not in a command substitution. A module already present in
+# /sys/module is left alone. Writes the reason to <reason-file> when loading
+# fails and empties it otherwise. Return 0 when the module is loaded, built
+# in or already present, 1 otherwise.
+coresight_module_load() {
+    : >"$3"
+    cml_sys=$(printf '%s' "$1" | tr '-' '_')
+    [ ! -d "/sys/module/$cml_sys" ] || return 0
+    cml_cfg=$(kernel_config_state "$2" 2>/dev/null || printf 'unknown\n')
+    if ! kernel_module_ensure_loaded "$1" "$cml_cfg" "$3.modprobe"; then
+        printf '%s (%s=%s)\n' "${KERNEL_MODULE_REASON:-loading $1 failed}" "$2" "$cml_cfg" >"$3"
+        rm -f "$3.modprobe"
+        return 1
+    fi
+    rm -f "$3.modprobe"
+    [ "$KERNEL_MODULE_LOADED" != 1 ] || CORESIGHT_LOADED_MODULES="${CORESIGHT_LOADED_MODULES:-} $1"
+    return 0
+}
+
+# coresight_module_unload
+# Unload the modules coresight_module_load loaded, newest first. Return 1
+# when one is still in use.
+coresight_module_unload() {
+    cmu_rc=0
+    cmu_rev=""
+    for cmu_m in ${CORESIGHT_LOADED_MODULES:-}; do
+        cmu_rev="$cmu_m $cmu_rev"
+    done
+    CORESIGHT_LOADED_MODULES=""
+    for cmu_m in $cmu_rev; do
+        modprobe -r "$cmu_m" >/dev/null 2>&1 || cmu_rc=1
+    done
+    return "$cmu_rc"
+}
+
+# coresight_log_tpdm_grown <label> <outdir>
+# Log the evidence of a coresight_tpdm_grown_id run: each capture's log,
+# its byte count per trace ID, a bounded hexdump of each test capture, the
+# grown IDs and the failure summary.
+coresight_log_tpdm_grown() {
+    for cltg_run in control value1 value2; do
+        cltg_dir="$2/$cltg_run"
+        [ -d "$cltg_dir" ] || continue
+        cltg_log="$cltg_dir/capture.log"
+        [ "$cltg_run" != control ] || cltg_log="$2/control.log"
+        log_file_with_label "$1 $cltg_run" "$cltg_log" 20
+        [ ! -f "$cltg_dir/trace-ids.txt" ] || coresight_log_ids "$1 $cltg_run ids (id bytes)" "$cltg_dir/trace-ids.txt"
+        if [ "$cltg_run" != control ] && [ -f "$cltg_dir/trace.bin" ]; then
+            coresight_log_hex "$1 $cltg_run trace" "$cltg_dir/trace.bin" 64
+        fi
+        [ ! -s "$cltg_dir/grown-ids.txt" ] || log_file_with_label "$1 $cltg_run grown (id test control)" "$cltg_dir/grown-ids.txt" 8
+    done
+    [ ! -s "$2/tried.txt" ] || log_file_with_label "$1 tried" "$2/tried.txt" 4
+    [ ! -s "$2/reason.txt" ] || log_file_with_label "$1 reason" "$2/reason.txt" 4
+}
+
+# coresight_in_port <device-dir> <source-name>
+# Print the input port number of <device-dir> that <source-name> feeds,
+# from its connections/in:<port> links. Return 1 when none points to it.
+coresight_in_port() {
+    for cip_link in "$1"/connections/in:* "$1"/in:*; do
+        [ -e "$cip_link" ] || continue
+        cip_target=$(readlink -f "$cip_link" 2>/dev/null) || continue
+        if [ "${cip_target##*/}" = "$2" ]; then
+            printf '%s\n' "${cip_link##*:}"
+            return 0
+        fi
+    done
+    return 1
+}
 
 # coresight_dt_node <device>
 # Print the device-tree node directory of the bus device that registered a
@@ -887,6 +1020,85 @@ coresight_tmc_full() {
         *) return 2 ;;
     esac
     [ $((ctf_sts & 1)) -eq 1 ]
+}
+
+# coresight_log_environment
+# Log the kernel release, board and SoC identity, OS build and CoreSight
+# kernel configuration at the start of a run.
+coresight_log_environment() {
+    log_info "[env] kernel $(uname -r 2>/dev/null || printf 'unknown')"
+    cle_model=$( (tr -d '\000' </proc/device-tree/model) 2>/dev/null) || cle_model=unknown
+    log_info "[env] board $cle_model"
+    log_soc_info
+    cle_os=$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null | tr -d '"')
+    log_info "[env] os ${cle_os:-unknown}"
+    cle_cfg=""
+    for cle_sym in CORESIGHT CORESIGHT_LINK_AND_SINK_TMC CORESIGHT_STM CORESIGHT_SOURCE_ETM4X CORESIGHT_TPDM CORESIGHT_TPDA CORESIGHT_TNOC CORESIGHT_CTCU; do
+        cle_cfg="$cle_cfg $cle_sym=$(kernel_config_state "CONFIG_$cle_sym" 2>/dev/null || printf '?')"
+    done
+    log_info "[env] config$cle_cfg"
+}
+
+# coresight_log_device <sysfs-root> <device-name>
+# Log a CoreSight device with its device-tree node, driver and output
+# targets, so the console shows which instance a test selected.
+coresight_log_device() {
+    cld_dev="$1/$2"
+    cld_node=$(coresight_dt_node "$cld_dev" 2>/dev/null || printf 'none')
+    cld_drv=$(readlink -f "$cld_dev/../driver" 2>/dev/null || printf 'unbound')
+    log_info "[device] $2: dt=${cld_node#/sys/firmware/devicetree/base} driver=${cld_drv##*/} outputs=$(coresight_out_targets "$cld_dev" | tr '\n' ' ')"
+}
+
+# coresight_log_tmc <sysfs-root> <label>
+# Log the raw management registers of every TMC (ctl, mode, sts, rwp, rrp,
+# ffsr), one line per TMC.
+coresight_log_tmc() {
+    for clt_dev in "$1"/*; do
+        [ -r "$clt_dev/mgmt/ctl" ] || continue
+        clt_line=""
+        for clt_reg in ctl mode sts rwp rrp ffsr; do
+            clt_v=$(cat "$clt_dev/mgmt/$clt_reg" 2>/dev/null || printf '?')
+            clt_line="$clt_line $clt_reg=$clt_v"
+        done
+        log_info "[$2] ${clt_dev##*/}:$clt_line enable_sink=$(cat "$clt_dev/enable_sink" 2>/dev/null || printf '-')"
+    done
+}
+
+# coresight_log_ids <label> <trace-ids-file>
+# Log a coresight_frame_id_bytes or coresight_frame_id_summary file, one
+# trace ID per line, at most 32 lines.
+coresight_log_ids() {
+    if [ -s "$2" ]; then
+        log_file_with_label "$1" "$2" 32
+    else
+        log_info "[$1] no framed trace data"
+    fi
+}
+
+# coresight_log_hex <label> <file> [max-bytes]
+# Log a bounded hexdump of a trace file (default the first 128 bytes) with
+# a truncation note naming the full size and file.
+coresight_log_hex() {
+    clh_max=${3:-128}
+    clh_total=$(wc -c <"$2" 2>/dev/null | tr -d ' ')
+    case "$clh_total" in ''|*[!0-9]*) clh_total=0 ;; esac
+    if [ "$clh_total" -eq 0 ]; then
+        log_info "[$1] empty, 0 bytes"
+        return 0
+    fi
+    od -A x -t x1 -v -N "$clh_max" "$2" 2>/dev/null >"$2.hex" || return 0
+    log_file_with_label "$1" "$2.hex" 16
+    rm -f "$2.hex"
+    [ "$clh_total" -le "$clh_max" ] ||
+        log_info "[$1] first $clh_max of $clh_total bytes shown, full trace at $2"
+}
+
+# coresight_log_faults <fault-file> [label]
+# Log the kernel fault block found by coresight_kernel_faults, at most 40
+# lines, escaped so LAVA does not act on records inside it.
+coresight_log_faults() {
+    [ -s "$1" ] || return 0
+    log_file_with_label_escaped "${2:-kernel-faults}" "$1" 40
 }
 
 # coresight_sink_capacity <sink-dir>

@@ -16167,6 +16167,22 @@ sysfs_attr_read() {
     printf '%s\n' "$sar_value" | tr -d '[:space:]'
 }
 
+# sysfs_attr_read_error <file> <error-file>
+# Read a sysfs attribute like sysfs_attr_read. On failure <error-file> holds
+# the kernel's errno string (such as "Invalid argument") without the
+# command prefix, so a test can check why the read was refused; it is empty
+# on success.
+sysfs_attr_read_error() {
+    if sare_value=$(cat "$1" 2>"$2"); then
+        : >"$2"
+        printf '%s\n' "$sare_value" | tr -d '[:space:]'
+        return 0
+    fi
+    sare_err=$(sed '$!d; s/.*: //' "$2" 2>/dev/null)
+    printf '%s\n' "$sare_err" >"$2"
+    return 1
+}
+
 # sysfs_attr_write <file> <value> <error-file>
 # Write one value to a sysfs attribute. Returns the write status. On failure
 # <error-file> holds the kernel's errno string (such as "Invalid argument")
@@ -16177,6 +16193,35 @@ sysfs_attr_write() {
         return 0
     fi
     printf '%s\n' "$saw_err" | sed '$!d; s/.*: //' >"$3"
+    return 1
+}
+
+# sysfs_attr_write_logged <file> <value> <error-file>
+# sysfs_attr_write that logs the write to stderr with its status, the
+# kernel's errno string and the value read back, so a console log alone
+# shows each step. Returns the write status.
+sysfs_attr_write_logged() {
+    sawl_rc=0
+    sysfs_attr_write "$1" "$2" "$3" || sawl_rc=1
+    sawl_back=$(sysfs_attr_read_error "$1" "$3.read") || sawl_back="unreadable ($(cat "$3.read" 2>/dev/null))"
+    rm -f "$3.read"
+    if [ "$sawl_rc" -eq 0 ]; then
+        log_info "[sysfs] $1 <- $2: ok, reads back $sawl_back" >&2
+    else
+        log_info "[sysfs] $1 <- $2: refused ($(cat "$3" 2>/dev/null)), reads back $sawl_back" >&2
+    fi
+    return "$sawl_rc"
+}
+
+# sysfs_attr_read_logged <file> <error-file>
+# sysfs_attr_read_error that also logs the value or the refusal to stderr.
+sysfs_attr_read_logged() {
+    if sarl_v=$(sysfs_attr_read_error "$1" "$2"); then
+        log_info "[sysfs] $1 reads $sarl_v" >&2
+        printf '%s\n' "$sarl_v"
+        return 0
+    fi
+    log_info "[sysfs] $1 read refused ($(cat "$2" 2>/dev/null))" >&2
     return 1
 }
 

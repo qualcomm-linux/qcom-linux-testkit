@@ -16,16 +16,18 @@ iterations pinned to the CPU and reads the sink. ETR buffers are set to
 `--buffer-size` and restored afterwards.
 
 - A capture that fills the sink buffer holds only the buffer capacity, so
-  during warm-up the workload is reduced to a quarter until it fits, down to
-  100 iterations. A measured capture that fills the buffer is discarded.
+  the workload is reduced to a quarter and the sink is measured again from
+  the warm-up, down to 100 iterations.
 - After `--warmup` captures, `--samples` captures are measured. Each must
   hold data for the source's trace ID with an alignment synchronization
   packet in its first 64 KiB, or else its first MiB.
-- A sink whose buffer still fills at 100 iterations (a small ETF, or an ETR
-  on a fast CPU) is measured as a lower bound instead: every sample must
-  fill the buffer and hold data for the source's trace ID in its newest
-  MiB, and `throughput-lower-bound` (KiB/s) is the capacity divided by the
-  workload window.
+- A sink whose buffer still fills at 100 iterations, always or in some
+  captures (a small ETF, or an ETR on a fast CPU), is measured as a lower
+  bound instead: a full sample must hold data for the source's trace ID in
+  its newest MiB, and `throughput-lower-bound` (KiB/s) is the capacity
+  divided by the workload window. A sample that does not fill the buffer
+  measures the throughput exactly and counts as a lower bound too. The
+  samples measured before the first full capture are kept.
 - Metrics: `capture-bytes` (bytes) and `throughput` (KiB/s), the bytes
   divided by the workload window. The window includes starting the pinned
   workload, so short workloads under-report the trace rate.
