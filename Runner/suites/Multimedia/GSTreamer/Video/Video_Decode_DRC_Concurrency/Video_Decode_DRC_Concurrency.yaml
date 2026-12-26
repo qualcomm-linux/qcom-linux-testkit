@@ -1,0 +1,27 @@
+metadata:
+  name: video-decode-drc-concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Concurrency validation of dynamic resolution change: overlapping DRC decode sessions on the V4L2 hardware decoders, idle and then under CPU load, each judged for its own ordered caps transitions and frame count. Base and overlay build."
+  os:
+    - linux
+  scope:
+    - functional
+  level: concurrency
+  area: Multimedia/GSTreamer/Video
+  requirements:
+    - FR82787
+
+params:
+  DRC_CODECS: "h264,h265"
+  DRC_SESSIONS: "2"
+  DRC_FRAMES: "30"
+  VIDEO_STACK: "auto"
+  DRC_LOAD_WORKERS: "2"
+  DRC_TIMEOUT: "240"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/Video/Video_Decode_DRC_Concurrency
+    - ./run.sh --codecs "${DRC_CODECS}" --sessions "${DRC_SESSIONS}" --frames "${DRC_FRAMES}" --stack "${VIDEO_STACK}" --load-workers "${DRC_LOAD_WORKERS}" --timeout "${DRC_TIMEOUT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_Decode_DRC_Concurrency.res || true
