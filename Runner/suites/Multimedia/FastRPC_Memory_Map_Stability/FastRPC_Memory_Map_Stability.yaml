@@ -1,0 +1,30 @@
+metadata:
+  name: FastRPC_Memory_Map_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay FastRPC suite (dispatch with image_type=overlay). Repeat map, DSP read and unmap cycles ITERATIONS times (or for DURATION seconds) with the DSP session reopened every REOPEN_EVERY cycles; every cycle must succeed and open fds must not grow after the warm-up, per runnable DSP domain and signed/unsigned PD, with a clean kernel log and running remoteprocs."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Multimedia
+  requirements:
+    - PR54672
+    - PR54674
+
+params:
+  DOMAIN_NAMES: null
+  PD_MODE: "both"
+  ITERATIONS: "1000"
+  DURATION: "0"
+  REOPEN_EVERY: "50"
+  MAX_FD_GROWTH: "2"
+  MAX_RSS_GROWTH_KB: "0"
+  TIMEOUT: "900"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_Memory_Map_Stability
+    - ./run.sh ${DOMAIN_NAMES:+--domain-names "${DOMAIN_NAMES}"} --pd "${PD_MODE}" --iterations "${ITERATIONS}" --duration "${DURATION}" --reopen-every "${REOPEN_EVERY}" --max-fd-growth "${MAX_FD_GROWTH}" --max-rss-growth-kb "${MAX_RSS_GROWTH_KB}" --timeout "${TIMEOUT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_Memory_Map_Stability.res || true
