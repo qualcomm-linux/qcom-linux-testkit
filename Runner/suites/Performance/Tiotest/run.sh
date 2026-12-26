@@ -397,7 +397,7 @@ for tt in $THREADS_LIST; do
         log_warn "tiotest: rnd metrics missing threads=$tt iter=$it (see $logf_rnd)"
         suite_rc=1
       fi
-      tiotest_check_log "rnd threads=$tt iter=$it" "$logf_rnd" || true
+      tiotest_check_log "rnd threads=$tt iter=$it" "$logf_rnd" "Random_Write Random_Read" || true
     fi
 
     # Emit per-mode ITER summary + append values
