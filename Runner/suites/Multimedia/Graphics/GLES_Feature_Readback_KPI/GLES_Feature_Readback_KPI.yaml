@@ -1,0 +1,24 @@
+metadata:
+  name: GLES_Feature_Readback_KPI
+  format: Lava-Test Test Definition 1.0
+  description: Measure per-scene render and readback time (median, min, max in ms, runs per second) of the GLES feature scene matrix after a warm-up. msm render node on the base image, KGSL with the Adreno EGL on the overlay image.
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Multimedia/Graphics
+  requirements: [PR02836, PR02841, PR26366, PR36544]
+params:
+  EXPECTED_NODE: null
+  TIMEOUT: "300"
+  SCENES: null
+  LOOP_FRAMES: "300"
+  SAMPLES: "5"
+  MIN_LOOP_FPS: null
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/GLES_Feature_Readback_KPI
+    - ./run.sh ${EXPECTED_NODE:+--expected-node "${EXPECTED_NODE}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${SCENES:+--scenes "${SCENES}"} ${LOOP_FRAMES:+--loop-frames "${LOOP_FRAMES}"} ${SAMPLES:+--samples "${SAMPLES}"} ${MIN_LOOP_FPS:+--min-loop-fps "${MIN_LOOP_FPS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh GLES_Feature_Readback_KPI.res

@@ -46,6 +46,7 @@ EGL_NONE = 0x3038
 EGL_RENDERABLE_TYPE = 0x3040
 EGL_SURFACE_TYPE = 0x3033
 EGL_OPENGL_ES2_BIT = 0x0004
+EGL_OPENGL_ES3_BIT = 0x0040
 EGL_OPENGL_ES_API = 0x30A0
 EGL_CONTEXT_CLIENT_VERSION = 0x3098
 EGL_EXTENSIONS = 0x3055
@@ -239,8 +240,8 @@ class Gles:
             raise Failure("%s raised GL error 0x%04x" % (step, error))
 
 
-def egl_context(fd, size):
-    """Create a GBM-backed GLES2 context and return its handles.
+def egl_context(fd, size, version=2):
+    """Create a GBM-backed GLES context (2 by default, 3 on request) and return its handles.
 
     Prefer a surfaceless context. Without EGL_KHR_surfaceless_context, make the
     context current on a size x size pbuffer, the render still targets the
@@ -287,14 +288,15 @@ def egl_context(fd, size):
         raise Failure("eglBindAPI(OpenGL ES) failed, eglGetError=0x%04x" % get_error())
     # A surfaceless context needs no surface capability, the default
     # EGL_SURFACE_TYPE of EGL_WINDOW_BIT would exclude valid configs.
-    attributes = (ctypes.c_int32 * 5)(EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+    attributes = (ctypes.c_int32 * 5)(EGL_RENDERABLE_TYPE,
+                                      EGL_OPENGL_ES3_BIT if version >= 3 else EGL_OPENGL_ES2_BIT,
                                       EGL_SURFACE_TYPE,
                                       0 if surfaceless else EGL_PBUFFER_BIT, EGL_NONE)
     config, count = p(), ctypes.c_int32()
     if not choose_config(display, attributes, ctypes.byref(config), 1, ctypes.byref(count)) \
             or count.value < 1:
-        raise Failure("no GLES2-renderable EGL config, eglGetError=0x%04x" % get_error())
-    context_attributes = (ctypes.c_int32 * 3)(EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE)
+        raise Failure("no GLES%d-renderable EGL config, eglGetError=0x%04x" % (version, get_error()))
+    context_attributes = (ctypes.c_int32 * 3)(EGL_CONTEXT_CLIENT_VERSION, version, EGL_NONE)
     context = create_context(display, config, None, context_attributes)
     if not context:
         raise Failure("eglCreateContext failed, eglGetError=0x%04x" % get_error())

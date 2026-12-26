@@ -1,0 +1,23 @@
+metadata:
+  name: GLES_Feature_Readback_Concurrency
+  format: Lava-Test Test Definition 1.0
+  description: Run CONCURRENCY overlapping processes of the GLES feature scene matrix on one GPU, every process must match its expected pixels and agree on every scene verdict. msm render node on the base image, KGSL with the Adreno EGL on the overlay image.
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: Multimedia/Graphics
+  requirements: [PR02836, PR02841, PR26366, PR36544]
+params:
+  EXPECTED_NODE: null
+  TIMEOUT: "300"
+  SCENES: null
+  LOOP_FRAMES: "300"
+  CONCURRENCY: "4"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/GLES_Feature_Readback_Concurrency
+    - ./run.sh ${EXPECTED_NODE:+--expected-node "${EXPECTED_NODE}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${SCENES:+--scenes "${SCENES}"} ${LOOP_FRAMES:+--loop-frames "${LOOP_FRAMES}"} ${CONCURRENCY:+--concurrency "${CONCURRENCY}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh GLES_Feature_Readback_Concurrency.res

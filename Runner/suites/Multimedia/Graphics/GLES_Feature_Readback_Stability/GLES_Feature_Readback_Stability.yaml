@@ -1,0 +1,24 @@
+metadata:
+  name: GLES_Feature_Readback_Stability
+  format: Lava-Test Test Definition 1.0
+  description: Repeat the GLES feature scene matrix ITERATIONS times in one process, asserting every scene each pass and no open descriptor growth, with RSS logged. msm render node on the base image, KGSL with the Adreno EGL on the overlay image.
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Multimedia/Graphics
+  requirements: [PR02836, PR02841, PR26366, PR36544]
+params:
+  EXPECTED_NODE: null
+  TIMEOUT: "300"
+  SCENES: null
+  LOOP_FRAMES: "300"
+  ITERATIONS: "5"
+  MAX_RSS_GROWTH_KB: null
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/GLES_Feature_Readback_Stability
+    - ./run.sh ${EXPECTED_NODE:+--expected-node "${EXPECTED_NODE}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${SCENES:+--scenes "${SCENES}"} ${LOOP_FRAMES:+--loop-frames "${LOOP_FRAMES}"} ${ITERATIONS:+--iterations "${ITERATIONS}"} ${MAX_RSS_GROWTH_KB:+--max-rss-growth-kb "${MAX_RSS_GROWTH_KB}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh GLES_Feature_Readback_Stability.res

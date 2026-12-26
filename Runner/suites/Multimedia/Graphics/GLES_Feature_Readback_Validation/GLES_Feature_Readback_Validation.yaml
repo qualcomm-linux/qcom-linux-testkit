@@ -1,0 +1,22 @@
+metadata:
+  name: GLES_Feature_Readback_Validation
+  format: Lava-Test Test Definition 1.0
+  description: Render a matrix of GLES feature scenes off-screen (shaders, indexed and VBO draws, textures, wrap modes, mipmaps, cubemap, multitexture, depth test, lighting, ES3 3D texture, sRGB, multiple render targets, instancing, transform feedback) and check each against analytically known pixels. msm render node on the base image, KGSL with the Adreno EGL on the overlay image.
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/Graphics
+  requirements: [PR02836, PR02841, PR26366, PR36544]
+params:
+  EXPECTED_NODE: null
+  TIMEOUT: "300"
+  SCENES: null
+  LOOP_FRAMES: "300"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/GLES_Feature_Readback_Validation
+    - ./run.sh ${EXPECTED_NODE:+--expected-node "${EXPECTED_NODE}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${SCENES:+--scenes "${SCENES}"} ${LOOP_FRAMES:+--loop-frames "${LOOP_FRAMES}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh GLES_Feature_Readback_Validation.res
