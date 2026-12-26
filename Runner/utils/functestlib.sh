@@ -16390,7 +16390,9 @@ is_decimal_in_range() {
 # the attribute is missing or unreadable.
 sysfs_attr_read() {
     sar_value=$(cat "$1" 2>/dev/null) || return 1
-    printf '%s\n' "$sar_value" | tr -d '[:space:]'
+    # explicit characters: busybox tr built without class support would
+    # delete the letters of "[:space:]" instead
+    printf '%s\n' "$sar_value" | tr -d ' \t\r\n'
 }
 
 # sysfs_attr_read_error <file> <error-file>
@@ -16461,6 +16463,59 @@ sysfs_attr_write_verify() {
     sawv_value=$(sysfs_attr_read "$1" || printf 'unreadable\n')
     printf '%s\n' "$sawv_value"
     [ "$sawv_value" = "$2" ] || return 2
+}
+
+# Saved "path<TAB>value" lines of attributes changed by sysfs_saved_write.
+SYSFS_SAVED=""
+
+# sysfs_saved_write <file> <value> <error-file>
+# Write <value> to a sysfs or procfs tunable with sysfs_attr_write and verify
+# it with sysfs_attr_read. The first change of each file records its original
+# value for sysfs_saved_restore. Call it in the current shell, not in a
+# command substitution, so the record survives. On a rejected write
+# <error-file> holds the errno text. Returns 0 when the file reads back
+# <value>, 1 when it is unreadable or the write failed, 2 when it reads back
+# something else.
+# shellcheck disable=SC2317
+sysfs_saved_write() {
+    ssw_now=$(sysfs_attr_read "$1") || { printf 'unreadable\n' >"$3"; return 1; }
+    if ! printf '%s\n' "$SYSFS_SAVED" | awk -F'\t' -v p="$1" '$1 == p { f = 1 } END { exit !f }'; then
+        SYSFS_SAVED="${SYSFS_SAVED}$(printf '%s\t%s' "$1" "$ssw_now")
+"
+    fi
+    : >"$3"
+    [ "$ssw_now" = "$2" ] && return 0
+    sysfs_attr_write "$1" "$2" "$3" || return 1
+    [ "$(sysfs_attr_read "$1")" = "$2" ] || return 2
+}
+
+# sysfs_saved_restore
+# Write back every value sysfs_saved_write recorded, newest first, and verify
+# the readback. Logs each restore and clears the record. Returns 1 when a
+# value could not be restored.
+# shellcheck disable=SC2317
+sysfs_saved_restore() {
+    ssr_rc=0
+    ssr_list=$(printf '%s' "$SYSFS_SAVED" | awk 'NF { l[++n] = $0 } END { for (i = n; i >= 1; i--) print l[i] }')
+    SYSFS_SAVED=""
+    [ -n "$ssr_list" ] || return 0
+    ssr_err=$(mktemp 2>/dev/null) || ssr_err=/dev/null
+    while IFS="$(printf '\t')" read -r ssr_path ssr_val; do
+        [ -n "$ssr_path" ] || continue
+        if [ "$(sysfs_attr_read "$ssr_path")" = "$ssr_val" ]; then
+            log_info "Restore: $ssr_path already $ssr_val"
+        elif sysfs_attr_write "$ssr_path" "$ssr_val" "$ssr_err" &&
+             [ "$(sysfs_attr_read "$ssr_path")" = "$ssr_val" ]; then
+            log_info "Restore: $ssr_path=$ssr_val"
+        else
+            log_warn "Restore: could not set $ssr_path back to $ssr_val ($(cat "$ssr_err" 2>/dev/null); reads $(sysfs_attr_read "$ssr_path"))"
+            ssr_rc=1
+        fi
+    done <<EOF
+$ssr_list
+EOF
+    [ "$ssr_err" = /dev/null ] || rm -f "$ssr_err"
+    return "$ssr_rc"
 }
 
 # Read the first line from a sysfs/procfs file.
@@ -16546,6 +16601,32 @@ cpu_in_list() {
     [ -n "$list" ] || return 1
 
     expand_cpu_list "$list" | grep -qx "$cpu"
+}
+
+# cpu_allowed_online_list [status-file]
+# Print, space separated on one line, the online CPUs this shell may run on:
+# Cpus_allowed_list of [status-file] (default /proc/self/status, which
+# reflects taskset and the cpuset), intersected with the online mask and
+# without the CPUs in the "isolated" mask (isolcpus= domain isolation takes
+# them out of load balancing). The CPU sysfs root is CPUFREQ_SYS_CPU_ROOT when
+# set (host fixtures). Returns 1 when nothing remains or a mask is unreadable.
+# shellcheck disable=SC2317
+cpu_allowed_online_list() {
+    caol_root="${CPUFREQ_SYS_CPU_ROOT:-/sys/devices/system/cpu}"
+    caol_allowed=$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' "${1:-/proc/self/status}" 2>/dev/null)
+    caol_online=$(read_first_line "$caol_root/online")
+    [ -n "$caol_allowed" ] && [ -n "$caol_online" ] || return 1
+    caol_isolated=$(read_first_line "$caol_root/isolated" 2>/dev/null)
+    caol_out=""
+    for caol_cpu in $(expand_cpu_list "$caol_allowed"); do
+        cpu_in_list "$caol_cpu" "$caol_online" || continue
+        if [ -n "$caol_isolated" ] && cpu_in_list "$caol_cpu" "$caol_isolated"; then
+            continue
+        fi
+        caol_out="${caol_out:+$caol_out }$caol_cpu"
+    done
+    [ -n "$caol_out" ] || return 1
+    printf '%s\n' "$caol_out"
 }
 
 # cpu_list_missing <cpu-list> <reference-cpu-list>
@@ -17792,7 +17873,8 @@ sched_debug_cpu_util() {
 # Cap scaling_max_freq of every CPUFreq policy at its cpuinfo_min_freq, so the
 # CPUs and any bandwidth vote tied to their OPPs drop to the lowest level. The
 # original limits are recorded in <state-file> ("<policy-dir> <kHz>" lines)
-# the first time; later calls keep them. Undo with
+# the first time (cpufreq_policy_user_max_khz, so an active thermal cap is not
+# recorded as the user limit); later calls keep them. Undo with
 # cpufreq_policies_restore_max. The CPU sysfs root is CPUFREQ_SYS_CPU_ROOT
 # when set (e.g. for a test fixture). Return 2 when there is no policy, 1 when
 # a limit cannot be read or written.
@@ -17805,8 +17887,7 @@ cpufreq_policies_cap_min() {
         cpcm_min=$(read_first_line "$cpcm_p/cpuinfo_min_freq")
         is_unsigned_number "$cpcm_min" || return 1
         if ! grep -q "^$cpcm_p " "$1" 2>/dev/null; then
-            cpcm_max=$(read_first_line "$cpcm_p/scaling_max_freq")
-            is_unsigned_number "$cpcm_max" || return 1
+            cpcm_max=$(cpufreq_policy_user_max_khz "$cpcm_p") || return 1
             printf '%s %s\n' "$cpcm_p" "$cpcm_max" >>"$1" || return 1
         fi
         printf '%s\n' "$cpcm_min" >"$cpcm_p/scaling_max_freq" 2>/dev/null || return 1
@@ -17886,6 +17967,144 @@ cpufreq_policy_spread_freqs() {
                 }
             }
         '
+}
+
+# cpufreq_policy_ref_khz <policy-dir>
+# Print the reference frequency schedutil scales utilization against,
+# arch_scale_freq_ref() = capacity_freq_ref (drivers/base/arch_topology.c):
+# the larger of cpuinfo_max_freq and the highest frequency of the cpufreq
+# table, which includes the boost entries (scaling_boost_frequencies) whether
+# boost is enabled or not. Returns 1 when nothing is readable.
+# shellcheck disable=SC2317
+cpufreq_policy_ref_khz() {
+    cat "${1:-}/cpuinfo_max_freq" "$1/scaling_available_frequencies" "$1/scaling_boost_frequencies" 2>/dev/null |
+        tr ' ' '\n' | awk '$1 ~ /^[0-9]+$/ && $1 + 0 > m { m = $1 + 0 } END { if (m == "") exit 1; print m }'
+}
+
+# cpufreq_policy_of_cpu <cpu>
+# Print the CPUFreq policy directory whose related_cpus (affected_cpus when
+# absent) contain <cpu>, under CPUFREQ_SYS_CPU_ROOT when set. Returns 1 when
+# no policy covers it.
+# shellcheck disable=SC2317
+cpufreq_policy_of_cpu() {
+    for cpoc_p in "${CPUFREQ_SYS_CPU_ROOT:-/sys/devices/system/cpu}"/cpufreq/policy[0-9]*; do
+        cpoc_rel=$(read_first_line "$cpoc_p/related_cpus" 2>/dev/null)
+        [ -n "$cpoc_rel" ] || cpoc_rel=$(read_first_line "$cpoc_p/affected_cpus" 2>/dev/null)
+        case " $cpoc_rel " in
+            *" $1 "*)
+                printf '%s\n' "$cpoc_p"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+# cpufreq_policy_reachable_khz <policy-dir>
+# Print the highest frequency the policy's governor can select now:
+# scaling_min_freq for powersave, scaling_setspeed for userspace, otherwise
+# scaling_max_freq (which includes any thermal cap). Returns 1 when the value
+# is not readable.
+# shellcheck disable=SC2317
+cpufreq_policy_reachable_khz() {
+    case "$(read_first_line "${1:-}/scaling_governor")" in
+        powersave) cprk2_v=$(read_first_line "$1/scaling_min_freq") ;;
+        userspace) cprk2_v=$(read_first_line "$1/scaling_setspeed") ;;
+        *) cprk2_v=$(read_first_line "$1/scaling_max_freq") ;;
+    esac
+    is_unsigned_number "$cprk2_v" || return 1
+    printf '%s\n' "$cprk2_v"
+}
+
+# cpufreq_policy_reach_below <policy-dir> <percent>
+# Return 0 when the highest frequency the policy's governor can select now
+# (cpufreq_policy_reachable_khz) is below <percent> of its schedutil
+# reference frequency (cpufreq_policy_ref_khz): powersave, userspace at a
+# low frequency, or a low or thermally capped scaling_max_freq. Prints
+# "governor=<g> scaling_max_freq=<kHz> reachable=<kHz> ref=<kHz>" either
+# way. Returns 1 when the policy can reach it, 2 when a value is unreadable.
+# shellcheck disable=SC2317
+cpufreq_policy_reach_below() {
+    cprb_ref=$(cpufreq_policy_ref_khz "${1:-}") || return 2
+    cprb_reach=$(cpufreq_policy_reachable_khz "$1") || return 2
+    is_unsigned_number "${2:-}" || return 2
+    printf 'governor=%s scaling_max_freq=%s reachable=%s ref=%s\n' \
+        "$(read_first_line "$1/scaling_governor")" "$(read_first_line "$1/scaling_max_freq")" \
+        "$cprb_reach" "$cprb_ref"
+    [ $((cprb_reach * 100)) -lt $((cprb_ref * $2)) ]
+}
+
+# cpufreq_cooling_active <policy-dir>
+# Print "<cooling_deviceN> type=<type> cur_state=<n>" for the first thermal
+# cooling device of type cpufreq-cpuN (drivers/thermal/cpufreq_cooling.c)
+# whose CPU is in the policy's related_cpus and whose cur_state is above 0.
+# Such a device holds a frequency QoS maximum on the policy, and
+# scaling_max_freq reads the lowest of all maximum requests, so it then shows
+# the thermal cap rather than the user limit. The thermal class root is
+# THERMAL_SYS_ROOT when set (host fixtures). Returns 1 when no such device is
+# active.
+# shellcheck disable=SC2317
+cpufreq_cooling_active() {
+    cca_rel=$(read_first_line "${1:-}/related_cpus" 2>/dev/null)
+    [ -n "$cca_rel" ] || cca_rel=$(read_first_line "$1/affected_cpus" 2>/dev/null)
+    for cca_dev in "${THERMAL_SYS_ROOT:-/sys/class/thermal}"/cooling_device[0-9]*; do
+        [ -r "$cca_dev/type" ] || continue
+        cca_type=$(read_first_line "$cca_dev/type")
+        case "$cca_type" in
+            cpufreq-cpu[0-9]*) cca_cpu=${cca_type#cpufreq-cpu} ;;
+            *) continue ;;
+        esac
+        is_unsigned_number "$cca_cpu" || continue
+        case " $cca_rel " in
+            *" $cca_cpu "*) ;;
+            *) continue ;;
+        esac
+        cca_state=$(read_first_line "$cca_dev/cur_state")
+        is_unsigned_number "$cca_state" || continue
+        if [ "$cca_state" -gt 0 ]; then
+            printf '%s type=%s cur_state=%s\n' "${cca_dev##*/}" "$cca_type" "$cca_state"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# cpufreq_policy_user_max_khz <policy-dir>
+# Print the scaling_max_freq value to save as the user's maximum request
+# before a test changes it: scaling_max_freq itself, or cpuinfo_max_freq
+# (which includes the boost frequencies while boost is enabled) when an active
+# cpufreq cooling device (cpufreq_cooling_active) makes scaling_max_freq read
+# the thermal cap, so a restore does not turn that cap into a lasting user
+# limit. Returns 1 when the value is not readable.
+# shellcheck disable=SC2317
+cpufreq_policy_user_max_khz() {
+    if cpufreq_cooling_active "${1:-}" >/dev/null; then
+        cpumk_v=$(read_first_line "$1/cpuinfo_max_freq")
+    else
+        cpumk_v=$(read_first_line "$1/scaling_max_freq")
+    fi
+    is_unsigned_number "$cpumk_v" || return 1
+    printf '%s\n' "$cpumk_v"
+}
+
+# energy_model_present [debugfs-root]
+# Return 0 when the kernel registered an energy model: an entry under
+# <debugfs-root>/energy_model (kernel/power/energy_model.c em_debug_init,
+# default root /sys/kernel/debug), or "EM: created perf domain" in dmesg.
+# Prints the evidence used.
+# shellcheck disable=SC2317
+energy_model_present() {
+    for emp_e in "${1:-/sys/kernel/debug}"/energy_model/*; do
+        if [ -e "$emp_e" ]; then
+            printf 'energy model entries under %s/energy_model\n' "${1:-/sys/kernel/debug}"
+            return 0
+        fi
+    done
+    if dmesg 2>/dev/null | grep -q 'EM: created perf domain'; then
+        printf "'EM: created perf domain' in dmesg\n"
+        return 0
+    fi
+    return 1
 }
 
 # cpufreq_limit_churn_start <state-file> <period-ms> <seconds> <log-file>
@@ -19454,11 +19673,27 @@ kernel_seconds_delta_ms() {
 # either value is not a non-negative decimal number.
 # shellcheck disable=SC2317
 decimal_greater_than() {
-    awk -v a="$1" -v b="$2" 'BEGIN {
-        if (a !~ /^[0-9]+(\.[0-9]+)?$/ || b !~ /^[0-9]+(\.[0-9]+)?$/) {
-            exit 1
-        }
-        exit !(a + 0 > b + 0)
+    case "$1$2" in
+        *-*) return 1 ;;
+    esac
+    decimal_compare "$1" gt "$2"
+}
+
+# decimal_compare <a> <op> <b>
+# Compare two decimal numbers, which may be negative, with op lt, le, gt, ge
+# or eq. Returns 0 when the relation holds, 1 when it does not, the op is
+# unknown or a value is not a decimal number.
+# shellcheck disable=SC2317
+decimal_compare() {
+    awk -v a="$1" -v op="$2" -v b="$3" 'BEGIN {
+        if (a !~ /^-?[0-9]+(\.[0-9]+)?$/ || b !~ /^-?[0-9]+(\.[0-9]+)?$/) exit 1
+        a += 0; b += 0
+        if (op == "lt") exit !(a < b)
+        if (op == "le") exit !(a <= b)
+        if (op == "gt") exit !(a > b)
+        if (op == "ge") exit !(a >= b)
+        if (op == "eq") exit !(a == b)
+        exit 1
     }'
 }
 
