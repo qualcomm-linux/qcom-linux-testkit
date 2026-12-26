@@ -301,6 +301,15 @@ done
 if ! rt_workload_stop "$LOAD_DIR"; then
     test_result_record FAIL "The background load could not be stopped, see $LOAD_DIR"
 fi
+if rt_mixed_load_verify "$LOAD_DIR" >"$OUT_DIR/load-verify.txt"; then
+    load_verify_ok=1
+else
+    load_verify_ok=0
+fi
+log_file_with_label load-report "$OUT_DIR/load-verify.txt"
+if [ "$load_verify_ok" -eq 0 ]; then
+    test_result_record FAIL "The background load reported a failure: $RT_LOAD_VERIFY_REASON"
+fi
 
 log_info "Per-interval results: interval min avg p99 max fewest_wakeups mem_avail_kb slab_kb kernel_kb tasks files verdict"
 grep -v '^#' "$TABLE" | while IFS= read -r row; do
