@@ -1136,6 +1136,47 @@ perf_sysbench_extract_memory_mbps() {
     fi
 }
 
+# perf_sysbench_verify_result <log> <exit-status> [validate]
+# Decide one sysbench run from its exit status and its own report in <log>.
+# sysbench prefixes fatal errors with "FATAL: " (sb_logger.c
+# get_msg_prefix()) and exits nonzero when a worker event fails
+# (sb_globals.error in sysbench.c), for example "Failed to read file!", or,
+# with --validate=on, "Checksum mismatch in block with offset", "Offset
+# mismatch in block" and "Validation failed on file" from fileio
+# file_validate_buffer() and file_execute_event(). With [validate] the log
+# must also show that validation was on ("Using checksums validation." from
+# fileio print_mode(), or "Validation checks: on.") and a nonzero reads/s,
+# so blocks were read back and checked. Prints a "sysbench verify:" line and
+# sets PERF_SYSBENCH_VERIFY_REASON. Returns 0 when the run passed, 1 when
+# sysbench aborted or reported a failure, 3 when <log> cannot be read.
+# shellcheck disable=SC2034 # PERF_SYSBENCH_VERIFY_REASON is read by callers.
+perf_sysbench_verify_result() {
+    PERF_SYSBENCH_VERIFY_REASON=""
+    if [ -z "${1:-}" ] || [ ! -r "$1" ]; then
+        PERF_SYSBENCH_VERIFY_REASON="the sysbench log ${1:-(none)} is not readable"
+        printf 'sysbench verify: ERROR %s\n' "$PERF_SYSBENCH_VERIFY_REASON"
+        return 3
+    fi
+    psvr_line=$(awk -v rc="${2:-0}" -v want="${3:-}" '
+        /^FATAL: / { fatal++; if (first == "") first = $0 }
+        /Using checksums validation|Validation checks: on/ { validated = 1 }
+        /^[[:space:]]*reads\/s:/ { reads = $2 + 0; have_reads = 1 }
+        END {
+            r = ""
+            if (rc != 0) r = r "; sysbench exited " rc
+            if (fatal > 0) r = r "; " fatal " FATAL line(s), first: " first
+            if (want != "" && !validated) r = r "; the log does not show --validate=on in effect"
+            if (want != "" && r == "" && !(reads > 0)) r = r "; no blocks were read back for validation (reads/s " (have_reads ? reads : "missing") ")"
+            printf "%s\t%d\t%s\t%s\n", (r == "" ? "PASS" : "FAIL"), fatal, (want == "" ? "off" : (validated ? "on" : "not shown")), substr(r, 3)
+        }' "$1")
+    psvr_verdict=$(printf '%s\n' "$psvr_line" | cut -f1)
+    PERF_SYSBENCH_VERIFY_REASON=$(printf '%s\n' "$psvr_line" | cut -f4)
+    printf 'sysbench verify: %s rc=%s fatal_lines=%s validation=%s%s\n' "$psvr_verdict" "${2:-0}" \
+        "$(printf '%s\n' "$psvr_line" | cut -f2)" "$(printf '%s\n' "$psvr_line" | cut -f3)" \
+        "${PERF_SYSBENCH_VERIFY_REASON:+ reason=$PERF_SYSBENCH_VERIFY_REASON}"
+    [ "$psvr_verdict" = PASS ]
+}
+
 perf_sysbench_cmd_prefix() {
     core_list=$1
     if [ -n "$core_list" ]; then
@@ -2231,6 +2272,118 @@ tiotest_build_common_args() {
   echo "$args"
 }
 
+# perf_tiotest_verify_result <log> [rows] [test-path]
+# Check one tiotest run log for the failures tiotest reports on stderr before
+# it exits. Current tiobench (tiotest.c): "consistency check failed" (-c,
+# do_pread_operation() and the mmap check), "Error <call>()ing to file"
+# (perror() after a failed pread or pwrite), "Tried to read|write N bytes ...
+# but only ..." (a short transfer), "Unable to start N threads", "Specified
+# file size too large", "<call>() failed" (ftruncate), "Error from
+# pthread_create()". tiobench 0.3.3, which meta-oe ships: "io error: crc read
+# error" and "io error: crc seek/read error" (-c mismatch, exit 10 or 11),
+# "Error writing to file", "Error read from file", "Error in seek",
+# "Error in randomwrite", "Error allocating memory", "Error creating
+# threads". Both print the open failure "<strerror>: <file>" before they drop
+# the thread's result. A file is a tiotest data file (<dir>/_tiotest_pidN.thrN,
+# or <dir>/_N_tiotest.N in 0.3.3) or, when [test-path] is given, any name
+# starting with it (the -d directory or the -R block device).
+# A "# tiotest exit status: N" line, which perf_tiotest_run_seq_pair and
+# perf_tiotest_run_rnd_pair write after each run, fails the run when N is not
+# 0; tiobench 0.3.3 exits 10 or 11 after a crc mismatch or a timer error.
+# [rows] lists the result rows the run must print with a nonzero MB/s rate,
+# space separated, with "_" for a space: "Write Read" for -k 1 -k 3, or
+# "Random_Write Random_Read". Without it, rows are not checked.
+# Prints a "tiotest verify:" line and sets PERF_TIOTEST_VERIFY_REASON. Returns 0 when the run
+# is clean, 1 when tiotest reported a failure or a required row is missing or
+# zero, 3 when <log> cannot be read.
+# shellcheck disable=SC2034 # PERF_TIOTEST_VERIFY_REASON is read by callers.
+perf_tiotest_verify_result() {
+    PERF_TIOTEST_VERIFY_REASON=""
+    if [ -z "${1:-}" ] || [ ! -r "$1" ]; then
+        PERF_TIOTEST_VERIFY_REASON="the tiotest log ${1:-(none)} is not readable"
+        printf 'tiotest verify: ERROR %s\n' "$PERF_TIOTEST_VERIFY_REASON"
+        return 3
+    fi
+    ptvr_line=$(awk -v rows="${2:-}" -v path="${3:-}" '
+        function note(kind) {
+            if (kind == "cons") cons++; else io++
+            if (first == "") first = $0
+        }
+        /^# tiotest exit status: / {
+            rc = $NF + 0
+            if (rc != 0) {
+                st++
+                if (firstrc == "") firstrc = rc
+            }
+            next
+        }
+        /consistency check failed|io error: crc (read|seek\/read) error/ { note("cons"); next }
+        /Error [[:alnum:]_]+\(\)ing|Tried to (read|write) [0-9]+ bytes|Unable to start [0-9]+ threads|Specified file size too large|[[:alnum:]_]+\(\) failed|Error from pthread_create|Error in timer_/ {
+            note("io"); next
+        }
+        /Error (writing to|read from) file|Error in (seek|randomwrite|gettimeofday|getrusage)|Error allocating memory|Error creating threads/ {
+            note("io"); next
+        }
+        /^[^:|]+: .*\/(_tiotest_pid[0-9]+\.thr[0-9]+|_[0-9]+_tiotest\.[0-9]+)[[:space:]]*$/ { note("io"); next }
+        path != "" {
+            p = index($0, ": " path)
+            if (p > 1 && substr($0, 1, p - 1) !~ /[:|]/) { note("io"); next }
+        }
+        /^\|/ {
+            for (i in want) {
+                if ($0 ~ ("^\\|[[:space:]]*" want[i] "[[:space:]]+[0-9]")) {
+                    rate = ""
+                    if (match($0, /[0-9]+(\.[0-9]+)?[[:space:]]*MB\/s/)) {
+                        rate = substr($0, RSTART, RLENGTH)
+                        sub(/[[:space:]]*MB\/s/, "", rate)
+                    }
+                    seen[i] = 1
+                    if (rate + 0 > 0) good[i] = 1; else zero[i] = (rate == "" ? "unparsed" : rate)
+                }
+            }
+        }
+        BEGIN {
+            n = split(rows, want, " ")
+            for (i = 1; i <= n; i++) gsub(/_/, " ", want[i])
+        }
+        END {
+            bad = ""
+            for (i = 1; i <= n; i++) {
+                if (good[i]) continue
+                sep = (bad == "") ? "" : ", "
+                if (!seen[i]) bad = bad sep want[i] " row missing"
+                else bad = bad sep want[i] " row at " zero[i] " MB/s"
+            }
+            printf "%d\t%d\t%s\t%s\t%d\t%s\n", cons, io, bad, first, st, firstrc
+        }' "$1")
+    ptvr_cons=$(printf '%s\n' "$ptvr_line" | cut -f1)
+    ptvr_io=$(printf '%s\n' "$ptvr_line" | cut -f2)
+    ptvr_rows=$(printf '%s\n' "$ptvr_line" | cut -f3)
+    ptvr_first=$(printf '%s\n' "$ptvr_line" | cut -f4)
+    ptvr_st=$(printf '%s\n' "$ptvr_line" | cut -f5)
+    ptvr_rc=$(printf '%s\n' "$ptvr_line" | cut -f6)
+    if [ "$ptvr_cons" -gt 0 ] || [ "$ptvr_io" -gt 0 ]; then
+        PERF_TIOTEST_VERIFY_REASON="$ptvr_cons consistency check failure(s) and $ptvr_io I/O error line(s), first: $ptvr_first"
+    fi
+    if [ -n "$ptvr_rows" ]; then
+        PERF_TIOTEST_VERIFY_REASON="${PERF_TIOTEST_VERIFY_REASON:+$PERF_TIOTEST_VERIFY_REASON; }no valid result: $ptvr_rows"
+    fi
+    if [ "${ptvr_st:-0}" -gt 0 ]; then
+        case "$ptvr_rc" in
+            10|11) ptvr_why=" (tiobench 0.3.3: crc mismatch or timer error)" ;;
+            *) ptvr_why="" ;;
+        esac
+        PERF_TIOTEST_VERIFY_REASON="${PERF_TIOTEST_VERIFY_REASON:+$PERF_TIOTEST_VERIFY_REASON; }tiotest exited $ptvr_rc$ptvr_why"
+    fi
+    if [ -n "$PERF_TIOTEST_VERIFY_REASON" ]; then
+        printf 'tiotest verify: FAIL %s (log %s)\n' "$PERF_TIOTEST_VERIFY_REASON" "$1"
+        return 1
+    fi
+    printf 'tiotest verify: PASS no consistency or I/O error line%s (log %s)\n' \
+        "${2:+, rows with a nonzero rate: $2}" "$1"
+    return 0
+}
+
 perf_tiotest_run_seq_pair() {
   # Run sequential Write+Read in ONE invocation and collect:
   #  - MB/s for Write and Read
@@ -2252,7 +2405,9 @@ perf_tiotest_run_seq_pair() {
  
   log_info "RUN: $bin $common -k 1 -k 3"
   # shellcheck disable=SC2086
-  "$bin" $common -k 1 -k 3 >>"$logf" 2>&1 || true
+  "$bin" $common -k 1 -k 3 >>"$logf" 2>&1
+  # perf_tiotest_verify_result reads this line.
+  echo "# tiotest exit status: $?" >>"$logf" 2>/dev/null || true
  
   # ---------------- MB/s ----------------
   seqwr_mbps=$(tiotest_extract_mbps "$logf" "Write" 2>/dev/null || true)
@@ -2333,7 +2488,9 @@ perf_tiotest_run_rnd_pair() {
 
   log_info "RUN: $bin $common -k 2"
   # shellcheck disable=SC2086
-  "$bin" $common -k 2 >>"$logf" 2>&1 || true
+  "$bin" $common -k 2 >>"$logf" 2>&1
+  # perf_tiotest_verify_result reads this line.
+  echo "# tiotest exit status: $?" >>"$logf" 2>/dev/null || true
 
   rndwr_mbps=$(tiotest_extract_mbps "$logf" "Random Write" 2>/dev/null || true)
   rndrd_mbps=$(tiotest_extract_mbps "$logf" "Random Read" 2>/dev/null || true)
