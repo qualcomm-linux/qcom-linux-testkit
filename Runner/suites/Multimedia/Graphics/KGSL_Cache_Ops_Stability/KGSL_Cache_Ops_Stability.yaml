@@ -1,0 +1,26 @@
+metadata:
+  name: KGSL_Cache_Ops_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay build required (kgsl module, /dev/kgsl-3d0). Bounded repetition of the KGSL buffer life cycle (alloc, mmap, write, clean/flush/invalidate by id, address, gpuobj sync, bulk, verify data, free) rotating over the four allocation kinds and cache modes. Every iteration asserts success, intact data and EINVAL for a freed id; fd count and per-process counters are checked every tenth of the run and at the end, and the driver must still answer. SKIPs when /dev/kgsl-3d0 is absent."
+  os:
+    - linux
+  scope:
+    - functional
+  level: stability
+  area: Multimedia/Graphics
+  requirements:
+    - PR26260
+
+params:
+  ITERATIONS: "5000"
+  DURATION: "300"
+  SIZE_KIB: "64"
+  DEVICE: "/dev/kgsl-3d0"
+  TIMEOUT: "600"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/KGSL_Cache_Ops_Stability
+    - ./run.sh --device "${DEVICE}" --timeout "${TIMEOUT}" --iterations "${ITERATIONS}" --duration "${DURATION}" --size-kib "${SIZE_KIB}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KGSL_Cache_Ops_Stability.res || true
