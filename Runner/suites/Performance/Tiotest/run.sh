@@ -90,7 +90,7 @@ CLI options:
   --iterations N
   --threads-list "1 4 8"
   --tiotest-bin PATH
-  --tiotest-dir DIR_OR_DEV
+  --tiotest-dir DIR_OR_DEV  empty or unset: picked, see the README
   --use-raw 0|1
   --offset-mb N
   --offset-first 0|1
@@ -215,15 +215,48 @@ if [ -z "$BASELINE_FILE" ] && [ -f "$SCRIPT_DIR/tiotest_baseline.conf" ]; then
   BASELINE_FILE="$SCRIPT_DIR/tiotest_baseline.conf"
 fi
 
-# Auto-pick TIOTEST_DIR if not set
+# Space a file-system run needs: tiotest writes one file of the run's file
+# size per thread and removes it when it exits, so the most threads times
+# the largest file size, plus 32 MiB to spare (0 when a value is not a
+# number).
+tio_need_kb=$(awk -v tl="$THREADS_LIST" -v s="$SEQ_FILE_SIZE_MB" -v r="$RND_FILE_SIZE_MB" \
+  -v i="$INTEGRITY_FILE_MB" -v ic="$INTEGRITY_CHECK" 'BEGIN {
+    n = split(tl, a, " ")
+    t = 0
+    for (k = 1; k <= n; k++) if (a[k] ~ /^[0-9]+$/ && a[k] + 0 > t) t = a[k] + 0
+    m = 0
+    if (s ~ /^[0-9]+$/ && s + 0 > m) m = s + 0
+    if (r ~ /^[0-9]+$/ && r + 0 > m) m = r + 0
+    if (ic == "1" && i ~ /^[0-9]+$/ && i + 0 > m) m = i + 0
+    if (t == 0 || m == 0) print 0
+    else printf "%.0f\n", t * m * 1024 + 32768
+  }')
+
+# Pick TIOTEST_DIR when it is not set or empty (the YAML default): in file
+# system mode the usual directory when it is on storage with room, else
+# tiotest_fileio under the working directory when that is. On Yocto images
+# /var/tmp links to the tmpfs /var/volatile/tmp (and /tmp is tmpfs on most
+# images), so the KPIs would otherwise measure RAM.
+TIOTEST_DIR_AUTO=0
+tio_why=""
 if [ -z "$TIOTEST_DIR" ]; then
   if [ "$USE_RAW" = "1" ]; then
     TIOTEST_DIR="/dev/sda"
   else
+    TIOTEST_DIR_AUTO=1
     if [ -d /var/tmp ] && [ -w /var/tmp ]; then
-      TIOTEST_DIR="/var/tmp/tiotest_fileio"
+      tio_default="/var/tmp/tiotest_fileio"
     else
-      TIOTEST_DIR="/tmp/tiotest_fileio"
+      tio_default="/tmp/tiotest_fileio"
+    fi
+    if perf_storage_dir_pick "$tio_need_kb" "$tio_default" "$(pwd -P)/tiotest_fileio"; then
+      TIOTEST_DIR=$PERF_STORAGE_DIR
+      if [ "$TIOTEST_DIR" != "$tio_default" ]; then
+        log_info "TIOTEST_DIR: $PERF_STORAGE_DIR_WHY, so using $TIOTEST_DIR on $(perf_path_fstype "$TIOTEST_DIR"): the KPIs measure storage (--tiotest-dir overrides)"
+      fi
+    else
+      TIOTEST_DIR=$tio_default
+      tio_why=$PERF_STORAGE_DIR_WHY
     fi
   fi
 fi
@@ -235,6 +268,14 @@ fi
 
 # shellcheck disable=SC2317  # cleanup is invoked via trap
 cleanup() {
+  # tiotest unlinks its data files when it ends normally, but exits from
+  # the worker thread on an I/O or -c error and leaves them. In the
+  # directory it picked, the suite removes them (_tiotest_pidN.thrN, and
+  # _N_tiotest.N from tiobench 0.3.3) and then the directory.
+  if [ "$TIOTEST_DIR_AUTO" = "1" ]; then
+    rm -f "$TIOTEST_DIR"/_tiotest_pid*.thr* "$TIOTEST_DIR"/_*_tiotest.* 2>/dev/null
+    rmdir "$TIOTEST_DIR" 2>/dev/null || true
+  fi
   restore_governor 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -290,10 +331,28 @@ else
     echo "$TESTNAME SKIP" >"$RES_FILE"
     exit 0
   fi
-  if [ "$REQUIRE_NON_TMPFS" = "1" ] && tiotest_is_tmpfs_path "$TIOTEST_DIR"; then
-    log_skip "$TESTNAME SKIP - TIOTEST_DIR appears tmpfs: $TIOTEST_DIR"
+  tio_fstype=$(perf_path_fstype "$TIOTEST_DIR")
+  if [ "$REQUIRE_NON_TMPFS" = "1" ] && perf_is_tmpfs_path "$TIOTEST_DIR"; then
+    if [ -n "$tio_why" ]; then
+      log_skip "$TESTNAME SKIP - no storage-backed directory with $((tio_need_kb / 1024)) MiB for tiotest ($tio_why): use --tiotest-dir on a storage-backed path, a smaller --seq-file-mb or --threads-list, or --require-non-tmpfs 0"
+    else
+      log_skip "$TESTNAME SKIP - TIOTEST_DIR $TIOTEST_DIR is on $tio_fstype, not a storage file system: use --tiotest-dir on a storage-backed path, or --require-non-tmpfs 0"
+    fi
     echo "$TESTNAME SKIP" >"$RES_FILE"
     exit 0
+  fi
+  if [ -n "$tio_why" ]; then
+    log_warn "TIOTEST_DIR: no storage-backed directory with room for tiotest ($tio_why); using $TIOTEST_DIR on $tio_fstype"
+  fi
+  if tio_free_kb=$(dir_free_kb "$TIOTEST_DIR"); then
+    log_info "TIOTEST_DIR=$TIOTEST_DIR fstype=$tio_fstype free=$((tio_free_kb / 1024)) MiB need=$((tio_need_kb / 1024)) MiB (most threads x largest file size, 32 MiB spare)"
+    if [ "$tio_free_kb" -lt "$tio_need_kb" ]; then
+      log_skip "$TESTNAME SKIP - TIOTEST_DIR $TIOTEST_DIR ($tio_fstype) has $((tio_free_kb / 1024)) MiB free, tiotest needs $((tio_need_kb / 1024)) MiB: use --tiotest-dir on a larger storage-backed file system, or a smaller --seq-file-mb or --threads-list"
+      echo "$TESTNAME SKIP" >"$RES_FILE"
+      exit 0
+    fi
+  else
+    log_warn "TIOTEST_DIR=$TIOTEST_DIR fstype=$tio_fstype: free space unknown (df failed), need $((tio_need_kb / 1024)) MiB"
   fi
 fi
 
