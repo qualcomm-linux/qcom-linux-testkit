@@ -767,8 +767,13 @@ hardening_worker_round() {
 # binary (cat) back to back, so new processes with their own pointer
 # authentication keys keep switching on every CPU, plus stress-ng --switch
 # with <workers> pairs when stress-ng is installed. Everything stops at the
-# deadline. Sets HARDENING_LOAD_PID. The load exits 0 when every loop ran its
-# command successfully.
+# deadline. stress-ng runs with --verify --metrics-brief into <log>.stress-ng,
+# and stress_ng_verify_result then checks its report: a fail: line, a failed
+# or untrustworthy instance, an unsuccessful run, zero switch bogo-ops or a
+# missing run summary fail the load, with the verdict as the last line of
+# <log>. Sets HARDENING_LOAD_PID. The load exits 0 when every loop ran its
+# command successfully and stress-ng, when installed, exited 0 and reported
+# no failure.
 hardening_load_start() {
     hls_seconds=$1
     hls_workers=$2
@@ -788,14 +793,28 @@ hardening_load_start() {
             hls_pids="$hls_pids $!"
             hls_i=$((hls_i + 1))
         done
+        hls_sng=""
         if command -v stress-ng >/dev/null 2>&1; then
-            stress-ng --switch "$hls_workers" --timeout "${hls_seconds}s" --metrics-brief &
-            hls_pids="$hls_pids $!"
+            stress-ng --switch "$hls_workers" --timeout "${hls_seconds}s" --verify --metrics-brief \
+                >"$3.stress-ng" 2>&1 &
+            hls_sng=$!
         fi
         hls_rc=0
         for hls_pid in $hls_pids; do
             wait "$hls_pid" || hls_rc=1
         done
+        if [ -n "$hls_sng" ]; then
+            wait "$hls_sng"
+            hls_sng_rc=$?
+            if stress_ng_verify_result "$3.stress-ng" switch; then
+                [ "$hls_sng_rc" -eq 0 ] || hls_rc=1
+                printf 'stress-ng --switch exited %s, see %s\n' "$hls_sng_rc" "$3.stress-ng"
+            else
+                hls_rc=1
+                printf 'stress-ng --switch exited %s and its report failed: %s, see %s\n' \
+                    "$hls_sng_rc" "$STRESS_NG_VERIFY_REASON" "$3.stress-ng"
+            fi
+        fi
         exit "$hls_rc"
     ) >"$3" 2>&1 &
     HARDENING_LOAD_PID=$!
