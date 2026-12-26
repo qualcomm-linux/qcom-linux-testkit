@@ -1,0 +1,28 @@
+metadata:
+  name: CoreSight-Source-Sink-Matrix
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of every CoreSight trace source and reachable sink pair: each CPU trace source (ETMv4 or ETE), the STM and, opt-in, TPDM sources, against every sink reachable through the sysfs topology, is reset, enabled, driven with pinned activity or STM writes, disabled and read, and must read back its enables and produce data that carries the source trace ID, decoded in the first DECODE_BYTES of each capture"
+  os:
+    - linux
+  scope:
+    - coresight
+    - kernel
+    - functional
+  level: functional
+  area: Kernel/DEBUG
+
+params:
+  ITERATIONS: "1"  # repetitions of the whole matrix
+  INCLUDE_TPDM: "0"  # 1 also tests TPDM sources, off because TPDM route scans reset some SoCs
+  SOURCES: ""  # space or comma separated source names, default every source
+  SINKS: ""  # space or comma separated sink names, default every reachable sink
+  WORKLOAD: "10000"  # loop iterations of the pinned CPU workload
+  STM_MESSAGES: "64"  # 32-byte messages written to an STM
+  DECODE_BYTES: "262144"  # bytes decoded from the start of each capture, 0 decodes the whole capture
+
+run:
+  steps:
+    - REPO_PATH=$PWD || true
+    - cd Runner/suites/Kernel/DEBUG/CoreSight-Source-Sink-Matrix || true
+    - ./run.sh --iterations "${ITERATIONS}" --include-tpdm "${INCLUDE_TPDM}" ${SOURCES:+--sources "${SOURCES}"} ${SINKS:+--sinks "${SINKS}"} --workload "${WORKLOAD}" --stm-messages "${STM_MESSAGES}" --decode-bytes "${DECODE_BYTES}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CoreSight-Source-Sink-Matrix.res || true
