@@ -12,6 +12,15 @@ supplemental: no interrupt delta or vote increase is not a failure because the
 device may already be at its current maximum OPP or may not cross a programmed
 threshold during the sample window.
 
+The workload must also report success itself. `stress-ng --vm --verify
+--metrics-brief` must show no `fail:` line, no failed or untrustworthy
+instance and nonzero bogo-ops for `vm`; `stressapptest` must end with
+`Status: PASS`, no hardware incident and no miscompare. Otherwise the
+workload subcheck FAILs with the tool's first reported failure, even when the
+tool exited 0. A report that cannot be judged (no run summary, no `Status:`
+line, or an unreadable log) also FAILs the workload subcheck, as "report
+incomplete" with the reason.
+
 ## Configuration
 
 ```text
