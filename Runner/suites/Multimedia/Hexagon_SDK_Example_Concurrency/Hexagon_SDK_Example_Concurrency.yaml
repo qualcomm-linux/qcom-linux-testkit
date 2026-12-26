@@ -1,0 +1,37 @@
+metadata:
+  name: Hexagon_SDK_Example_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Overlapping clients of the same Hexagon SDK example on one DSP domain and PD. Config 2/overlay build required (FastRPC/DSP, image_type overlay only). The Hexagon SDK example payload is not in the image: SDK_EXAMPLES_DIR or SDK_EXAMPLES_URL must provide it, otherwise the suite SKIPs naming the missing item."
+  maintainer:
+    - smuppand@qualcomm.com
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: Multimedia
+  requirements:
+    - PR54670
+    - PR54671
+    - PR54674
+
+params:
+  EXAMPLE: "calculator_plus"   # Hexagon SDK example binary
+  SDK_EXAMPLES_DIR: "/opt/hexagon-sdk-examples"   # directory holding the example binaries and DSP skeletons
+  SDK_EXAMPLES_URL: ""   # optional archive fetched when the directory is absent
+  EXAMPLE_ARGS: ""   # argument template, @DOMAIN@ and @PD@ are substituted, default "-d @DOMAIN@ -U @PD@"
+  SUCCESS_REGEX: ""   # success line, empty selects the example default
+  DOMAIN_NAME: ""   # one DSP domain, empty runs every discovered domain
+  PD_MODE: "both"   # both|signed-only|unsigned-only
+  TIMEOUT: "120"   # seconds per example run
+  CLIENTS: "4"   # overlapping instances
+  ROUNDS: "3"   # rounds per domain and PD
+  BG_LOAD: "0"   # background CPU busy loops, capped at nproc
+  HEALTHCHECK_TIMEOUT: "15"   # seconds for fastrpc-healthcheck
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Hexagon_SDK_Example_Concurrency
+    - './run.sh --example "${EXAMPLE}" --sdk-dir "${SDK_EXAMPLES_DIR}" --pd-mode "${PD_MODE}" --timeout "${TIMEOUT}" ${SDK_EXAMPLES_URL:+--sdk-url "$SDK_EXAMPLES_URL"} ${EXAMPLE_ARGS:+--args "$EXAMPLE_ARGS"} ${SUCCESS_REGEX:+--success-regex "$SUCCESS_REGEX"} ${DOMAIN_NAME:+--domain-name "$DOMAIN_NAME"} --clients "${CLIENTS}" --rounds "${ROUNDS}" --bg-load "${BG_LOAD}" --healthcheck-timeout "${HEALTHCHECK_TIMEOUT}" || true'
+    - '$REPO_PATH/Runner/utils/send-to-lava.sh Hexagon_SDK_Example_Concurrency_${EXAMPLE}.res'

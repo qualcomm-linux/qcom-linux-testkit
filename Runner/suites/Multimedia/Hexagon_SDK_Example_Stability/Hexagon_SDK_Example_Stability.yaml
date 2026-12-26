@@ -1,0 +1,36 @@
+metadata:
+  name: Hexagon_SDK_Example_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Stability of repeated Hexagon SDK example runs over every domain and PD, checking each iteration for success, leftover processes, fd growth, remoteproc state and kernel faults. Config 2/overlay build required (FastRPC/DSP, image_type overlay only). The Hexagon SDK example payload is not in the image: SDK_EXAMPLES_DIR or SDK_EXAMPLES_URL must provide it, otherwise the suite SKIPs naming the missing item."
+  maintainer:
+    - smuppand@qualcomm.com
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Multimedia
+  requirements:
+    - PR54670
+    - PR54671
+    - PR54674
+
+params:
+  EXAMPLE: "calculator_plus"   # Hexagon SDK example binary
+  SDK_EXAMPLES_DIR: "/opt/hexagon-sdk-examples"   # directory holding the example binaries and DSP skeletons
+  SDK_EXAMPLES_URL: ""   # optional archive fetched when the directory is absent
+  EXAMPLE_ARGS: ""   # argument template, @DOMAIN@ and @PD@ are substituted, default "-d @DOMAIN@ -U @PD@"
+  SUCCESS_REGEX: ""   # success line, empty selects the example default
+  DOMAIN_NAME: ""   # one DSP domain, empty runs every discovered domain
+  PD_MODE: "both"   # both|signed-only|unsigned-only
+  TIMEOUT: "120"   # seconds per example run
+  ITERATIONS: "20"   # iterations over the domain/PD matrix
+  DURATION: "0"   # seconds, overrides ITERATIONS when above 0
+  HEALTHCHECK_TIMEOUT: "15"   # seconds for fastrpc-healthcheck
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Hexagon_SDK_Example_Stability
+    - './run.sh --example "${EXAMPLE}" --sdk-dir "${SDK_EXAMPLES_DIR}" --pd-mode "${PD_MODE}" --timeout "${TIMEOUT}" ${SDK_EXAMPLES_URL:+--sdk-url "$SDK_EXAMPLES_URL"} ${EXAMPLE_ARGS:+--args "$EXAMPLE_ARGS"} ${SUCCESS_REGEX:+--success-regex "$SUCCESS_REGEX"} ${DOMAIN_NAME:+--domain-name "$DOMAIN_NAME"} --iterations "${ITERATIONS}" --duration "${DURATION}" --healthcheck-timeout "${HEALTHCHECK_TIMEOUT}" || true'
+    - '$REPO_PATH/Runner/utils/send-to-lava.sh Hexagon_SDK_Example_Stability_${EXAMPLE}.res'
