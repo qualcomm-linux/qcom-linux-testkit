@@ -1,0 +1,32 @@
+metadata:
+  name: imsdk-vtransform-format-conversion-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional test of qtivtransform color format conversion. A static videotestsrc pattern is converted between YUV and RGB formats (NV12, I420, YUY2, RGBA, BGR, GRAY8), and each run must negotiate the requested output format, write every frame and match a videoconvert software reference, while the mirrored converted frame is used as a negative control. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - PR77259
+    - FR62317
+    - FR62496
+
+params:
+  IMSDK_VT_CONVERSIONS: "NV12:RGBA RGBA:NV12 NV12:BGR YUY2:NV12 I420:RGBA RGBA:GRAY8" # input:output raw format pairs
+  IMSDK_VT_WIDTH: "320" # input width, multiple of 8
+  IMSDK_VT_HEIGHT: "256" # input height, multiple of 8
+  IMSDK_VT_FRAMES: "10" # frames per pipeline
+  IMSDK_VT_PATTERN: "smpte-rp-219" # static, asymmetric videotestsrc pattern
+  IMSDK_VT_MAX_MAD: "8" # largest mean absolute byte difference to the reference
+  IMSDK_VT_ENGINE: null # optional qtivtransform engine, null keeps the element default
+  IMSDK_VT_TIMEOUT: "60" # seconds per pipeline
+  IMSDK_VT_REQUIRE: "0" # 1 = FAIL instead of SKIP when qtivtransform is not installed
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_VTransform_Format_Conversion_Validation
+    - ./run.sh --conversions "${IMSDK_VT_CONVERSIONS:-NV12:RGBA RGBA:NV12 NV12:BGR YUY2:NV12 I420:RGBA RGBA:GRAY8}" --width "${IMSDK_VT_WIDTH:-320}" --height "${IMSDK_VT_HEIGHT:-256}" --frames "${IMSDK_VT_FRAMES:-10}" --pattern "${IMSDK_VT_PATTERN:-smpte-rp-219}" --max-mad "${IMSDK_VT_MAX_MAD:-8}" --timeout "${IMSDK_VT_TIMEOUT:-60}" --require "${IMSDK_VT_REQUIRE:-0}" ${IMSDK_VT_ENGINE:+--engine "$IMSDK_VT_ENGINE"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_VTransform_Format_Conversion_Validation.res || true
