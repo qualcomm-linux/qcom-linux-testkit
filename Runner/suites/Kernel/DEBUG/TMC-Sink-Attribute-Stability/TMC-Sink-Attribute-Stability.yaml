@@ -1,0 +1,21 @@
+metadata:
+  name: TMC-Sink-Attribute-Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of CoreSight TMC sysfs stability: repeated sink enable and disable, mgmt register reads, stop_on_flush writes and ETR buffer mode switching on every TMC, with bounded file descriptor, process, MemAvailable and slab growth, a clean kernel log and unchanged TMC registration"
+  os:
+    - linux
+  scope:
+    - stability
+
+params:
+  ITERATIONS: 200
+  DURATION: 0  # seconds, 0 = run every iteration
+  MAX_MEM_DROP_KB: 16384
+  MAX_SLAB_GROWTH_KB: 8192
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TMC-Sink-Attribute-Stability
+    - ./run.sh --iterations "${ITERATIONS}" --duration "${DURATION}" --max-mem-drop-kb "${MAX_MEM_DROP_KB}" --max-slab-growth-kb "${MAX_SLAB_GROWTH_KB}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TMC-Sink-Attribute-Stability.res || true

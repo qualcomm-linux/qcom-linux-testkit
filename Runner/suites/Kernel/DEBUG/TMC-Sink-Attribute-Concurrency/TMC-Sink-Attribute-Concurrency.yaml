@@ -1,0 +1,20 @@
+metadata:
+  name: TMC-Sink-Attribute-Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of overlapping CoreSight TMC sysfs clients: one worker per writable attribute (trigger_cntr, stop_on_flush, enable_sink, ETR buf_mode_preferred) of each TMC must read back its own value while mgmt register readers and CPU load run alongside, with a clean kernel log"
+  os:
+    - linux
+  scope:
+    - concurrency
+
+params:
+  ITERATIONS: 100
+  READERS: 2
+  LOAD: 1  # 1 = one CPU busy loop per CPU alongside
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TMC-Sink-Attribute-Concurrency
+    - ./run.sh --iterations "${ITERATIONS}" --readers "${READERS}" --load "${LOAD}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TMC-Sink-Attribute-Concurrency.res || true
