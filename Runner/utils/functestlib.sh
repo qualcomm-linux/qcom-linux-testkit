@@ -1540,6 +1540,24 @@ kernel_config_value() {
     return 1
 }
 
+# kernel_config_state_text <CONFIG_NAME>
+# Print y, m, n or another configured value; "absent" when the readable
+# configuration does not mention the symbol (it does not exist in this kernel
+# or its dependencies are not met); "unavailable" when no kernel configuration
+# can be read. For log and result messages and for callers that must tell the
+# three cases apart.
+kernel_config_state_text() {
+    if ! kernel_config_source >/dev/null 2>&1; then
+        printf '%s\n' unavailable
+        return 0
+    fi
+    if kcst_line=$(kernel_config_value "$1" 2>/dev/null); then
+        printf '%s\n' "${kcst_line#*=}"
+    else
+        printf '%s\n' absent
+    fi
+}
+
 # kaslr_check_runtime <evidence-directory>
 # Check current-boot KASLR activation using shared config and kernel-log capture.
 # Emits diagnostic logs and sets KASLR_REASON for the caller. Do not use command
@@ -5833,6 +5851,32 @@ device_driver_availability() {
         return 2
     fi
     printf '%s\n' "$dda_alias"
+    return 1
+}
+
+# device_driver_control_device [bus]
+# Print a device on [bus] (default platform) that is bound to a driver and
+# whose modalias resolves through the image's alias database, for use as the
+# <control-device-dir> of device_driver_availability and device_unbound_reason.
+# At most 32 candidates are resolved. Returns 1 when no device qualifies or
+# modprobe -R is unavailable.
+device_driver_control_device() {
+    ddcd_tries=0
+    for ddcd_dev in /sys/bus/"${1:-platform}"/devices/*; do
+        [ -L "$ddcd_dev/driver" ] || continue
+        ddcd_alias=$(cat "$ddcd_dev/modalias" 2>/dev/null) || continue
+        [ -n "$ddcd_alias" ] || continue
+        ddcd_tries=$((ddcd_tries + 1))
+        [ "$ddcd_tries" -le 32 ] || return 1
+        kernel_modules_for_modalias "$ddcd_alias" >/dev/null 2>&1
+        case $? in
+            0)
+                readlink -f "$ddcd_dev"
+                return 0
+                ;;
+            2) return 1 ;;
+        esac
+    done
     return 1
 }
 
@@ -14816,6 +14860,33 @@ mountpointfor() {
   ' /proc/mounts 2>/dev/null
 }
 
+# path_fs_type <path> [mounts-file]
+# Print the type of the filesystem that holds <path>, after resolving
+# symbolic links in its existing directories, such as tmpfs for a /var/log
+# that links into a RAM-backed /var/volatile. The last [mounts-file] (default
+# /proc/mounts) entry of the longest matching mount point wins, so a mount
+# stacked over another one is reported. Returns 1 when the path or the mount
+# table cannot be read.
+path_fs_type() {
+    [ -n "$1" ] || return 1
+    if [ -d "$1" ]; then
+        pft_path=$(CDPATH='' cd "$1" 2>/dev/null && pwd -P) || return 1
+    else
+        pft_dir=$(CDPATH='' cd "$(dirname "$1")" 2>/dev/null && pwd -P) || return 1
+        pft_path="${pft_dir%/}/${1##*/}"
+    fi
+    awk -v p="$pft_path" '
+        {
+            mp = $2
+            gsub(/\\040/, " ", mp)
+            if (mp == "/" || p == mp || index(p, mp "/") == 1) {
+                if (length(mp) >= best) { best = length(mp); fs = $3 }
+            }
+        }
+        END { if (fs == "") exit 1; print fs }
+    ' "${2:-/proc/mounts}" 2>/dev/null
+}
+
 tryremountrw() {
   path="$1"
   mp="$(mountpointfor "$path")"
@@ -15865,17 +15936,19 @@ count_interrupt_cpu_counts() {
 # Partition / mount validation helpers
 # ---------------------------------------------------------------------------
 
-# Check whether a mountpoint exists in /proc/mounts.
+# partition_mount_exists <mountpoint> [mounts-file]
+# Check whether a mountpoint exists in [mounts-file] (default /proc/mounts).
 partition_mount_exists() {
     part_path="$1"
+    part_mounts="${2:-/proc/mounts}"
 
     [ -n "$part_path" ] || return 1
-    [ -r /proc/mounts ] || return 1
+    [ -r "$part_mounts" ] || return 1
 
     awk -v p="$part_path" '
         $2 == p { found=1; exit }
         END { exit(found ? 0 : 1) }
-    ' /proc/mounts 2>/dev/null
+    ' "$part_mounts" 2>/dev/null
 }
 
 # Print the mount source for a mountpoint.
@@ -21557,4 +21630,157 @@ thread_count_outside_sessions() {
             print total + 0
         }
     '
+}
+
+###############################################################################
+# Shutdown evidence
+#
+# Helpers for a test that powers the target off and judges the shutdown in
+# the next boot. The reset state itself is kept with lib_reboot_cycle.sh.
+###############################################################################
+
+# path_block_device <path>
+# Print the kernel name of the block device holding <path> (for example
+# sda9 or mmcblk0p5), the name ext4 and other filesystems use in their
+# kernel messages ("EXT4-fs (sda9): ..."). Uses the longest mount point of
+# /proc/self/mountinfo that holds the resolved path and its major:minor in
+# /sys/dev/block. Returns 1 when the path or its device cannot be resolved,
+# for example on tmpfs or overlay mounts, which have no block device.
+# shellcheck disable=SC2317
+path_block_device() {
+    pbd_path=$(CDPATH='' cd "$1" 2>/dev/null && pwd -P) || return 1
+    pbd_majmin=$(awk -v target="$pbd_path" '
+        function decode(s) {
+            gsub(/\\040/, " ", s)
+            gsub(/\\011/, "\t", s)
+            gsub(/\\134/, "\\", s)
+            return s
+        }
+        {
+            mp = decode($5)
+            if (mp == "/" || target == mp || index(target, mp "/") == 1) {
+                if (length(mp) >= longest) { longest = length(mp); dev = $3 }
+            }
+        }
+        END { if (dev == "") exit 1; print dev }
+    ' /proc/self/mountinfo 2>/dev/null) || return 1
+    pbd_sys=$(readlink -f "/sys/dev/block/$pbd_majmin" 2>/dev/null) || return 1
+    [ -n "$pbd_sys" ] && [ -e "$pbd_sys" ] || return 1
+    printf '%s\n' "${pbd_sys##*/}"
+}
+
+# log_lines_after_mark <log-file> <mark> [min-seconds]
+# Print the lines of <log-file> after the first line containing <mark>, a
+# token written with reboot_write_marker or kernel_log_mark and matched
+# literally. Without <mark> in the file and with [min-seconds], print the
+# lines whose leading "[seconds]" timestamp is at least that value, each
+# untimestamped line following the decision of the line before it. Returns 1
+# when neither selects a window.
+# shellcheck disable=SC2317
+log_lines_after_mark() {
+    if [ -n "$2" ] && grep -qF -- "$2" "$1" 2>/dev/null; then
+        awk -v m="$2" 'on { print } !on && index($0, m) { on = 1 }' "$1"
+        return 0
+    fi
+    case "${3:-}" in
+        ''|*[!0-9.]*) return 1 ;;
+    esac
+    awk -v min="$3" '
+        {
+            if (match($0, /^\[ *[0-9]+\.[0-9]+\]/)) {
+                t = substr($0, RSTART + 1, RLENGTH - 2)
+                gsub(/ /, "", t)
+                on = (t + 0 >= min + 0)
+            }
+            if (on) print
+        }' "$1"
+}
+
+# systemd_shutdown_hook_install <unit-dir> <unit> <required-path> <exec-stop>...
+# Install and start a runtime oneshot service that runs <exec-stop> late in
+# an orderly shutdown, while <required-path> is still mounted read-write.
+# Ordering: every normal service is ordered after basic.target and
+# sysinit.target, so with DefaultDependencies=no and Before= on both targets
+# the hook stops only after those services and basic.target have stopped
+# (basic.target conflicts with shutdown.target, so it is always stopped;
+# sysinit.target is stopped too on recent systemd). RequiresMountsFor= keeps
+# the mount of <required-path> until the hook has stopped.
+# A forced power-off (poweroff -f) or a crash never runs it. <unit-dir> is
+# normally /run/systemd/system, so the unit is gone after the next boot.
+# Paths must not contain whitespace, quotes, backslashes or "%", which a unit
+# file would reinterpret. Sets SYSTEMD_SHUTDOWN_HOOK_REASON on failure.
+# Returns 0 when the unit is active, 2 when the arguments are unusable, 1 when
+# it cannot be installed or started.
+# shellcheck disable=SC2317,SC2034 # The reason is read by the caller.
+systemd_shutdown_hook_install() {
+    SYSTEMD_SHUTDOWN_HOOK_REASON=""
+    sshi_dir="$1"
+    sshi_unit="$2"
+    sshi_req="$3"
+    if [ "$#" -lt 4 ]; then
+        SYSTEMD_SHUTDOWN_HOOK_REASON="usage: <unit-dir> <unit> <required-path> <exec-stop>..."
+        return 2
+    fi
+    shift 3
+    for sshi_word in "$sshi_dir" "$sshi_unit" "$sshi_req" "$@"; do
+        case "$sshi_word" in
+            ''|*[[:space:]\'\"\\%]*)
+                SYSTEMD_SHUTDOWN_HOOK_REASON="'$sshi_word' cannot be used in a unit file (empty, or whitespace, quote, backslash or %)"
+                return 2 ;;
+        esac
+    done
+    sshi_sh=$(command -v sh 2>/dev/null)
+    case "$sshi_sh" in
+        /*) ;;
+        *) SYSTEMD_SHUTDOWN_HOOK_REASON="no absolute path for sh"; return 1 ;;
+    esac
+    if ! mkdir -p "$sshi_dir" 2>/dev/null; then
+        SYSTEMD_SHUTDOWN_HOOK_REASON="cannot create $sshi_dir"
+        return 1
+    fi
+    if ! {
+        printf '%s\n' "[Unit]" \
+            "Description=Testkit late shutdown hook $sshi_unit" \
+            "DefaultDependencies=no" \
+            "RequiresMountsFor=$sshi_req" \
+            "After=local-fs.target" \
+            "Before=basic.target sysinit.target shutdown.target" \
+            "Conflicts=shutdown.target" \
+            "" \
+            "[Service]" \
+            "Type=oneshot" \
+            "RemainAfterExit=yes" \
+            "ExecStart=$sshi_sh -c :" \
+            "ExecStop=$*" \
+            "TimeoutStopSec=60"
+    } >"$sshi_dir/$sshi_unit" 2>/dev/null; then
+        SYSTEMD_SHUTDOWN_HOOK_REASON="cannot write $sshi_dir/$sshi_unit"
+        return 1
+    fi
+    if ! sshi_err=$(systemctl daemon-reload 2>&1); then
+        SYSTEMD_SHUTDOWN_HOOK_REASON="systemctl daemon-reload failed: $sshi_err"
+        return 1
+    fi
+    if ! sshi_err=$(systemctl restart "$sshi_unit" 2>&1); then
+        SYSTEMD_SHUTDOWN_HOOK_REASON="systemctl restart $sshi_unit failed: $sshi_err"
+        return 1
+    fi
+    if ! systemctl is-active --quiet "$sshi_unit" 2>/dev/null; then
+        SYSTEMD_SHUTDOWN_HOOK_REASON="$sshi_unit is $(systemctl is-active "$sshi_unit" 2>/dev/null || true) after start"
+        return 1
+    fi
+    return 0
+}
+
+# systemd_shutdown_hook_remove <unit-dir> <unit>
+# Stop and remove a unit installed by systemd_shutdown_hook_install. Stopping
+# runs its ExecStop, so the command must be harmless outside the shutdown it
+# was installed for. Returns 1 when the unit file cannot be removed.
+# shellcheck disable=SC2317
+systemd_shutdown_hook_remove() {
+    [ -e "$1/$2" ] || return 0
+    systemctl stop "$2" >/dev/null 2>&1 || true
+    rm -f "$1/$2" || return 1
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    return 0
 }

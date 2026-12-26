@@ -69,8 +69,8 @@ OUT_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") ||
     test_result_finish FAIL "Cannot create evidence under CWD=$PWD"
 log_info "Evidence: $OUT_DIR"
 
-bti_cfg=$(hardening_config_state CONFIG_ARM64_BTI)
-log_info "CONFIG_ARM64_BTI=$bti_cfg CONFIG_ARM64_BTI_KERNEL=$(hardening_config_state CONFIG_ARM64_BTI_KERNEL)"
+bti_cfg=$(kernel_config_state_text CONFIG_ARM64_BTI)
+log_info "CONFIG_ARM64_BTI=$bti_cfg CONFIG_ARM64_BTI_KERNEL=$(kernel_config_state_text CONFIG_ARM64_BTI_KERNEL)"
 case "$bti_cfg" in
     y|unavailable) ;;
     *) test_result_finish FAIL "CONFIG_ARM64_BTI is not enabled (state: $bti_cfg), the kernel cannot use BTI on any CPU; enable it through arch/arm64/configs/hardening.config" ;;
