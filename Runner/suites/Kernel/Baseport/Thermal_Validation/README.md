@@ -34,6 +34,12 @@ distort scheduling, evade reliable cleanup, or provide misleading load proof.
 Images without `stress-ng` retain full read-only thermal readiness coverage and
 skip only the optional controlled-load subcheck.
 
+The controlled load runs `stress-ng --cpu --verify --metrics-brief`, so the
+cpu stressor methods check their own results. Its log is then checked with
+`stress_ng_verify_result`: a `fail:` line, a failed or untrustworthy instance,
+or 0 bogo-ops for `cpu` FAILs the load subcheck even when stress-ng exited 0,
+and the FAIL line names what stress-ng reported.
+
 ```sh
 ./run.sh
 ./run.sh --load-enable 1 --load-seconds 20 --load-workers 2
@@ -71,3 +77,27 @@ load, sample, and kernel evidence.
 Kernel health capture prefers `dmesg` and falls back to image-provided
 `journalctl -k`. `kernel/dmesg_access.log` retains the provider and exact access
 diagnostics when neither source is readable.
+
+## Image applicability
+
+Traced at meta-qcom 57fe715f and meta-qcom-distro 6e214da. Every image runs
+the linux-qcom 6.18 kernel (`recipes-kernel/linux/linux-qcom_6.18.bb`, SRCREV
+76cf458b). It is configured from `defconfig`, `kernel/configs/hardening.config`,
+`arch/arm64/configs/prune.config` and `arch/arm64/configs/qcom.config`. Two
+builds add fragments:
+
+- debug (`ci/debug.yml`, `DEBUG_BUILD = "1"`): `kernel/configs/debug.config`
+  and `arch/arm64/configs/qcom_debug.config`;
+- RT (`linux-qcom-rt_6.18.bb`): `arch/arm64/configs/rt.config`.
+
+The base image is `qcom-multimedia-image`. The overlay image is
+`qcom-multimedia-proprietary-image`, which does `require
+qcom-multimedia-image.bb`, so userspace is the same on both. The distro sets
+`INIT_MANAGER = "systemd"` in `conf/distro/include/qcom-base.inc`.
+
+| Image | Verdict | Packaging |
+|---|---|---|
+| base | runs | `stress-ng` from `packagegroup-qcom-utilities-profile-utils` (`qcom-console-image.bb`) |
+| overlay | runs | as base |
+| debug | runs | as base |
+| RT | runs | as base |
