@@ -1,0 +1,26 @@
+metadata:
+  name: KGSL_Cache_Ops_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay build required (kgsl module, /dev/kgsl-3d0). Overlapping KGSL cache maintenance clients: per-CPU threads issue clean, invalidate and flush on one shared buffer per cache mode (data must stay intact), run private alloc/sync/free cycles on all allocation kinds alone and under CPU background load, and race sync against free (only success or EINVAL allowed). Asserts per-thread correctness, no leak and no GPU fault. SKIPs when /dev/kgsl-3d0 is absent."
+  os:
+    - linux
+  scope:
+    - functional
+  level: concurrency
+  area: Multimedia/Graphics
+  requirements:
+    - PR26260
+
+params:
+  THREADS: "0"
+  LOOPS: "200"
+  SIZE_KIB: "64"
+  DEVICE: "/dev/kgsl-3d0"
+  TIMEOUT: "900"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/KGSL_Cache_Ops_Concurrency
+    - ./run.sh --device "${DEVICE}" --timeout "${TIMEOUT}" --threads "${THREADS}" --loops "${LOOPS}" --size-kib "${SIZE_KIB}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KGSL_Cache_Ops_Concurrency.res || true
