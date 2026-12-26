@@ -804,10 +804,12 @@ interrupt_counter_delta() {
 # SMP2P prints the name of its own device there, such as smp2p-adsp, which
 # tells the interrupts of different remote processors apart. Returns 1 when
 # /proc/interrupts is unreadable, 2 when no line names the action and 3 for
-# an empty name.
+# an empty name. PROC_INTERRUPTS_FILE replaces /proc/interrupts when set, for
+# a test fixture.
 interrupt_action_total() {
     [ -n "$1" ] || return 3
-    [ -r /proc/interrupts ] || return 1
+    iat_file=${PROC_INTERRUPTS_FILE:-/proc/interrupts}
+    [ -r "$iat_file" ] || return 1
     awk -v want="$1" -v chip="${2:-}" '
         NR == 1 { ncpu = NF; next }
         {
@@ -840,7 +842,7 @@ interrupt_action_total() {
             if (!lines) exit 2
             print total + 0
         }
-    ' /proc/interrupts
+    ' "$iat_file"
 }
 
 # Compare per-CPU interrupt counters from two /proc/interrupts lines.
@@ -5604,6 +5606,29 @@ dt_summary_print() {
     while IFS="$dtsummary_tab" read -r dtsummary_area dtsummary_result dtsummary_pass dtsummary_fail dtsummary_skip; do
         printf '%-26s %-6s %5s %5s %5s\n' "$dtsummary_area" "$dtsummary_result" "$dtsummary_pass" "$dtsummary_fail" "$dtsummary_skip"
     done <"$dtsummary_file"
+}
+
+# test_result_finish_units <result-dir> <unit-noun>
+# Finish like test_result_finish without a status, for a test that recorded
+# each unit it checks (a policy, a device) between dt_summary_begin_area and
+# dt_summary_end_area with <result-dir>. Log one "<unit> <result>
+# passed=<n> failed=<n> skipped=<n>" line per unit. When the result is PASS
+# while some units only skipped, the PASS line names them with the first
+# SKIP reason, so a passing unit does not hide one that was not checked.
+# Exits as test_result_finish does.
+test_result_finish_units() {
+    trfu_file="$1/dt_area_summary.tsv"
+    [ -r "$trfu_file" ] || test_result_finish
+    log_info "Result per $2:"
+    awk -F '\t' '{ printf "  %-12s %-5s passed=%s failed=%s skipped=%s\n", $1, $2, $3, $4, $5 }' "$trfu_file"
+    if [ "${TEST_RESULT_FAIL_COUNT:-0}" -eq 0 ] && [ "${TEST_RESULT_PASS_COUNT:-0}" -gt 0 ]; then
+        trfu_skipped=$(awk -F '\t' '$2 == "SKIP" { printf "%s%s", sep, $1; sep = " " }' "$trfu_file")
+        if [ -n "$trfu_skipped" ]; then
+            trfu_passed=$(awk -F '\t' '$2 == "PASS" { printf "%s%s", sep, $1; sep = " " }' "$trfu_file")
+            test_result_finish PASS "${TEST_RESULT_NAME:-test} PASS for $2 $trfu_passed; not checked ($2 SKIP): $trfu_skipped, first reason: ${TEST_RESULT_FIRST_SKIP:-none recorded} (passed=$TEST_RESULT_PASS_COUNT failed=0 skipped=${TEST_RESULT_SKIP_COUNT:-0})"
+        fi
+    fi
+    test_result_finish
 }
 
 # dt_list_qcom_icc_provider_nodes
@@ -16498,6 +16523,32 @@ sysfs_attr_write_verify() {
     [ "$sawv_value" = "$2" ] || return 2
 }
 
+# sysfs_attr_wait_value <file> <value> <timeout-ms>
+# Read a sysfs attribute until it reads <value> or <timeout-ms> passed, for
+# an attribute that follows a write asynchronously, and print the last value
+# read ("unreadable" when it cannot be read). Polls every 0.1 s, or every
+# second once the shell's sleep rejects a fractional argument (BusyBox
+# without float sleep). Returns 0 when it reads <value>, 2 otherwise.
+sysfs_attr_wait_value() {
+    sawval_left=$3
+    sawval_step=100
+    while :; do
+        sawval_value=$(sysfs_attr_read "$1" || printf 'unreadable\n')
+        if [ "$sawval_value" = "$2" ]; then
+            printf '%s\n' "$sawval_value"
+            return 0
+        fi
+        [ "$sawval_left" -gt 0 ] || break
+        if [ "$sawval_step" -ne 100 ] || ! sleep 0.1 2>/dev/null; then
+            sawval_step=1000
+            sleep 1
+        fi
+        sawval_left=$((sawval_left - sawval_step))
+    done
+    printf '%s\n' "$sawval_value"
+    return 2
+}
+
 # Read the first line from a sysfs/procfs file.
 # shellcheck disable=SC2317
 read_first_line() {
@@ -20029,15 +20080,18 @@ wait_pids_bounded() {
     [ -z "$wpb_late" ]
 }
 
-# values_summary_stats
+# values_summary_stats [<percentile>...]
 # Read numbers from stdin, one per line, and print "<count> <min> <median> <max>"
 # with two decimals for the statistics. The median of an even count is the
-# mean of the two middle values. Returns 1 when no number was read.
+# mean of the two middle values. Each <percentile> (1 to 100) appends its
+# nearest-rank value, sample ceil(p * n / 100) of the n sorted samples, so it
+# is a measured value: "values_summary_stats 90" prints
+# "<count> <min> <median> <max> <p90>". Returns 1 when no number was read.
 # shellcheck disable=SC2317
 values_summary_stats() {
     vss_sorted=$(awk '$1 ~ /^-?[0-9]+(\.[0-9]+)?$/ { print $1 }' | sort -n)
     [ -n "$vss_sorted" ] || return 1
-    printf '%s\n' "$vss_sorted" | awk '
+    printf '%s\n' "$vss_sorted" | awk -v pcts="$*" '
         { v[NR] = $1 }
         END {
             if (NR % 2) {
@@ -20045,9 +20099,71 @@ values_summary_stats() {
             } else {
                 m = (v[NR / 2] + v[NR / 2 + 1]) / 2
             }
-            printf "%d %.2f %.2f %.2f\n", NR, v[1], m, v[NR]
+            printf "%d %.2f %.2f %.2f", NR, v[1], m, v[NR]
+            np = split(pcts, p, " ")
+            for (j = 1; j <= np; j++) {
+                r = int((NR * p[j] + 99) / 100)
+                if (r < 1) r = 1
+                if (r > NR) r = NR
+                printf " %.2f", v[r]
+            }
+            printf "\n"
         }
     '
+}
+
+# kv_lines_tsv <file> <tag> <key>...
+# Print one tab-separated row per line of <file> whose first word is <tag>,
+# with the values of the listed keys taken from its "key=value" words, in
+# the order given, and "-" for a key the line lacks. For tool output such as
+# "TRANS seq=1 to=300000 ...". Returns 1 when the file is unreadable.
+# shellcheck disable=SC2317
+kv_lines_tsv() {
+    [ -r "$1" ] || return 1
+    klt_file=$1
+    klt_tag=$2
+    shift 2
+    awk -v tag="$klt_tag" -v keys="$*" '
+        BEGIN { nk = split(keys, k, " ") }
+        $1 == tag {
+            split("", have)
+            for (i = 2; i <= NF; i++) {
+                p = index($i, "=")
+                if (p > 1) have[substr($i, 1, p - 1)] = substr($i, p + 1)
+            }
+            row = ""
+            for (j = 1; j <= nk; j++) {
+                val = (k[j] in have) ? have[k[j]] : "-"
+                sep = (j > 1) ? "\t" : ""
+                row = row sep val
+            }
+            print row
+        }
+    ' "$klt_file"
+}
+
+# tsv_column_summary <tsv-file> <value-column> [<column>=<value>...]
+# Summarize the numbers in <value-column> (1-based) of the rows of a
+# tab-separated file that match every <column>=<value> filter, printed as
+# "values_summary_stats 90" does ("<count> <min> <median> <max> <p90>").
+# Filter values cannot contain spaces. Header rows and "-" cells are skipped
+# as non-numeric. Returns 1 when no matching row holds a number.
+# shellcheck disable=SC2317
+tsv_column_summary() {
+    [ -r "$1" ] || return 1
+    tcs_file=$1
+    tcs_col=$2
+    shift 2
+    awk -F '\t' -v col="$tcs_col" -v filt="$*" '
+        BEGIN { nf = split(filt, f, " ") }
+        {
+            for (j = 1; j <= nf; j++) {
+                p = index(f[j], "=")
+                if ($(substr(f[j], 1, p - 1) + 0) != substr(f[j], p + 1)) next
+            }
+            print $col
+        }
+    ' "$tcs_file" | values_summary_stats 90
 }
 
 # counter_rate_per_second <delta> <start-seconds> <end-seconds>
