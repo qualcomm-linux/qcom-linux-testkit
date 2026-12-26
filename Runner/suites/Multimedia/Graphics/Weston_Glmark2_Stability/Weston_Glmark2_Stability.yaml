@@ -1,0 +1,33 @@
+metadata:
+  name: Weston_Glmark2_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Repeat full glmark2-es2-wayland runs under Weston: each iteration must report every scene, a numeric score, a hardware renderer and no GPU fault, leave no glmark2 process, leak no runner descriptor, keep Weston accepting clients, and the score coefficient of variation must stay within MAX_CV. Base and overlay builds; SKIP without a connected display for onscreen variants."
+  os:
+    - linux
+  scope:
+    - functional
+  level: stability
+  area: Multimedia/Graphics
+  requirements:
+    - PR02823
+    - PR02836
+    - PR02932
+    - PR26260
+    - PR26366
+    - PR39480
+    - PR55095
+
+params:
+  ITERATIONS: "3"
+  DURATION: "5"
+  SCENES: "auto"
+  MAX_CV: "10"
+  VARIANT: "default"
+  GRAPHICS_FLAG: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/Weston_Glmark2_Stability
+    - ./run.sh --iterations "${ITERATIONS}" --duration "${DURATION}" --scenes "${SCENES}" --max-cv "${MAX_CV}" --variant "${VARIANT}" ${GRAPHICS_FLAG} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Weston_Glmark2_Stability.res || true
