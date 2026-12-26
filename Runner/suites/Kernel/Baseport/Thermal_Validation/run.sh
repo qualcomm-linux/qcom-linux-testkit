@@ -229,7 +229,7 @@ if [ "$THERMAL_LOAD_ENABLE" = "1" ]; then
 
             if [ "$load_rc" -ne 0 ]; then
                 log_file_with_label "THERMAL-STRESS" "$RESULT_DIR/stress-ng.log" 25
-                test_result_record "FAIL" "Controlled thermal load failed, rc=$load_rc artifact=$RESULT_DIR/stress-ng.log"
+                test_result_record "FAIL" "Controlled thermal load failed, rc=$load_rc${THERMAL_LOAD_VERIFY_REASON:+ stress-ng reported: $THERMAL_LOAD_VERIFY_REASON} artifact=$RESULT_DIR/stress-ng.log"
             elif [ "$after_sample_rc" -ne 0 ]; then
                 test_result_record "FAIL" "No readable temperature was available after controlled load"
             else
