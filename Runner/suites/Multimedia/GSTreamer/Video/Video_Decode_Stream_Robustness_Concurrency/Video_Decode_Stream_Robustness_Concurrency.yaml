@@ -1,0 +1,35 @@
+metadata:
+  name: gstreamer-video-decode-stream-robustness-concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: >
+    Base and overlay build. Overlapping V4L2 decode sessions in real-time playback:
+    VIDEO_CLIENTS clean sessions of the same clip per codec, then clean sessions next
+    to a byte-damaged stream. Every session is judged by its own class (clean: EOS,
+    no error, decoded equals parsed buffers; damaged: no hang or crash), the sessions
+    must overlap in wall-clock time, and no kernel fault may be attributed to the codec
+    modules. VIDEO_LOAD_WORKERS adds CPU background load.
+  os:
+    - linux
+  scope:
+    - functional
+  level: concurrency
+  area: Multimedia/GSTreamer/Video
+  requirements:
+    - PR77441
+
+params:
+  VIDEO_CODECS: "h264,h265,vp9"
+  VIDEO_CLIENTS: "2"
+  VIDEO_FRAMES: "300"
+  VIDEO_FRAMERATE: "30"
+  VIDEO_ROW_TIMEOUT: "90"
+  VIDEO_LOAD_WORKERS: "0"
+  VIDEO_DECODER_ARGS: "auto"
+  VIDEO_KEEP_WORK: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/Video/Video_Decode_Stream_Robustness_Concurrency
+    - ./run.sh --codecs "${VIDEO_CODECS}" --clients "${VIDEO_CLIENTS}" --frames "${VIDEO_FRAMES}" --framerate "${VIDEO_FRAMERATE}" --timeout "${VIDEO_ROW_TIMEOUT}" --load-workers "${VIDEO_LOAD_WORKERS}" --decoder-args "${VIDEO_DECODER_ARGS}" --keep-work "${VIDEO_KEEP_WORK}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_Decode_Stream_Robustness_Concurrency.res
