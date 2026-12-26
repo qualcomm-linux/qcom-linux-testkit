@@ -1,0 +1,24 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: Storage_File_Readback_Integrity_Validation
+    description: "User scenario for the storage paths that Tiotest, Sysbench fileio and stress-ng hdd load: write 4 KiB, 1 MiB and 64 MiB files of a seeded pattern on the file system holding the working directory, fsync, drop the page cache, read them back buffered and with O_DIRECT and compare SHA-256 digests; rename, append, truncate inside a block and extend a file and check its content; check the space returns after delete and that no block or file system error is logged. Base build."
+    os:
+        - linux
+    scope:
+        - functional
+    level: functional
+    area: Kernel/Baseport/Storage
+
+params:
+    SFR_MOUNT: null  # directory on the file system to test, default the working directory
+    SFR_DEVICE: null  # expected backing block device, for example sda9 or /dev/mmcblk0p5
+    SFR_MAX_MIB: "64"  # size of the largest file in MiB, reduced to fit the free space
+    SFR_SEED: "1226"  # seed of the written pattern
+    SFR_TIMEOUT: "120"  # bound for each write or read step, in seconds
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Baseport/Storage/Storage_File_Readback_Integrity_Validation
+        - ./run.sh ${SFR_MOUNT:+--mount "${SFR_MOUNT}"} ${SFR_DEVICE:+--device "${SFR_DEVICE}"} ${SFR_MAX_MIB:+--max-mib "${SFR_MAX_MIB}"} ${SFR_SEED:+--seed "${SFR_SEED}"} ${SFR_TIMEOUT:+--timeout "${SFR_TIMEOUT}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Storage_File_Readback_Integrity_Validation.res || true

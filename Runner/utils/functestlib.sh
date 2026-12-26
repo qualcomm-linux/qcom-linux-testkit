@@ -12573,6 +12573,437 @@ storage_path_is_ufs() (
     [ -n "$storage_dev" ] && storage_is_ufs "/sys/dev/block/$storage_dev"
 )
 
+# file_sha256 <path> [offset] [length]
+# Print the SHA-256 digest of <path>, or of [length] bytes from byte [offset],
+# through sha256sum, or python3 hashlib on an image without sha256sum. A
+# range is read with tail -c and head -c, so a short file gives the digest of
+# fewer bytes and the caller's comparison fails. Returns 1 when no digest tool
+# is available or the file cannot be read.
+# shellcheck disable=SC2317
+file_sha256() {
+    [ -r "$1" ] || return 1
+    fsh_off=${2:-0}
+    fsh_len=${3:-}
+    if command -v sha256sum >/dev/null 2>&1; then
+        if [ "$fsh_off" -eq 0 ] && [ -z "$fsh_len" ]; then
+            fsh_out=$(sha256sum <"$1") || return 1
+        elif [ -z "$fsh_len" ]; then
+            fsh_out=$(tail -c "+$((fsh_off + 1))" "$1" | sha256sum) || return 1
+        else
+            fsh_out=$(tail -c "+$((fsh_off + 1))" "$1" | head -c "$fsh_len" | sha256sum) || return 1
+        fi
+    elif command -v python3 >/dev/null 2>&1; then
+        fsh_out=$(python3 -c '
+import hashlib, sys
+path, off, length = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+left = int(length) if length else None
+digest = hashlib.sha256()
+with open(path, "rb") as handle:
+    handle.seek(off)
+    while left is None or left > 0:
+        data = handle.read(1048576 if left is None else min(1048576, left))
+        if not data:
+            break
+        digest.update(data)
+        if left is not None:
+            left -= len(data)
+print(digest.hexdigest())
+' "$1" "$fsh_off" "$fsh_len") || return 1
+    else
+        return 1
+    fi
+    fsh_out=${fsh_out%% *}
+    case "$fsh_out" in
+        ''|*[!0-9a-f]*) return 1 ;;
+    esac
+    printf '%s\n' "$fsh_out"
+}
+
+# page_cache_drop
+# Write dirty data back with sync, then drop the clean page cache, dentries
+# and inodes by writing 3 to /proc/sys/vm/drop_caches (drop_caches_sysctl_handler
+# in fs/drop_caches.c), so later reads of files on every file system reach
+# their block devices. The file is writable by root only. Sets
+# PAGE_CACHE_DROP_STATUS to "dropped" or to the reason the cache was not
+# dropped. Returns 1 when it was not dropped.
+# shellcheck disable=SC2034,SC2317 # PAGE_CACHE_DROP_STATUS is read by callers.
+page_cache_drop() {
+    sync
+    if [ ! -w /proc/sys/vm/drop_caches ]; then
+        PAGE_CACHE_DROP_STATUS="not dropped: /proc/sys/vm/drop_caches is not writable by uid $(id -u 2>/dev/null) (needs root)"
+        return 1
+    fi
+    if ! pcd_err=$( { printf '3\n' >/proc/sys/vm/drop_caches; } 2>&1 ); then
+        PAGE_CACHE_DROP_STATUS="not dropped: writing /proc/sys/vm/drop_caches failed: ${pcd_err##*: }"
+        return 1
+    fi
+    PAGE_CACHE_DROP_STATUS=dropped
+    return 0
+}
+
+# block_device_stack <name>
+# Print <name> (a /sys/class/block entry such as dm-0, sda9 or mmcblk0p5),
+# then every block device below it, one per line, without repeats: the whole
+# disk of each partition and, recursively, the slaves of each stacked device
+# (device mapper, md; a loop device is not resolved to the disk that holds
+# its backing file), so a fault or I/O error on the physical disk
+# under a dm-verity, dm-crypt or LVM volume can be attributed to it.
+# Returns 1 when <name> is not in /sys/class/block.
+# shellcheck disable=SC2317
+block_device_stack() {
+    [ -n "${1:-}" ] && [ -e "/sys/class/block/$1" ] || return 1
+    bds_todo=$1
+    bds_seen=" "
+    while [ -n "$bds_todo" ]; do
+        bds_cur=${bds_todo%% *}
+        if [ "$bds_cur" = "$bds_todo" ]; then
+            bds_todo=""
+        else
+            bds_todo=${bds_todo#* }
+        fi
+        case "$bds_seen" in
+            *" $bds_cur "*) continue ;;
+        esac
+        bds_seen="$bds_seen$bds_cur "
+        printf '%s\n' "$bds_cur"
+        bds_sys=/sys/class/block/$bds_cur
+        if [ -e "$bds_sys/partition" ]; then
+            bds_parent=$(readlink -f "$bds_sys/.." 2>/dev/null)
+            [ -n "$bds_parent" ] && [ -e "$bds_parent/dev" ] &&
+                bds_todo="$bds_todo ${bds_parent##*/}"
+        fi
+        for bds_slave in "$bds_sys"/slaves/*; do
+            [ -e "$bds_slave" ] && bds_todo="$bds_todo ${bds_slave##*/}"
+        done
+        bds_todo=${bds_todo# }
+    done
+    return 0
+}
+
+# block_device_kind <name>
+# Print the kind of the /sys/class/block device <name>: ufs, mmc, usb, nvme,
+# virtual (device mapper, loop, zram and other devices without a bus parent)
+# or other.
+# shellcheck disable=SC2317
+block_device_kind() {
+    bdk_sys=$(readlink -f "/sys/class/block/$1" 2>/dev/null)
+    if storage_is_ufs "/sys/class/block/$1"; then
+        printf 'ufs\n'
+        return 0
+    fi
+    case "$bdk_sys" in
+        /sys/devices/virtual/*) printf 'virtual\n' ;;
+        */mmc_host/*) printf 'mmc\n' ;;
+        */usb[0-9]*) printf 'usb\n' ;;
+        */nvme/*) printf 'nvme\n' ;;
+        *) printf 'other\n' ;;
+    esac
+}
+
+# block_device_iostats <name>
+# Print queue/iostats (1 or 0) of the request queue behind the
+# /sys/class/block device <name>, the whole disk for a partition. With 0,
+# requests are not accounted (no RQF_IO_STAT), so the stat counters that
+# block_device_read_sectors reads do not move. Returns 1 when unreadable.
+# shellcheck disable=SC2317
+block_device_iostats() {
+    bdi_sys=/sys/class/block/${1:-}
+    [ -e "$bdi_sys/partition" ] && bdi_sys=$bdi_sys/..
+    bdi_v=$(cat "$bdi_sys/queue/iostats" 2>/dev/null) || return 1
+    case "$bdi_v" in
+        0|1) printf '%s\n' "$bdi_v" ;;
+        *) return 1 ;;
+    esac
+}
+
+# storage_target_describe <dir>
+# Log the storage that holds <dir> and set STORAGE_FS_TYPE (path_fs_type),
+# STORAGE_BLOCK (the partition, path_block_device), STORAGE_DISK (its whole
+# disk), STORAGE_STACK (block_device_stack of STORAGE_BLOCK, space separated),
+# STORAGE_PHYS_DISKS (the whole disks of that stack that are not virtual),
+# STORAGE_BLOCK_KIND (block_device_kind of the first physical disk, so a
+# dm-verity root on UFS reports ufs; virtual when the stack has no physical
+# disk; none without a block device), STORAGE_BLOCK_SYSFS and
+# STORAGE_MOUNT_LINE (the /proc/mounts entry).
+# Returns 1, with the reason in STORAGE_TARGET_REASON, when <dir> is on
+# tmpfs, ramfs, overlay or squashfs, or no block device holds it, so file
+# I/O there would not reach a storage device.
+# shellcheck disable=SC2034,SC2317 # STORAGE_* are read by callers.
+storage_target_describe() {
+    STORAGE_TARGET_REASON=""
+    STORAGE_FS_TYPE=$(path_fs_type "$1") || STORAGE_FS_TYPE=unknown
+    STORAGE_BLOCK=$(path_block_device "$1") || STORAGE_BLOCK=""
+    STORAGE_DISK=""
+    STORAGE_STACK=""
+    STORAGE_PHYS_DISKS=""
+    STORAGE_BLOCK_KIND=none
+    STORAGE_BLOCK_SYSFS=""
+    std_path=$(CDPATH='' cd "$1" 2>/dev/null && pwd -P) || std_path=$1
+    # The longest matching mount point, as path_fs_type picks it.
+    STORAGE_MOUNT_LINE=$(awk -v p="$std_path" '
+        {
+            mp = $2
+            gsub(/\\040/, " ", mp)
+            if (mp == "/" || p == mp || index(p, mp "/") == 1) {
+                if (length(mp) >= best) { best = length(mp); line = $0 }
+            }
+        }
+        END { print line }
+    ' /proc/mounts 2>/dev/null)
+    if [ -n "$STORAGE_BLOCK" ]; then
+        STORAGE_BLOCK_SYSFS=$(readlink -f "/sys/class/block/$STORAGE_BLOCK" 2>/dev/null)
+        std_disk=$(readlink -f "/sys/class/block/$STORAGE_BLOCK/.." 2>/dev/null)
+        if [ -n "$std_disk" ] && [ -e "$std_disk/dev" ]; then
+            STORAGE_DISK=${std_disk##*/}
+        else
+            STORAGE_DISK=$STORAGE_BLOCK
+        fi
+        STORAGE_STACK=$(block_device_stack "$STORAGE_BLOCK" | tr '\n' ' ')
+        STORAGE_STACK=${STORAGE_STACK% }
+        [ -n "$STORAGE_STACK" ] || STORAGE_STACK=$STORAGE_BLOCK
+        for std_dev in $STORAGE_STACK; do
+            [ -e "/sys/class/block/$std_dev/partition" ] && continue
+            std_stacked=0
+            for std_slave in "/sys/class/block/$std_dev/slaves"/*; do
+                [ -e "$std_slave" ] && std_stacked=1
+            done
+            [ "$std_stacked" -eq 1 ] && continue
+            std_kind=$(block_device_kind "$std_dev")
+            [ "$std_kind" = virtual ] && continue
+            STORAGE_PHYS_DISKS="${STORAGE_PHYS_DISKS:+$STORAGE_PHYS_DISKS }$std_dev"
+            [ "$STORAGE_BLOCK_KIND" = none ] && STORAGE_BLOCK_KIND=$std_kind
+        done
+        [ "$STORAGE_BLOCK_KIND" = none ] && STORAGE_BLOCK_KIND=$(block_device_kind "$STORAGE_BLOCK")
+    fi
+    log_info "Storage target: dir=$std_path fs=$STORAGE_FS_TYPE block=${STORAGE_BLOCK:-none} disk=${STORAGE_DISK:-none} stack=[${STORAGE_STACK:-none}] physical=[${STORAGE_PHYS_DISKS:-none}] kind=$STORAGE_BLOCK_KIND sysfs=${STORAGE_BLOCK_SYSFS:-none} mount=[$STORAGE_MOUNT_LINE]"
+    case "$STORAGE_FS_TYPE" in
+        tmpfs|ramfs|overlay|squashfs|unknown)
+            STORAGE_TARGET_REASON="$std_path is on $STORAGE_FS_TYPE, not a writable file system on a storage device"
+            return 1
+            ;;
+    esac
+    if [ -z "$STORAGE_BLOCK" ]; then
+        STORAGE_TARGET_REASON="no block device holds $std_path ($STORAGE_FS_TYPE)"
+        return 1
+    fi
+    return 0
+}
+
+# file_write_pattern <path> <seed> <bytes> <log> <timeout-s> [append]
+# Write <bytes> bytes to <path> (appending with "append"), make them durable
+# and set FILE_WRITE_SHA256 to the SHA-256 of the bytes written, computed
+# from the data handed to write(), not read back. With python3, the bundled
+# storage_integrity_client.py writes the seeded pattern and fsyncs the file
+# and its directory. Without it, /dev/urandom is copied through tee into the
+# file and sha256sum, then sync runs. FILE_WRITE_METHOD names the path taken
+# (client or urandom) and <log> keeps its output. Returns 1 when the write
+# failed or timed out, with the reason in FILE_WRITE_REASON.
+# shellcheck disable=SC2034,SC2317 # FILE_WRITE_* are read by callers.
+file_write_pattern() {
+    FILE_WRITE_SHA256=""
+    FILE_WRITE_REASON=""
+    fwp_dir=$(dirname "$4")
+    if command -v python3 >/dev/null 2>&1 && [ -r "$TOOLS/storage_integrity_client.py" ]; then
+        FILE_WRITE_METHOD=client
+        fwp_append=""
+        [ "${6:-}" = append ] && fwp_append=--append
+        run_with_managed_timeout "$5" "$fwp_dir" storage-write python3 \
+            "$TOOLS/storage_integrity_client.py" write --path "$1" --seed "$2" --size "$3" \
+            ${fwp_append:+"$fwp_append"} >"$4" 2>&1
+        fwp_rc=$?
+        FILE_WRITE_SHA256=$(sed -n 's/^WRITE .* sha256=\([0-9a-f]*\).*/\1/p' "$4")
+    elif command -v sha256sum >/dev/null 2>&1; then
+        FILE_WRITE_METHOD=urandom
+        fwp_before=0
+        if [ "${6:-}" = append ] && [ -f "$1" ]; then
+            fwp_before=$(wc -c <"$1" | tr -d ' ')
+        fi
+        # The pipeline status is sha256sum's, so tee reports its own status
+        # and the size written is checked below: a short or failed write
+        # (ENOSPC, EIO) is a write failure, not a later data mismatch.
+        # shellcheck disable=SC2016 # The child shell expands its own arguments.
+        run_with_managed_timeout "$5" "$fwp_dir" storage-write sh -c '
+            { head -c "$1" /dev/urandom; } | {
+                if [ "$3" = append ]; then tee -a "$2"; else tee "$2"; fi
+                echo "tee rc=$?" >&2
+            } | sha256sum
+        ' sh "$3" "$1" "${6:-}" >"$4" 2>&1
+        fwp_rc=$?
+        sync
+        FILE_WRITE_SHA256=$(awk '$1 ~ /^[0-9a-f]+$/ && length($1) == 64 { print $1; exit }' "$4")
+        fwp_size=""
+        if grep -q '^tee rc=0$' "$4" && [ -f "$1" ]; then
+            fwp_size=$(wc -c <"$1" 2>/dev/null | tr -d ' ')
+        fi
+        if ! grep -q '^tee rc=0$' "$4"; then
+            [ "$fwp_rc" -ne 0 ] || fwp_rc=1
+        elif [ "${fwp_size:-0}" != $((fwp_before + $3)) ]; then
+            printf 'size after write: %s, expected %s\n' "${fwp_size:-unreadable}" "$((fwp_before + $3))" >>"$4"
+            [ "$fwp_rc" -ne 0 ] || fwp_rc=1
+        fi
+    else
+        FILE_WRITE_METHOD=none
+        FILE_WRITE_REASON="neither python3 nor sha256sum is available to write and digest the file"
+        return 1
+    fi
+    if [ "$fwp_rc" -ne 0 ] || [ -z "$FILE_WRITE_SHA256" ]; then
+        FILE_WRITE_REASON="write of $3 bytes to $1 failed (rc=$fwp_rc$([ "$fwp_rc" -eq 124 ] && printf ', timed out after %ss' "$5")): $(grep -vE '^[0-9a-f]{64} ' "$4" 2>/dev/null | tail -n 3 | tr '\n' ' ')"
+        return 1
+    fi
+    return 0
+}
+
+# file_sha256_direct <path> <log> <timeout-s>
+# Read <path> with O_DIRECT, bypassing the page cache, and set
+# FILE_DIRECT_SHA256 to its SHA-256. Uses the bundled
+# storage_integrity_client.py with a page-aligned buffer, else
+# "dd iflag=direct" piped to sha256sum. <log> keeps the output.
+# Returns 0 with the digest, 1 when the read failed (FILE_DIRECT_REASON), 3
+# when O_DIRECT is not available: the file system rejects it with EINVAL
+# (do_dentry_open without FMODE_CAN_ODIRECT) or no tool can request it.
+# shellcheck disable=SC2034,SC2317 # FILE_DIRECT_* are read by callers.
+file_sha256_direct() {
+    FILE_DIRECT_SHA256=""
+    FILE_DIRECT_REASON=""
+    fsd_dir=$(dirname "$2")
+    if command -v python3 >/dev/null 2>&1 && [ -r "$TOOLS/storage_integrity_client.py" ]; then
+        run_with_managed_timeout "$3" "$fsd_dir" storage-direct python3 \
+            "$TOOLS/storage_integrity_client.py" hash --path "$1" --direct >"$2" 2>&1
+        fsd_rc=$?
+        if [ "$fsd_rc" -eq 3 ]; then
+            FILE_DIRECT_REASON=$(grep -m 1 '^UNSUPPORTED ' "$2")
+            return 3
+        fi
+        FILE_DIRECT_SHA256=$(sed -n 's/^HASH .* sha256=\([0-9a-f]*\).*/\1/p' "$2")
+    elif command -v sha256sum >/dev/null 2>&1; then
+        if ! dd if="$1" of=/dev/null bs=4096 count=1 iflag=direct >"$2" 2>&1; then
+            # Only a rejected O_DIRECT open (EINVAL) or a dd without the
+            # direct flag means unsupported; an I/O error is a failure.
+            if grep -qiE 'Invalid argument|invalid (input )?flag|unknown (operand|flag|iflag)|bad iflag|iflag' "$2" &&
+               ! grep -qiE 'Input/output error|No space|Read-only|No such file|Permission denied' "$2"; then
+                FILE_DIRECT_REASON="dd iflag=direct is not available: $(tail -n 1 "$2")"
+                return 3
+            fi
+            FILE_DIRECT_REASON="O_DIRECT read of $1 failed: $(tail -n 1 "$2")"
+            return 1
+        fi
+        # shellcheck disable=SC2016 # The child shell expands its own arguments.
+        run_with_managed_timeout "$3" "$fsd_dir" storage-direct sh -c \
+            'dd if="$1" bs=1048576 iflag=direct 2>"$2" | sha256sum' sh "$1" "$2.dd" >"$2" 2>&1
+        fsd_rc=$?
+        cat "$2.dd" >>"$2" 2>/dev/null
+        if grep -q '^dd: ' "$2.dd" 2>/dev/null; then
+            fsd_rc=1
+        fi
+        FILE_DIRECT_SHA256=$(awk '$1 ~ /^[0-9a-f]+$/ && length($1) == 64 { print $1; exit }' "$2")
+    else
+        FILE_DIRECT_REASON="neither python3 nor sha256sum is available for an O_DIRECT read"
+        return 3
+    fi
+    if [ "$fsd_rc" -ne 0 ] || [ -z "$FILE_DIRECT_SHA256" ]; then
+        FILE_DIRECT_REASON="O_DIRECT read of $1 failed (rc=$fsd_rc): $(tail -n 2 "$2" 2>/dev/null | tr '\n' ' ')"
+        return 1
+    fi
+    return 0
+}
+
+# file_page_cache_drop <log> <file...>
+# Make the next reads of the existing <file>s reach their device: drop the
+# whole page cache with page_cache_drop (root), else fdatasync each file and
+# drop its pages with POSIX_FADV_DONTNEED through the bundled client. Sets
+# FILE_CACHE_DROP_MODE to drop_caches, fadvise or none, and logs which one
+# was used and why. <log> keeps the client output. Returns 1 when neither
+# could run, so later reads may be served from memory.
+# shellcheck disable=SC2034,SC2317 # FILE_CACHE_DROP_MODE is read by callers.
+file_page_cache_drop() {
+    fpcd_log=$1
+    shift
+    if page_cache_drop; then
+        FILE_CACHE_DROP_MODE=drop_caches
+        return 0
+    fi
+    if command -v python3 >/dev/null 2>&1 && [ -r "$TOOLS/storage_integrity_client.py" ]; then
+        fpcd_n=$#
+        while [ "$fpcd_n" -gt 0 ]; do
+            [ -f "$1" ] && set -- "$@" --path "$1"
+            shift
+            fpcd_n=$((fpcd_n - 1))
+        done
+        if [ "$#" -gt 0 ] &&
+           python3 "$TOOLS/storage_integrity_client.py" evict "$@" >"$fpcd_log" 2>&1; then
+            FILE_CACHE_DROP_MODE=fadvise
+            log_info "Page cache $PAGE_CACHE_DROP_STATUS; dropped the files' pages with POSIX_FADV_DONTNEED instead"
+            return 0
+        fi
+        log_file_with_label EVICT "$fpcd_log"
+    fi
+    FILE_CACHE_DROP_MODE=none
+    log_warn "Page cache $PAGE_CACHE_DROP_STATUS and no per-file eviction was possible: reads may be served from memory"
+    return 1
+}
+
+# Kernel code on the file write, writeback, read and block I/O paths, for
+# kernel_fault_report in storage_kernel_log_check, which matches it anywhere
+# in a fault header or stack line, case-insensitively. Each name is anchored
+# to a whole symbol (optional leading underscores, then a prefix family such
+# as ext4_* or one exact function), or to a source path in the header, so
+# symbols of other drivers that merely contain "wb_" or "truncate_", such as
+# dpu_encoder_phys_wb_* or shmem_truncate_range, are not attributed.
+STORAGE_FAULT_MODULES='(^|[^[:alnum:]_])_*((ext4|jbd2|f2fs|btrfs|xfs|iomap|blk|blkdev|bio|scsi|sd|ufshcd|ufs_qcom|sdhci|sdhci_msm|cqhci|mmc|mmc_blk)_[[:alnum:]_]*|submit_bio[[:alnum:]_]*|generic_perform_write|vfs_fsync_range|vfs_fsync|do_fsync|wb_workfn|wb_writeback|wb_do_writeback|writeback_sb_inodes|writeback_inodes_wb|writeback_single_inode|do_writepages|truncate_inode_pages|truncate_inode_pages_range|truncate_pagecache|filemap_read|filemap_write_and_wait_range|filemap_fdatawrite_wbc|filemap_fdatawrite_range|filemap_fdatawrite|file_write_and_wait_range|invalidate_mapping_pages|drop_pagecache_sb)([^[:alnum:]_]|$)|(^|[[:space:]])(fs/(ext4|jbd2|f2fs|btrfs|xfs|iomap)|block|drivers/(ufs|mmc|scsi))/'
+# Block layer and file system error messages.
+STORAGE_ERROR_ERE='I/O error|critical (medium|target|space allocation|nexus|transport) error|EXT4-fs (error|warning)|EXT4-fs.*(corrupt|checksum)|JBD2: .*(error|abort)|Aborting journal|F2FS-fs.*(error|inconsistent|corrupt|Need to run fsck)|BTRFS (error|critical)|BTRFS.*csum failed|XFS.*([Cc]orrupt|metadata I/O error)|Remounting filesystem read-only'
+# Storage host messages with an error word, which may concern another device.
+STORAGE_HOST_ERROR_ERE='(ufshcd|ufs-qcom|ufs_qcom|sdhci|mmc[0-9]+:|mmcblk[0-9]+|scsi |sd [0-9]).*([Ee]rr|[Ff]ail|[Tt]imeout|[Aa]bort|CRC|reset)'
+
+# storage_kernel_log_check <mark> <out-dir> <block-name> [what]
+# Check the kernel log written since kernel_log_mark printed <mark> for
+# storage faults and errors of <block-name> (for example sda9 or mmcblk0p5,
+# as path_block_device prints it). Fault blocks on the file system and block
+# paths (STORAGE_FAULT_MODULES) and STORAGE_ERROR_ERE lines that name the
+# partition, its disk or a device below it (block_device_stack, for example
+# the UFS disk under a dm-verity root) count. Other block or file system errors and storage
+# host error messages are logged as a warning and do not count, because they
+# can concern another device. Lines are selected with
+# kernel_log_select_lines. Evidence goes to <out-dir>: kernel-window.log,
+# kernel-faults.log, storage-error-lines.log, storage-errors.log and
+# storage-other-errors.log, and the counted lines are replayed on stdout.
+# Returns 0 when something counted, 1 for a clean window and 2 when the
+# kernel log cannot be read.
+# shellcheck disable=SC2317
+storage_kernel_log_check() {
+    sklc_what=${4:-the storage test}
+    kernel_log_since "$1" "$2/kernel-window.log" 2>/dev/null || return 2
+    [ "$KERNEL_LOG_SINCE_STATUS" = exact ] ||
+        log_warn "Kernel log window start is $KERNEL_LOG_SINCE_STATUS, the whole retained log was checked"
+    sklc_found=1
+    kernel_fault_report "$2/kernel-window.log" "$STORAGE_FAULT_MODULES" "$2" "$sklc_what"
+    case $? in
+        0) sklc_found=0 ;;
+        2) return 2 ;;
+    esac
+    sklc_names=$3
+    if [ -n "$3" ] && sklc_stack=$(block_device_stack "$3"); then
+        sklc_names=$(printf '%s\n' "$sklc_stack" | tr '\n' '|')
+        sklc_names=${sklc_names%|}
+    fi
+    sklc_dev="(^|[^[:alnum:]_])(${sklc_names:-no-block-device})([^[:alnum:]_]|\$)"
+    kernel_log_select_lines "$2/kernel-window.log" "$STORAGE_ERROR_ERE" >"$2/storage-error-lines.log"
+    grep -E -- "$sklc_dev" "$2/storage-error-lines.log" >"$2/storage-errors.log"
+    {
+        grep -vE -- "$sklc_dev" "$2/storage-error-lines.log"
+        kernel_log_select_lines "$2/kernel-window.log" "$STORAGE_HOST_ERROR_ERE" "$2/storage-error-lines.log"
+    } >"$2/storage-other-errors.log"
+    if [ -s "$2/storage-other-errors.log" ]; then
+        log_warn "Storage messages not naming ${sklc_names:-the device} were logged during $sklc_what and are not counted, see $2/storage-other-errors.log"
+        log_file_with_label_escaped STORAGE-OTHER "$2/storage-other-errors.log" 20
+    fi
+    if [ -s "$2/storage-errors.log" ]; then
+        log_file_with_label_escaped STORAGE-ERROR "$2/storage-errors.log" 40
+        sklc_found=0
+    fi
+    return "$sklc_found"
+}
+
 # rng_restore_selection
 # Restore only the RNG selection changed by this test and report failure.
 rng_restore_selection() {
@@ -14814,6 +15245,33 @@ mountpointfor() {
     }
     END{print best}
   ' /proc/mounts 2>/dev/null
+}
+
+# path_fs_type <path> [mounts-file]
+# Print the type of the filesystem that holds <path>, after resolving
+# symbolic links in its existing directories, such as tmpfs for a /var/log
+# that links into a RAM-backed /var/volatile. The last [mounts-file] (default
+# /proc/mounts) entry of the longest matching mount point wins, so a mount
+# stacked over another one is reported. Returns 1 when the path or the mount
+# table cannot be read.
+path_fs_type() {
+    [ -n "$1" ] || return 1
+    if [ -d "$1" ]; then
+        pft_path=$(CDPATH='' cd "$1" 2>/dev/null && pwd -P) || return 1
+    else
+        pft_dir=$(CDPATH='' cd "$(dirname "$1")" 2>/dev/null && pwd -P) || return 1
+        pft_path="${pft_dir%/}/${1##*/}"
+    fi
+    awk -v p="$pft_path" '
+        {
+            mp = $2
+            gsub(/\\040/, " ", mp)
+            if (mp == "/" || p == mp || index(p, mp "/") == 1) {
+                if (length(mp) >= best) { best = length(mp); fs = $3 }
+            }
+        }
+        END { if (fs == "") exit 1; print fs }
+    ' "${2:-/proc/mounts}" 2>/dev/null
 }
 
 tryremountrw() {
@@ -21557,4 +22015,34 @@ thread_count_outside_sessions() {
             print total + 0
         }
     '
+}
+
+# path_block_device <path>
+# Print the kernel name of the block device holding <path> (for example
+# sda9 or mmcblk0p5), the name ext4 and other filesystems use in their
+# kernel messages ("EXT4-fs (sda9): ..."). Uses the longest mount point of
+# /proc/self/mountinfo that holds the resolved path and its major:minor in
+# /sys/dev/block. Returns 1 when the path or its device cannot be resolved,
+# for example on tmpfs or overlay mounts, which have no block device.
+# shellcheck disable=SC2317
+path_block_device() {
+    pbd_path=$(CDPATH='' cd "$1" 2>/dev/null && pwd -P) || return 1
+    pbd_majmin=$(awk -v target="$pbd_path" '
+        function decode(s) {
+            gsub(/\\040/, " ", s)
+            gsub(/\\011/, "\t", s)
+            gsub(/\\134/, "\\", s)
+            return s
+        }
+        {
+            mp = decode($5)
+            if (mp == "/" || target == mp || index(target, mp "/") == 1) {
+                if (length(mp) >= longest) { longest = length(mp); dev = $3 }
+            }
+        }
+        END { if (dev == "") exit 1; print dev }
+    ' /proc/self/mountinfo 2>/dev/null) || return 1
+    pbd_sys=$(readlink -f "/sys/dev/block/$pbd_majmin" 2>/dev/null) || return 1
+    [ -n "$pbd_sys" ] && [ -e "$pbd_sys" ] || return 1
+    printf '%s\n' "${pbd_sys##*/}"
 }

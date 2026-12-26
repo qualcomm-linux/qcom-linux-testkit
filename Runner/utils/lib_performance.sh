@@ -2088,8 +2088,7 @@ tiotest_drop_caches_best_effort() {
   fi
   # fallback
   if [ -w /proc/sys/vm/drop_caches ]; then
-    sync 2>/dev/null || true
-    echo 3 >/proc/sys/vm/drop_caches 2>/dev/null || true
+    page_cache_drop >/dev/null 2>&1 || true
     return 0
   fi
   return 1
