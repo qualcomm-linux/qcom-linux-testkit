@@ -624,6 +624,90 @@ unload_kernel_module() {
     return 1
 }
 
+# test_elf_matches_host <file>
+# Check, without executing it, that a supplied file is an ELF for the running
+# CPU architecture. Uses file(1), then readelf, then the raw ELF header via od,
+# so images without binutils are still checked.
+# Output: one evidence line on stdout naming the method and what was found.
+# Returns: 0 when it matches, 1 for an ELF built for another machine, 2 when
+# the host architecture is unmapped or no inspection tool can read the file,
+# 3 when the file is not an ELF.
+test_elf_matches_host() {
+    temh_file=$1
+    temh_host=$(uname -m 2>/dev/null || true)
+    case "$temh_host" in
+        aarch64|arm64)
+            temh_machine=183
+            temh_file_token="ARM aarch64"
+            temh_readelf_token="AArch64"
+            ;;
+        x86_64|amd64)
+            temh_machine=62
+            temh_file_token="x86-64"
+            temh_readelf_token="X86-64"
+            ;;
+        *)
+            printf '%s\n' "host machine ${temh_host:-unknown} is not mapped to an ELF machine, architecture not checked"
+            return 2
+            ;;
+    esac
+    if command -v file >/dev/null 2>&1; then
+        temh_desc=$(file -L -b "$temh_file" 2>/dev/null || true)
+        if [ -n "$temh_desc" ]; then
+            printf '%s\n' "file: $temh_desc"
+            case "$temh_desc" in
+                *ELF*"$temh_file_token"*)
+                    return 0
+                    ;;
+                *ELF*)
+                    return 1
+                    ;;
+            esac
+            return 3
+        fi
+    fi
+    if command -v readelf >/dev/null 2>&1; then
+        if temh_desc=$(readelf -h "$temh_file" 2>/dev/null); then
+            temh_desc=$(printf '%s\n' "$temh_desc" | sed -n 's/^ *Machine: *//p')
+            printf '%s\n' "readelf: Machine ${temh_desc:-unknown}"
+            case "$temh_desc" in
+                *"$temh_readelf_token"*)
+                    return 0
+                    ;;
+            esac
+            return 1
+        fi
+    fi
+    if command -v od >/dev/null 2>&1; then
+        temh_desc=$(od -An -v -tu1 -N20 "$temh_file" 2>/dev/null | awk '
+            { for (i = 1; i <= NF; i++) b[++n] = $i }
+            END {
+                if (n < 20) { print "short"; exit }
+                if (b[1] != 127 || b[2] != 69 || b[3] != 76 || b[4] != 70) { print "not-elf"; exit }
+                if (b[6] == 2) print b[19] * 256 + b[20]
+                else print b[20] * 256 + b[19]
+            }')
+        case "$temh_desc" in
+            short|not-elf)
+                printf '%s\n' "ELF header: $temh_desc"
+                return 3
+                ;;
+            "$temh_machine")
+                printf '%s\n' "ELF header: e_machine=$temh_desc, host $temh_host"
+                return 0
+                ;;
+            '')
+                ;;
+            *)
+                printf '%s\n' "ELF header: e_machine=$temh_desc, host $temh_host expects $temh_machine"
+                return 1
+                ;;
+        esac
+    fi
+    printf '%s\n' "no file, readelf or od could read $temh_file, architecture not checked"
+    return 2
+}
+
 # --- Dependency check ---
 check_dependencies() {
     if [ "${TESTKIT_IMAGE_ONLY:-0}" = 1 ]; then
@@ -4244,6 +4328,27 @@ managed_timeout_cancel_bounded() {
     fi
 
     return "$mtcb_rc"
+}
+
+# exit_status_signal_reason <status>
+# Print why a command that ended with <status> was killed by a signal (129 to
+# 192), naming the signal and its usual cause for a native test tool. Prints
+# nothing and returns 1 for any other status, which is a normal exit code.
+exit_status_signal_reason() {
+    case "$1" in
+        ''|0?*|*[!0-9]*) return 1 ;;
+    esac
+    [ "$1" -gt 128 ] && [ "$1" -le 192 ] || return 1
+    essr_sig=$(($1 - 128))
+    case "$essr_sig" in
+        4) printf '%s\n' "killed by SIGILL (illegal instruction): usually the binary uses CPU instructions this CPU does not implement, compare its build target with the Features line of /proc/cpuinfo on every CPU" ;;
+        6) printf '%s\n' "killed by SIGABRT (abort)" ;;
+        7) printf '%s\n' "killed by SIGBUS (bus error)" ;;
+        9) printf '%s\n' "killed by SIGKILL (out-of-memory kill or forced timeout)" ;;
+        11) printf '%s\n' "killed by SIGSEGV (segmentation fault)" ;;
+        *) printf '%s\n' "killed by signal $essr_sig" ;;
+    esac
+    return 0
 }
 
 # bounded_timeout_pid_running PID [group]
@@ -13264,6 +13369,263 @@ kernel_fault_scan() {
     return 1
 }
 
+# KERNEL_LOG_USEC_STAMP_AWK
+# awk function usec_stamp(usec): the "[%5s.%06s]" dmesg timestamp of a
+# microsecond count. Programs that convert /dev/kmsg or journal times prepend
+# it to their awk text.
+KERNEL_LOG_USEC_STAMP_AWK='
+function usec_stamp(t, n) {
+    n = length(t)
+    if (n < 7) {
+        t = substr("0000000", 1, 7 - n) t
+        n = 7
+    }
+    return sprintf("[%5s.%s]", substr(t, 1, n - 6), substr(t, n - 5))
+}
+'
+
+# kernel_log_window_mark
+# Print a kernel log mark for kernel_log_since: the kernel_log_mark token
+# when /dev/kmsg is writable, else the last timestamped kernel log line in
+# full, which kernel_log_since finds again as long as the ring buffer holds
+# it, else the kernel_log_mark line count. Returns 1 when dmesg is
+# unavailable.
+kernel_log_window_mark() {
+    klwm_mark=$(kernel_log_mark 2>/dev/null) || return 1
+    case "$klwm_mark" in
+        testkit-log-mark-*)
+            printf '%s\n' "$klwm_mark"
+            return 0
+            ;;
+    esac
+    klwm_line=$(dmesg 2>/dev/null | awk '/^\[/ {last = $0} END {print last}')
+    if [ -n "$klwm_line" ]; then
+        printf '%s\n' "$klwm_line"
+    else
+        printf '%s\n' "$klwm_mark"
+    fi
+}
+
+# kernel_log_follow_source
+# Print the record source of kernel_log_follow_start: /dev/kmsg, or
+# KERNEL_LOG_FOLLOW_SOURCE when that names a FIFO or a character device.
+# KERNEL_LOG_FOLLOW_SOURCE is for host fixtures only, which feed /dev/kmsg
+# records through a FIFO.
+kernel_log_follow_source() {
+    if [ -n "${KERNEL_LOG_FOLLOW_SOURCE:-}" ] &&
+       { [ -p "$KERNEL_LOG_FOLLOW_SOURCE" ] || [ -c "$KERNEL_LOG_FOLLOW_SOURCE" ]; }; then
+        printf '%s\n' "$KERNEL_LOG_FOLLOW_SOURCE"
+    else
+        printf '%s\n' /dev/kmsg
+    fi
+}
+
+# kernel_log_follow_running
+# Return 0 while the kernel_log_follow_start reader runs. An ended reader
+# that the shell has not reaped yet is a zombie and counts as ended.
+kernel_log_follow_running() {
+    [ -n "${KERNEL_LOG_FOLLOW_PID:-}" ] && kill -0 "$KERNEL_LOG_FOLLOW_PID" 2>/dev/null || return 1
+    [ "$(awk '{print $3}' "/proc/$KERNEL_LOG_FOLLOW_PID/stat" 2>/dev/null)" != Z ]
+}
+
+# kernel_log_follow_spawn
+# Start the reader of kernel_log_follow_start into an emptied
+# KERNEL_LOG_FOLLOW_FILE, with a watcher that ends it within 5 s of the
+# calling shell exiting without kernel_log_follow_stop. Sets
+# KERNEL_LOG_FOLLOW_PID and KERNEL_LOG_FOLLOW_WATCH_PID. Returns 1 when the
+# file cannot be written.
+kernel_log_follow_spawn() {
+    printf '' 2>/dev/null >"$KERNEL_LOG_FOLLOW_FILE" || return 1
+    cat "$(kernel_log_follow_source)" </dev/null >>"$KERNEL_LOG_FOLLOW_FILE" 2>/dev/null &
+    KERNEL_LOG_FOLLOW_PID=$!
+    klfsp_shell=$$
+    klfsp_reader=$KERNEL_LOG_FOLLOW_PID
+    (
+        klfsp_nap=""
+        # kernel_log_follow_stop ends the pending sleep with the watcher.
+        trap 'kill "$klfsp_nap" 2>/dev/null; exit 0' TERM
+        while kill -0 "$klfsp_shell" 2>/dev/null && kill -0 "$klfsp_reader" 2>/dev/null; do
+            sleep 5 &
+            klfsp_nap=$!
+            wait "$klfsp_nap"
+        done
+        kill "$klfsp_reader" 2>/dev/null
+    ) </dev/null >/dev/null 2>&1 &
+    KERNEL_LOG_FOLLOW_WATCH_PID=$!
+    return 0
+}
+
+# kernel_log_follow_collect <mark> <after-seq> <output-file> <state>
+# Write to <output-file>, in the dmesg format, the KERNEL_LOG_FOLLOW_FILE
+# records with a sequence number above <after-seq> (-1 for all) up to the
+# record holding <mark>, a kernel_log_mark token, which is first waited for up
+# to 5 s. <state> is "current" for a running reader, else "stopped". Prints
+# "records=N lost=N end=SEQ state=STATE", where end is the sequence number of
+# the marker record, or of the last record when it is missing, and state is
+# current, behind (marker not copied), unsynchronized (<mark> is not a
+# kernel_log_mark token) or stopped (the reader ended). Returns 0 when the
+# records reach the marker without a sequence gap, 1 otherwise.
+kernel_log_follow_collect() {
+    klfc_mark=$1
+    klfc_state=$4
+    case "$klfc_mark" in
+        testkit-log-mark-*)
+            ;;
+        *)
+            klfc_mark=""
+            [ "$klfc_state" != current ] || klfc_state=unsynchronized
+            ;;
+    esac
+    if [ "$klfc_state" = current ]; then
+        klfc_wait=0
+        until grep -qF -- "$klfc_mark" "$KERNEL_LOG_FOLLOW_FILE" 2>/dev/null; do
+            if ! kernel_log_follow_running; then
+                grep -qF -- "$klfc_mark" "$KERNEL_LOG_FOLLOW_FILE" 2>/dev/null ||
+                    klfc_state=stopped
+                break
+            fi
+            if [ "$klfc_wait" -ge 5 ]; then
+                klfc_state=behind
+                break
+            fi
+            sleep 1
+            klfc_wait=$((klfc_wait + 1))
+        done
+    fi
+    awk -v after="$2" -v mark="$klfc_mark" -v out="$3" -v state="$klfc_state" \
+        "$KERNEL_LOG_USEC_STAMP_AWK"'
+        BEGIN {
+            last = after + 0
+            printf "" > out
+        }
+        # Record: "prio,seq,usec,flags[,caller=T1];message". Lines starting
+        # with a space continue the previous record with its device keys.
+        /^[^ ]/ {
+            semi = index($0, ";")
+            if (!semi) next
+            n = split(substr($0, 1, semi - 1), f, ",")
+            if (n < 3 || f[2] !~ /^[0-9]+$/ || f[3] !~ /^[0-9]+$/) next
+            seq = f[2] + 0
+            # The replayed ring buffer repeats records of earlier windows.
+            if (seq <= last) next
+            if (seq > last + 1 && (seen || after >= 0)) lost += seq - last - 1
+            seen = 1
+            last = seq
+            msg = substr($0, semi + 1)
+            if (mark != "" && index(msg, mark)) {
+                found = 1
+                exit
+            }
+            records++
+            caller = ""
+            for (i = 4; i <= n; i++) {
+                if (f[i] ~ /^caller=/) caller = " [" sprintf("%6s", substr(f[i], 8)) "]"
+            }
+            print usec_stamp(f[3]) caller " " msg > out
+        }
+        END {
+            if (state == "current" && !found) state = "behind"
+            printf "records=%d lost=%d end=%d state=%s\n", records, lost, last, state
+            exit (lost > 0 || state != "current")
+        }
+    ' "$KERNEL_LOG_FOLLOW_FILE"
+}
+
+# kernel_log_follow_start <output-file> <mark>
+# Copy the kernel log records of /dev/kmsg into <output-file> and start a
+# kernel_log_follow_window series after the record holding <mark>, a token
+# printed by kernel_log_mark, so the windows do not depend on the ring buffer
+# still holding their start. kernel_log_follow_source names the record
+# source. Sets KERNEL_LOG_FOLLOW_FILE and
+# KERNEL_LOG_FOLLOW_SEQ, the sequence number of the marker record, and logs
+# the outcome. The caller's cleanup must call kernel_log_follow_stop.
+# Returns 1 when <mark> is not a token, the source cannot be read, or the
+# marker record is not copied within 5 s.
+kernel_log_follow_start() {
+    kernel_log_follow_stop
+    KERNEL_LOG_FOLLOW_FILE=$1
+    KERNEL_LOG_FOLLOW_SEQ=""
+    klfs_source=$(kernel_log_follow_source)
+    case "${2:-}" in
+        testkit-log-mark-*)
+            ;;
+        *)
+            log_warn "Not copying $klfs_source to $1: no marker could be written to the kernel log"
+            return 1
+            ;;
+    esac
+    if [ ! -r "$klfs_source" ] || ! kernel_log_follow_spawn; then
+        log_warn "Cannot copy $klfs_source to $1"
+        return 1
+    fi
+    if ! klfs_note=$(kernel_log_follow_collect "$2" -1 /dev/null current); then
+        kernel_log_follow_stop
+        log_warn "Cannot copy $klfs_source to $1 from the window marker: $klfs_note"
+        return 1
+    fi
+    klfs_seq=${klfs_note##*end=}
+    KERNEL_LOG_FOLLOW_SEQ=${klfs_seq%% *}
+    log_info "Copying $klfs_source to $1 after record $KERNEL_LOG_FOLLOW_SEQ"
+    return 0
+}
+
+# kernel_log_follow_stop
+# Stop the copy started by kernel_log_follow_start and its watcher, keeping
+# the output file. Safe to call repeatedly and when no copy runs.
+kernel_log_follow_stop() {
+    klfp_pid=${KERNEL_LOG_FOLLOW_PID:-}
+    klfp_watch=${KERNEL_LOG_FOLLOW_WATCH_PID:-}
+    KERNEL_LOG_FOLLOW_PID=""
+    KERNEL_LOG_FOLLOW_WATCH_PID=""
+    if [ -n "$klfp_watch" ]; then
+        kill "$klfp_watch" 2>/dev/null || true
+        wait "$klfp_watch" 2>/dev/null || true
+    fi
+    [ -n "$klfp_pid" ] || return 0
+    # A reader blocked on /dev/kmsg sleeps interruptibly, so it ends on TERM.
+    kill "$klfp_pid" 2>/dev/null || true
+    wait "$klfp_pid" 2>/dev/null || true
+    return 0
+}
+
+# kernel_log_follow_window <mark> <output-file>
+# Save to <output-file>, in the dmesg format, the records copied after the
+# previous window, or after the kernel_log_follow_start marker, up to the
+# record holding <mark>, a newer kernel_log_mark token. The window bounds are
+# the marker records, not timestamps, so they hold across suspend. The copy is
+# then restarted: the new reader replays the ring buffer, so the copy file
+# stays bounded, and a record lost between two windows shows as a gap in the
+# sequence numbers. Sets KERNEL_LOG_FOLLOW_STATUS to a one-line description.
+# Returns 0 for a complete window, 1 when records were lost, the copy stopped,
+# <mark> is not a token or was not copied within 5 s, and 2 when no copy was
+# started.
+kernel_log_follow_window() {
+    if [ -z "${KERNEL_LOG_FOLLOW_FILE:-}" ] || [ -z "${KERNEL_LOG_FOLLOW_SEQ:-}" ]; then
+        KERNEL_LOG_FOLLOW_STATUS="no /dev/kmsg copy is running"
+        return 2
+    fi
+    klfw_state=current
+    if ! kernel_log_follow_running; then
+        klfw_state=stopped
+    fi
+    KERNEL_LOG_FOLLOW_STATUS=$(kernel_log_follow_collect "$1" "$KERNEL_LOG_FOLLOW_SEQ" "$2" "$klfw_state")
+    klfw_rc=$?
+    klfw_seq=${KERNEL_LOG_FOLLOW_STATUS##*end=}
+    klfw_seq=${klfw_seq%% *}
+    case "$klfw_seq" in
+        ''|*[!0-9]*)
+            ;;
+        *)
+            KERNEL_LOG_FOLLOW_SEQ=$klfw_seq
+            ;;
+    esac
+    KERNEL_LOG_FOLLOW_STATUS="kmsg copy $KERNEL_LOG_FOLLOW_STATUS"
+    kernel_log_follow_stop
+    kernel_log_follow_spawn || true
+    [ "$klfw_rc" -eq 0 ] || return 1
+    return 0
+}
+
 # wait_for_path <path> [timeout_sec]
 wait_for_path() {
     _p="$1"; _t="${2:-3}"
@@ -19372,17 +19734,12 @@ kernel_boot_log_capture() {
             --output-fields=_SOURCE_BOOTTIME_TIMESTAMP,_SOURCE_MONOTONIC_TIMESTAMP,MESSAGE ""; do
             # shellcheck disable=SC2086 # empty kblc_fields drops the option
             journalctl -k -b -o export --no-pager $kblc_fields 2>/dev/null |
-                awk '
-                    function flush(t, n) {
+                awk "$KERNEL_LOG_USEC_STAMP_AWK"'
+                    function flush(t) {
                         if (have_msg) {
                             t = (boot != "") ? boot : mono
                             if (t ~ /^[0-9]+$/) {
-                                n = length(t)
-                                if (n < 7) {
-                                    t = substr("0000000", 1, 7 - n) t
-                                    n = 7
-                                }
-                                printf "[%5s.%s] %s\n", substr(t, 1, n - 6), substr(t, n - 5), msg
+                                printf "%s %s\n", usec_stamp(t), msg
                             } else {
                                 print msg
                             }
