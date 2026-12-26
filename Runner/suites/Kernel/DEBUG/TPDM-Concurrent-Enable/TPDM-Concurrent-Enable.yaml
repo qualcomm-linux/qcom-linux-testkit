@@ -1,0 +1,25 @@
+metadata:
+  name: TPDM-Concurrent-Enable
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of concurrent TPDM enable/disable on the TPDMs feeding a TPDA input (coresight-tpda is loaded when not autoloaded): parallel workers on distinct TPDMs, the same under CPU load, and contention of all workers on one TPDM, with a clean kernel log"
+  os:
+    - linux
+  scope:
+    - coresight
+    - concurrency
+  level: concurrency
+  area: Kernel/DEBUG
+  requirements:
+    - PR40249
+
+params:
+  WORKERS: ""     # concurrent workers (>=2); empty selects min(nproc, 8)
+  ITERATIONS: "30"  # enable/disable cycles per worker and scenario
+  LOAD: "1"       # 1 adds the CPU-load scenario
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TPDM-Concurrent-Enable
+    - ./run.sh ${WORKERS:+--workers "${WORKERS}"} --iterations "${ITERATIONS}" --load "${LOAD}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TPDM-Concurrent-Enable.res || true

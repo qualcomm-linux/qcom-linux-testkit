@@ -1,0 +1,20 @@
+metadata:
+  name: TPDM-Attribute-Negative
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of TPDM sysfs error and boundary paths: reset_dataset, integration_test, dsb_mode and cmb_mode accept only documented values, rejected writes leave state unchanged, and integration_test is refused while the TPDM is disabled. Enabled-state checks run on the TPDMs feeding a TPDA input (coresight-tpda is loaded when not autoloaded)"
+  os:
+    - linux
+  scope:
+    - coresight
+    - functional
+  level: functional
+  area: Kernel/DEBUG
+  requirements:
+    - PR40249
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TPDM-Attribute-Negative
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TPDM-Attribute-Negative.res || true

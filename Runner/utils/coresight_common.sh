@@ -1598,11 +1598,11 @@ coresight_kernel_faults() {
     [ -s "$2" ]
 }
 
-# coresight_tpdm_tnoc_routes <sysfs-root> <tnoc-names>
-# Print "<tpdm> <tnoc> <tpdm-dt-node>" for every TPDM with an
+# coresight_tpdm_tnoc_routes <sysfs-root> <device-names>
+# Print "<tpdm> <device> <tpdm-dt-node>" for every TPDM with an
 # integration_test control whose output port feeds one of the
-# space-separated TraceNoC device names directly, so its data carries that
-# TraceNoC's trace ID. Nothing is enabled.
+# space-separated device names directly: TraceNoC names (its data then
+# carries that TraceNoC's trace ID) or TPDA names. Nothing is enabled.
 coresight_tpdm_tnoc_routes() {
     for cttr_src in "$1"/tpdm*; do
         [ -e "$cttr_src/enable_source" ] || continue
@@ -1614,6 +1614,125 @@ coresight_tpdm_tnoc_routes() {
             esac
         done
     done
+}
+
+# coresight_tpdm_enable_prepare <sysfs-root> <dev-root> <out-dir>
+# Select the TPDMs a sysfs enable test can switch on, from the topology
+# alone: nothing is enabled. coresight_enable_sysfs() returns EINVAL for a
+# TPDM whose output connection has no registered device, so when the device
+# tree has an enabled TPDA but no tpda device is registered (the driver is a
+# module that is not autoloaded) coresight-tpda is loaded through
+# coresight_module_load. A TPDM qualifies when its output feeds a registered
+# TPDA input (coresight_tpdm_tnoc_routes), no device downstream of that
+# TPDA is a TraceNoC (traceNoc*: sysfs enables on TraceNoC routes reset
+# glymur and sm8750, so those routes are left to the TraceNoC suites) and
+# the path reaches a readable sink (coresight_find_sink). The sink most
+# TPDMs reach is selected.
+# Writes <out-dir>/tpdm-routes.txt ("<tpdm> <tpda> <sink-dir>" per selected
+# TPDM) and <out-dir>/tpdm-excluded.txt ("<tpdm>: <reason>" for every other
+# TPDM with enable_source). Sets CORESIGHT_TPDM_SINK to the sink directory,
+# CORESIGHT_TPDM_NOTE to the module load outcome, CORESIGHT_TPDM_REASON to
+# the reason when no TPDM qualifies, and through coresight_module_load
+# CORESIGHT_LOADED_MODULES for coresight_module_unload, so call it in the
+# current shell. Return 0 when a TPDM reaches a sink, 1 when no TPDM feeds a
+# registered TPDA, 2 when enabled TPDA nodes have no registered device, 3
+# when TPDMs feed a TPDA but no readable sink is connected downstream.
+# shellcheck disable=SC2034 # CORESIGHT_TPDM_REASON is read by the callers.
+coresight_tpdm_enable_prepare() {
+    ctep_root=$1
+    ctep_devs=$2
+    ctep_out=$3
+    CORESIGHT_TPDM_SINK=""
+    CORESIGHT_TPDM_NOTE=""
+    CORESIGHT_TPDM_REASON=""
+    : >"$ctep_out/tpdm-routes.txt"
+    : >"$ctep_out/tpdm-excluded.txt"
+    ctep_dt=$(dt_list_compatible_nodes '(^|[[:space:]])qcom,coresight-tpda([[:space:]]|$)' regex 2>/dev/null | awk 'NF' | wc -l | tr -d ' ')
+    ctep_tpdas=""
+    for ctep_d in "$ctep_root"/tpda*; do
+        [ -e "$ctep_d" ] && ctep_tpdas="$ctep_tpdas ${ctep_d##*/}"
+    done
+    if [ "${ctep_dt:-0}" -gt 0 ] && [ -z "$ctep_tpdas" ]; then
+        if coresight_module_load coresight-tpda CONFIG_CORESIGHT_TPDA "$ctep_out/tpda-load.txt"; then
+            case " ${CORESIGHT_LOADED_MODULES:-} " in
+                *" coresight-tpda "*) CORESIGHT_TPDM_NOTE="loaded coresight-tpda, no TPDA was registered at boot" ;;
+            esac
+        else
+            CORESIGHT_TPDM_NOTE="coresight-tpda: $(cat "$ctep_out/tpda-load.txt")"
+        fi
+        for ctep_d in "$ctep_root"/tpda*; do
+            [ -e "$ctep_d" ] && ctep_tpdas="$ctep_tpdas ${ctep_d##*/}"
+        done
+    fi
+    coresight_tpdm_tnoc_routes "$ctep_root" "$ctep_tpdas" >"$ctep_out/tpdm-tpda.txt"
+    : >"$ctep_out/tpdm-candidates.txt"
+    for ctep_src in "$ctep_root"/tpdm*; do
+        [ -e "$ctep_src/enable_source" ] || continue
+        ctep_name=${ctep_src##*/}
+        if [ ! -e "$ctep_src/integration_test" ]; then
+            printf '%s: no integration_test control, a static TPDM\n' "$ctep_name" >>"$ctep_out/tpdm-excluded.txt"
+            continue
+        fi
+        ctep_tpda=$(awk -v t="$ctep_name" '$1 == t { print $2; exit }' "$ctep_out/tpdm-tpda.txt")
+        if [ -z "$ctep_tpda" ]; then
+            ctep_tgt=$(coresight_out_targets "$ctep_src" | tr '\n' ' ')
+            ctep_tgt=${ctep_tgt% }
+            printf '%s: output feeds %s, not a registered TPDA input\n' "$ctep_name" "${ctep_tgt:-no registered device}" >>"$ctep_out/tpdm-excluded.txt"
+            continue
+        fi
+        # Breadth-first walk below the TPDA, bounded like
+        # coresight_route_traceid, for a TraceNoC on any downstream path.
+        ctep_tnoc=""
+        ctep_frontier=$ctep_tpda
+        ctep_depth=0
+        while [ -n "$ctep_frontier" ] && [ -z "$ctep_tnoc" ] && [ "$ctep_depth" -lt 8 ]; do
+            ctep_next=""
+            for ctep_dev in $ctep_frontier; do
+                case "$ctep_dev" in
+                    traceNoc*) ctep_tnoc=$ctep_dev; break ;;
+                esac
+                [ -e "$ctep_root/$ctep_dev/enable_sink" ] && continue
+                ctep_next="$ctep_next $(coresight_out_targets "$ctep_root/$ctep_dev" | tr '\n' ' ')"
+            done
+            ctep_frontier=$ctep_next
+            ctep_depth=$((ctep_depth + 1))
+        done
+        if [ -n "$ctep_tnoc" ]; then
+            printf '%s: %s output reaches %s, TraceNoC routes are not enabled by this test\n' "$ctep_name" "$ctep_tpda" "$ctep_tnoc" >>"$ctep_out/tpdm-excluded.txt"
+            continue
+        fi
+        if ctep_sink=$(coresight_find_sink "$ctep_src" "$ctep_devs" ""); then
+            printf '%s %s %s\n' "$ctep_name" "$ctep_tpda" "$ctep_sink" >>"$ctep_out/tpdm-candidates.txt"
+        else
+            printf '%s: %s reaches no readable sink\n' "$ctep_name" "$ctep_tpda" >>"$ctep_out/tpdm-excluded.txt"
+        fi
+    done
+    CORESIGHT_TPDM_SINK=$(awk '
+        !($3 in n) { order[++k] = $3 }
+        { n[$3]++ }
+        END {
+            best = ""
+            for (i = 1; i <= k; i++) {
+                if (best == "" || n[order[i]] > n[best]) best = order[i]
+            }
+            print best
+        }' "$ctep_out/tpdm-candidates.txt")
+    awk -v s="$CORESIGHT_TPDM_SINK" '$3 == s' "$ctep_out/tpdm-candidates.txt" >"$ctep_out/tpdm-routes.txt"
+    awk -v s="$CORESIGHT_TPDM_SINK" '$3 != s { n = split(s, p, "/"); m = split($3, q, "/"); printf "%s: reaches %s, not the selected sink %s\n", $1, q[m], p[n] }' \
+        "$ctep_out/tpdm-candidates.txt" >>"$ctep_out/tpdm-excluded.txt"
+    if [ "${ctep_dt:-0}" -gt 0 ] && [ -z "$ctep_tpdas" ]; then
+        CORESIGHT_TPDM_REASON="The device tree has $ctep_dt enabled qcom,coresight-tpda nodes but no tpda CoreSight device registered (CONFIG_CORESIGHT_TPDA=$(kernel_config_state CONFIG_CORESIGHT_TPDA 2>/dev/null || printf 'unknown')${CORESIGHT_TPDM_NOTE:+, $CORESIGHT_TPDM_NOTE}), so no TPDM can be enabled"
+        return 2
+    fi
+    [ -z "$CORESIGHT_TPDM_SINK" ] || return 0
+    ctep_n=$(grep -c 'reaches no readable sink' "$ctep_out/tpdm-excluded.txt")
+    if [ "$ctep_n" -gt 0 ]; then
+        CORESIGHT_TPDM_REASON="$ctep_n TPDM(s) feed a registered TPDA but no readable sink is connected downstream of it, a funnel, replicator or TMC driver is not registered, so no TPDM can be enabled"
+        return 3
+    fi
+    ctep_n=$(grep -c 'TraceNoC routes are not enabled' "$ctep_out/tpdm-excluded.txt")
+    CORESIGHT_TPDM_REASON="No TPDM with enable_source feeds a registered TPDA input on a route without a TraceNoC (TPDAs:${ctep_tpdas:- none}, enabled TPDA DT nodes: ${ctep_dt:-0}, TPDMs on TraceNoC routes: $ctep_n)"
+    return 1
 }
 
 # coresight_etr_set_buffer <etr-dir> <size> <restore-file>
