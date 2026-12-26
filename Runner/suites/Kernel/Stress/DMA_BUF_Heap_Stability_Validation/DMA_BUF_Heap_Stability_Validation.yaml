@@ -1,0 +1,28 @@
+metadata:
+  name: DMA_BUF_Heap_Stability_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base image validation of repeated concurrent DMA-BUF heap cycles with per-iteration fd, dma-buf buffer count, MemAvailable and SUnreclaim reporting and kernel-log health checks"
+  os:
+    - linux
+  scope:
+    - stress
+
+params:
+  DMABUF_HEAPS: "auto"
+  DMABUF_WORKERS: "0"
+  DMABUF_ALLOCS: "32"
+  DMABUF_ALLOCATION_BYTES: "65536"
+  DMABUF_ROUNDS: "4"
+  DMABUF_ITERATIONS: "10"
+  DMABUF_DURATION: "0"
+  DMABUF_TIMEOUT: "600"
+  DMABUF_MEM_TOLERANCE_MIB: "64"
+  DMABUF_MEM_BUDGET_PCT: "40"
+  DMABUF_RECOVER_SECONDS: "15"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Stress/DMA_BUF_Heap_Stability_Validation
+    - ./run.sh --heaps "${DMABUF_HEAPS}" --workers "${DMABUF_WORKERS}" --allocs "${DMABUF_ALLOCS}" --size "${DMABUF_ALLOCATION_BYTES}" --rounds "${DMABUF_ROUNDS}" --iterations "${DMABUF_ITERATIONS}" --duration "${DMABUF_DURATION}" --timeout "${DMABUF_TIMEOUT}" --mem-tolerance-mib "${DMABUF_MEM_TOLERANCE_MIB}" --mem-budget-pct "${DMABUF_MEM_BUDGET_PCT}" --recover-seconds "${DMABUF_RECOVER_SECONDS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh DMA_BUF_Heap_Stability_Validation.res
