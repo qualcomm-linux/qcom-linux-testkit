@@ -1,0 +1,30 @@
+metadata:
+  name: FastCV_Module_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Repeat the full fastcv_test module table and require identical per-module PASS results each iteration, with no leftover processes or FastRPC kernel errors (sideloaded binary and data folder; target 0 or 8 needs CDSP)"
+  os:
+    - linux
+  scope:
+    - stability
+    - external-fixture
+  level: stability
+  area: Multimedia/FastCV
+  requirements:
+    - PR32669
+
+params:
+  FASTCV_TEST_BINARY: ""
+  FASTCV_TEST_DATA_DIR: ""
+  FASTCV_TEST_TARGET: "6"
+  FASTCV_TEST_EXPECTED_MODULES: "table"
+  FASTCV_TEST_LOOPS: "1"
+  FASTCV_TEST_ITERATIONS: "3"
+  FASTCV_TEST_TIMEOUT: "1800"
+  FASTCV_TEST_MAX_MEM_DROP_KB: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastCV/FastCV_Module_Stability
+    - ./run.sh --binary "${FASTCV_TEST_BINARY}" --data-dir "${FASTCV_TEST_DATA_DIR}" --target "${FASTCV_TEST_TARGET}" --expected-modules "${FASTCV_TEST_EXPECTED_MODULES}" --loops "${FASTCV_TEST_LOOPS}" --iterations "${FASTCV_TEST_ITERATIONS}" --timeout "${FASTCV_TEST_TIMEOUT}" --max-mem-drop-kb "${FASTCV_TEST_MAX_MEM_DROP_KB}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastCV_Module_Stability.res

@@ -64,6 +64,8 @@ FASTCV_TEST_QDSP_HEAP="${FASTCV_TEST_QDSP_HEAP:-0}"
 FASTCV_TEST_ELEMENT_ALIGNMENT="${FASTCV_TEST_ELEMENT_ALIGNMENT:-0}"
 FASTCV_TEST_CACHE_FLUSH="${FASTCV_TEST_CACHE_FLUSH:-0}"
 FASTCV_TEST_WITHOUT_OPERATION_MODE="${FASTCV_TEST_WITHOUT_OPERATION_MODE:-0}"
+FASTCV_TEST_EXPECTED_MODULES="${FASTCV_TEST_EXPECTED_MODULES:-table}"
+FASTCV_TEST_REQUIRE_DSP="${FASTCV_TEST_REQUIRE_DSP:-0}"
 FASTCV_TEST_MAX_CASES=64
 RESULT_DIR="$SCRIPT_DIR/results/$TESTNAME/run-$(date '+%Y%m%d-%H%M%S')-$$"
 BINARY_REPORT="$RESULT_DIR/fastcv_test_binary.log"
@@ -71,6 +73,7 @@ DATA_REPORT="$RESULT_DIR/fastcv_test_data_files.log"
 CONTROL_TABLE=""
 TARGET_LIST="$RESULT_DIR/fastcv_targets.list"
 MODULE_LIST="$RESULT_DIR/fastcv_modules.list"
+EXPECTED_LIST="$RESULT_DIR/fastcv_expected_modules.list"
 DSP_TARGET_SELECTED=0
 
 # usage
@@ -102,6 +105,11 @@ usage() {
         "  --element-alignment 0|1    Pass -AL" \
         "  --cache-flush 0|1          Pass -C" \
         "  --without-operation-mode 0|1  Pass -TWOp" \
+        "  --expected-modules LIST|table|none  In --modules all mode, modules that must" \
+        "                      report PASS, default: table (first column of" \
+        "                      FastCVTestTable.csv); none disables the check" \
+        "  --require-dsp 0|1   Check CDSP remoteproc running and a FastRPC node first;" \
+        "                      SKIP when absent, FAIL when no DSP target (0, 8) selected" \
         "  -h, --help" \
         "The binary and data folder are external fixture assets and must be provided together."
 }
@@ -222,6 +230,16 @@ parse_args() {
             --without-operation-mode)
                 [ "$#" -ge 2 ] || return 2
                 FASTCV_TEST_WITHOUT_OPERATION_MODE="$2"
+                shift 2
+                ;;
+            --expected-modules)
+                [ "$#" -ge 2 ] || return 2
+                FASTCV_TEST_EXPECTED_MODULES="$2"
+                shift 2
+                ;;
+            --require-dsp)
+                [ "$#" -ge 2 ] || return 2
+                FASTCV_TEST_REQUIRE_DSP="$2"
                 shift 2
                 ;;
             -h|--help)
@@ -346,6 +364,49 @@ prepare_module_list() {
     [ -s "$pml_output" ]
 }
 
+# report_module_table TARGET LOG
+# In all-module mode record one testcase per module marker and check the
+# expected module list. Inputs: target and command log. Output: per-module
+# console lines. Returns: 0 when every expected module is PASS (or no list
+# is configured), 1 otherwise. Side effects: records testcase results and
+# retains the parsed tables next to LOG.
+report_module_table() {
+    rmt_target="$1"
+    rmt_log="$2"
+    rmt_results="$rmt_log.modules"
+    rmt_profile="$rmt_log.profile"
+
+    fastcv_module_results "$rmt_log" "$rmt_results" || true
+    fastcv_profile_results "$rmt_log" "$rmt_profile" || true
+    rmt_seen=$(wc -l <"$rmt_results" | tr -d '[:space:]')
+    rmt_prof=$(wc -l <"$rmt_profile" | tr -d '[:space:]')
+    rmt_prof_fail=$(grep -c ' FAIL$' "$rmt_profile" 2>/dev/null || true)
+    log_info "[FASTCV-TABLE] target=$rmt_target modules_reported=$rmt_seen profile_functions=$rmt_prof profile_function_fail=${rmt_prof_fail:-0} module_table=$rmt_results profile_table=$rmt_profile"
+    log_file_with_label "FASTCV-MODULE-RESULTS-$rmt_target" "$rmt_results" 100
+
+    while read -r rmt_mod rmt_st; do
+        [ -n "$rmt_mod" ] || continue
+        test_result_record "$rmt_st" "FastCV module $rmt_mod target=$rmt_target marker=$rmt_st"
+    done <"$rmt_results"
+
+    FASTCV_TABLE_PASSED=0
+    FASTCV_TABLE_FAILED=0
+    FASTCV_TABLE_MISSING=0
+    FASTCV_TABLE_BAD=""
+    if [ "$EXPECTED_COUNT" -gt 0 ]; then
+        fastcv_check_module_table "$rmt_results" "$EXPECTED_LIST" || return 1
+        return 0
+    fi
+    # No expected list: still fail on any module FAIL marker.
+    rmt_fail=$(grep -c ' FAIL$' "$rmt_results" 2>/dev/null || true)
+    if [ "${rmt_fail:-0}" -gt 0 ]; then
+        FASTCV_TABLE_FAILED="$rmt_fail"
+        FASTCV_TABLE_BAD=$(awk '$2 == "FAIL" { printf " %s", $1 }' "$rmt_results")
+        return 1
+    fi
+    return 0
+}
+
 # run_fastcv_test_case TARGET MODULE
 # Execute one bounded fastcv_test target/module selection and classify markers.
 # Inputs: validated target value and ALL or one validated module name.
@@ -462,6 +523,10 @@ run_fastcv_test_case() {
             "Could not parse fastcv_test evidence, target=$rftc_target module=$rftc_module artifact=$rftc_log"
         return 1
     fi
+    rftc_table_rc=0
+    if [ "$rftc_module" = "ALL" ]; then
+        report_module_table "$rftc_target" "$rftc_log" || rftc_table_rc=1
+    fi
     rftc_failure_count="$FASTCV_MARKER_FAILURE_COUNT"
     rftc_fit_count="$FASTCV_MARKER_FIT_COUNT"
     rftc_profile_count="$FASTCV_MARKER_PROFILE_SUMMARY_COUNT"
@@ -518,16 +583,23 @@ run_fastcv_test_case() {
         return 1
     fi
 
+    if [ "$rftc_table_rc" -ne 0 ]; then
+        test_result_record \
+            "FAIL" \
+            "fastcv_test module table is not fully PASS, target=$rftc_target passed=$FASTCV_TABLE_PASSED failed=$FASTCV_TABLE_FAILED missing=$FASTCV_TABLE_MISSING bad=${FASTCV_TABLE_BAD:-none} artifact=$rftc_log"
+        return 1
+    fi
     test_result_record \
         "PASS" \
         "fastcv_test completed functional module validation, target=$rftc_target target_name=$rftc_target_name module=$rftc_module marker_dialect=$rftc_marker_dialect module_pass_markers=$rftc_module_count profile_case_pass_markers=$rftc_profile_case_count artifact=$rftc_log"
     return 0
 }
 
-parse_args "$@" || {
+if ! parse_args "$@"; then
     usage >&2
-    exit 2
-}
+    test_result_init "$TESTNAME" "$RES_FILE" || exit 2
+    test_result_finish "FAIL" "$TESTNAME: invalid command line"
+fi
 
 test_result_init "$TESTNAME" "$RES_FILE" || exit 1
 
@@ -767,6 +839,11 @@ log_info "[FASTCV-FIXTURE] binary=$FASTCV_TEST_BINARY executable=1 data_dir=$FAS
 log_file_with_label "FASTCV-BINARY" "$BINARY_REPORT" 10
 log_file_with_label "FASTCV-DATA" "$DATA_REPORT" 12
 
+if ! validate_boolean_option "--require-dsp" "$FASTCV_TEST_REQUIRE_DSP"; then
+    test_result_record "FAIL" "FastCV --require-dsp must be 0 or 1, observed=${FASTCV_TEST_REQUIRE_DSP:-empty}"
+    test_result_finish
+fi
+
 if ! prepare_target_list "$FASTCV_TEST_TARGETS" "$TARGET_LIST"; then
     test_result_record \
         "FAIL" \
@@ -778,6 +855,18 @@ if ! prepare_module_list "$FASTCV_TEST_MODULES" "$MODULE_LIST"; then
         "FAIL" \
         "FastCV module selection is invalid, requested=${FASTCV_TEST_MODULES:-empty} artifact=$MODULE_LIST"
     test_result_finish
+fi
+EXPECTED_COUNT=0
+if grep -Fxq "ALL" "$MODULE_LIST" 2>/dev/null; then
+    if ! fastcv_expected_modules "$FASTCV_TEST_EXPECTED_MODULES" "$CONTROL_TABLE" "$EXPECTED_LIST"; then
+        test_result_record \
+            "FAIL" \
+            "Could not derive the expected FastCV module list, expected_modules=$FASTCV_TEST_EXPECTED_MODULES control_table=$CONTROL_TABLE, pass --expected-modules LIST or none"
+        test_result_finish
+    fi
+    EXPECTED_COUNT=$(wc -l <"$EXPECTED_LIST" | tr -d '[:space:]')
+    log_info "[FASTCV-EXPECTED] source=$FASTCV_TEST_EXPECTED_MODULES modules=$EXPECTED_COUNT artifact=$EXPECTED_LIST"
+    log_file_with_label "FASTCV-EXPECTED" "$EXPECTED_LIST" 100
 fi
 log_file_with_label "FASTCV-TARGET" "$TARGET_LIST" 10
 log_file_with_label "FASTCV-MODULE" "$MODULE_LIST" 80
@@ -806,6 +895,21 @@ if [ "$case_count" -gt "$FASTCV_TEST_MAX_CASES" ]; then
     test_result_finish
 fi
 log_info "[FASTCV-SELECTION] targets=$target_count modules=$module_count invocations=$case_count dsp_target_selected=$DSP_TARGET_SELECTED target_artifact=$TARGET_LIST module_artifact=$MODULE_LIST"
+
+if [ "$FASTCV_TEST_REQUIRE_DSP" -eq 1 ]; then
+    if [ "$DSP_TARGET_SELECTED" -ne 1 ]; then
+        test_result_record \
+            "FAIL" \
+            "--require-dsp needs a DSP-capable target (0 or 8), requested targets=$FASTCV_TEST_TARGETS"
+        test_result_finish
+    fi
+    if ! fastcv_dsp_prereq; then
+        test_result_record \
+            "SKIP" \
+            "FastCV DSP prerequisite is absent: $FASTCV_DSP_REASON"
+        test_result_finish
+    fi
+fi
 
 while IFS= read -r fastcv_target; do
     while IFS= read -r fastcv_module; do

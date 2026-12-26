@@ -1,0 +1,31 @@
+metadata:
+  name: FastCV_Module_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Measure per-module wall time of fastcv_test (warm-up, repeated samples, min/median/max in seconds) from a sideloaded binary and data folder"
+  os:
+    - linux
+  scope:
+    - kpi
+    - external-fixture
+  level: kpi
+  area: Multimedia/FastCV
+  requirements:
+    - PR32669
+
+params:
+  FASTCV_TEST_BINARY: ""
+  FASTCV_TEST_DATA_DIR: ""
+  FASTCV_TEST_TARGET: "6"
+  FASTCV_TEST_EXPECTED_MODULES: "table"
+  FASTCV_TEST_LOOPS: "1"
+  FASTCV_TEST_SAMPLES: "3"
+  FASTCV_TEST_WARMUP: "1"
+  FASTCV_TEST_TIMEOUT: "600"
+  FASTCV_TEST_MAX_MEDIAN_S: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastCV/FastCV_Module_KPI
+    - ./run.sh --binary "${FASTCV_TEST_BINARY}" --data-dir "${FASTCV_TEST_DATA_DIR}" --target "${FASTCV_TEST_TARGET}" --expected-modules "${FASTCV_TEST_EXPECTED_MODULES}" --loops "${FASTCV_TEST_LOOPS}" --samples "${FASTCV_TEST_SAMPLES}" --warmup "${FASTCV_TEST_WARMUP}" --timeout "${FASTCV_TEST_TIMEOUT}" --max-median-s "${FASTCV_TEST_MAX_MEDIAN_S}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastCV_Module_KPI.res
