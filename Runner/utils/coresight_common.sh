@@ -1875,3 +1875,230 @@ coresight_restore_attrs() {
     : >"$1"
     return "$cra_rc"
 }
+
+# coresight_stm_ftrace_capture <sysfs-root> <dev-root> <stm> <sink> <outdir> <markers> <settle-s> [workers]
+# Route ftrace trace_marker writes through the STM into one TMC sink. With
+# every sink and source idle, links the ftrace STM source to <stm>
+# (/sys/class/stm_source/ftrace/stm_source_link), enables <sink> and <stm>,
+# writes <markers> trace_marker lines (split over [workers] concurrent writer
+# processes, default 1, each PID waited for) with sched_switch events on, waits
+# <settle-s> seconds, stops tracing and the STM, and reads the sink into
+# <outdir>/trace.bin. Saves the STM trace ID (decimal) in <outdir>/stm-id.txt
+# when the STM exports one. Restores tracing_on, the sched_switch switch, the
+# STM port mask, the STM source and sink enables, and unlinks the ftrace
+# source, on every exit. Logs stdout. Return 0 captured, 1 failed, 4 when a
+# prerequisite (tracefs, ftrace STM source, an idle route) is absent.
+coresight_stm_ftrace_capture() (
+    csf_root=$1
+    csf_devs=$2
+    csf_stm=$3
+    csf_sink=$4
+    csf_out=$5
+    csf_markers=$6
+    csf_settle=$7
+    csf_link=${STM_FTRACE_LINK:-/sys/class/stm_source/ftrace/stm_source_link}
+    csf_tf=$(tracefs_root) || {
+        echo "tracefs is not available, the kernel needs CONFIG_FTRACE"
+        exit 4
+    }
+    [ -w "$csf_tf/trace_marker" ] || {
+        echo "$csf_tf/trace_marker is not writable"
+        exit 4
+    }
+    for csf_flag in "$csf_root"/*/enable_source "$csf_root"/*/enable_sink; do
+        [ -e "$csf_flag" ] || continue
+        if [ "$(cat "$csf_flag" 2>/dev/null)" != 0 ]; then
+            echo "Trace component already active: $csf_flag, leave existing tracing untouched"
+            exit 4
+        fi
+    done
+    csf_sd="$csf_root/$csf_stm"
+    csf_sk="$csf_root/$csf_sink"
+    # coresight_find_sink compares resolved paths and the bus entries are
+    # symlinks, so the wanted sink is resolved first.
+    csf_skr=$(CDPATH='' cd "$csf_sk" 2>/dev/null && pwd -P) || {
+        echo "$csf_sink is not registered under $csf_root"
+        exit 4
+    }
+    if ! coresight_find_sink "$csf_sd" "$csf_devs" "" "$csf_skr" >/dev/null 2>&1; then
+        echo "$csf_stm has no output route to $csf_sink"
+        exit 4
+    fi
+    csf_modloaded=0
+    if [ ! -e "$csf_link" ]; then
+        # CONFIG_STM_SOURCE_FTRACE is tristate: stm_ftrace registers the
+        # stm_source class device only once the module is loaded.
+        csf_cfg=$(kernel_config_state CONFIG_STM_SOURCE_FTRACE 2>/dev/null || printf 'unknown\n')
+        kernel_module_ensure_loaded stm_ftrace "$csf_cfg" "$csf_out/stm_ftrace.modprobe"
+        csf_mrc=$?
+        if [ "$csf_mrc" -eq 0 ]; then
+            [ "$KERNEL_MODULE_LOADED" != 1 ] || csf_modloaded=1
+        elif [ "$csf_mrc" -eq 2 ]; then
+            echo "$csf_link is missing and stm_ftrace is unavailable: ${KERNEL_MODULE_REASON:-module absent} (CONFIG_STM_SOURCE_FTRACE=$csf_cfg)"
+            exit 4
+        else
+            # The provider exists in the image but cannot be loaded: a defect, not a SKIP.
+            echo "stm_ftrace is present but cannot be loaded: ${KERNEL_MODULE_REASON:-load failed} (CONFIG_STM_SOURCE_FTRACE=$csf_cfg)"
+            echo "modprobe output:"
+            head -n 20 "$csf_out/stm_ftrace.modprobe" 2>/dev/null
+            echo "dmesg tail:"
+            dmesg 2>/dev/null | tail -n 20
+            exit 1
+        fi
+    fi
+    if [ ! -e "$csf_link" ]; then
+        echo "$csf_link is missing after loading stm_ftrace, the kernel needs CONFIG_STM_SOURCE_FTRACE"
+        [ "$csf_modloaded" -eq 0 ] || modprobe -r stm_ftrace >/dev/null 2>&1
+        exit 4
+    fi
+    csf_old_on=$(cat "$csf_tf/tracing_on" 2>/dev/null || printf '1\n')
+    csf_old_sw=""
+    [ -e "$csf_tf/events/sched/sched_switch/enable" ] &&
+        csf_old_sw=$(cat "$csf_tf/events/sched/sched_switch/enable" 2>/dev/null)
+    csf_old_link=$(cat "$csf_link" 2>/dev/null || true)
+    csf_old_ports=$(cat "$csf_sd/port_enable" 2>/dev/null || true)
+    csf_sink_on=0
+    csf_src_on=0
+    csf_linked=0
+    trap 'csf_rc=$?
+        trap - 0
+        echo 0 >"$csf_tf/tracing_on" 2>/dev/null
+        [ -z "$csf_old_sw" ] || echo "$csf_old_sw" >"$csf_tf/events/sched/sched_switch/enable" 2>/dev/null
+        [ "$csf_src_on" -eq 0 ] || coresight_write "$csf_sd/enable_source" 0 || { echo "cannot disable $csf_stm" >&2; csf_rc=1; }
+        [ "$csf_sink_on" -eq 0 ] || coresight_write "$csf_sk/enable_sink" 0 || { echo "cannot disable $csf_sink" >&2; csf_rc=1; }
+        [ -z "$csf_old_ports" ] || echo "$csf_old_ports" >"$csf_sd/port_enable" 2>/dev/null
+        if [ "$csf_linked" -eq 1 ]; then
+            case "$csf_old_link" in
+                ""|"<none>") echo none >"$csf_link" 2>/dev/null ;;
+                *) echo "$csf_old_link" >"$csf_link" 2>/dev/null ;;
+            esac
+        fi
+        echo "$csf_old_on" >"$csf_tf/tracing_on" 2>/dev/null
+        [ "$csf_modloaded" -eq 0 ] || modprobe -r stm_ftrace >/dev/null 2>&1
+        exit "$csf_rc"' 0
+    trap 'exit 1' HUP INT TERM
+    echo "stm=$csf_stm sink=$csf_sink markers=$csf_markers settle=${csf_settle}s tracefs=$csf_tf"
+    csf_sink_on=1
+    coresight_write "$csf_sk/enable_sink" 1 || { echo "$csf_sink enable_sink did not read back 1"; exit 1; }
+    csf_linked=1
+    if ! echo "$csf_stm" >"$csf_link" 2>"$csf_out/link.err"; then
+        echo "linking the ftrace STM source to $csf_stm failed: $(tr '\n' ' ' <"$csf_out/link.err")"
+        exit 1
+    fi
+    echo "$csf_link reads: $(cat "$csf_link" 2>/dev/null)"
+    # Open every STM port so the ftrace channel is not masked.
+    echo 0xffffffff >"$csf_sd/port_enable" 2>/dev/null || true
+    csf_src_on=1
+    coresight_write "$csf_sd/enable_source" 1 || { echo "$csf_stm enable_source did not read back 1"; exit 1; }
+    csf_id=$(coresight_source_traceid "$csf_sd") || csf_id=""
+    printf '%s\n' "$csf_id" >"$csf_out/stm-id.txt"
+    echo "$csf_stm trace ID: ${csf_id:-not exported}"
+    [ -z "$csf_old_sw" ] || echo 1 >"$csf_tf/events/sched/sched_switch/enable" 2>/dev/null
+    echo 1 >"$csf_tf/tracing_on" 2>/dev/null
+    csf_workers=${8:-1}
+    csf_per=$(((csf_markers + csf_workers - 1) / csf_workers))
+    csf_pids=""
+    csf_w=0
+    while [ "$csf_w" -lt "$csf_workers" ]; do
+        csf_w=$((csf_w + 1))
+        (
+            csf_n=0
+            while [ "$csf_n" -lt "$csf_per" ]; do
+                csf_n=$((csf_n + 1))
+                if ! echo "STM_TEST_MARKER_${csf_w}_$csf_n" >"$csf_tf/trace_marker" 2>"$csf_out/marker-$csf_w.err"; then
+                    echo "writer $csf_w: trace_marker write $csf_n failed: $(tr '\n' ' ' <"$csf_out/marker-$csf_w.err")" >"$csf_out/writer-$csf_w.fail"
+                    exit 1
+                fi
+            done
+            echo "$csf_n" >"$csf_out/writer-$csf_w.done"
+        ) &
+        csf_pids="$csf_pids $!"
+    done
+    csf_wfail=0
+    for csf_p in $csf_pids; do
+        wait "$csf_p" || csf_wfail=1
+    done
+    if [ "$csf_wfail" -ne 0 ]; then
+        cat "$csf_out"/writer-*.fail 2>/dev/null
+        exit 1
+    fi
+    echo "$csf_workers writer(s) wrote $((csf_per * csf_workers)) trace_marker lines"
+    sleep "$csf_settle"
+    echo 0 >"$csf_tf/tracing_on" 2>/dev/null
+    [ -z "$csf_old_sw" ] || echo 0 >"$csf_tf/events/sched/sched_switch/enable" 2>/dev/null
+    coresight_write "$csf_sd/enable_source" 0 || { echo "$csf_stm enable_source did not read back 0"; exit 1; }
+    csf_src_on=0
+    run_with_managed_timeout 30 "$csf_out" stm-sink-read cat "$csf_devs/$csf_sink" >"$csf_out/trace.bin" 2>"$csf_out/read.err"
+    csf_rc=$?
+    if [ "$csf_rc" -ne 0 ]; then
+        echo "reading $csf_devs/$csf_sink failed (rc=$csf_rc): $(tr '\n' ' ' <"$csf_out/read.err")"
+        exit 1
+    fi
+    echo "Read $(wc -c <"$csf_out/trace.bin" | tr -d ' ') bytes from $csf_sink"
+)
+
+# coresight_stm_marker_verdict <trace-file> <stm-id|""> <min-bytes> [<sink-dir>]
+# With <sink-dir>, the minimum is lowered to half of the sink capacity
+# (coresight_sink_capacity) when that is smaller, because a small TMC-ETF RAM
+# can never return <min-bytes>; the summary prints the capacity and threshold.
+# Judge a coresight_stm_ftrace_capture result: the capture holds at least
+# <min-bytes> bytes and CoreSight frames carrying the STM trace ID. Without a
+# known ID any non-null trace ID in the capture is accepted and the summary
+# says so. Writes trace-ids.txt next to the file and prints a one-line summary.
+# Return 0 good, 1 short, 2 no STM data.
+coresight_stm_marker_verdict() {
+    csv_size=$(wc -c <"$1" | tr -d ' ')
+    csv_min=$3
+    csv_note=""
+    if [ -n "${4:-}" ] && csv_cap=$(coresight_sink_capacity "$4" 2>/dev/null) && [ "$((csv_cap / 2))" -ge 1 ]; then
+        if [ "$((csv_cap / 2))" -lt "$csv_min" ]; then
+            csv_min=$((csv_cap / 2))
+        fi
+        csv_note=" [sink capacity ${csv_cap} bytes, effective minimum ${csv_min}]"
+    fi
+    coresight_frame_id_bytes "$1" >"$1.ids"
+    csv_ids=$(tr '\n' ';' <"$1.ids")
+    if [ "$csv_size" -lt "$csv_min" ]; then
+        printf '%s bytes read, below the %s byte minimum%s (trace IDs and bytes: %s)\n' "$csv_size" "$csv_min" "$csv_note" "${csv_ids:-none}"
+        return 1
+    fi
+    if [ -z "$2" ]; then
+        if [ -s "$1.ids" ]; then
+            printf '%s bytes, STM trace ID not exported so any ID accepted (trace IDs and bytes: %s)\n' "$csv_size" "$csv_ids"
+            return 0
+        fi
+        printf '%s bytes but no trace ID frames at all (STM trace ID not exported)\n' "$csv_size"
+        return 2
+    fi
+    csv_idb=$(coresight_id_bytes "$1.ids" "$2")
+    if [ "$csv_idb" -le 0 ]; then
+        printf '%s bytes but none for STM trace ID %s (trace IDs and bytes: %s)\n' "$csv_size" "$2" "${csv_ids:-none}"
+        return 2
+    fi
+    printf '%s bytes, %s bytes for STM trace ID %s%s (trace IDs and bytes: %s)\n' "$csv_size" "$csv_idb" "$2" "$csv_note" "$csv_ids"
+}
+
+# coresight_stm_reachable_sinks <sysfs-root> <dev-root> <stm>
+# Print the name of every TMC sink with a character device that <stm> reaches
+# along its output connections, ETFs first, then ETRs. Return 1 when none.
+coresight_stm_reachable_sinks() {
+    csr_found=1
+    for csr_kind in etf etr; do
+        for csr_s in "$1"/*; do
+            [ -r "$csr_s/enable_sink" ] || continue
+            case "${csr_s##*/}" in
+                *tmc*"$csr_kind"*|*"$csr_kind"*) ;;
+                *) continue ;;
+            esac
+            [ -c "$2/${csr_s##*/}" ] || continue
+            # coresight_find_sink compares resolved paths and the bus entries
+            # are symlinks, so resolve the wanted sink the way
+            # coresight_find_pair does.
+            csr_real=$(CDPATH='' cd "$csr_s" && pwd -P) || continue
+            coresight_find_sink "$1/$3" "$2" "" "$csr_real" >/dev/null 2>&1 || continue
+            printf '%s\n' "${csr_s##*/}"
+            csr_found=0
+        done
+    done
+    return "$csr_found"
+}
