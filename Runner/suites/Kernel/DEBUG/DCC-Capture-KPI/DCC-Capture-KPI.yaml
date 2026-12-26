@@ -1,0 +1,20 @@
+metadata:
+  name: DCC-Capture-KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of the Qualcomm DCC software trigger latency: enable a free list reading one GCC register, warm up, sample the trigger write duration SAMPLES times and report min/median/max in microseconds, with an optional MAX_MEDIAN_US goal."
+  os:
+    - linux
+  scope:
+    - performance
+
+params:
+  SAMPLES: "20"
+  WARMUP: "3"
+  MAX_MEDIAN_US: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/DCC-Capture-KPI
+    - ./run.sh --samples "${SAMPLES}" --warmup "${WARMUP}" ${MAX_MEDIAN_US:+--max-median-us "${MAX_MEDIAN_US}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh DCC-Capture-KPI.res || true
