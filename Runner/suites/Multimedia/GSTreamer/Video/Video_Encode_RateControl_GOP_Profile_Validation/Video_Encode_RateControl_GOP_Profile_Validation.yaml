@@ -1,0 +1,29 @@
+metadata:
+  name: video-encode-ratecontrol-gop-profile-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: >
+    Functional validation of profile, level and GOP size on the V4L2 H.264/H.265 encoders at a fixed CBR bitrate, read back from the parsed stream. Base and overlay builds.
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/GSTreamer/Video
+  requirements:
+    - PR77440
+
+params:
+  VRC_CASES: "h264:vga:30:cbr:2000000:HP:3.1:30,h264:vga:30:cbr:2000000:MP:3.1:15,h264:vga:30:cbr:1000000:LP:3.1:60,h265:vga:30:cbr:2000000:MP:3.1:30"
+  VRC_DURATION: "10"
+  VRC_CBR_TOL_PCT: "10"
+  VRC_VBR_TOL_PCT: "20"
+  VRC_MBR_TOL_PCT: "0"
+  VIDEO_VERIFY: "off"
+
+run:
+  steps:
+    - REPO_PATH="$PWD"
+    - cd Runner/suites/Multimedia/GSTreamer/Video/Video_Encode_RateControl_GOP_Profile_Validation/
+    - export VRC_CASES VRC_DURATION VRC_CBR_TOL_PCT VRC_VBR_TOL_PCT VRC_MBR_TOL_PCT VIDEO_VERIFY
+    - ./run.sh --cases "${VRC_CASES}" --duration "${VRC_DURATION}" --cbr-tol "${VRC_CBR_TOL_PCT}" --vbr-tol "${VRC_VBR_TOL_PCT}" --mbr-tol "${VRC_MBR_TOL_PCT}" --verify "${VIDEO_VERIFY}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_Encode_RateControl_GOP_Profile_Validation.res
