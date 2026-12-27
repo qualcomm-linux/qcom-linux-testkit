@@ -29,6 +29,8 @@ VDRC_DEC=""
 VDRC_ENC=""
 VDRC_REASON=""
 VDRC_ELAPSED_MS=0
+VDRC_FILE=""
+VDRC_SEQ=""
 
 # vdrc_sequence_sizes <name>: print the segment sizes of a sequence, in order.
 vdrc_sequence_sizes() {
@@ -43,6 +45,7 @@ vdrc_sequence_sizes() {
         240p_720p_1080p) printf '%s\n' "320x240 1280x720 1920x1080" ;;
         2160p_240p) printf '%s\n' "3840x2160 320x240" ;;
         1080p_1024x768) printf '%s\n' "1920x1080 1024x768" ;;
+        720p_1080p_720p) printf '%s\n' "1280x720 1920x1080 1280x720" ;;
         *) return 1 ;;
     esac
 }
@@ -187,8 +190,9 @@ vdrc_size_limit() {
         '
 }
 
-# vdrc_sizes_fit <limit "W H"> <sizes>: 0 when every size fits the limit. The
-# first size that does not is left in VDRC_REASON.
+# vdrc_sizes_fit <limit "W H"> <sizes> [<who>]: 0 when every size fits the
+# limit. The first size that does not is left in VDRC_REASON, naming <who>
+# (default "the decoder").
 vdrc_sizes_fit() {
     vsf_limit="$1"
     [ -n "$vsf_limit" ] || return 0
@@ -198,16 +202,88 @@ vdrc_sizes_fit() {
         vsf_w=${vsf_s%x*}
         vsf_h=${vsf_s#*x}
         if [ "$vsf_w" -gt "$vsf_mw" ] || [ "$vsf_h" -gt "$vsf_mh" ]; then
-            VDRC_REASON="segment ${vsf_w}x${vsf_h} exceeds the decoder limit ${vsf_mw}x${vsf_mh}"
+            VDRC_REASON="segment ${vsf_w}x${vsf_h} exceeds the ${3:-decoder} limit ${vsf_mw}x${vsf_mh}"
             return 1
         fi
     done
     return 0
 }
 
+# vdrc_max_level <element>: print the highest level the element's pad
+# templates list, nothing when they list none. GStreamer's V4L2 codecs list
+# every level from the driver's level control minimum to its maximum
+# (gst_v4l2_codec_probe_levels), so the last one is the driver's maximum.
+# Only a level token (1, 1b, 4.1, ...) is printed: gst-inspect may follow the
+# list with a type name on the same line ("... (string)5.1 } GstValueList").
+vdrc_max_level() {
+    vdrc_level_line "$1" |
+        awk '
+            {
+                s = $0
+                sub(/^[ \t]*level: */, "", s)
+                gsub(/\(string\)/, " ", s)
+                gsub(/[{}(),<>;\t]/, " ", s)
+                n = split(s, p, " ")
+                last = ""
+                for (i = 1; i <= n; i++)
+                    if (match(p[i], /^[0-9](\.[0-9])?b?/)) last = substr(p[i], 1, RLENGTH)
+                if (last != "") print last
+            }
+        '
+}
+
+# vdrc_level_line <element>: print the first "level:" line of the element's
+# pad templates as gst-inspect shows it, nothing when there is none.
+vdrc_level_line() {
+    gstreamer_run_bounded "${GST_PROBE_TIMEOUT:-60}" TERM "$GSTINSPECT" "$1" 2>/dev/null |
+        awk '/^[ \t]*level: / { print; exit }'
+}
+
+# vdrc_h264_fps <level> <sizes> <fps>: print the highest frame rate, at most
+# <fps>, at which every size fits H.264 <level>: macroblocks per frame within
+# MaxFS and macroblocks per second within MaxMBPS (ITU-T H.264 Table A-1).
+# Prints <fps> for an unknown level and nothing when a size is larger than
+# the level's MaxFS at any rate.
+vdrc_h264_fps() {
+    # shellcheck disable=SC2086 # One size per line.
+    printf '%s\n' $2 | awk -v lvl="$1" -v fps="$3" '
+        BEGIN {
+            split("1 1b 1.1 1.2 1.3 2 2.1 2.2 3 3.1 3.2 4 4.1 4.2 5 5.1 5.2 6 6.1 6.2", L, " ")
+            split("1485 1485 3000 6000 11880 11880 19800 20250 40500 108000 216000 245760 245760 522240 589824 983040 2073600 4177920 8355840 16711680", R, " ")
+            split("99 99 396 396 396 396 792 1620 1620 3600 5120 8192 8192 8704 22080 36864 36864 139264 139264 139264", F, " ")
+            for (i = 1; i <= 20; i++) if (L[i] == lvl) { mbps = R[i]; mfs = F[i] }
+            best = fps + 0
+        }
+        NF {
+            split($1, d, "x")
+            mbs = int((d[1] + 15) / 16) * int((d[2] + 15) / 16)
+            if (mbps == "") next
+            if (mbs > mfs + 0) { best = 0; exit }
+            r = int(mbps / mbs)
+            if (r < best) best = r
+        }
+        END { if (best > 0) print best }
+    '
+}
+
+# vdrc_stream_caps <decode-log>: print the parser output caps of a decode log
+# as "<WxH> profile=<p> level=<l>" lines, one per distinct value.
+vdrc_stream_caps() {
+    grep -a 'parse0\.GstPad:src: caps = ' "$1" 2>/dev/null | awk '
+        {
+            o = ""
+            if (match($0, /width=\(int\)[0-9]+/)) o = substr($0, RSTART + 11, RLENGTH - 11)
+            if (match($0, /height=\(int\)[0-9]+/)) o = o "x" substr($0, RSTART + 12, RLENGTH - 12)
+            if (match($0, /profile=\(string\)[^,]+/)) o = o " profile=" substr($0, RSTART + 16, RLENGTH - 16)
+            if (match($0, /level=\(string\)[^,]+/)) o = o " level=" substr($0, RSTART + 14, RLENGTH - 14)
+            if (o != "" && !seen[o]++) print o
+        }
+    '
+}
+
 # vdrc_encode_segment <codec> <encoder> <width> <height> <frames> <out> <secs>
-# Encode one videotestsrc segment to an Annex-B file. Returns the status of the
-# bounded gst-launch run.
+# [fps]: encode one videotestsrc segment (default 30 fps) to an Annex-B file.
+# Returns the status of the bounded gst-launch run.
 vdrc_encode_segment() {
     ves_codec="$1"
     ves_enc="$2"
@@ -218,7 +294,7 @@ vdrc_encode_segment() {
     esac
     ves_parse="${ves_codec}parse"
     ves_caps="video/x-${ves_codec}"
-    ves_pipe="videotestsrc num-buffers=$5 pattern=ball ! video/x-raw,width=$3,height=$4,framerate=30/1 ! videoconvert ! video/x-raw,format=$ves_fmt ! $ves_enc ! $ves_parse config-interval=-1 ! $ves_caps,stream-format=byte-stream,alignment=au ! filesink location=$6"
+    ves_pipe="videotestsrc num-buffers=$5 pattern=ball ! video/x-raw,width=$3,height=$4,framerate=${8:-30}/1 ! videoconvert ! video/x-raw,format=$ves_fmt ! $ves_enc ! $ves_parse config-interval=-1 ! $ves_caps,stream-format=byte-stream,alignment=au ! filesink location=$6"
     rm -f "$6"
     log_info "encode ${3}x${4} x$5 with ${2}: $GSTBIN -q $ves_pipe"
     # shellcheck disable=SC2086
@@ -227,9 +303,14 @@ vdrc_encode_segment() {
 
 # vdrc_build_stream <h264|h265> <sequence> <frames> <out> <dir> <secs>
 # Build the DRC elementary stream of a sequence. Returns 0 on success, 3 when
-# the stream cannot be built on this target (no encoder, or an encoder that
-# refuses a size; VDRC_REASON says which) and 1 for a harness error. The
-# result is reused when the file already exists.
+# the stream cannot be built on this target (no encoder, an encoder that
+# refuses a size, or a size beyond the decoder's highest H.264 level;
+# VDRC_REASON says which) and 1 for an encoder that hung or a harness error.
+# The result is reused when the file already exists. H.264 segments are
+# encoded at the highest rate, at most 30 fps, that the highest level listed by
+# the decoder VDRC_DEC carries: an encoder that derives the level from size
+# and rate (msm_vidc_adjust_h264_level) signals 4096x2160 at 30 fps as level
+# 5.2, which a level 5.1 decoder rightly refuses.
 vdrc_build_stream() {
     vbs_codec="$1"
     vbs_seq="$2"
@@ -248,6 +329,25 @@ vdrc_build_stream() {
         VDRC_REASON="no $vbs_codec encoder (v4l2 or software) to build the stream"
         return 3
     fi
+    if ! vdrc_sizes_fit "$(vdrc_size_limit "$VDRC_ENC")" "$vbs_sizes" "$VDRC_ENC"; then
+        return 3
+    fi
+    vbs_fps=30
+    if [ "$vbs_codec" = h264 ] && [ -n "${VDRC_DEC:-}" ]; then
+        vbs_lvl=$(vdrc_max_level "$VDRC_DEC")
+        if [ -n "$vbs_lvl" ]; then
+            vbs_fps=$(vdrc_h264_fps "$vbs_lvl" "$vbs_sizes" 30)
+            if [ -z "$vbs_fps" ]; then
+                VDRC_REASON="a segment of $vbs_sizes is larger than H.264 level $vbs_lvl allows, the highest level $VDRC_DEC lists"
+                return 3
+            fi
+            if [ "$vbs_fps" -lt 30 ]; then
+                log_info "H.264 level: $VDRC_DEC lists levels up to $vbs_lvl; $vbs_sizes at 30 fps need a higher level, so the segments are encoded at $vbs_fps fps"
+            fi
+        else
+            log_info "H.264 level: no level read from the $VDRC_DEC pad templates ($(vdrc_level_line "$VDRC_DEC" | sed 's/^[[:space:]]*//' | cut -c 1-200)); the segments are encoded at 30 fps"
+        fi
+    fi
     mkdir -p "$vbs_dir" || return 1
     vbs_tmp="$vbs_out.part"
     : >"$vbs_tmp" || return 1
@@ -255,8 +355,16 @@ vdrc_build_stream() {
     for vbs_s in $vbs_sizes; do
         vbs_i=$((vbs_i + 1))
         vbs_seg="$vbs_dir/seg_${vbs_codec}_${vbs_seq}_$vbs_i.bin"
-        vdrc_encode_segment "$vbs_codec" "$VDRC_ENC" "${vbs_s%x*}" "${vbs_s#*x}" "$vbs_frames" "$vbs_seg" "$vbs_secs"
+        vdrc_encode_segment "$vbs_codec" "$VDRC_ENC" "${vbs_s%x*}" "${vbs_s#*x}" "$vbs_frames" "$vbs_seg" "$vbs_secs" "$vbs_fps"
         vbs_rc=$?
+        if [ "$vbs_rc" = "${GST_RC_TIMEDOUT:-124}" ]; then
+            VDRC_REASON="$VDRC_ENC did not finish a $vbs_frames frame ${vbs_s} encode within ${vbs_secs}s (rc=$vbs_rc): the encoder hung (see $vbs_seg.log)"
+            log_info "tail of $vbs_seg.log:"
+            tail -n 5 "$vbs_seg.log" 2>/dev/null | cut -c 1-300
+            vdrc_codec_evidence
+            rm -f "$vbs_tmp"
+            return 1
+        fi
         if [ "$vbs_rc" -ne 0 ] || [ ! -s "$vbs_seg" ]; then
             VDRC_REASON="$VDRC_ENC cannot produce ${vbs_s} (rc=$vbs_rc, see $vbs_seg.log)"
             tail -n 5 "$vbs_seg.log" 2>/dev/null
@@ -267,8 +375,46 @@ vdrc_build_stream() {
         rm -f "$vbs_seg"
     done
     mv "$vbs_tmp" "$vbs_out" || return 1
-    log_info "stream $vbs_out: $(wc -c <"$vbs_out") bytes, sizes: $vbs_sizes, $vbs_frames frames each"
+    log_info "stream $vbs_out: $(wc -c <"$vbs_out") bytes, sizes: $vbs_sizes, $vbs_frames frames each at $vbs_fps fps"
     return 0
+}
+
+# vdrc_stream_file <dir> <codec> <sequence> <frames>: print the stream path.
+vdrc_stream_file() {
+    printf '%s\n' "$1/${2}_${3}_${4}.bin"
+}
+
+# vdrc_prepare_stream <codec> <sequence> <frames> <dir> <secs>: check the
+# sequence against the size limit of the decoder VDRC_DEC and build (or reuse)
+# its stream, path in VDRC_FILE. Returns as vdrc_build_stream.
+vdrc_prepare_stream() {
+    vps_sizes=$(vdrc_sequence_sizes "$2") || {
+        VDRC_REASON="unknown sequence $2"
+        return 1
+    }
+    if ! vdrc_sizes_fit "$(vdrc_size_limit "$VDRC_DEC")" "$vps_sizes"; then
+        return 3
+    fi
+    VDRC_FILE=$(vdrc_stream_file "$4" "$1" "$2" "$3")
+    vdrc_build_stream "$1" "$2" "$3" "$VDRC_FILE" "$4" "$5"
+}
+
+# vdrc_pick_sequence <codec> <sequence> <fallback|""> <frames> <dir> <secs>
+# Prepare the stream of <sequence>; when this target cannot carry it (return 3
+# of vdrc_prepare_stream) and a fallback is given, log why and prepare the
+# fallback instead. The suites pass a fallback only for their default
+# sequence, never for one the user chose. Sets VDRC_SEQ and VDRC_FILE and
+# returns as vdrc_prepare_stream.
+vdrc_pick_sequence() {
+    VDRC_SEQ="$2"
+    vdrc_prepare_stream "$1" "$2" "$4" "$5" "$6"
+    vpq_rc=$?
+    if [ "$vpq_rc" -ne 3 ] || [ -z "$3" ]; then
+        return "$vpq_rc"
+    fi
+    log_info "default sequence $2 does not fit this target ($VDRC_REASON); using $3 ($(vdrc_sequence_sizes "$3"))"
+    VDRC_SEQ="$3"
+    vdrc_prepare_stream "$1" "$3" "$4" "$5" "$6"
 }
 
 # vdrc_front <codec> <file> [fps]: print the source and parser part of the
@@ -521,13 +667,7 @@ vdrc_case() {
         return 1
     fi
     vc_sizes=$(vdrc_sequence_sizes "$vc_seq") || { VDRC_MSG="unknown sequence $vc_seq"; return 1; }
-    if ! vdrc_sizes_fit "$(vdrc_size_limit "$VDRC_DEC")" "$vc_sizes"; then
-        VDRC_STATUS=SKIP
-        VDRC_MSG="$VDRC_REASON"
-        return 1
-    fi
-    vc_file="$vc_dir/${vc_codec}_${vc_seq}_${vc_frames}.bin"
-    vdrc_build_stream "$vc_codec" "$vc_seq" "$vc_frames" "$vc_file" "$vc_dir" "$vc_secs"
+    vdrc_prepare_stream "$vc_codec" "$vc_seq" "$vc_frames" "$vc_dir" "$vc_secs"
     vc_rc=$?
     if [ "$vc_rc" -eq 3 ]; then
         VDRC_STATUS=SKIP
@@ -537,6 +677,7 @@ vdrc_case() {
         VDRC_MSG="cannot build the stream: $VDRC_REASON"
         return 1
     fi
+    vc_file="$VDRC_FILE"
     vc_front=$(vdrc_front "$vc_codec" "$vc_file" "$vc_fps")
     vc_log="$vc_dir/decode_${vc_codec}_${vc_seq}.log"
     vdrc_run_decode "$vc_front" "$VDRC_DEC" "$(gstreamer_v4l2_decoder_args "$vc_stack")" "$(vdrc_sink_element)" "$vc_sync" "$vc_log" "$vc_secs"
@@ -548,6 +689,12 @@ vdrc_case() {
     VDRC_STATUS=FAIL
     log_info "tail of $vc_log:"
     tail -n 15 "$vc_log" | cut -c 1-300
+    vc_caps=$(vdrc_stream_caps "$vc_log")
+    if [ -n "$vc_caps" ]; then
+        log_info "parser output caps; $VDRC_DEC lists levels up to $(vdrc_max_level "$VDRC_DEC" | awk 'NF { print; f = 1 } END { if (!f) print "(none listed)" }'):"
+        printf '%s\n' "$vc_caps" | sed 's/^/    /'
+        log_info "$VDRC_DEC pad template: $(vdrc_level_line "$VDRC_DEC" | sed 's/^[[:space:]]*//' | cut -c 1-300)"
+    fi
     return 1
 }
 
