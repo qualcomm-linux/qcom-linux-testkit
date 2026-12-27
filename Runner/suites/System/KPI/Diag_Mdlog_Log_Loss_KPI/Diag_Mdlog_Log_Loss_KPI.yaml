@@ -1,0 +1,28 @@
+metadata:
+  name: Diag_Mdlog_Log_Loss_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "KPI: over SAMPLES diag_mdlog sessions, each logging a burst of TRAFFIC_ITERATIONS x 256 test_diag stress-test log packets (0x115F), waiting until the output has not grown for DRAIN_QUIET_SECONDS (diag-router queues what diag_mdlog has not written) and stopped on SIGINT, the packet loss in percent, the drain time, the write rate in bytes/s and the SIGINT-to-exit time, as count/min/median/max in CSV on the console, measured on the monotonic clock; a session with no packet logged FAILs, and optional goals MAX_LOSS_PCT, MIN_BYTES_PER_S and MAX_STOP_MS turn a missed median into a FAIL. Config 2/overlay image only: libdiag-bin (diag_mdlog, test_diag, diag_klog, diag_dci_sample) and diag-router are installed only by qcom-multimedia-proprietary-image (CORE_IMAGE_BASE_INSTALL), so dispatch with image_type=overlay; the base image SKIPs."
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: System/KPI
+
+params:
+  SAMPLES: "5"
+  TRAFFIC_ITERATIONS: "4"
+  SETTLE_SECONDS: "2"
+  DRAIN_QUIET_SECONDS: "5"
+  DRAIN_TIMEOUT: ""
+  STOP_TIMEOUT: "10"
+  MAX_LOSS_PCT: ""
+  MIN_BYTES_PER_S: ""
+  MAX_STOP_MS: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/KPI/Diag_Mdlog_Log_Loss_KPI
+    - ./run.sh ${SAMPLES:+--samples "${SAMPLES}"} ${TRAFFIC_ITERATIONS:+--traffic-iterations "${TRAFFIC_ITERATIONS}"} ${SETTLE_SECONDS:+--settle-seconds "${SETTLE_SECONDS}"} ${DRAIN_QUIET_SECONDS:+--drain-quiet-seconds "${DRAIN_QUIET_SECONDS}"} ${DRAIN_TIMEOUT:+--drain-timeout "${DRAIN_TIMEOUT}"} ${STOP_TIMEOUT:+--stop-timeout "${STOP_TIMEOUT}"} ${MAX_LOSS_PCT:+--max-loss-pct "${MAX_LOSS_PCT}"} ${MIN_BYTES_PER_S:+--min-bytes-per-s "${MIN_BYTES_PER_S}"} ${MAX_STOP_MS:+--max-stop-ms "${MAX_STOP_MS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Diag_Mdlog_Log_Loss_KPI.res
