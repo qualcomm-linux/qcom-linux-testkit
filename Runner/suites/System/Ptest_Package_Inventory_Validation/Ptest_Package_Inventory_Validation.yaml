@@ -1,0 +1,21 @@
+metadata:
+  name: Ptest_Package_Inventory_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base build with the ptest distro feature: ptest-runner -l lists PACKAGE, run-ptest is executable and every listed path holds an executable run-ptest."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR77283
+
+params:
+  PACKAGE: "openssl"  # package under test
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Ptest_Package_Inventory_Validation
+    - ./run.sh ${PACKAGE:+--package "${PACKAGE}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Ptest_Package_Inventory_Validation.res || true
