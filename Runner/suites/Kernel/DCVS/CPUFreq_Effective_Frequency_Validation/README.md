@@ -34,8 +34,10 @@ directory.
    L3 follows the policy under test. The measurement CPU is the last
    allowed CPU of the policy (logged), away from CPU0's interrupts.
 3. Calibrate a pinned busy loop for `--work-ms` at the highest frequency.
-   Each loop run is bounded to twice its expected time at the lowest
-   frequency checked, and at least `--timeout`.
+   At each frequency f the loop runs that iteration count scaled by
+   f/highest, so every run takes about `--work-ms` when the request is
+   applied. Each loop run is bounded to twice the time the full count would
+   take at the lowest frequency checked, and at least `--timeout`.
 4. For every frequency:
    - request it (`scaling_setspeed`) and wait for two in-tolerance
      `cpuinfo_cur_freq` readings (`scaling_cur_freq` when
@@ -48,7 +50,8 @@ directory.
      the best run of each. The loop time is the doubled run minus the single
      run, so the fixed cost of every timed run (starting the pinned shell,
      the closing `/proc/uptime` read) cancels out; the OPPS table prints
-     both runs and that fixed cost (`fixed` = single run minus loop time);
+     both runs, that fixed cost (`fixed` = single run minus loop time) and
+     the single run's iteration count (`iters`);
    - note whether a cooling device or `scaling_max_freq` holds the request
      (`cpufreq_policy_request_held`), and the LMh (`dcvsh-irq-N`) count.
 
@@ -63,8 +66,9 @@ directory.
   loop speed below is the evidence;
 - the median `cpuinfo_avg_freq` is within `--tolerance-percent` of the
   request;
-- the run time of the pinned loop relative to the highest unthrottled
-  frequency follows the frequency ratio within `--tolerance-percent`
+- the run time of the pinned loop, taken for the iteration count of the
+  highest unthrottled frequency, relative to that frequency follows the
+  frequency ratio within `--tolerance-percent`
   (`cpu_runtime_ratio_deviation`). This check does not trust any frequency
   the kernel reports.
 
