@@ -5004,6 +5004,50 @@ gstreamer_mlvconverter_operations_supported() {
   [ -z "$GSTREAMER_MLOP_REASON" ]
 }
 
+# gstreamer_ml_labels_write <file> <0xRRGGBBAA>...
+# Writes a qtimlpostprocess labels file in the JSON form of
+# qti-labels-parser.h, one entry per colour with ids 0, 1, ... and labels
+# "class0", "class1", ... The JSON form names every colour explicitly, the
+# plain text form takes them from a built-in palette. Returns 1 when a
+# colour is not 0xRRGGBBAA or the file cannot be written.
+gstreamer_ml_labels_write() {
+  gmlw_file=$1
+  shift
+  gmlw_id=0
+  gmlw_json=""
+  for gmlw_color in "$@"; do
+    case "$gmlw_color" in
+      0x[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]) ;;
+      *) return 1 ;;
+    esac
+    gmlw_json="$gmlw_json${gmlw_json:+, }{ \"id\": $gmlw_id, \"label\": \"class$gmlw_id\", \"color\": \"$gmlw_color\" }"
+    gmlw_id=$((gmlw_id + 1))
+  done
+  printf '[ %s ]\n' "$gmlw_json" >"$gmlw_file" 2>/dev/null
+}
+
+# gstreamer_ml_argmax <v0/v1/...>
+# Prints the 0-based index of the largest value, the first one on a tie,
+# as an argmax segmentation module picks the class of a tensor element.
+gstreamer_ml_argmax() {
+  printf '%s\n' "$1" | awk -F/ '{ best = 1; for (i = 2; i <= NF; i++) if ($i + 0 > $best + 0) best = i; print best - 1 }'
+}
+
+# gstreamer_imsdk_module_files <plugin>
+# Prints the runtime module files (*.so) an IMSDK plugin loads from
+# <libdir>/imsdk/<plugin>/modules, one path per line, looking under
+# /usr/lib, /usr/lib64 and the multiarch /usr/lib/<triplet>. Prints nothing
+# when no module file is installed. Always returns 0.
+gstreamer_imsdk_module_files() {
+  for gimf_dir in /usr/lib/imsdk/"$1"/modules /usr/lib64/imsdk/"$1"/modules /usr/lib/*/imsdk/"$1"/modules; do
+    [ -d "$gimf_dir" ] || continue
+    for gimf_file in "$gimf_dir"/*.so; do
+      [ -f "$gimf_file" ] && printf '%s\n' "$gimf_file"
+    done
+  done
+  return 0
+}
+
 # gstreamer_vtransform_operation <operation> <width> <height>
 # One qtivtransform operation on a <width>x<height> input, shared by the
 # concurrency and stability tests: rotate (90CW, RGBA), flip (horizontal,
