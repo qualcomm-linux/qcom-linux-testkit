@@ -198,6 +198,11 @@ log_info "Evidence: $OUT_DIR"
 
 command -v python3 >/dev/null 2>&1 ||
     test_result_finish SKIP "python3 is not available: the workload (Runner/utils/sched_load_client.py) forks the CPU-bound tasks and samples their CPU, runtime and nr_migrations"
+# The workload is timed on CLOCK_MONOTONIC. Settle the wall clock once before
+# the first measurement, so the console timestamps are real and a time
+# synchronization step does not land inside a measured phase.
+ensure_reasonable_clock || true
+wait_for_time_sync || true
 ALLOWED=$(cpu_allowed_online_list) ||
     test_result_finish FAIL "cannot determine the CPUs this test may use: Cpus_allowed_list in /proc/self/status or /sys/devices/system/cpu/online is unreadable"
 NCPU=$(printf '%s\n' "$ALLOWED" | wc -w | tr -d ' ')

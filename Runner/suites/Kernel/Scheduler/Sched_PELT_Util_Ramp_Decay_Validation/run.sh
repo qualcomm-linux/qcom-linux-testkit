@@ -164,6 +164,11 @@ START_S=$(get_monotonic_seconds)
 
 command -v python3 >/dev/null 2>&1 ||
     test_result_finish SKIP "python3 is not available: the workload (Runner/utils/sched_load_client.py) samples its own util_avg and util_est from /proc/self/sched on every activation and needs python3"
+# The workload is timed on CLOCK_MONOTONIC. Settle the wall clock once before
+# the first measurement, so the console timestamps are real and a time
+# synchronization step does not land inside a measured phase.
+ensure_reasonable_clock || true
+wait_for_time_sync || true
 ALLOWED=$(cpu_allowed_online_list) ||
     test_result_finish FAIL "cannot determine the CPUs this test may use: Cpus_allowed_list in /proc/self/status or /sys/devices/system/cpu/online is unreadable"
 log_info "Kernel $(uname -r), CPUs allowed (online, not isolated, Cpus_allowed_list): $ALLOWED"
