@@ -1,0 +1,27 @@
+metadata:
+  name: SystemReady_ACS_Compliance_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Check that the Arm SystemReady ACS automated run finished on the firmware under test (optional SMBIOS BIOS version fingerprint) and report the ACS compliance verdict per suite and overall from merged_results.json, optionally printing the results archive to the console. Runs only in the Linux of the Arm SystemReady DT ACS live image, flashed with the board's firmware, after the automated ACS run; see Runner/suites/System/SystemReady_ACS/README.md for the LAVA job shape."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System/SystemReady_ACS
+  requirements:
+    - FR205751
+
+params:
+  RESULTS: null  # acs_results directory, default: the fixed ACS locations, then the BOOT_ACS partition
+  REQUIRED_SUITES: null  # comma-separated ACS suites that must have run, e.g. SCT,FWTS
+  SUMMARY_SHA256: null  # expected merged_results.json SHA256 from the producing job
+  FIRMWARE_FINGERPRINT: null  # build fingerprint the SMBIOS BIOS version must contain
+  DUMP: "0"  # 1 prints the results archive between SYSTEMREADY-ACS-ARCHIVE markers
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/SystemReady_ACS/SystemReady_ACS_Compliance_Validation
+    - ./run.sh ${RESULTS:+--results "${RESULTS}"} ${REQUIRED_SUITES:+--required-suites "${REQUIRED_SUITES}"} ${SUMMARY_SHA256:+--summary-sha256 "${SUMMARY_SHA256}"} ${FIRMWARE_FINGERPRINT:+--firmware-fingerprint "${FIRMWARE_FINGERPRINT}"} ${DUMP:+--dump "${DUMP}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh SystemReady_ACS_Compliance_Validation_cases.res
+    - $REPO_PATH/Runner/utils/send-to-lava.sh SystemReady_ACS_Compliance_Validation.res
