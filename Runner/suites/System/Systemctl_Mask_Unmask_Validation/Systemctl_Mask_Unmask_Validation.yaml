@@ -1,0 +1,26 @@
+metadata:
+  name: Systemctl_Mask_Unmask_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional: mask, start refusal, enable refusal, unmask and mask --now of a test unit. Checks is-enabled=masked, LoadState, the /dev/null link and recovery. Base image, root."
+  maintainer:
+    - "Qualcomm Linux Testkit"
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR69536
+
+params:
+  CTL_TIMEOUT: 20 # deadline of every systemctl call in seconds
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/Systemctl_Mask_Unmask_Validation"
+    - ./run.sh --ctl-timeout "${CTL_TIMEOUT}" || true
+    - grep -Eq '^Systemctl_Mask_Unmask_Validation (PASS|FAIL|SKIP)$' Systemctl_Mask_Unmask_Validation.res
+    - cat Systemctl_Mask_Unmask_Validation.res
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" Systemctl_Mask_Unmask_Validation.res --expected-testcase-id Systemctl_Mask_Unmask_Validation'
