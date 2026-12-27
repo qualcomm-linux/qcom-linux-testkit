@@ -186,9 +186,14 @@ vl_case() (
         if [ "${vc_rc:-1}" -eq 124 ]; then
             vc_fail "encoder timed out after ${VL_TIMEOUT}s plan=$vc_plan"
         fi
-        # "failed to open input dump file" is the app's non-fatal notice for the
-        # optional input dump (V4l2Codec::setDump), not the cause of a failure.
-        vc_err=$(grep -E '\[E\]|[Ee]rror|FAILED' "$vc_log" | grep -v 'input dump file' | head -n 1 | cut -c1-160)
+        # Not the cause of a failure: "failed to open input dump file" is the
+        # app's notice for the optional input dump (V4l2Codec::setDump), and
+        # "this device is not for video(...)", "Failed to open video device:
+        # <node>" and "Failed to query capabilities" come from the scan of
+        # /dev/video* (V4l2Driver.cpp), which goes on to the next node.
+        vc_err=$(grep -E '\[E\]|[Ee]rror|FAILED' "$vc_log" |
+            grep -v -E 'input dump file|this device is not for video|Failed to open video device: |Failed to query capabilities' |
+            head -n 1 | cut -c1-160)
         vc_fail "iris_v4l2_test encode failed rc=${vc_rc:-unknown} plan=$vc_plan, first app error: ${vc_err:-none logged} (ENC-$vc_tag log tail above)"
     fi
     [ -s "$vc_bit" ] || vc_fail "encoder wrote no bitstream $vc_bit"
