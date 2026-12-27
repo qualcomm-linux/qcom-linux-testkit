@@ -1,0 +1,31 @@
+metadata:
+  name: FastRPC_Perf_Latency_Functional_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay build required (FastRPC/DSP payload). Run each FastRPC test group (the stock fastrpc_test linux group) once per DSP domain and signed/unsigned PD and verify the per-test [PASS]/[FAIL] output, no hang, a clean kernel-log delta (no oops/BUG/WARN, SMMU fault or FastRPC error) and a running remoteproc without new crash or recovery."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia
+  requirements:
+    - PR54672
+    - PR54674
+
+params:
+  FASTRPC_TEST_BIN: "/usr/bin/fastrpc_test"  # FastRPC test binary (stock fastrpc_test of the overlay image)
+  FASTRPC_TEST_SKEL_DIR: ""  # directory with the DSP test skeletons
+  FASTRPC_TEST_URL: ""  # tarball with the payload, fetched via extract_tar_from_url
+  FASTRPC_TEST_ARGS: "-d {DOMAIN} -t {GROUP} -U {PD}"  # binary arguments, tokens {DOMAIN} {PD} {GROUP}
+  FASTRPC_DOMAINS: "auto"  # auto or names/ids (adsp,cdsp,cdsp1,gdsp0)
+  FASTRPC_PDS: "both"  # both, signed or unsigned
+  FASTRPC_GROUPS: "linux"  # test groups (-t value of fastrpc_test)
+  TIMEOUT: "60"  # seconds bound per group run
+  BUDGET: "300"  # overall wall-clock cap in seconds, 0 disables; cells not run are reported
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_Perf_Latency_Functional_Validation
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_Perf_Latency_Functional_Validation.res || true
