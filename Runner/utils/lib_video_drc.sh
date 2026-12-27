@@ -574,9 +574,14 @@ vdrc_pick_codec() {
     return "$vpc_rc"
 }
 
-# vdrc_kernel_begin: open the kernel log window of the test. Call before the
-# first encode or decode so boot-time and unrelated messages stay outside it.
+# vdrc_kernel_begin: open the measurement window of the test. Call before the
+# first encode or decode: it settles the wall clock, then marks the kernel log
+# so boot-time and unrelated messages stay outside the window.
 vdrc_kernel_begin() {
+    # Settle the wall clock once before the first measurement: boards without an
+    # RTC step from 1970 at NTP sync. Durations use the monotonic clock.
+    ensure_reasonable_clock || true
+    wait_for_time_sync || true
     VDRC_KMARK=$(kernel_log_mark 2>/dev/null) || VDRC_KMARK=""
 }
 
