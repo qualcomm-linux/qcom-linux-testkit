@@ -2386,6 +2386,52 @@ perf_storage_dir_pick() {
     return 1
 }
 
+# perf_storage_device_desc DIR
+# Print the storage behind DIR as "fstype=<type> device=<name> disk=<name>
+# model=<model> rotational=<0|1>": the file system type (perf_path_fstype),
+# the block device holding DIR (path_block_device), its whole disk and that
+# disk's model and rotational flag from /sys/class/block. Unknown fields read
+# "unknown"; a tmpfs or overlay DIR has device=none.
+perf_storage_device_desc() {
+    psdd_fs=$(perf_path_fstype "$1" 2>/dev/null)
+    psdd_dev=$(path_block_device "$1" 2>/dev/null) || psdd_dev=none
+    psdd_disk=unknown
+    psdd_model=unknown
+    psdd_rot=unknown
+    if [ "$psdd_dev" != none ] && psdd_sys=$(readlink -f "/sys/class/block/$psdd_dev" 2>/dev/null) && [ -n "$psdd_sys" ]; then
+        if [ -e "$psdd_sys/partition" ]; then
+            psdd_sys=${psdd_sys%/*}
+        fi
+        psdd_disk=${psdd_sys##*/}
+        psdd_model=""
+        [ -r "$psdd_sys/device/model" ] && psdd_model=$(tr -s ' ' <"$psdd_sys/device/model" | sed 's/^ //; s/ $//')
+        [ -n "$psdd_model" ] || psdd_model=$(cat "$psdd_sys/device/name" 2>/dev/null)
+        [ -n "$psdd_model" ] || psdd_model=unknown
+        psdd_rot=$(cat "$psdd_sys/queue/rotational" 2>/dev/null) || psdd_rot=unknown
+    fi
+    printf 'fstype=%s device=%s disk=%s model=%s rotational=%s\n' "${psdd_fs:-unknown}" "$psdd_dev" "$psdd_disk" "$(printf '%s' "$psdd_model" | tr ' ' '_')" "${psdd_rot:-unknown}"
+}
+
+# perf_read_cache_state DATASET-KB
+# Tell where a read of DATASET-KB of data that was just written comes from:
+# prints "page-cache (dataset N MiB within MemAvailable M MiB)" and returns 0
+# when the data fits in MemAvailable, so the kernel can serve the read from
+# the page cache, or "device (dataset N MiB above MemAvailable M MiB)" and
+# returns 1. Returns 2 and prints "unknown" when MemAvailable or the size
+# cannot be read.
+perf_read_cache_state() {
+    if ! is_unsigned_number "${1:-}" || ! prcs_avail=$(meminfo_kb MemAvailable); then
+        printf 'unknown\n'
+        return 2
+    fi
+    if [ "$1" -le "$prcs_avail" ]; then
+        printf 'page-cache (dataset %s MiB within MemAvailable %s MiB)\n' "$(($1 / 1024))" "$((prcs_avail / 1024))"
+        return 0
+    fi
+    printf 'device (dataset %s MiB above MemAvailable %s MiB)\n' "$(($1 / 1024))" "$((prcs_avail / 1024))"
+    return 1
+}
+
 # Sysbench default threads is 1. Only pass --threads for non-1 to keep behavior consistent.
 sysbench_threads_opt() {
   t=$1
