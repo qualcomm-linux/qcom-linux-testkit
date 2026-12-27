@@ -5131,3 +5131,60 @@ gstreamer_check_stream() {
   fi
   return 0
 }
+
+# gstreamer_python_gi_ready <scratch-file>
+# True when python3 can load the GStreamer introspection bindings that the
+# run-time pad client (gst_dynamic_pads.py) needs. Sets GSTREAMER_READY_REASON
+# with the missing piece and the package that provides it otherwise.
+gstreamer_python_gi_ready() {
+  GSTREAMER_READY_REASON=""
+  if ! command -v python3 >/dev/null 2>&1; then
+    GSTREAMER_READY_REASON="python3 is not installed, the run-time pad client needs python3 with the GStreamer bindings (Yocto gstreamer1.0-python, Debian/Ubuntu python3-gst-1.0)"
+    return 1
+  fi
+  if ! gstreamer_run_bounded "$GST_PROBE_TIMEOUT" TERM python3 -c 'import gi; gi.require_version("Gst", "1.0"); from gi.repository import Gst; Gst.init(None)' >"$1" 2>&1; then
+    GSTREAMER_READY_REASON="python3 cannot load the GStreamer introspection bindings ($(tail -n 1 "$1")), install gstreamer1.0-python (Yocto) or python3-gst-1.0 (Debian/Ubuntu)"
+    return 1
+  fi
+  return 0
+}
+
+# gstreamer_run_dynamic_pads <seconds> <log> <gst_dynamic_pads.py arguments>...
+# Runs the run-time pad client bounded by <seconds> (SIGTERM, SIGKILL after
+# GST_KILL_GRACE) with its output in <log>, and sets GSTREAMER_DYNPAD_REQUESTED,
+# _RELEASED, _FAILED and _ERRORS from its summary line. Returns 0 when every
+# pad request, link and release succeeded, the bus carried no error and the
+# pipeline drained to EOS, 1 otherwise with GSTREAMER_RUN_REASON set.
+gstreamer_run_dynamic_pads() {
+  GSTREAMER_RUN_REASON=""
+  grdp_secs=$1
+  grdp_log=$2
+  shift 2
+  gstreamer_run_bounded "$grdp_secs" TERM python3 "$TOOLS/gst_dynamic_pads.py" "$@" >"$grdp_log" 2>&1
+  grdp_rc=$?
+  grdp_sum=$(grep '^DYNPAD-SUMMARY ' "$grdp_log" 2>/dev/null | tail -n 1)
+  GSTREAMER_DYNPAD_REQUESTED=$(printf '%s\n' "$grdp_sum" | sed -n 's/.* requested=\([0-9]*\).*/\1/p')
+  GSTREAMER_DYNPAD_RELEASED=$(printf '%s\n' "$grdp_sum" | sed -n 's/.* released=\([0-9]*\).*/\1/p')
+  GSTREAMER_DYNPAD_FAILED=$(printf '%s\n' "$grdp_sum" | sed -n 's/.* failed=\([0-9]*\).*/\1/p')
+  GSTREAMER_DYNPAD_ERRORS=$(printf '%s\n' "$grdp_sum" | sed -n 's/.* errors=\([0-9]*\).*/\1/p')
+  grdp_err=$(gstreamer_log_first_error "$grdp_log")
+  grdp_op=$(grep -m 1 '^DYNPAD .* ok=0' "$grdp_log" 2>/dev/null | sed 's/^DYNPAD //')
+  grdp_last=$(grep '^DYNPAD ' "$grdp_log" 2>/dev/null | tail -n 1 | sed 's/^DYNPAD //')
+  if gstreamer_bounded_no_timeout "$grdp_rc"; then
+    GSTREAMER_RUN_REASON="no timeout(1) supporting -s and -k, the client was not run unbounded: provide coreutils timeout or a BusyBox timeout with -k"
+    return 1
+  fi
+  if gstreamer_bounded_timed_out "$grdp_rc"; then
+    GSTREAMER_RUN_REASON="the client did not finish within ${grdp_secs}s, last pad operation: ${grdp_last:-none}${grdp_err:+, $grdp_err}"
+    return 1
+  fi
+  if [ -z "$grdp_sum" ]; then
+    GSTREAMER_RUN_REASON="the client stopped with exit $grdp_rc without a summary${grdp_err:+, $grdp_err}"
+    return 1
+  fi
+  if [ "$grdp_rc" -ne 0 ]; then
+    GSTREAMER_RUN_REASON="client exit $grdp_rc (requested=${GSTREAMER_DYNPAD_REQUESTED:-0} released=${GSTREAMER_DYNPAD_RELEASED:-0} failed=${GSTREAMER_DYNPAD_FAILED:-0} errors=${GSTREAMER_DYNPAD_ERRORS:-0})${grdp_op:+, first failed operation: $grdp_op}${grdp_err:+, $grdp_err}"
+    return 1
+  fi
+  return 0
+}
