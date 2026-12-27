@@ -10,10 +10,12 @@
 #   vote, the SCMI PERF_LEVEL_GET answer), must report the request within
 #   one table level on every sample and never leave
 #   cpuinfo_min_freq..cpuinfo_max_freq;
-# - the run time of a fixed pinned loop (a doubled run minus a single run,
-#   so the fixed cost of a timed run cancels) must follow the frequency
-#   ratio to the highest unthrottled request within --tolerance-percent,
-#   which does not trust any frequency the kernel reports.
+# - the speed of a pinned loop (iterations per tick of a doubled run minus
+#   a single run, so the fixed cost of a timed run cancels; the iteration
+#   count scales with the requested frequency, so every run takes about
+#   --work-ms) must follow the frequency ratio to the highest unthrottled
+#   request within --tolerance-percent, which does not trust any frequency
+#   the kernel reports.
 # A request held below its value by a cpufreq cooling device or a firmware
 # limit, or one during which the qcom-cpufreq-hw LMh interrupt fired, is
 # not judged. The loop runs on the last allowed CPU of the policy, away
@@ -196,14 +198,17 @@ TEST_RUN_CLEANUP=restore_policies
 
 mark=$(kernel_log_mark 2>/dev/null || printf '0\n')
 longest=0
+policy_longest=0
 for pol in $SELECTED; do
     saved="$TEST_RUN_DIR/policies/$pol"
     [ -d "$saved" ] || continue
     p="$ROOT/cpufreq/$pol"
-    if ! time_budget_fits "$START_S" "$TIME_BUDGET" "$((longest * OPPS))" >/dev/null; then
-        test_result_record FAIL "$pol not checked: the --time-budget of $TIME_BUDGET s would be exceeded ($(time_budget_fits "$START_S" "$TIME_BUDGET" 0) s used, about $((longest * OPPS)) s needed); raise --time-budget or lower --opps"
+    # The estimate is the longest policy checked so far.
+    if ! time_budget_fits "$START_S" "$TIME_BUDGET" "$policy_longest" >/dev/null; then
+        test_result_record FAIL "$pol not checked: the --time-budget of $TIME_BUDGET s would be exceeded ($(time_budget_fits "$START_S" "$TIME_BUDGET" 0) s used, the longest policy so far took $policy_longest s); raise --time-budget or lower --opps"
         continue
     fi
+    pol_t0=$(get_monotonic_seconds)
     # The last allowed CPU of the policy: CPU0 takes most interrupts and
     # runs the shell and this runner's forks.
     cpu=$(awk -v allowed="$(printf '%s\n' "$allowed" | tr '\n' ' ')" '
@@ -286,21 +291,24 @@ for pol in $SELECTED; do
         done
         is_decimal_in_range "${ticks:-0}" 1 100000 && iterations=$((iterations * (WORK_MS / 10) / ticks))
     fi
-    # A loop run takes top/lowest times longer at the lowest frequency, so
-    # its bound follows --work-ms instead of --timeout alone.
+    # Each frequency f runs iterations*f/top iterations, about --work-ms
+    # when the request is applied. The bound is twice the time the full
+    # count would take at the lowest frequency (and at least --timeout),
+    # so a request that runs slower than asked still ends with a time.
     low=$(printf '%s\n' "${freqs% }" | tr ' ' '\n' | tail -n 1)
     loop_timeout=$(awk -v w="$WORK_MS" -v t="$top" -v l="$low" -v m="$TEST_RUN_TIMEOUT" 'BEGIN {
         s = int(w * t / l / 1000 * 2) + 2
         print (s > m) ? s : m
     }')
     request_timeout=$TEST_RUN_TIMEOUT
-    log_info "[$pol] loop of $iterations iterations, about $WORK_MS ms at $top kHz, each run bounded to ${loop_timeout}s (twice its expected time at $low kHz, at least --timeout)"
+    log_info "[$pol] loop of $iterations iterations at $top kHz (about $WORK_MS ms), scaled by f/$top kHz at each frequency f, each run bounded to ${loop_timeout}s (at least --timeout)"
 
     rows="$TEST_RUN_DIR/$pol-opps.tsv"
     # ticks is the run time of the doubled loop minus that of the single
     # loop, so the fixed cost of a timed run (process start, the closing
     # /proc/uptime read) cancels out; run_n, run_2n and fixed show it.
-    printf 'freq\tticks\tthrottle\treadback\tvalues\tavg\trun_n\trun_2n\tfixed\n' >"$rows"
+    # iters is the iteration count of the single loop at that frequency.
+    printf 'freq\tticks\tthrottle\treadback\tvalues\tavg\trun_n\trun_2n\tfixed\titers\n' >"$rows"
     out_of_range=""
     oor_obs=""
     oor_req=""
@@ -351,19 +359,20 @@ for pol in $SELECTED; do
             avg=${avg:--}
         fi
         # Alternate single and doubled loop runs, keep the best of each.
+        n_f=$(awk -v n="$iterations" -v f="$f" -v t="$top" 'BEGIN { v = int(n * f / t + 0.5); print (v < 1) ? 1 : v }')
         best=""
         best2=""
         s=1
         while [ "$s" -le "$SAMPLES" ]; do
             TEST_RUN_TIMEOUT=$loop_timeout
-            if cpu_timed_loop "$cpu" "$iterations" "$pol-w$f-$s" >/dev/null 2>&1; then
+            if cpu_timed_loop "$cpu" "$n_f" "$pol-w$f-$s" >/dev/null 2>&1; then
                 t=$(cat "$TEST_RUN_DIR/$pol-w$f-$s.log" 2>/dev/null)
                 if is_decimal_in_range "$t" 1 100000 && { [ -z "$best" ] || [ "$t" -lt "$best" ]; }; then
                     best=$t
                 fi
             fi
             TEST_RUN_TIMEOUT=$((loop_timeout * 2))
-            if cpu_timed_loop "$cpu" "$((iterations * 2))" "$pol-w2x$f-$s" >/dev/null 2>&1; then
+            if cpu_timed_loop "$cpu" "$((n_f * 2))" "$pol-w2x$f-$s" >/dev/null 2>&1; then
                 t=$(cat "$TEST_RUN_DIR/$pol-w2x$f-$s.log" 2>/dev/null)
                 if is_decimal_in_range "$t" 1 100000 && { [ -z "$best2" ] || [ "$t" -lt "$best2" ]; }; then
                     best2=$t
@@ -387,11 +396,14 @@ for pol in $SELECTED; do
             thr="${thr:+$thr }$held"
         fi
         throttle=${thr:--}
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$f" "$loop" "$throttle" "$readback" "${values:--}" "$avg" "${best:--}" "${best2:--}" "$fixed" >>"$rows"
-        log_info "[$pol] $f kHz: readback=$readback (within ${tol}%) $attr readings [$values] cpuinfo_avg_freq=$avg loop=$loop cs (runs ${best:-none} and ${best2:-none} cs, fixed cost $fixed cs) throttle=$throttle"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$f" "$loop" "$throttle" "$readback" "${values:--}" "$avg" "${best:--}" "${best2:--}" "$fixed" "$n_f" >>"$rows"
+        log_info "[$pol] $f kHz: readback=$readback (within ${tol}%) $attr readings [$values] cpuinfo_avg_freq=$avg loop=$loop cs for $n_f iterations (runs ${best:-none} and ${best2:-none} cs, fixed cost $fixed cs) throttle=$throttle"
         step=$(($(get_monotonic_seconds) - t0))
         [ "$step" -le "$longest" ] || longest=$step
     done
+    pol_s=$(($(get_monotonic_seconds) - pol_t0))
+    [ "$pol_s" -le "$policy_longest" ] || policy_longest=$pol_s
+    log_info "[$pol] checked in $pol_s s"
     log_file_with_label "$pol-OPPS" "$rows" 40
 
     if [ -n "$out_of_range" ]; then
@@ -431,6 +443,8 @@ for pol in $SELECTED; do
         test_result_record PASS "$pol: cpuinfo_avg_freq of the busy CPU$cpu is every unthrottled request within ${TOLERANCE}%"
     fi
     ref=$(awk -F '\t' 'NR > 1 && $3 == "-" && $2 ~ /^[0-9]+$/ { print $1, $2; exit }' "$rows")
+    # The reference's iteration count: every run time is scaled to it.
+    ref_n=$(awk -F '\t' 'NR > 1 && $3 == "-" && $2 ~ /^[0-9]+$/ { print $10; exit }' "$rows")
     if [ -z "$ref" ] || [ "$(awk -F '\t' 'NR > 1 && $3 == "-" && $2 ~ /^[0-9]+$/' "$rows" | wc -l)" -lt 2 ]; then
         test_result_record FAIL "$pol: the pinned loop did not complete, single and doubled, at two unthrottled frequencies, its speed cannot be compared (run_n and run_2n columns of $pol-OPPS above)"
         continue
@@ -441,11 +455,13 @@ for pol in $SELECTED; do
     fi
     devs=""
     off=""
-    while IFS="$(printf '\t')" read -r f t thr _; do
-        if [ "$f" = freq ] || [ "$thr" != "-" ] || ! is_decimal_in_range "$t" 1 100000; then
+    while IFS="$(printf '\t')" read -r f t thr _ _ _ _ _ _ n_f; do
+        if [ "$f" = freq ] || [ "$thr" != "-" ] || ! is_decimal_in_range "$t" 1 100000 || ! is_decimal_in_range "$n_f" 1 1000000000; then
             continue
         fi
-        # Run time at f against the reference: ticks scale with ref/f.
+        # Run time at f for the reference's iteration count: ticks scale
+        # with ref/f.
+        t=$(awk -v t="$t" -v n="$ref_n" -v m="$n_f" 'BEGIN { if (n <= 0 || m <= 0) exit 1; printf "%.2f\n", t * n / m }') || continue
         d=$(cpu_runtime_ratio_deviation "$t" "${ref#* }" "$f" "${ref% *}") || continue
         devs="$devs $f:$d%"
         awk -v d="$d" -v tol="$TOLERANCE" 'BEGIN { exit !(d > tol) }' && off="$off $f kHz ${d}%;"
