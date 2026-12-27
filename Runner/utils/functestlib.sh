@@ -21348,6 +21348,94 @@ block_read_load_verify() {
     return 0
 }
 
+# mixed_load_start <seconds> <dir>
+# Start a CPU, memory and storage load that lasts <seconds>, for suites that
+# check a service keeps working under load. With stress-ng installed: one
+# CPU worker per online CPU, two virtual-memory workers of a buffer sized by
+# memory_load_size_mib (at most 256 MiB each) and one iomix worker writing
+# at most 64 MiB below <dir>. Without stress-ng, the shell fallbacks: a busy
+# loop per online CPU (cpu_load_start), two memory bandwidth workers
+# (memory_load_workers_start) and a direct reader of the first readable
+# whole block device that iommu_block_device_candidates lists (one whose
+# controller sits in an IOMMU group), through block_read_load_start.
+# Sets MIXED_LOAD_TOOL (stress-ng or shell), MIXED_LOAD_DESC (what runs) and
+# MIXED_LOAD_STRESS_PID. A storage fallback that finds no readable device
+# leaves the CPU and memory load running and says so in MIXED_LOAD_DESC.
+# Stop it with mixed_load_stop. Returns 0 when the load runs, 1 when the CPU
+# or memory part could not start and 3 for invalid input.
+# shellcheck disable=SC2034 # MIXED_LOAD_* are read by callers.
+mixed_load_start() {
+    MIXED_LOAD_TOOL=""
+    MIXED_LOAD_DESC=""
+    MIXED_LOAD_STRESS_PID=""
+    is_unsigned_number "${1:-}" && [ "$1" -gt 0 ] && [ -d "${2:-}" ] || return 3
+    mls_cpus=$(online_cpu_count)
+    mls_mib=$(memory_load_size_mib 2 256) || mls_mib=64
+    if command -v stress-ng >/dev/null 2>&1; then
+        stress-ng --cpu "$mls_cpus" --vm 2 --vm-bytes "${mls_mib}M" \
+            --iomix 1 --iomix-bytes 64M --temp-path "$2" \
+            --timeout "${1}s" --metrics-brief >"$2/stress-ng.log" 2>&1 &
+        MIXED_LOAD_STRESS_PID=$!
+        sleep 2
+        if kill -0 "$MIXED_LOAD_STRESS_PID" 2>/dev/null; then
+            MIXED_LOAD_TOOL=stress-ng
+            MIXED_LOAD_DESC="stress-ng --cpu $mls_cpus --vm 2 --vm-bytes ${mls_mib}M --iomix 1 --iomix-bytes 64M --timeout ${1}s, output $2/stress-ng.log"
+            return 0
+        fi
+        wait "$MIXED_LOAD_STRESS_PID" 2>/dev/null || true
+        MIXED_LOAD_STRESS_PID=""
+        log_warn "stress-ng exited at start, see $2/stress-ng.log; using the shell load fallbacks"
+    fi
+    MIXED_LOAD_TOOL=shell
+    # Word splitting of the CPU list into arguments is intended.
+    # shellcheck disable=SC2046
+    cpu_load_start $(get_online_cpus) || { mixed_load_stop; return 1; }
+    memory_load_workers_start bandwidth "$1" 2 "$mls_mib" "$2" || { mixed_load_stop; return 1; }
+    mls_io="no readable whole block device, storage not loaded"
+    if iommu_block_device_candidates >"$2/mixed-load-block.txt" 2>/dev/null; then
+        while IFS='|' read -r mls_dev mls_sys _ _ _; do
+            [ -n "$mls_dev" ] || continue
+            if block_read_load_start "$mls_dev" "$mls_sys"; then
+                mls_io="direct reads of $mls_dev ($BLOCK_READ_LOAD_MODE)"
+                break
+            fi
+        done <"$2/mixed-load-block.txt"
+    fi
+    MIXED_LOAD_DESC="busy loop on $mls_cpus CPUs, 2 memory workers of ${mls_mib} MiB ($MEMORY_LOAD_TOOL), $mls_io"
+    return 0
+}
+
+# mixed_load_running
+# Return 0 while the load mixed_load_start started still runs: the
+# stress-ng process, or every CPU busy loop of the shell fallback.
+mixed_load_running() {
+    if [ -n "${MIXED_LOAD_STRESS_PID:-}" ]; then
+        kill -0 "$MIXED_LOAD_STRESS_PID" 2>/dev/null
+        return
+    fi
+    [ -n "${CPU_LOAD_PIDS:-}" ] || return 1
+    for mlr_pid in $CPU_LOAD_PIDS; do
+        kill -0 "$mlr_pid" 2>/dev/null || return 1
+    done
+    return 0
+}
+
+# mixed_load_stop
+# Stop and reap the load mixed_load_start started. Safe to call twice.
+mixed_load_stop() {
+    if [ -n "${MIXED_LOAD_STRESS_PID:-}" ]; then
+        kill -TERM "$MIXED_LOAD_STRESS_PID" 2>/dev/null || true
+        wait_pids_bounded 10 /dev/null "$MIXED_LOAD_STRESS_PID" || true
+        MIXED_LOAD_STRESS_PID=""
+    fi
+    cpu_load_stop
+    if [ -n "${MEMORY_LOAD_PIDS:-}" ]; then
+        memory_load_workers_stop "$MEMORY_LOAD_DIR/memory-load-status.txt" >/dev/null 2>&1 || true
+        MEMORY_LOAD_PIDS=""
+    fi
+    block_read_load_stop
+}
+
 # text_file_diff <old-file> <new-file>
 # Print the differences between two text files with diff when the image has
 # it, otherwise the lines only in <old-file> prefixed "< " and the lines only
