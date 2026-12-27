@@ -304,9 +304,12 @@ vdrc_front() {
 
 # vdrc_run_decode <front> <decoder> <decoder-args> <sink> <sync> <log> <secs>
 # Run one decode pipeline, console log in <log>. Returns the gst-launch status
-# (GST_RC_TIMEDOUT when the bound stopped it).
+# (GST_RC_TIMEDOUT when the bound stopped it). The sink runs with qos=false:
+# fakevideosink enables QoS, and GstVideoDecoder then drops frames that are
+# late (the renegotiation at a size change makes them late), so the frame
+# counts would measure pipeline QoS instead of the decoder.
 vdrc_run_decode() {
-    vrd_pipe="$1 ! $2 $3 ! identity name=cnt silent=false ${VDRC_IDENT_ARGS:-} ! $4 sync=$5"
+    vrd_pipe="$1 ! $2 $3 ! identity name=cnt silent=false ${VDRC_IDENT_ARGS:-} ! $4 sync=$5 qos=false"
     log_info "decode: $GSTBIN -e -v $vrd_pipe"
     # shellcheck disable=SC2086
     gstreamer_run_bounded "$7" TERM "$GSTBIN" -e -v $vrd_pipe >"$6" 2>&1
@@ -343,6 +346,44 @@ vdrc_table() {
         }
         /GstIdentity:cnt: (last-message = )?chain/ { n++ }
         END { if (cur != "") print cur, n }
+    ' "$1"
+}
+
+# vdrc_pts_gaps <log>: print one line per timestamp gap of the identity
+# element, "<WxH> after pts=<t> next pts=<t> missing=<n>", where a gap is a
+# step of more than 1.5 frame durations between consecutive frames (the parser
+# stamps the segments as one stream, so a gap at a size change counts toward
+# the new size). A first frame later than pts 0 (the built streams start at 0)
+# prints "<WxH> first pts=<t> missing=<n> before it". Also prints
+# "discont buffers=<n>" (buffers flagged DISCONT, as after a dropped frame).
+vdrc_pts_gaps() {
+    awk '
+        function ns(t,    p) {
+            if (split(t, p, ":") != 3) return -1
+            return ((p[1] * 60 + p[2]) * 60 + p[3]) * 1000000000
+        }
+        BEGIN { prev = -1 }
+        /GstIdentity:cnt\.GstPad:sink: caps = / {
+            w = ""; h = ""
+            if (match($0, /width=\(int\)[0-9]+/)) w = substr($0, RSTART + 11, RLENGTH - 11)
+            if (match($0, /height=\(int\)[0-9]+/)) h = substr($0, RSTART + 12, RLENGTH - 12)
+            if (w != "" && h != "") cur = w "x" h
+            next
+        }
+        /GstIdentity:cnt: (last-message = )?chain/ {
+            if ($0 ~ /flags: [0-9a-f]+ [^,]*discont/) disc++
+            if (!match($0, /pts: [0-9]+:[0-9]+:[0-9.]+/)) next
+            pt = substr($0, RSTART + 5, RLENGTH - 5)
+            t = ns(pt)
+            d = 0
+            if (match($0, /duration: [0-9]+:[0-9]+:[0-9.]+/)) d = ns(substr($0, RSTART + 10, RLENGTH - 10))
+            if (prev < 0 && d > 0 && t > 0.5 * d)
+                printf "%s first pts=%s missing=%d before it\n", cur, pt, int(t / d + 0.5)
+            if (prev >= 0 && d > 0 && t - prev > 1.5 * d)
+                printf "%s after pts=%s next pts=%s missing=%d\n", cur, prevs, pt, int((t - prev) / d + 0.5) - 1
+            prev = t; prevs = pt
+        }
+        END { printf "discont buffers=%d\n", disc + 0 }
     ' "$1"
 }
 
@@ -399,7 +440,11 @@ vdrc_analyze() {
         va_n=$(printf '%s\n' "$va_expect" | wc -w)
         va_bad=$(printf '%s\n' "$VDRC_TABLE" | awk -v f="$va_frames" 'NF && $2 != f { printf "%s=%s ", $1, $2 }')
         if [ -n "$va_bad" ]; then
-            VDRC_MSG="frames per segment differ from $va_frames: $va_bad"
+            va_gaps=$(vdrc_pts_gaps "$va_log")
+            log_info "decoder output timestamp gaps (sink qos=false):"
+            printf '%s\n' "$va_gaps" | sed 's/^/    /'
+            va_gap1=$(printf '%s\n' "$va_gaps" | grep -m 1 ' missing=')
+            VDRC_MSG="frames per segment differ from $va_frames: ${va_bad}(${va_gap1:-no timestamp gap, frames missing at the end of the stream})"
             return 1
         fi
         if [ "$va_total" -ne $((va_n * va_frames)) ]; then
