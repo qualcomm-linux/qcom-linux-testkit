@@ -1,0 +1,23 @@
+metadata:
+  name: Ptest_Package_Validation_openssl
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base build with the ptest distro feature: run ptest-runner for openssl, require its END marker, parse PASS/FAIL/SKIP lines and fail on any FAIL not named in EXPECTED_FAIL, a missing END or a non-zero runner status. SKIP when ptest-runner or the package ptest is absent."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR77283
+
+params:
+  PACKAGE: "openssl"  # package under test
+  TIMEOUT: "1800"  # ptest-runner -t timeout in seconds
+  EXPECTED_FAIL: ""  # comma separated FAIL names accepted as known
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Ptest_Package_Validation
+    - ./run.sh ${PACKAGE:+--package "${PACKAGE}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${EXPECTED_FAIL:+--expected-fail "${EXPECTED_FAIL}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Ptest_Package_Validation.res || true
