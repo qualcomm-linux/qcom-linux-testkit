@@ -1,0 +1,33 @@
+metadata:
+  name: FastRPC_Call_Mode_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay build required (FastRPC/DSP). Wall time of each call-mode group per domain x PD after warm-up: median, min and max in ms in results/kpi.csv, optional median goal. On the stock image this verifies the shipped fastrpc_test libraries per domain x PD (no call-mode selector; call-mode group coverage needs a staged payload and is an open gap; overlaps FastRPC_Runtime_Validation on the same tool, adding the kernel-log, remoteproc and lifecycle gates); SKIPs naming the missing fastrpc_test or domain"
+  os:
+    - linux
+  scope:
+    - performance
+  level: kpi
+  area: Multimedia
+  requirements:
+    - PR54672
+    - PR54674
+
+params:
+  FASTRPC_TEST_BIN: ""
+  FASTRPC_TEST_SKEL_DIR: ""
+  FASTRPC_TEST_URL: ""
+  CALL_GROUPS: ""
+  DOMAIN_NAME: ""
+  FASTRPC_TEST_ARCH: ""
+  PD_MODE: "both"
+  TIMEOUT: "120"
+  SAMPLES: "5"
+  WARMUP: "1"
+  MAX_MEDIAN_MS: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_Call_Mode_KPI
+    - ./run.sh ${FASTRPC_TEST_BIN:+--bin "${FASTRPC_TEST_BIN}"} ${FASTRPC_TEST_SKEL_DIR:+--skel-dir "${FASTRPC_TEST_SKEL_DIR}"} ${FASTRPC_TEST_URL:+--url "${FASTRPC_TEST_URL}"} ${CALL_GROUPS:+--groups "${CALL_GROUPS}"} ${DOMAIN_NAME:+--domain-name "${DOMAIN_NAME}"} ${FASTRPC_TEST_ARCH:+--arch "${FASTRPC_TEST_ARCH}"} ${PD_MODE:+--pd-mode "${PD_MODE}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${SAMPLES:+--samples "${SAMPLES}"} ${WARMUP:+--warmup "${WARMUP}"} ${MAX_MEDIAN_MS:+--max-median-ms "${MAX_MEDIAN_MS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_Call_Mode_KPI.res || true
