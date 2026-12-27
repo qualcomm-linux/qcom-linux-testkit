@@ -1,0 +1,36 @@
+metadata:
+  name: Watchdog_Bite_Recovery_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "DESTRUCTIVE: run only in a fresh_boot job on a board reserved for destructive tests. Times an APPS watchdog bite and the recovery after it: systemd releases the watchdog, it is closed without the magic character (noop pretimeout governor) and bites. Reports the bark delay against timeout - pretimeout (kernel times), the last ping to the next boot (wall clock, when synchronized), per remote processor the boot to 'is now up' time and its start time (kernel times), and the boot to readiness of its rpmsg channels, the QRTR services and the FastRPC nodes, sampled from early boot by a testkit unit, into kpi.csv. Goals are optional. Needs a boot with qcom_scm.download_mode=0 (SDI disabled), else the arm phase SKIPs unless ALLOW_SDI=1."
+  os:
+    - linux
+  scope:
+    - performance
+  level: kpi
+  area: Kernel/KPI
+
+testkit:
+  reboot:
+    mode: warm
+    minutes: 15
+
+params:
+  PHASE: "arm"
+  STATE_DIR: null
+  DELAY: "15"  # Seconds the trigger step waits before the feeder stop
+  WATCHDOG: "auto"  # auto, or the watchdogN to bite
+  ALLOW_SDI: "0"  # 1 bites even when SDI stays enabled and the target may stay in RAM dump mode
+  TIMELINE_SECONDS: "240"  # Boot age up to which the subsystems are sampled
+  MAX_BARK_ERROR_MS: null  # Optional goal, ms
+  MAX_RESET_SECONDS: null  # Optional goal, s
+  MAX_REMOTEPROC_SECONDS: null  # Optional goal, s
+  MAX_READY_SECONDS: null  # Optional goal, s
+  FALLBACK_REBOOT: "1"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/KPI/Watchdog_Bite_Recovery_KPI
+    - ./run.sh --phase "${PHASE}" ${STATE_DIR:+--state-dir "${STATE_DIR}"} --delay "${DELAY}" --watchdog "${WATCHDOG}" --allow-sdi "${ALLOW_SDI}" --timeline-seconds "${TIMELINE_SECONDS}" ${MAX_BARK_ERROR_MS:+--max-bark-error-ms "${MAX_BARK_ERROR_MS}"} ${MAX_RESET_SECONDS:+--max-reset-seconds "${MAX_RESET_SECONDS}"} ${MAX_REMOTEPROC_SECONDS:+--max-remoteproc-seconds "${MAX_REMOTEPROC_SECONDS}"} ${MAX_READY_SECONDS:+--max-ready-seconds "${MAX_READY_SECONDS}"} --fallback-reboot "${FALLBACK_REBOOT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Watchdog_Bite_Recovery_KPI.res || true
+    - ./run.sh --phase trigger ${STATE_DIR:+--state-dir "${STATE_DIR}"} || true
