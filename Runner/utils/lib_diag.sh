@@ -381,24 +381,36 @@ diag_unregister_owned_pid() {
     DIAG_OWNED_PIDS="$diag_uop_remaining"
 }
 
+# diag_wait_for_pid_exit <pid> [timeout-s]
+# Wait up to [timeout-s] seconds (default 5) on the monotonic clock for
+# <pid> to exit, polling every 100 ms (1 s when sleep takes whole seconds
+# only), and reap it. Returns 0 when it exited, 1 at the timeout.
 diag_wait_for_pid_exit() {
     diag_wpe_pid="${1:-}"
     diag_wpe_timeout="${2:-5}"
-    diag_wpe_waited=0
+    monotonic_ms_now
+    diag_wpe_t0=$MONOTONIC_MS
 
     while diag_pid_alive "$diag_wpe_pid"; do
-        if [ "$diag_wpe_waited" -ge "$diag_wpe_timeout" ]; then
+        monotonic_ms_now
+        if [ $((MONOTONIC_MS - diag_wpe_t0)) -ge $((diag_wpe_timeout * 1000)) ]; then
             return 1
         fi
 
-        sleep 1
-        diag_wpe_waited=$((diag_wpe_waited + 1))
+        sleep 0.1 2>/dev/null || sleep 1
     done
 
     wait "$diag_wpe_pid" >/dev/null 2>&1 || true
     return 0
 }
 
+# diag_stop_pid <pid> [timeout-s]
+# Stop <pid> with SIGINT, then SIGTERM, then SIGKILL, waiting up to
+# [timeout-s] seconds (default 10) after each. Returns 0 after SIGINT, 2
+# after SIGTERM, 3 after SIGKILL and 1 when the pid survived. A pid that
+# had already exited returns 0 without a signal. Sets DIAG_STOP_MS, the
+# milliseconds from the SIGINT to the exit, only when SIGINT stopped it.
+# shellcheck disable=SC2034 # DIAG_STOP_MS is read by callers.
 diag_stop_pid() {
     diag_sp_pid="${1:-}"
     diag_sp_timeout="${2:-10}"
@@ -415,9 +427,14 @@ diag_stop_pid() {
  
     # Prefer SIGINT because diag_mdlog normally performs its orderly
     # deinitialization through the interactive Ctrl+C shutdown path.
+    # DIAG_STOP_MS is the time from the SIGINT to the exit.
+    monotonic_ms_now
+    diag_sp_t0=$MONOTONIC_MS
     kill -INT "$diag_sp_pid" 2>/dev/null || true
  
     if diag_wait_for_pid_exit "$diag_sp_pid" "$diag_sp_timeout"; then
+        monotonic_ms_now
+        DIAG_STOP_MS=$((MONOTONIC_MS - diag_sp_t0))
         diag_unregister_owned_pid "$diag_sp_pid"
         return 0
     fi
@@ -559,32 +576,76 @@ diag_nonempty_file_count() {
 
 # diag_output_bytes <dir>
 # Print the total size in bytes of the regular files below <dir>, 0 when the
-# directory is absent or empty.
+# directory is absent or empty. The diag_qsr4_guid_list*.xml files that
+# diag_mdlog and libdiag write at start-up and when a peripheral registers
+# are metadata, not logged packets, so every *.xml file is left out.
 diag_output_bytes() {
     [ -d "${1:-}" ] || { printf '%s\n' 0; return 0; }
-    find "$1" -type f -exec wc -c {} + 2>/dev/null |
+    find "$1" -type f ! -name '*.xml' -exec wc -c {} + 2>/dev/null |
         awk '$2 != "total" { s += $1 } END { printf "%d\n", s }'
 }
 
 # diag_wait_output_growth <dir> <bytes-before> <timeout-s> <pid>
-# Wait up to <timeout-s> seconds for the logger <pid> to write more than
-# <bytes-before> bytes below <dir>, polling once a second. Sets
-# DIAG_OUTPUT_BYTES to the last size and DIAG_GROWTH_WAIT_S to the seconds
-# waited. Returns 0 when the output grew, 1 when it did not and 2 when <pid>
-# exited first.
-# shellcheck disable=SC2034 # DIAG_OUTPUT_BYTES and DIAG_GROWTH_WAIT_S are read by callers.
+# Wait up to <timeout-s> seconds on the monotonic clock for the logger <pid>
+# to write more than <bytes-before> bytes below <dir>, polling every 100 ms
+# (1 s when sleep takes whole seconds only). Sets DIAG_OUTPUT_BYTES to the
+# last size, DIAG_GROWTH_WAIT_MS to the milliseconds waited and
+# DIAG_GROWTH_WAIT_S to the whole seconds waited. Returns 0 when the output
+# grew, 1 when it did not and 2 when <pid> exited first.
+# shellcheck disable=SC2034 # DIAG_OUTPUT_BYTES and DIAG_GROWTH_WAIT_* are read by callers.
 diag_wait_output_growth() {
+    monotonic_ms_now
+    dwog_t0=$MONOTONIC_MS
+    DIAG_GROWTH_WAIT_MS=0
     DIAG_GROWTH_WAIT_S=0
-    DIAG_OUTPUT_BYTES=$(diag_output_bytes "$1")
-    while [ "$DIAG_OUTPUT_BYTES" -le "$2" ]; do
-        diag_pid_alive "$4" || return 2
-        [ "$DIAG_GROWTH_WAIT_S" -lt "$3" ] || return 1
-        sleep 1
-        DIAG_GROWTH_WAIT_S=$((DIAG_GROWTH_WAIT_S + 1))
+    while :; do
         DIAG_OUTPUT_BYTES=$(diag_output_bytes "$1")
+        monotonic_ms_now
+        DIAG_GROWTH_WAIT_MS=$((MONOTONIC_MS - dwog_t0))
+        DIAG_GROWTH_WAIT_S=$((DIAG_GROWTH_WAIT_MS / 1000))
+        if [ "$DIAG_OUTPUT_BYTES" -gt "$2" ]; then
+            diag_pid_alive "$4" || return 2
+            return 0
+        fi
+        diag_pid_alive "$4" || return 2
+        [ "$DIAG_GROWTH_WAIT_MS" -lt $(($3 * 1000)) ] || return 1
+        sleep 0.1 2>/dev/null || sleep 1
     done
-    diag_pid_alive "$4" || return 2
-    return 0
+}
+
+# diag_wait_output_quiet <dir> <quiet-s> <timeout-s> <pid>
+# Wait on the monotonic clock until the output of the logger <pid> below
+# <dir> has not grown for <quiet-s> seconds, polling every 500 ms. Growth
+# after <timeout-s> ends the wait, so it lasts at most <timeout-s> plus
+# <quiet-s> seconds. diag-router queues log packets that arrive faster
+# than diag_mdlog writes them, and libdiag writes in 140 KB blocks, so a
+# burst is still being written after its sender exits; a quiet period
+# longer than one block's write time means the queue has drained. Sets
+# DIAG_OUTPUT_BYTES to the last size and DIAG_QUIET_LAST_MS to the
+# milliseconds from the call to the last growth (0 without growth).
+# Returns 0 when quiet, 1 when it still grew after <timeout-s> and 2 when
+# <pid> exited first.
+# shellcheck disable=SC2034 # DIAG_OUTPUT_BYTES and DIAG_QUIET_LAST_MS are read by callers.
+diag_wait_output_quiet() {
+    monotonic_ms_now
+    dwoq_t0=$MONOTONIC_MS
+    dwoq_last=$dwoq_t0
+    DIAG_QUIET_LAST_MS=0
+    DIAG_OUTPUT_BYTES=$(diag_output_bytes "$1")
+    dwoq_prev=$DIAG_OUTPUT_BYTES
+    while :; do
+        diag_pid_alive "$4" || return 2
+        sleep 0.5 2>/dev/null || sleep 1
+        DIAG_OUTPUT_BYTES=$(diag_output_bytes "$1")
+        monotonic_ms_now
+        if [ "$DIAG_OUTPUT_BYTES" -ne "$dwoq_prev" ]; then
+            dwoq_prev=$DIAG_OUTPUT_BYTES
+            dwoq_last=$MONOTONIC_MS
+            DIAG_QUIET_LAST_MS=$((MONOTONIC_MS - dwoq_t0))
+            [ $((MONOTONIC_MS - dwoq_t0)) -lt $(($3 * 1000)) ] || return 1
+        fi
+        [ $((MONOTONIC_MS - dwoq_last)) -lt $(($2 * 1000)) ] || return 0
+    done
 }
 
 diag_first_child_directory() {
@@ -1131,10 +1192,21 @@ diag_ensure_router_for_session() {
     return 1
 }
 
+# diag_start_mdlog_session <normal|nonrealtime> <output-root> <log-file> [extra-arg...]
+# Start an owned diag_mdlog writing below <output-root>, its console output
+# to <log-file>, with -s DIAG_FILE_SIZE, -n DIAG_FILE_COUNT and the optional
+# mask and mode globals. [extra-arg...] come last on the command line, so a
+# repeated option overrides the generated or global one (diag_mdlog keeps
+# the last value). Sets DIAG_LAST_PID.
 diag_start_mdlog_session() {
     diag_sms_mode="${1:-normal}"
     diag_sms_output_root="${2:-}"
     diag_sms_log_file="${3:-}"
+    if [ "$#" -ge 3 ]; then
+        shift 3
+    else
+        shift "$#"
+    fi
 
     DIAG_LAST_PID=""
     DIAG_LAST_LOG="$diag_sms_log_file"
@@ -1152,7 +1224,10 @@ diag_start_mdlog_session() {
         log_warn "Could not add search permission to $diag_sms_parent; diag_mdlog may fail to open $diag_sms_output_root (errno 13)"
     : >"$diag_sms_log_file" || return 1
 
-    set -- "$DIAG_MDLOG_PATH" \
+    # The caller's extra arguments stay first while the generated command is
+    # appended, then move to the end of the command line.
+    diag_sms_extra=$#
+    set -- "$@" "$DIAG_MDLOG_PATH" \
         -o "$diag_sms_output_root" \
         -s "$DIAG_FILE_SIZE" \
         -n "$DIAG_FILE_COUNT"
@@ -1199,7 +1274,14 @@ diag_start_mdlog_session() {
         set -- "$@" -b
     fi
 
-    log_info "Starting owned diag_mdlog session: mode=$diag_sms_mode output=$diag_sms_output_root size=$DIAG_FILE_SIZE count=$DIAG_FILE_COUNT"
+    while [ "$diag_sms_extra" -gt 0 ]; do
+        diag_sms_arg=$1
+        shift
+        set -- "$@" "$diag_sms_arg"
+        diag_sms_extra=$((diag_sms_extra - 1))
+    done
+
+    log_info "Starting owned diag_mdlog session: mode=$diag_sms_mode output=$diag_sms_output_root size=$DIAG_FILE_SIZE count=$DIAG_FILE_COUNT (extra arguments, shown in the command below, override these)"
     diag_log_command "$@"
 
     "$@" >"$diag_sms_log_file" 2>&1 &
@@ -1690,4 +1772,488 @@ diag_validate_nonrealtime_session() {
         "Non-real-time" \
         "$DIAG_NRT_DURATION_SECS" \
         0
+}
+
+# diag_write_mask_file <path> <all|nolog|empty|unframed>
+# Write a diag_mdlog -f mask file. libdiag reads a mask file as DIAG request
+# packets, each HDLC encoded (0x7D escapes, CRC-16/X.25 little endian) and
+# ended by a 0x7E flag, and sends them before logging starts.
+#   all:      DIAG_CMD_EXTENDED_MESSAGE_CONFIGURATION (0x7D) set-all-masks
+#             (operation 5) with the real-time mask 0x1F (every message
+#             level for every SSID), DIAG_CMD_EVENT_REPORT_CONTROL (0x60)
+#             on, then DIAG_CMD_LOGGING_CONFIGURATION (0x73) set-log-mask
+#             (operation 3) for equipment 1 with 352 items and only item
+#             0x15F set: LOG_DIAG_STRESS_TEST_C (0x115F), the 524-byte
+#             log record (12-byte header and 512 bytes) test_diag -s 2
+#             sends. These are the request layouts the DIAG router handles
+#             (linux-msm/diag router/common_cmds.c). libdiag writes its output in 140 KB
+#             blocks, so the log packets are what fills a block within
+#             seconds; F3 messages and events alone take minutes.
+#   nolog:    only the set-log-mask request, with no item set, so the
+#             router stops forwarding equipment 1 log packets. The router
+#             keeps masks across sessions, so this is the negative control.
+#   empty:    a zero-length file, no request to read.
+#   unframed: text with no 0x7E flag, so no complete request.
+# The file is made world-readable, because diag_mdlog drops root before it
+# reads the mask. Returns 1 when the file cannot be written and 3 for an
+# unknown kind.
+diag_write_mask_file() {
+    case "${2:-}" in
+        all)
+            {
+                printf '\175\135\005\000\037\000\000\000\254\326\176\140\001\233\173\176'
+                printf '\163\000\000\000\003\000\000\000\001\000\000\000\140\001\000\000'
+                dwmf_i=0
+                while [ "$dwmf_i" -lt 43 ]; do
+                    printf '\000'
+                    dwmf_i=$((dwmf_i + 1))
+                done
+                printf '\200\010\135\176'
+            } >"$1" 2>/dev/null || return 1
+            ;;
+        nolog)
+            {
+                printf '\163\000\000\000\003\000\000\000\001\000\000\000\140\001\000\000'
+                dwmf_i=0
+                while [ "$dwmf_i" -lt 44 ]; do
+                    printf '\000'
+                    dwmf_i=$((dwmf_i + 1))
+                done
+                printf '\000\331\176'
+            } >"$1" 2>/dev/null || return 1
+            ;;
+        empty)
+            : >"$1" 2>/dev/null || return 1
+            ;;
+        unframed)
+            printf '%s\n' "testkit diag mask text without a frame flag" \
+                >"$1" 2>/dev/null || return 1
+            ;;
+        *)
+            return 3
+            ;;
+    esac
+    chmod 0644 "$1" 2>/dev/null || true
+    return 0
+}
+
+# diag_traffic_generate <iterations> <log-file> [timeout-s] [type-mask] [nice]
+# Run the image's test_diag self-generation once: test_diag -s <type-mask>
+# (default 7: 0x1 events, 0x2 log packets, 0x4 F3 messages) -i
+# <iterations>, each iteration 256 packets of each type and about 4 s
+# (test_diag sleeps 1 s after each request), appending its output to
+# <log-file>, at niceness [nice] when given and nice is installed (root
+# may pass a negative value, so a CPU load does not starve the traffic). The packets reach a
+# diag_mdlog session only for the masks it enabled. Bounded by [timeout-s] (default 60) through
+# wait_pids_bounded. Sets DIAG_TRAFFIC_RC, and DIAG_TRAFFIC_PID while
+# test_diag runs, so a cleanup trap that interrupts the wait can kill it.
+# Returns 0 when test_diag exited 0, 1 when it failed or was stopped at the
+# deadline (rc 124) and 2 when test_diag is not installed.
+# shellcheck disable=SC2034 # DIAG_TRAFFIC_* are read by callers.
+diag_traffic_generate() {
+    DIAG_TRAFFIC_RC=-
+    DIAG_TRAFFIC_PID=""
+    dtg_tool=$(command -v test_diag 2>/dev/null) || return 2
+    if [ -n "${5:-}" ] && command -v nice >/dev/null 2>&1; then
+        nice -n "$5" "$dtg_tool" -s "${4:-7}" -i "$1" >>"$2" 2>&1 &
+    else
+        "$dtg_tool" -s "${4:-7}" -i "$1" >>"$2" 2>&1 &
+    fi
+    dtg_pid=$!
+    DIAG_TRAFFIC_PID=$dtg_pid
+    wait_pids_bounded "${3:-60}" "$2.status" "$dtg_pid" || true
+    DIAG_TRAFFIC_PID=""
+    DIAG_TRAFFIC_RC=$(awk 'NR == 1 { print $2 }' "$2.status" 2>/dev/null)
+    rm -f "$2.status"
+    [ "${DIAG_TRAFFIC_RC:-1}" = 0 ]
+}
+
+# diag_traffic_loop_start <log-file> <iterations-per-run> [type-mask] [pause-s] [nice]
+# Start a background loop that repeats diag_traffic_generate (bound per
+# run: 5 s per iteration plus 30 s) until diag_traffic_loop_stop, logging
+# one "diag_traffic run=<n> ms=<run time> rc=<rc>" line per run to
+# <log-file>; a run much longer than its iterations shows a starved
+# test_diag. Every run is a new DIAG client registration, so the loop also
+# churns diag-router clients. [pause-s] (default 0) is a sleep after each
+# successful run: test_diag -s 2 sends 256 log packets per second, faster
+# than diag_mdlog writes them, and diag-router queues the rest, so a long
+# loop paces the runs below the write rate to keep that queue bounded.
+# [nice] is passed to diag_traffic_generate.
+# Sets DIAG_TRAFFIC_LOOP_PID. Returns 2 when test_diag is not installed and
+# 1 when the loop exited at once.
+# shellcheck disable=SC2034 # DIAG_TRAFFIC_LOOP_PID is read by callers.
+diag_traffic_loop_start() {
+    DIAG_TRAFFIC_LOOP_PID=""
+    DIAG_TRAFFIC_LOOP_BOUND=$(($2 * 5 + 30))
+    command -v test_diag >/dev/null 2>&1 || return 2
+    rm -f "$1.stop"
+    : >>"$1" || return 1
+    (
+        dtl_run=0
+        while [ ! -e "$1.stop" ]; do
+            dtl_run=$((dtl_run + 1))
+            monotonic_ms_now
+            dtl_t0=$MONOTONIC_MS
+            diag_traffic_generate "$2" "$1" "$DIAG_TRAFFIC_LOOP_BOUND" "${3:-7}" "${5:-}"
+            monotonic_ms_now
+            printf 'diag_traffic run=%s ms=%s rc=%s\n' "$dtl_run" "$((MONOTONIC_MS - dtl_t0))" "$DIAG_TRAFFIC_RC" >>"$1"
+            if [ "$DIAG_TRAFFIC_RC" = 0 ]; then
+                [ "${4:-0}" -gt 0 ] && sleep "$4"
+            else
+                # A failing test_diag returns at once; do not spin on it.
+                sleep 1
+            fi
+        done
+    ) &
+    DIAG_TRAFFIC_LOOP_PID=$!
+    sleep 1
+    kill -0 "$DIAG_TRAFFIC_LOOP_PID" 2>/dev/null || return 1
+    return 0
+}
+# diag_traffic_loop_stop <log-file>
+# Stop the loop diag_traffic_loop_start started for <log-file>: ask it to
+# end after its current run, wait for that run's bound plus 10 s (so a hung
+# run still ends on its bound and counts as failed), then TERM the loop and
+# KILL it and the test_diag processes it started. Callers keep the
+# iterations per run small, since the wait grows with them. Sets
+# DIAG_TRAFFIC_RUNS and DIAG_TRAFFIC_FAILED (runs with rc other than 0).
+# Returns 1 when the loop had to be killed.
+# shellcheck disable=SC2034 # DIAG_TRAFFIC_* are read by callers.
+diag_traffic_loop_stop() {
+    dtls_rc=0
+    : >"$1.stop" 2>/dev/null || true
+    if [ -n "${DIAG_TRAFFIC_LOOP_PID:-}" ]; then
+        if ! diag_wait_for_pid_exit "$DIAG_TRAFFIC_LOOP_PID" $((${DIAG_TRAFFIC_LOOP_BOUND:-60} + 10)); then
+            # Only the loop's own test_diag and wait helpers, never another
+            # test_diag on the system.
+            dtls_kids=$(process_descendants "$DIAG_TRAFFIC_LOOP_PID") || dtls_kids=""
+            kill -TERM "$DIAG_TRAFFIC_LOOP_PID" 2>/dev/null || true
+            [ -n "$dtls_kids" ] && process_kill_saved KILL "$dtls_kids"
+            kill -KILL "$DIAG_TRAFFIC_LOOP_PID" 2>/dev/null || true
+            wait "$DIAG_TRAFFIC_LOOP_PID" 2>/dev/null || true
+            dtls_rc=1
+        fi
+        DIAG_TRAFFIC_LOOP_PID=""
+    fi
+    DIAG_TRAFFIC_RUNS=$(grep -c '^diag_traffic run=' "$1" 2>/dev/null) || DIAG_TRAFFIC_RUNS=0
+    DIAG_TRAFFIC_FAILED=$(grep '^diag_traffic run=' "$1" 2>/dev/null | grep -vc ' rc=0$') ||
+        DIAG_TRAFFIC_FAILED=0
+    rm -f "$1.stop"
+    return "$dtls_rc"
+}
+
+# diag_output_file_rows <dir>
+# Print "<bytes>\t<file-name>\t<path>" for every regular file below <dir>,
+# sorted by path. diag_mdlog names its files diag_log_<time>.qmdl or .qmdl2,
+# so the order is the creation order within one directory. Returns 1 when
+# <dir> is absent.
+diag_output_file_rows() {
+    [ -d "${1:-}" ] || return 1
+    find "$1" -type f 2>/dev/null | sort | while IFS= read -r dofr_path; do
+        dofr_bytes=$(wc -c <"$dofr_path" 2>/dev/null | tr -d ' ')
+        printf '%s\t%s\t%s\n' "${dofr_bytes:-0}" "${dofr_path##*/}" "$dofr_path"
+    done
+}
+
+# diag_file_last_byte <file>
+# Print the last byte of <file> as two lowercase hex digits. Every DIAG
+# packet, HDLC encoded or in the non-HDLC frame (0x7E, version, length,
+# payload, 0x7E), ends with the 0x7E flag, so a log file closed on a packet
+# boundary ends with 7e. Returns 1 for a missing or empty file.
+diag_file_last_byte() {
+    [ -s "${1:-}" ] || return 1
+    tail -c 1 "$1" 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n'
+}
+
+# diag_pid_socket_count <pid>
+# Print the number of socket descriptors open in /proc/<pid>/fd. Returns 1
+# when the process is gone.
+diag_pid_socket_count() {
+    [ -d "/proc/${1:-none}/fd" ] || return 1
+    dpsc_n=0
+    for dpsc_fd in "/proc/$1/fd/"*; do
+        case "$(readlink "$dpsc_fd" 2>/dev/null)" in
+            socket:*) dpsc_n=$((dpsc_n + 1)) ;;
+        esac
+    done
+    printf '%s\n' "$dpsc_n"
+}
+
+# diag_crash_context <pid> <rc> <kernel-mark> <out-prefix>
+# When <rc> is a signal exit (129-192) of the reaped process <pid>, print
+# what is known about the crash: the core dump systemd-coredump recorded for
+# <pid> in this boot (coredumpctl info; for a core-dumping signal retried
+# for up to 10 s while the dump is still being written) and the kernel log since <kernel-mark> (from
+# kernel_log_mark, may be empty), saved as <out-prefix>_coredump.txt and
+# <out-prefix>_kernel.log and printed with LAVA markers escaped. Sets
+# DIAG_CRASH_SIGNAL to the signal number, empty when <rc> is no signal exit.
+# A wait status cannot tell exit(N) from signal N-128, so callers word the
+# signal as likely.
+# shellcheck disable=SC2034 # DIAG_CRASH_SIGNAL is read by callers.
+diag_crash_context() {
+    DIAG_CRASH_SIGNAL=""
+    is_decimal_in_range "${2:-x}" 129 192 || return 0
+    DIAG_CRASH_SIGNAL=$(($2 - 128))
+    log_info "[DIAG-CRASH] pid $1 ended with rc $2 (signal $DIAG_CRASH_SIGNAL)"
+    if command -v coredumpctl >/dev/null 2>&1; then
+        # Journal match on this boot, so an older dump of a reused PID is
+        # not shown.
+        dcc_boot=$(tr -d '-' </proc/sys/kernel/random/boot_id 2>/dev/null)
+        # QUIT ILL TRAP ABRT BUS FPE SEGV SYS dump a core; others never do.
+        case "$DIAG_CRASH_SIGNAL" in
+            3|4|5|6|7|8|11|31) dcc_tries=10 ;;
+            *) dcc_tries=1 ;;
+        esac
+        dcc_try=0
+        while :; do
+            if [ -n "$dcc_boot" ]; then
+                coredumpctl info --no-pager "COREDUMP_PID=$1" "_BOOT_ID=$dcc_boot" >"$4_coredump.txt" 2>&1 && break
+            else
+                coredumpctl info --no-pager "COREDUMP_PID=$1" >"$4_coredump.txt" 2>&1 && break
+            fi
+            dcc_try=$((dcc_try + 1))
+            [ "$dcc_try" -lt "$dcc_tries" ] || break
+            sleep 1
+        done
+        log_file_with_label_escaped "coredumpctl $1" "$4_coredump.txt" 80
+    else
+        log_info "[DIAG-CRASH] coredumpctl is not installed, no stack trace for pid $1"
+    fi
+    if [ -n "$3" ] && kernel_log_since "$3" "$4_kernel.log"; then
+        tail -n 40 "$4_kernel.log" >"$4_kernel_tail.log" 2>/dev/null
+        log_file_with_label_escaped "kernel log since the start of pid $1 ($KERNEL_LOG_SINCE_STATUS, last 40 lines)" "$4_kernel_tail.log"
+    fi
+    return 0
+}
+
+# diag_router_check_alive <pid> <owned> <router-log> <out-prefix> [kernel-mark]
+# Check that the diag-router <pid> the DIAG clients use is still alive, so a
+# client failure after a router death is not blamed on the client. Returns 0
+# when it is alive or <pid> is empty. Otherwise, for a router this shell
+# started (<owned> 1), reap it for its wait status and print the last 40
+# lines of <router-log>; then print the crash context (diag_crash_context:
+# core dump and kernel log since [kernel-mark]) to <out-prefix>_*, set
+# DIAG_ROUTER_GONE to a sentence naming the pid and status for the FAIL
+# reason and return 1. The caller records the FAIL and forgets the pid.
+# shellcheck disable=SC2034 # DIAG_ROUTER_GONE is read by callers.
+diag_router_check_alive() {
+    DIAG_ROUTER_GONE=""
+    [ -n "$1" ] || return 0
+    diag_pid_alive "$1" && return 0
+    drca_rc=""
+    if [ "$2" = 1 ]; then
+        wait "$1" 2>/dev/null
+        drca_rc=$?
+        # 127: not a child of this shell, so no status.
+        [ "$drca_rc" -eq 127 ] && drca_rc=""
+        diag_unregister_owned_pid "$1"
+        tail -n 40 "$3" >"$4_output_tail.log" 2>/dev/null
+        log_file_with_label_escaped "diag-router $1 output (last 40 lines)" "$4_output_tail.log"
+    fi
+    diag_crash_context "$1" "$drca_rc" "${5:-}" "$4"
+    if [ -n "$DIAG_CRASH_SIGNAL" ]; then
+        DIAG_ROUTER_GONE="diag-router pid $1 died (wait status $drca_rc, likely signal $DIAG_CRASH_SIGNAL)"
+    elif [ -n "$drca_rc" ]; then
+        DIAG_ROUTER_GONE="diag-router pid $1 exited (status $drca_rc)"
+    else
+        DIAG_ROUTER_GONE="diag-router pid $1 is gone (exit status unknown)"
+    fi
+    log_info "[DIAG-ROUTER] $DIAG_ROUTER_GONE"
+    return 1
+}
+
+# diag_crash_evidence <output-file> [process-regex] [before-file]
+# Write the kernel log and current-boot journal lines that report a crash
+# of a DIAG process to <output-file> and print their count: the arm64
+# "<comm>[<pid>]: unhandled" signal report, "segfault at" lines and the
+# systemd-coredump "Process <pid> (<comm>) of user <uid> dumped core" or
+# "terminated abnormally" lines. [process-regex] defaults to every libdiag
+# and diag-router program (comm is cut to 15 characters by the kernel).
+# With [before-file] (the output of an earlier call) the count covers only
+# the lines that file lacks, so a report is still found when older kernel
+# log lines have wrapped out of the ring buffer. Returns 1 when neither the
+# kernel log nor the journal is readable.
+diag_crash_evidence() {
+    dce_re=${2:-'diag_mdlog|diag-router|diag_klog|diag_socket_log|diag_dci_sample|diag_callback_s|test_diag'}
+    dce_read=1
+    : >"$1" || return 1
+    if dce_klog=$(dmesg 2>/dev/null); then
+        dce_read=0
+        printf '%s\n' "$dce_klog" |
+            grep -E "($dce_re)\\[[0-9]+\\]: (unhandled|segfault)|($dce_re).*segfault at" >>"$1"
+    fi
+    if command -v journalctl >/dev/null 2>&1 &&
+       dce_journal=$(journalctl -b --no-pager -q 2>/dev/null); then
+        dce_read=0
+        printf '%s\n' "$dce_journal" |
+            grep -E "\\(($dce_re)\\) of user [0-9]+ (dumped core|terminated abnormally)" >>"$1"
+    fi
+    [ "$dce_read" -eq 0 ] || return 1
+    if [ -n "${3:-}" ] && [ -f "$3" ]; then
+        awk -v before="$3" 'BEGIN { while ((getline l < before) > 0) seen[l] = 1 }
+            !($0 in seen) { n++ } END { print n + 0 }' "$1"
+    else
+        wc -l <"$1" | tr -d ' '
+    fi
+}
+
+# diag_count_log_packets <dir> <log-code> <log-length>
+# Count the DIAG log packets of <log-code> (hex, e.g. 115f) and record
+# length <log-length> (bytes, header included) in the diag_mdlog output
+# files below <dir>, taken in name order and leaving out *.xml. Each file
+# is read as the HDLC stream libdiag writes: 0x7d escapes are undone, then
+# every "10 00 <len> <len> <code>" header (DIAG_CMD_LOG 0x10, more 0, the
+# packet and the log record length little endian, the code little endian)
+# counts once. Prints the count. Returns 1 when od is missing.
+diag_count_log_packets() {
+    command -v od >/dev/null 2>&1 || return 1
+    dclp_sig=$(awk -v c="$2" -v l="$3" 'BEGIN {
+        h = "0123456789abcdef"; c = tolower(c)
+        lo = l % 256; hi = int(l / 256) % 256
+        len = substr(h, int(lo / 16) + 1, 1) substr(h, lo % 16 + 1, 1) substr(h, int(hi / 16) + 1, 1) substr(h, hi % 16 + 1, 1)
+        printf "1000%s%s%s%s\n", len, len, substr(c, 3, 2), substr(c, 1, 2)
+    }')
+    find "$1" -type f ! -name '*.xml' 2>/dev/null | sort | while IFS= read -r dclp_f; do
+        od -An -v -tx1 "$dclp_f"
+        echo "--"
+    done | awk -v sig="$dclp_sig" '
+        $1 == "--" { w = ""; esc = 0; next }
+        {
+            for (i = 1; i <= NF; i++) {
+                b = $i
+                if (esc) {
+                    esc = 0
+                    if (b == "5e") b = "7e"; else if (b == "5d") b = "7d"
+                } else if (b == "7d") {
+                    esc = 1
+                    continue
+                }
+                w = w b
+                if (length(w) > 16) w = substr(w, 3)
+                if (w == sig) n++
+            }
+        }
+        END { print n + 0 }'
+}
+
+# diag_output_growth_windows <dir> <pid> <windows> <window-s> <out-tsv>
+# Sample the output size below <dir> every 200 ms (1 s when sleep takes
+# whole seconds only) over <windows> consecutive windows of <window-s>
+# seconds on the monotonic clock while the logger <pid> runs. Writes one
+# "<window>\t<start-ms>\t<end-ms>\t<bytes>\t<bytes-per-s>\t<longest-gap-ms>"
+# row per window to <out-tsv>, the gap being the longest stretch without
+# growth that ended or was still open in that window. Sets
+# DIAG_LONGEST_GAP_MS over all windows, DIAG_STALL_WINDOWS to the windows
+# with no growth and DIAG_WINDOWS_DONE. Returns 0 when every window ran, 2
+# when <pid> exited.
+# shellcheck disable=SC2034 # DIAG_* are read by callers.
+diag_output_growth_windows() {
+    printf 'window\tstart_ms\tend_ms\tbytes\tbytes_per_s\tlongest_gap_ms\n' >"$5"
+    DIAG_LONGEST_GAP_MS=0
+    DIAG_STALL_WINDOWS=0
+    DIAG_WINDOWS_DONE=0
+    dogw_prev=$(diag_output_bytes "$1")
+    monotonic_ms_now
+    dogw_last_growth=$MONOTONIC_MS
+    dogw_w=1
+    while [ "$dogw_w" -le "$3" ]; do
+        monotonic_ms_now
+        dogw_start=$MONOTONIC_MS
+        dogw_end=$((dogw_start + $4 * 1000))
+        dogw_delta=0
+        dogw_gap=0
+        dogw_now=$dogw_start
+        while [ "$dogw_now" -lt "$dogw_end" ]; do
+            sleep 0.2 2>/dev/null || sleep 1
+            diag_pid_alive "$2" || return 2
+            dogw_bytes=$(diag_output_bytes "$1")
+            monotonic_ms_now
+            dogw_now=$MONOTONIC_MS
+            # Rotation deletes the oldest file, so the total can drop: only
+            # increases count as bytes, and a window without one is a stall.
+            if [ "$dogw_bytes" -gt "$dogw_prev" ]; then
+                dogw_delta=$((dogw_delta + dogw_bytes - dogw_prev))
+                dogw_open=$((dogw_now - dogw_last_growth))
+                [ "$dogw_open" -gt "$dogw_gap" ] && dogw_gap=$dogw_open
+                dogw_last_growth=$dogw_now
+            fi
+            dogw_prev=$dogw_bytes
+        done
+        dogw_open=$((dogw_now - dogw_last_growth))
+        [ "$dogw_open" -gt "$dogw_gap" ] && dogw_gap=$dogw_open
+        [ "$dogw_gap" -gt "$DIAG_LONGEST_GAP_MS" ] && DIAG_LONGEST_GAP_MS=$dogw_gap
+        [ "$dogw_delta" -eq 0 ] && DIAG_STALL_WINDOWS=$((DIAG_STALL_WINDOWS + 1))
+        dogw_ms=$((dogw_now - dogw_start))
+        [ "$dogw_ms" -gt 0 ] || dogw_ms=1
+        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$dogw_w" "$dogw_start" "$dogw_now" "$dogw_delta" \
+            "$((dogw_delta * 1000 / dogw_ms))" "$dogw_gap" >>"$5"
+        DIAG_WINDOWS_DONE=$dogw_w
+        dogw_w=$((dogw_w + 1))
+    done
+    return 0
+}
+
+# diag_mdlog_preflight [tool...]
+# The checks every diag_mdlog suite makes before it starts a session, in
+# order: diag_mdlog installed (on Yocto libdiag-bin, which only the overlay
+# image qcom-multimedia-proprietary-image installs; on Debian, Ubuntu and
+# RPM distros qcom-diag), root (diag_mdlog drops root to its own uid only
+# when started as root), no live diag_mdlog of another owner holding the
+# DIAG peripherals, and each [tool] installed. Both packages install every
+# program of libdiag (usr/bin/*), so a [tool] missing next to diag_mdlog is
+# a packaging defect.
+# Sets DIAG_MDLOG_PATH and DIAG_PREFLIGHT_REASON, and clears the optional
+# mask and mode globals of diag_start_mdlog_session so that a value from the
+# environment cannot change the suite's sessions; a suite passes its options
+# as extra arguments. Returns 0 when ready, 2 for a SKIP and 1 for a FAIL.
+# shellcheck disable=SC2034 # DIAG_PREFLIGHT_REASON and the cleared globals are read elsewhere.
+diag_mdlog_preflight() {
+    DIAG_MASK_FILE=""
+    DIAG_MASK_LIST=""
+    DIAG_PERIPHERAL_MASK=""
+    DIAG_PROCESSOR_MASK=""
+    DIAG_USERPD_MASK=""
+    DIAG_QDSS_MASK=""
+    DIAG_TX_MODE=""
+    DIAG_BUFFER_PERIPHERAL_MASK=""
+    DIAG_ETR_BUFFER_SIZE=""
+    DIAG_QMDL2_V2=""
+    DIAG_PREFLIGHT_REASON=""
+    DIAG_MDLOG_PATH=$(command -v diag_mdlog 2>/dev/null || true)
+    # The package that ships diag_mdlog and the other libdiag tools.
+    dmp_os=$(awk -F '=' '$1 == "ID" { gsub(/"/, "", $2); print $2 }' /etc/os-release 2>/dev/null)
+    case "$dmp_os" in
+        debian|ubuntu|centos|rhel|fedora)
+            dmp_pkg="qcom-diag (qualcomm-linux pkg-libdiag, or pkg-rpm-libdiag on RPM distros)" ;;
+        *)
+            dmp_pkg="libdiag-bin" ;;
+    esac
+    if [ -z "$DIAG_MDLOG_PATH" ]; then
+        case "$dmp_pkg" in
+            libdiag-bin)
+                DIAG_PREFLIGHT_REASON="diag_mdlog is not installed: libdiag-bin is installed only by the overlay image (qcom-multimedia-proprietary-image.bb CORE_IMAGE_BASE_INSTALL), PATH=$PATH" ;;
+            *)
+                DIAG_PREFLIGHT_REASON="diag_mdlog is not installed: on ${dmp_os:-this distro} it ships in $dmp_pkg with diag-router, which this image does not install, PATH=$PATH" ;;
+        esac
+        return 2
+    fi
+    if [ "$(id -u 2>/dev/null || echo 1)" -ne 0 ]; then
+        DIAG_PREFLIGHT_REASON="diag_mdlog sessions need root, uid=$(id -u 2>/dev/null)"
+        return 2
+    fi
+    dmp_live=""
+    for dmp_pid in $(diag_find_pids_by_name diag_mdlog); do
+        diag_pid_alive "$dmp_pid" && dmp_live="$dmp_live $dmp_pid"
+    done
+    if [ -n "$dmp_live" ]; then
+        DIAG_PREFLIGHT_REASON="a diag_mdlog session of another owner is active, pids:$dmp_live; it holds the DIAG peripherals"
+        return 2
+    fi
+    for dmp_tool in "$@"; do
+        if ! command -v "$dmp_tool" >/dev/null 2>&1; then
+            DIAG_PREFLIGHT_REASON="$dmp_tool is missing although diag_mdlog is installed at $DIAG_MDLOG_PATH; $dmp_pkg ships both"
+            return 1
+        fi
+    done
+    return 0
 }
