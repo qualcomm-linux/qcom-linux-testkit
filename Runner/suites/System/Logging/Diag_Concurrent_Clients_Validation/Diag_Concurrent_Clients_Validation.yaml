@@ -1,0 +1,25 @@
+metadata:
+  name: Diag_Concurrent_Clients_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Concurrency: one diag_mdlog session logs while diag_klog, diag_dci_sample and GENERATORS parallel test_diag clients run; the clients must finish, the session must keep growing after each client stops, and a second diag_mdlog must be refused naming the first session's pid, as diag_mdlog's session check does. Config 2/overlay image only: libdiag-bin (diag_mdlog, test_diag, diag_klog, diag_dci_sample) and diag-router are installed only by qcom-multimedia-proprietary-image (CORE_IMAGE_BASE_INSTALL), so dispatch with image_type=overlay; the base image SKIPs."
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: System/Logging
+
+params:
+  GENERATORS: "4"
+  TRAFFIC_ITERATIONS: "10"
+  CLIENT_TIMEOUT: "120"
+  GROWTH_TIMEOUT: "15"
+  STOP_TIMEOUT: "10"
+  KEEP_LOGS: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Logging/Diag_Concurrent_Clients_Validation
+    - ./run.sh ${GENERATORS:+--generators "${GENERATORS}"} ${TRAFFIC_ITERATIONS:+--traffic-iterations "${TRAFFIC_ITERATIONS}"} ${CLIENT_TIMEOUT:+--client-timeout "${CLIENT_TIMEOUT}"} ${GROWTH_TIMEOUT:+--growth-timeout "${GROWTH_TIMEOUT}"} ${STOP_TIMEOUT:+--stop-timeout "${STOP_TIMEOUT}"} ${KEEP_LOGS:+--keep-logs "${KEEP_LOGS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Diag_Concurrent_Clients_Validation.res
