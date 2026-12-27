@@ -65,7 +65,12 @@ OSTREE_WORKSPACE = "/var/lib/lava-testkit"
 # (PHASE=verify) of the same YAML. A crashdump arm phase is the last action; the
 # board is left in crash-dump mode for the QDL ramdump capture at teardown and
 # the result is derived from the arm phase and LAVA's ramdump test case.
-# STATE_DIR is a persistent directory both phases can reach.
+# STATE_DIR is a persistent directory both phases can reach. A warm or
+# power-cycle suite that resets the board several times names the param that
+# holds the count in testkit.reboot.cycles; the login boot and verify phase are
+# then repeated that many times, and every verify phase but the last arms the
+# next reset, so its timeout may be skipped like the arm phase's.
+REBOOT_CYCLES_MAX = 20
 REBOOT_MODES = ("warm", "power-cycle", "crashdump")
 # A suite below VIDEO_SUITES_DIR that is not in STAGED_TOOL_SUITES opts in to
 # staging through the YAML defaults of its parameters, see video_opt_ins. Its
@@ -1574,14 +1579,28 @@ def reboot_declaration(document, path):
     if not isinstance(declaration, dict) or set(declaration) != {"reboot"} or not isinstance(declaration["reboot"], dict):
         raise ValueError(f"{path}: testkit must contain only a reboot mapping")
     reboot = declaration["reboot"]
-    if set(reboot) - {"mode", "minutes"} or reboot.get("mode") not in REBOOT_MODES:
+    if set(reboot) - {"mode", "minutes", "cycles"} or reboot.get("mode") not in REBOOT_MODES:
         raise ValueError(f"{path}: testkit.reboot.mode must be one of {', '.join(REBOOT_MODES)}")
     minutes = reboot.get("minutes")
     if minutes is not None and (isinstance(minutes, bool) or not isinstance(minutes, int) or not 1 <= minutes <= 120):
         raise ValueError(f"{path}: testkit.reboot.minutes must be 1..120")
     if not {"PHASE", "STATE_DIR"} <= set(document.get("params") or {}):
         raise ValueError(f"{path}: a reboot suite must declare the PHASE and STATE_DIR params")
+    cycles = reboot.get("cycles")
+    if cycles is not None and (reboot["mode"] == "crashdump" or not isinstance(cycles, str) or
+                               cycles in {"PHASE", "STATE_DIR"} or cycles not in (document.get("params") or {})):
+        raise ValueError(f"{path}: testkit.reboot.cycles must name a declared param of a warm or power-cycle suite")
     return reboot
+
+
+def reboot_cycles(params, reboot, path):
+    """Return the number of resets of a reboot suite from its effective params."""
+    if not reboot.get("cycles"):
+        return 1
+    value = str(params.get(reboot["cycles"], ""))
+    if not value.isdigit() or not 1 <= int(value) <= REBOOT_CYCLES_MAX:
+        raise ValueError(f"{path}: {reboot['cycles']} must be 1..{REBOOT_CYCLES_MAX}, got {value!r}")
+    return int(value)
 
 
 def timeout_minutes(timeout, default):
@@ -1605,8 +1624,8 @@ def reboot_state_dir(job, name):
     return str(PurePosixPath(results).parent / "testkit-state" / name)
 
 
-def reboot_layout(destination, definition, reboot, arm_minutes, verify_minutes):
-    """Append the arm, reboot and verify actions; return the definitions and added minutes."""
+def reboot_layout(destination, definition, reboot, arm_minutes, verify_minutes, cycles=1):
+    """Append the arm action, then cycles reboot and verify actions; return the definitions and added minutes."""
     mode = reboot["mode"]
     name = definition["name"]
     state = reboot_state_dir(destination, name)
@@ -1636,12 +1655,20 @@ def reboot_layout(destination, definition, reboot, arm_minutes, verify_minutes):
     # warm: the arm phase reboots the board, LAVA waits for it to log in again.
     # power-cycle: LAVA resets the board power before waiting for the login.
     boot["reset"] = mode == "power-cycle"
-    destination["actions"].append({"boot": boot})
-    verify = deepcopy(definition) | {"name": name + "-verify"}
-    verify["params"] = dict(definition.get("params", {}), PHASE="verify", STATE_DIR=state)
-    destination["actions"].append({"test": {"timeout": {"minutes": verify_minutes}, "definitions": [verify]}})
-    added += timeout_minutes(boot.get("timeout"), 15) + verify_minutes
-    return [arm, verify], added
+    phases = [arm]
+    for cycle in range(1, cycles + 1):
+        destination["actions"].append({"boot": deepcopy(boot)})
+        # Every verify phase but the last arms the next reset.
+        last = cycle == cycles
+        verify = deepcopy(definition) | {"name": name + ("-verify" if last else f"-verify-{cycle}")}
+        verify["params"] = dict(definition.get("params", {}), PHASE="verify", STATE_DIR=state)
+        if not last:
+            verify.pop("expected", None)
+        timeout = {"minutes": verify_minutes} if last else {"minutes": verify_minutes, "skip": True}
+        destination["actions"].append({"test": {"timeout": timeout, "definitions": [verify]}})
+        added += timeout_minutes(boot.get("timeout"), 15) + verify_minutes
+        phases.append(verify)
+    return phases, added
 
 
 def group_for(suite):
@@ -1802,7 +1829,8 @@ def append_tests(jobs, affected, documents, by_suite, selections, config, source
                     jobs[unique] = destination
                 if reboot:
                     phases, added = reboot_layout(destination, definition, reboot, minutes,
-                                                  reboot.get("minutes") or config["addition_minutes"])
+                                                  reboot.get("minutes") or config["addition_minutes"],
+                                                  reboot_cycles(effective_params(definition, documents), reboot, path))
                     selected.update(id(item) for item in phases)
                     selected_names = [item["name"] for item in phases]
                     destination["timeouts"]["job"]["minutes"] += added
@@ -2164,6 +2192,9 @@ def prepare(folder):
                 reboot = reboot_declaration(documents[item["path"]], item["path"])
                 if reboot and item.get("params", {}).get("PHASE") in {"arm", "verify"}:
                     result_definitions[-1]["reboot"] = dict(mode=reboot["mode"], phase=item["params"]["PHASE"])
+                    if re.search(r"-verify-\d+$", item["name"]):
+                        # This verify phase arms the next reset, like an arm phase.
+                        result_definitions[-1]["reboot"]["rearm"] = True
             manifest["jobs"].append(dict(file=filename, key=key, target=target, group=group,
                                          **variant_fields,
                                          run_id=run_id, run_attempt=attempt,

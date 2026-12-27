@@ -1105,6 +1105,39 @@ class RebootPreparationTests(unittest.TestCase):
                 self.assertEqual(manifest[0]["definitions"], [armed["name"], checked["name"]])
                 self.assertEqual(manifest[0]["disposition"], f"added with {mode} reboot")
 
+    def test_cycles_repeat_the_login_boot_and_verify_phase(self):
+        documents = suite_documents("warm", params=("PHASE", "STATE_DIR", "CYCLES"))
+        documents[REBOOT_YAML]["params"]["CYCLES"] = "3"
+        documents[REBOOT_YAML]["testkit"]["reboot"]["cycles"] = "CYCLES"
+        for override, cycles in ((None, 3), ("2", 2), ("1", 1)):
+            with self.subTest(override=override):
+                selection = {"path": REBOOT_YAML, "group": "pre-merge-basic"}
+                if override:
+                    selection["params"] = {"CYCLES": override}
+                jobs, manifest = self.append(documents, {REBOOT_SUITE: selection})
+                job = next(iter(jobs.values()))
+                kinds = [next(iter(action)) for action in job["actions"]]
+                self.assertEqual(kinds, ["deploy", "boot", "boot", "test"] + ["boot", "test"] * cycles)
+                tests = [action["test"] for action in job["actions"][3:] if "test" in action]
+                names = [test["definitions"][0]["name"] for test in tests]
+                stem = names[0][:-4]
+                self.assertEqual(names, [stem + "-arm"] + [f"{stem}-verify-{k}" for k in range(1, cycles)] +
+                                 [stem + "-verify"])
+                # Every verify but the last arms the next reset.
+                self.assertEqual([test["timeout"] for test in tests],
+                                 [{"minutes": 20, "skip": True}] + [{"minutes": 7, "skip": True}] * (cycles - 1) +
+                                 [{"minutes": 7}])
+                self.assertEqual({test["definitions"][0]["params"]["STATE_DIR"] for test in tests},
+                                 {f"{preparation.OSTREE_WORKSPACE}/testkit-state/{stem}"})
+                self.assertEqual([test["definitions"][0]["params"]["PHASE"] for test in tests],
+                                 ["arm"] + ["verify"] * cycles)
+                self.assertEqual(job["timeouts"]["job"]["minutes"], 60 + 20 + (15 + 7) * cycles)
+                self.assertEqual(manifest[0]["definitions"], names)
+        for value in ("0", "21", "x"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "CYCLES must be 1..20"):
+                self.append(documents, {REBOOT_SUITE: {"path": REBOOT_YAML, "group": "pre-merge-basic",
+                                                       "params": {"CYCLES": value}}})
+
     def test_crashdump_layout_ends_with_the_arm_phase(self):
         jobs, manifest = self.append(suite_documents("crashdump"),
                                      {REBOOT_SUITE: {"path": REBOOT_YAML, "group": "pre-merge-basic",
@@ -1132,6 +1165,12 @@ class RebootPreparationTests(unittest.TestCase):
                 (suite_documents("warm", params=("PHASE",)), "PHASE and STATE_DIR"),
         ):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                self.append(document)
+        for mode, cycles in (("warm", "MISSING"), ("warm", 3), ("warm", "PHASE"), ("crashdump", "CYCLES")):
+            document = suite_documents(mode, params=("PHASE", "STATE_DIR", "CYCLES"))
+            document[REBOOT_YAML]["testkit"]["reboot"]["cycles"] = cycles
+            with self.subTest(mode=mode, cycles=cycles), \
+                    self.assertRaisesRegex(ValueError, "cycles must name a declared param"):
                 self.append(document)
         for choice in ({"params": {"PHASE": "verify"}}, {"fresh_boot": False}):
             with self.subTest(choice=choice), self.assertRaisesRegex(ValueError, "always runs it in an isolated job"):
@@ -1239,6 +1278,36 @@ class RebootResultTests(unittest.TestCase):
         self.assertIn("did not return to a login shell after the warm reset", verify["errors"][0])
         self.assertIn("auto-login-action timed out", verify["errors"][0])
         self.assertIn("Deploy/boot/execution", rows)
+
+    def test_rearming_verify_reset_is_not_an_infrastructure_failure(self):
+        definitions = [dict(name="pr-Reboot-abc-arm", path=REBOOT_YAML, coverage="PR addition", expected=[],
+                            reboot=dict(mode="warm", phase="arm")),
+                       dict(name="pr-Reboot-abc-verify-1", path=REBOOT_YAML, coverage="PR addition", expected=[],
+                            reboot=dict(mode="warm", phase="verify", rearm=True)),
+                       dict(name="pr-Reboot-abc-verify", path=REBOOT_YAML, coverage="PR addition", expected=[],
+                            reboot=dict(mode="warm", phase="verify"))]
+        actions = [{"deploy": {}}, {"boot": {}}, {"boot": {}},
+                   {"test": {"definitions": [{"name": "pr-Reboot-abc-arm"}]}}, {"boot": {}},
+                   {"test": {"definitions": [{"name": "pr-Reboot-abc-verify-1"}]}}, {"boot": {}},
+                   {"test": {"definitions": [{"name": "pr-Reboot-abc-verify"}]}}]
+        suites = {"lava": [lava_case("lava-test-shell", "fail", level="6.1"),
+                           lava_case("5_pr-Reboot-abc-verify-1", "fail")],
+                  "3_pr-Reboot-abc-arm": [lava_case("Reboot", "pass")],
+                  "5_pr-Reboot-abc-verify-1": [lava_case("Reboot", "pass")],
+                  "7_pr-Reboot-abc-verify": [lava_case("Reboot", "pass")]}
+        listing = [{"id": index, "name": name} for index, name in enumerate(suites)]
+        api = Mock()
+        api.pages.side_effect = lambda path, **kwargs: (
+            listing if path.endswith("/suites/") else
+            suites[listing[int(path.rstrip("/").split("/")[-2])]["name"]])
+        job = dict(id=9, state="Finished", health="Complete", definition=yaml.safe_dump({"actions": actions}))
+        entry = dict(target="fixture-board", group="pre-merge-basic-pr-Reboot-abc", definitions=definitions)
+        rows = {row["name"]: row for row in controller.collect_results(api, job, entry)[0]}
+        self.assertNotIn("Deploy/boot/execution", rows)
+        # The re-arming verify keeps its own verdict name, only the arm phase gets _Arm.
+        self.assertEqual([case["name"] for case in rows["pr-Reboot-abc-verify-1"]["tests"]], ["Reboot"])
+        self.assertEqual(rows["pr-Reboot-abc-verify-1"]["counts"], {"pass": 1})
+        self.assertEqual(rows["pr-Reboot-abc-verify"]["counts"], {"pass": 1})
 
     def test_crashdump_verdict(self):
         ramdump_pass, ramdump_fail = [lava_case("ramdump", "pass")], [lava_case("ramdump", "fail")]
