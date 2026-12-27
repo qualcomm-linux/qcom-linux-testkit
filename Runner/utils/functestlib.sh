@@ -11799,6 +11799,157 @@ remoteproc_log_failure_evidence() {
     return 0
 }
 
+# subsystem_snapshot_capture <dir> [qrtr-timeout]
+# Record in <dir> the remote subsystem and service state that a full system
+# reset has to bring back, for subsystem_snapshot_regressions:
+#   remoteproc.txt   "<key>|<name>|<state>|<firmware>" per remoteproc
+#                    instance. <key> is the platform device name, which stays
+#                    the same across boots while the remoteprocN index follows
+#                    the probe order; it is the instance name when the device
+#                    link cannot be read.
+#   rpmsg.txt        "<key> <edge> <channel>" per rpmsg channel on the GLINK
+#                    or SMD edge of each instance (remoteproc_ipc_edge_channels).
+#   qrtr.txt         the qrtr_capture_topology table, with qrtr.status ok,
+#                    unavailable (no QRTR or no lookup tool) or broken.
+#   fastrpc.txt      each /dev/fastrpc-* node name.
+#   failed-units.txt the names systemctl --failed lists, with
+#                    failed-units.status ok or unavailable.
+# Read-only. Returns 1 when <dir> cannot be written.
+subsystem_snapshot_capture() {
+    ssc_dir=$1
+    mkdir -p "$ssc_dir" 2>/dev/null || return 1
+    : >"$ssc_dir/remoteproc.txt" 2>/dev/null || return 1
+    : >"$ssc_dir/rpmsg.txt"
+    for ssc_path in /sys/class/remoteproc/remoteproc*; do
+        [ -d "$ssc_path" ] || continue
+        ssc_name=$(kernel_attribute_value "$ssc_path/name" 2>/dev/null) || ssc_name=""
+        [ -n "$ssc_name" ] || ssc_name=${ssc_path##*/}
+        ssc_fw=$(kernel_attribute_value "$ssc_path/firmware" 2>/dev/null) || ssc_fw=""
+        ssc_dev=$(readlink -f "$ssc_path/device" 2>/dev/null) || ssc_dev=""
+        ssc_key=${ssc_dev##*/}
+        [ -n "$ssc_key" ] || ssc_key=$ssc_name
+        printf '%s|%s|%s|%s\n' "$ssc_key" "$ssc_name" "$(get_remoteproc_state "$ssc_path")" "$ssc_fw" \
+            >>"$ssc_dir/remoteproc.txt"
+        remoteproc_ipc_edge_channels "$ssc_path" "$ssc_dir/rpmsg-one.txt" >/dev/null 2>&1 || true
+        if [ -s "$ssc_dir/rpmsg-one.txt" ]; then
+            sed "s/^/$ssc_key /" "$ssc_dir/rpmsg-one.txt" >>"$ssc_dir/rpmsg.txt"
+        fi
+    done
+    rm -f "$ssc_dir/rpmsg-one.txt"
+    qrtr_capture_topology "$ssc_dir/qrtr.txt" "${2:-10}" >/dev/null 2>&1
+    case $? in
+        0) printf 'ok\n' >"$ssc_dir/qrtr.status" ;;
+        2) printf 'unavailable\n' >"$ssc_dir/qrtr.status" ;;
+        *) printf 'broken\n' >"$ssc_dir/qrtr.status" ;;
+    esac
+    : >"$ssc_dir/fastrpc.txt"
+    for ssc_node in /dev/fastrpc-*; do
+        [ -c "$ssc_node" ] && printf '%s\n' "${ssc_node##*/}" >>"$ssc_dir/fastrpc.txt"
+    done
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        systemctl --failed --plain --no-legend --no-pager 2>/dev/null |
+            awk '$1 != "" { print $1 }' | sort -u >"$ssc_dir/failed-units.txt"
+        printf 'ok\n' >"$ssc_dir/failed-units.status"
+    else
+        : >"$ssc_dir/failed-units.txt"
+        printf 'unavailable\n' >"$ssc_dir/failed-units.status"
+    fi
+    return 0
+}
+
+# subsystem_snapshot_log <dir> <label>
+# Print a subsystem_snapshot_capture record to stdout, one line per class.
+# Always returns 0.
+subsystem_snapshot_log() {
+    log_info "$2 remoteproc: $(awk -F '|' '{ printf "%s%s(%s)=%s", s, $2, $1, $3; s = " " }' "$1/remoteproc.txt" 2>/dev/null)"
+    log_info "$2 rpmsg channels: $(awk '{ printf "%s%s:%s", s, $1, $3; s = " " }' "$1/rpmsg.txt" 2>/dev/null)"
+    log_info "$2 qrtr ($(cat "$1/qrtr.status" 2>/dev/null)): $(awk 'NR > 1 { printf "%s%s:%s:%s@%s", s, $1, $2, $3, $4; s = " " }' "$1/qrtr.txt" 2>/dev/null)"
+    log_info "$2 fastrpc nodes: $(tr '\n' ' ' <"$1/fastrpc.txt" 2>/dev/null)"
+    log_info "$2 failed units ($(cat "$1/failed-units.status" 2>/dev/null)): $(tr '\n' ' ' <"$1/failed-units.txt" 2>/dev/null)"
+    return 0
+}
+
+# subsystem_snapshot_regressions <before-dir> <after-dir>
+# Compare two subsystem_snapshot_capture records and print one line per
+# thing the earlier record had that the later one lacks:
+#   "remoteproc <name> (<key>): <state-before> -> <state-after>" for an
+#   instance that was running or attached and is not now, or is gone;
+#   "rpmsg <name>: <channel> missing" for a channel of such an instance;
+#   "qrtr <service>:<version>:<instance> on node <node> missing", by service,
+#   version, instance and node, since ports change on every boot;
+#   "qrtr lookup <status>" when the earlier lookup worked and this one did not;
+#   "fastrpc /dev/<node> missing";
+#   "unit <name> failed" for a unit that has failed now but had not before.
+# Returns 0 when nothing regressed, 1 when a line was printed.
+subsystem_snapshot_regressions() {
+    ssr_b=$1
+    ssr_a=$2
+    # The earlier record is read in BEGIN, so an empty file of either record
+    # cannot shift which file a line belongs to.
+    ssr_out=$(
+        awk -F '|' -v before="$ssr_b/remoteproc.txt" '
+            BEGIN {
+                while ((getline l < before) > 0) {
+                    split(l, f, "|")
+                    if (f[3] == "running" || f[3] == "attached") { want[f[1]] = f[3]; nm[f[1]] = f[2] }
+                }
+            }
+            { now[$1] = $3 }
+            END {
+                for (k in want) {
+                    s = (k in now) ? now[k] : "<gone>"
+                    if (s != "running" && s != "attached") print "remoteproc " nm[k] " (" k "): " want[k] " -> " s
+                }
+            }' "$ssr_a/remoteproc.txt" 2>/dev/null
+        awk -v procs="$ssr_b/remoteproc.txt" -v before="$ssr_b/rpmsg.txt" '
+            BEGIN {
+                while ((getline l < procs) > 0) {
+                    split(l, f, "|")
+                    if (f[3] == "running" || f[3] == "attached") up[f[1]] = f[2]
+                }
+                while ((getline l < before) > 0) {
+                    split(l, f, " ")
+                    if (f[1] in up) want[f[1] " " f[3]] = up[f[1]]
+                }
+            }
+            { got[$1 " " $3] = 1 }
+            END { for (k in want) if (!(k in got)) { split(k, g, " "); print "rpmsg " want[k] ": " g[2] " missing" } }
+        ' "$ssr_a/rpmsg.txt" 2>/dev/null
+        if [ "$(cat "$ssr_b/qrtr.status" 2>/dev/null)" = ok ]; then
+            ssr_q=$(cat "$ssr_a/qrtr.status" 2>/dev/null)
+            if [ "$ssr_q" != ok ]; then
+                printf 'qrtr lookup %s\n' "${ssr_q:-not run}"
+            else
+                awk -v before="$ssr_b/qrtr.txt" '
+                    BEGIN {
+                        getline l < before
+                        while ((getline l < before) > 0) {
+                            split(l, f, " ")
+                            if (f[1] != "") want[f[1] ":" f[2] ":" f[3] " on node " f[4]] = 1
+                        }
+                    }
+                    FNR > 1 { got[$1 ":" $2 ":" $3 " on node " $4] = 1 }
+                    END { for (k in want) if (!(k in got)) print "qrtr " k " missing" }
+                ' "$ssr_a/qrtr.txt" 2>/dev/null
+            fi
+        fi
+        awk -v before="$ssr_b/fastrpc.txt" '
+            BEGIN { while ((getline l < before) > 0) if (l != "") want[l] = 1 }
+            { got[$1] = 1 }
+            END { for (k in want) if (!(k in got)) print "fastrpc /dev/" k " missing" }
+        ' "$ssr_a/fastrpc.txt" 2>/dev/null
+        if [ "$(cat "$ssr_a/failed-units.status" 2>/dev/null)" = ok ]; then
+            awk -v before="$ssr_b/failed-units.txt" '
+                BEGIN { while ((getline l < before) > 0) was[l] = 1 }
+                $1 != "" && !($1 in was) { print "unit " $1 " failed" }
+            ' "$ssr_a/failed-units.txt" 2>/dev/null
+        fi
+    )
+    [ -n "$ssr_out" ] || return 0
+    printf '%s\n' "$ssr_out" | sort
+    return 1
+}
+
 # rpmsg_validate_echo <remoteproc-path> <output-directory>
 # Run an explicitly configured image client against an existing named echo
 # endpoint owned by this instance. Stdout is diagnostic, logs stay in CWD.
@@ -21176,6 +21327,83 @@ watchdog_dev_cleanup() {
     watchdog_systemd_restore
 }
 
+# watchdog_identity_record <sysfs-dir>
+# Print on one line the state of one watchdog that a reset must not leave
+# behind changed: "identity=<s> timeout=<n> pretimeout=<n|none>
+# governor=<s|none> bootstatus=<n> options=<hex> nowayout=<n> state=<s>".
+# The identity is printed last, after "identity=", because it may hold
+# spaces. Unreadable values print empty. Always returns 0.
+# shellcheck disable=SC2317
+watchdog_identity_record() {
+    wir_line=""
+    for wir_attr in timeout pretimeout pretimeout_governor bootstatus options nowayout state; do
+        if [ -e "$1/$wir_attr" ]; then
+            wir_v=$(kernel_attribute_value "$1/$wir_attr" 2>/dev/null) || wir_v=""
+        else
+            wir_v=none
+        fi
+        [ "$wir_attr" != pretimeout_governor ] || wir_attr=governor
+        wir_line="${wir_line:+$wir_line }$wir_attr=$wir_v"
+    done
+    printf '%s identity=%s\n' "$wir_line" "$(kernel_attribute_value "$1/identity" 2>/dev/null)"
+}
+
+# watchdog_record_field <record> <field>
+# Print one field of a watchdog_identity_record line. Returns 1 when absent.
+# shellcheck disable=SC2317
+watchdog_record_field() {
+    case " $1" in
+        *" $2="*) ;;
+        *) return 1 ;;
+    esac
+    if [ "$2" = identity ]; then
+        printf '%s\n' "${1#*identity=}"
+        return 0
+    fi
+    wrf_r=" $1"
+    wrf_v=${wrf_r#*" $2="}
+    printf '%s\n' "${wrf_v%% *}"
+}
+
+# watchdog_dir_by_identity <identity> [skip-dir]
+# Print the /sys/class/watchdog/watchdogN directory whose identity is
+# <identity>, which keeps a watchdog recognizable across boots when the
+# index changes. [skip-dir] is left out. Returns 1 when none matches and 2
+# when several do, printing them all.
+# shellcheck disable=SC2317
+watchdog_dir_by_identity() {
+    wdbi_found=""
+    for wdbi_dir in $(watchdog_sysfs_dirs 2>/dev/null); do
+        [ "$wdbi_dir" != "${2:-}" ] || continue
+        [ "$(kernel_attribute_value "$wdbi_dir/identity" 2>/dev/null)" = "$1" ] || continue
+        wdbi_found="${wdbi_found:+$wdbi_found }$wdbi_dir"
+    done
+    [ -n "$wdbi_found" ] || return 1
+    printf '%s\n' "$wdbi_found"
+    case "$wdbi_found" in
+        *" "*) return 2 ;;
+    esac
+    return 0
+}
+
+# watchdog_bootstatus_cardreset <sysfs-dir>
+# Tell whether the watchdog reports the last reset as its own bite: return 0
+# when bootstatus has WDIOF_CARDRESET (0x0020), 1 when it does not, and 2
+# when its options do not declare WDIOF_CARDRESET, so the driver never
+# reports it (gunyah_wdt), or bootstatus or options are unreadable.
+# qcom-wdt sets it at probe from the IMEM reason its sram phandle names,
+# else from WDT_STS bit 0 (qcom_wdt_get_bootstatus). Prints the bootstatus
+# and options values as "bootstatus=<n> options=<hex>".
+# shellcheck disable=SC2317
+watchdog_bootstatus_cardreset() {
+    wbc_bs=$(kernel_attribute_value "$1/bootstatus" 2>/dev/null) || wbc_bs=""
+    wbc_opt=$(kernel_attribute_value "$1/options" 2>/dev/null) || wbc_opt=""
+    printf 'bootstatus=%s options=%s\n' "${wbc_bs:-unreadable}" "${wbc_opt:-unreadable}"
+    is_unsigned_number "$wbc_bs" && [ "${#wbc_bs}" -le 9 ] && watchdog_hex_value "$wbc_opt" || return 2
+    [ $((wbc_opt & 0x20)) -ne 0 ] || return 2
+    [ $((wbc_bs & 0x20)) -ne 0 ]
+}
+
 # kernel_capture_evidence <output-root> [module-regex] [exclude-regex]
 # Capture one kernel log with scan_dmesg_errors.
 # Return 1 when the evidence directory cannot be created.
@@ -23185,6 +23413,159 @@ cpu_load_stop() {
         wait "$cls_pid" 2>/dev/null || true
     done
     CPU_LOAD_PIDS=""
+}
+
+# sched_fair_server_runtimes
+# Since Linux 6.12 the fair deadline server (kernel/sched/debug.c,
+# <debugfs>/sched/fair_server/cpu<N>/runtime, in ns per period) runs
+# SCHED_OTHER tasks for that long in every period even while SCHED_FIFO tasks
+# keep the CPU busy and RT throttling is off. Print "cpu<N>=<runtime>" for
+# every online CPU (get_online_cpus), mounting debugfs when none is mounted
+# (debugfs_root_mount_owned, release with debugfs_release_owned_mount). Sets
+# SCHED_FAIR_SERVER_DIR. Call without command substitution when the mount
+# must be released later; the output then goes to stdout as usual. Returns 1
+# when debugfs is unavailable, 2 when the kernel has no fair server, 3 when a
+# runtime cannot be read.
+# shellcheck disable=SC2317
+sched_fair_server_runtimes() {
+    SCHED_FAIR_SERVER_DIR=""
+    debugfs_root_mount_owned || return 1
+    [ -d "$DEBUGFS_ROOT/sched/fair_server" ] || return 2
+    SCHED_FAIR_SERVER_DIR="$DEBUGFS_ROOT/sched/fair_server"
+    for sfsr_cpu in $(get_online_cpus); do
+        sfsr_v=$(cat "$SCHED_FAIR_SERVER_DIR/cpu$sfsr_cpu/runtime" 2>/dev/null) || sfsr_v=""
+        is_unsigned_number "$sfsr_v" || return 3
+        printf 'cpu%s=%s\n' "$sfsr_cpu" "$sfsr_v"
+    done
+    return 0
+}
+
+# cpu_rt_stall_start <seconds> <priority>
+# Starve every task below SCHED_FIFO <priority> on all online CPUs
+# (get_online_cpus) for at most <seconds>. Saves kernel.sched_rt_runtime_us
+# in CPU_RT_STALL_SAVED and sets it to -1, so RT throttling gives no time
+# back to other tasks. Where the kernel has the fair deadline server
+# (sched_fair_server_runtimes), the runtime of every online CPU is saved in
+# CPU_RT_STALL_FAIR_SAVED and set to 0 too, since that server would still
+# run SCHED_OTHER tasks; CPU_RT_STALL_FAIR_STATE says which applied. It then
+# raises the calling shell to SCHED_FIFO <priority> + 1
+# so the loops it starts do not starve it, then starts one SCHED_FIFO
+# <priority> busy loop pinned to each online CPU with chrt and taskset. Each
+# loop ends by itself once /proc/uptime passes the deadline; boot time is
+# never stepped by NTP, so a stall nobody stops still ends. The loop PIDs go
+# in CPU_RT_STALL_PIDS, the CPUs in CPU_RT_STALL_CPUS. Stop with
+# cpu_rt_stall_stop, which also restores the runtime limit and the shell's
+# policy. Returns 2 when chrt or taskset is missing or <seconds>/<priority>
+# are invalid (1..98), 1 when the limit cannot be set or a loop did not
+# start, after stopping what started.
+# shellcheck disable=SC2034,SC2317 # CPU_RT_STALL_* are output for the caller.
+cpu_rt_stall_start() {
+    CPU_RT_STALL_PIDS=""
+    CPU_RT_STALL_CPUS=""
+    CPU_RT_STALL_SAVED=""
+    CPU_RT_STALL_FAIR_SAVED=""
+    CPU_RT_STALL_FAIR_STATE=""
+    CPU_RT_STALL_REASON=""
+    if ! is_unsigned_number "$1" || [ "$1" -eq 0 ] || ! is_unsigned_number "$2" || [ "$2" -lt 1 ] || [ "$2" -gt 98 ]; then
+        CPU_RT_STALL_REASON="invalid duration '$1' or priority '$2' (1..98)"
+        return 2
+    fi
+    for crss_tool in chrt taskset; do
+        command -v "$crss_tool" >/dev/null 2>&1 && continue
+        CPU_RT_STALL_REASON="$crss_tool is not installed"
+        return 2
+    done
+    crss_rt=/proc/sys/kernel/sched_rt_runtime_us
+    CPU_RT_STALL_SAVED=$(kernel_attribute_value "$crss_rt" 2>/dev/null) || CPU_RT_STALL_SAVED=""
+    if [ -z "$CPU_RT_STALL_SAVED" ] || ! sysfs_attr_write "$crss_rt" -1 /dev/null ||
+       [ "$(kernel_attribute_value "$crss_rt" 2>/dev/null)" != -1 ]; then
+        CPU_RT_STALL_REASON="kernel.sched_rt_runtime_us could not be set to -1 (it is '$(kernel_attribute_value "$crss_rt" 2>/dev/null)')"
+        cpu_rt_stall_stop
+        return 1
+    fi
+    sched_fair_server_runtimes >/dev/null
+    case $? in
+        0)
+            for crss_cpu in $(get_online_cpus); do
+                crss_f="$SCHED_FAIR_SERVER_DIR/cpu$crss_cpu/runtime"
+                crss_v=$(cat "$crss_f" 2>/dev/null) || crss_v=""
+                CPU_RT_STALL_FAIR_SAVED="${CPU_RT_STALL_FAIR_SAVED:+$CPU_RT_STALL_FAIR_SAVED }$crss_cpu=$crss_v"
+                if ! sysfs_attr_write "$crss_f" 0 /dev/null || [ "$(cat "$crss_f" 2>/dev/null)" != 0 ]; then
+                    CPU_RT_STALL_REASON="the fair deadline server runtime of CPU $crss_cpu could not be set to 0 (it is '$(cat "$crss_f" 2>/dev/null)', $crss_f)"
+                    cpu_rt_stall_stop
+                    return 1
+                fi
+            done
+            CPU_RT_STALL_FAIR_STATE="fair deadline server runtime 0 on CPUs $(get_online_cpus | tr '\n' ' ')(was $CPU_RT_STALL_FAIR_SAVED ns)"
+            ;;
+        2) CPU_RT_STALL_FAIR_STATE="no fair deadline server in $DEBUGFS_ROOT/sched" ;;
+        *)
+            CPU_RT_STALL_REASON="the fair deadline server cannot be read in ${SCHED_FAIR_SERVER_DIR:-debugfs} (debugfs mounted: ${DEBUGFS_ROOT:-no}), so SCHED_OTHER tasks may still run under the stall"
+            cpu_rt_stall_stop
+            return 1
+            ;;
+    esac
+    if ! chrt -f -p "$(($2 + 1))" "$$" >/dev/null 2>&1; then
+        CPU_RT_STALL_REASON="chrt could not raise the controlling shell $$ to SCHED_FIFO $(($2 + 1))"
+        cpu_rt_stall_stop
+        return 1
+    fi
+    crss_up=$(awk '{ printf "%d\n", $1 }' /proc/uptime 2>/dev/null) || crss_up=0
+    crss_end=$((crss_up + $1))
+    for crss_cpu in $(get_online_cpus); do
+        # shellcheck disable=SC2016 # Expanded by the loop shell.
+        chrt -f "$2" taskset -c "$crss_cpu" sh -c '
+            while read -r up _ </proc/uptime && [ "${up%%.*}" -lt "$1" ]; do :; done
+        ' rt-stall "$crss_end" >/dev/null 2>&1 &
+        CPU_RT_STALL_PIDS="${CPU_RT_STALL_PIDS:+$CPU_RT_STALL_PIDS }$!"
+        CPU_RT_STALL_CPUS="${CPU_RT_STALL_CPUS:+$CPU_RT_STALL_CPUS,}$crss_cpu"
+    done
+    sleep 1
+    for crss_pid in $CPU_RT_STALL_PIDS; do
+        kill -0 "$crss_pid" 2>/dev/null && continue
+        CPU_RT_STALL_REASON="the SCHED_FIFO loop $crss_pid exited at once (CPUs $CPU_RT_STALL_CPUS)"
+        cpu_rt_stall_stop
+        return 1
+    done
+    [ -n "$CPU_RT_STALL_PIDS" ] || {
+        CPU_RT_STALL_REASON="no online CPU was found"
+        cpu_rt_stall_stop
+        return 1
+    }
+    return 0
+}
+
+# cpu_rt_stall_stop
+# Stop and reap the cpu_rt_stall_start loops, restore the fair deadline
+# server runtimes and kernel.sched_rt_runtime_us, release a debugfs mount
+# the stall made and return the calling shell to SCHED_OTHER. Safe to call
+# twice. Returns 1 when a runtime or the limit could not be restored.
+# shellcheck disable=SC2317
+cpu_rt_stall_stop() {
+    crsp_rc=0
+    for crsp_pid in ${CPU_RT_STALL_PIDS:-}; do
+        kill "$crsp_pid" 2>/dev/null || true
+        wait "$crsp_pid" 2>/dev/null || true
+    done
+    CPU_RT_STALL_PIDS=""
+    chrt -o -p 0 "$$" >/dev/null 2>&1 || true
+    for crsp_kv in ${CPU_RT_STALL_FAIR_SAVED:-}; do
+        crsp_f="$SCHED_FAIR_SERVER_DIR/cpu${crsp_kv%%=*}/runtime"
+        sysfs_attr_write "$crsp_f" "${crsp_kv#*=}" /dev/null || true
+        [ "$(cat "$crsp_f" 2>/dev/null)" = "${crsp_kv#*=}" ] || crsp_rc=1
+    done
+    CPU_RT_STALL_FAIR_SAVED=""
+    debugfs_release_owned_mount || true
+    if [ -n "${CPU_RT_STALL_SAVED:-}" ]; then
+        crsp_rt=/proc/sys/kernel/sched_rt_runtime_us
+        sysfs_attr_write "$crsp_rt" "$CPU_RT_STALL_SAVED" /dev/null || true
+        if [ "$(kernel_attribute_value "$crsp_rt" 2>/dev/null)" = "$CPU_RT_STALL_SAVED" ]; then
+            CPU_RT_STALL_SAVED=""
+        else
+            crsp_rc=1
+        fi
+    fi
+    return "$crsp_rc"
 }
 
 # block_read_load_start <device-node> <sysfs-block-dir>
