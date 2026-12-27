@@ -1,0 +1,34 @@
+metadata:
+  name: FastRPC_Perf_Latency_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay build required (FastRPC/DSP payload). Measure FastRPC latency and throughput of the stock fastrpc_test transaction (end-to-end transaction time at 10 ms resolution, not per-call latency, plus any metric lines of a richer payload) per DSP domain (ADSP, CDSP, CDSP1, GDSP0) and signed/unsigned PD: one warm-up run then N samples, median/min/max per metric parsed from the binary output, optional goal gating with GOAL_FILE, each run gated on a clean kernel-log delta and a running remoteproc. SKIPs naming the missing payload item or non-runnable domain."
+  os:
+    - linux
+  scope:
+    - performance
+  level: kpi
+  area: Multimedia
+  requirements:
+    - PR54672
+    - PR54674
+
+params:
+  FASTRPC_TEST_BIN: "/usr/bin/fastrpc_test"  # FastRPC test binary (stock fastrpc_test of the overlay image)
+  FASTRPC_TEST_SKEL_DIR: ""  # directory with the DSP test skeletons
+  FASTRPC_TEST_URL: ""  # tarball with the payload, fetched via extract_tar_from_url
+  FASTRPC_TEST_ARGS: "-d {DOMAIN} -t {GROUP} -U {PD}"  # binary arguments, tokens {DOMAIN} {PD} {GROUP}
+  FASTRPC_DOMAINS: "auto"  # auto or names/ids (adsp,cdsp,cdsp1,gdsp0)
+  FASTRPC_PDS: "both"  # both, signed or unsigned
+  FASTRPC_GROUPS: "linux"  # test groups (-t value of fastrpc_test)
+  SAMPLES: "3"  # measured runs per domain, PD and group
+  WARMUP: "1"  # discarded warm-up runs
+  TIMEOUT: "60"  # seconds bound per run
+  BUDGET: "600"  # overall wall-clock cap in seconds, 0 disables; cells not run are reported
+  GOAL_FILE: ""  # optional goal rows: domain group metric unit max|min value
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_Perf_Latency_KPI
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_Perf_Latency_KPI.res || true
