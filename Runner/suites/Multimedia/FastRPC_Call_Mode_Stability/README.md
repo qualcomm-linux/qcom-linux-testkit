@@ -1,0 +1,43 @@
+# FastRPC_Call_Mode_Stability
+
+Level: stability. Build: Config 2/overlay (FastRPC/DSP) only. Scenario: Sustained call traffic.
+
+Bounded repetition of every call-mode group on every domain x PD; every step must pass, payload processes and runner descriptors must not leak, MemAvailable is reported per iteration.
+
+## What it checks
+1. Runnable targets: each DSP domain (ADSP, CDSP, CDSP1, GDSP0 ...) discovered by `lib_fastrpc.sh` whose remoteproc is `running` and has a `/dev/fastrpc-*` node, times the signed and unsigned PD it supports (`--pd-mode`).
+2. Each group (default `all`: the image `fastrpc_test` run once; `basic`, `inrout`, `sync`, `async`, `async_dma` for a staged payload with group selection) runs the payload bounded by `--timeout`; the `[PASS]`/`[FAIL]`/`[SKIP]` line of every test is parsed. A hang, a failing test, a non-zero exit or an output without any PASS line is a FAIL.
+3. After each step the kernel-log delta must hold no fault block attributed to FastRPC, DSP, remoteproc or SMMU (`kernel_fault_report`), no remoteproc crash or recovery, no SMMU context fault, and, reported as a warning by default, FastRPC driver error lines (`--klog-fastrpc-errors fail` makes them fatal), and the domain remoteproc must still be `running`.
+
+## Payload (not in the image)
+Provide the FastRPC test payload with `--bin`/`FASTRPC_TEST_BIN`, its DSP test skeletons with `--skel-dir`/`FASTRPC_TEST_SKEL_DIR`, or a tar with `--url`/`FASTRPC_TEST_URL` (relative `--bin` and `--skel-dir` are then resolved inside the extracted tree). It is run as `BIN -d <domain> -U <0|1> <group-opt> <group>`; `--group-opt` (default `-g`) and `--extra-args` adapt that to the payload.
+
+## Parameters
+| Option | YAML param | Default | |
+|---|---|---|---|
+| `--bin` | `FASTRPC_TEST_BIN` | unset | `FASTRPC_TEST_BIN` |
+| `--skel-dir` | `FASTRPC_TEST_SKEL_DIR` | unset | `FASTRPC_TEST_SKEL_DIR` |
+| `--url` | `FASTRPC_TEST_URL` | unset | `FASTRPC_TEST_URL` |
+| `--groups` | `CALL_GROUPS` | all (basic inrout sync async async_dma selectable for a staged payload) | `CALL_GROUPS` |
+| `--domain-name` | `DOMAIN_NAME` | unset | `DOMAIN_NAME` |
+| `--pd-mode` | `PD_MODE` | both | `PD_MODE` |
+| `--timeout` | `TIMEOUT` | 120 | `TIMEOUT` |
+| `--iterations` | `ITERATIONS` | 5 | `ITERATIONS` |
+| `--duration` | `DURATION` | 0 | `DURATION` |
+
+## Standalone usage
+```
+cd Runner/suites/Multimedia/FastRPC_Call_Mode_Stability
+./run.sh --domain-name cdsp
+cat FastRPC_Call_Mode_Stability.res
+```
+The same verdict is produced under LAVA; nothing needs the controller or a network (unless `--url` is used). Run as root.
+
+## SKIP conditions
+Not root; payload binary or skeleton directory unset or missing (named in the message); kernel log unreadable; no domain with a running remoteproc and a FastRPC endpoint; every test of a group skipped as not applicable. A present domain that misbehaves FAILs.
+
+## Output
+The console shows the configuration, targets, every step, the parsed per-test table, the payload tail on a FAIL, the kernel window summary and the final counts. Evidence is under `results/FastRPC_Call_Mode_Stability/`.
+
+## Payload contract and open gap
+By default the suites run the image's own `fastrpc_test` (`/usr/bin`, quic/fastrpc `test/fastrpc_test.c`) as `fastrpc_test -d <domain> -U <0|1>`; it dlopen()s every test library it ships (calculator, hap_example, multithreading) and prints one `[PASS|FAIL|SKIP]` line per library, so group `all` passes no selector. Image matrix: `fastrpc_test` is packaged with the Config 2/overlay image only (FastRPC/DSP); on the base image the suites SKIP naming the missing binary. The `-g <group>` selector groups are an optional contract for a staged payload (`--bin`, `--group-opt`, `--extra-args`). The payload arch defaults to v68 as in the binary; select `--arch v75` (`FASTRPC_TEST_ARCH`) on a v75 DSP, the chosen arch is printed in `[CONFIG]`. On the stock image these suites verify the shipped test libraries per domain x PD; call-mode group coverage (sync, async, DMA) is an open gap until a payload with a selector is staged. The same tool, domain and PD are driven by FastRPC_Runtime_Validation; these suites add the kernel-log window, remoteproc state and lifecycle gates. Cleanup stops only the clients this run started. The `empty_skel_path` negative case is a hang/fault/remoteproc check only, since fastrpc_test appends its own test directory to the DSP path.
