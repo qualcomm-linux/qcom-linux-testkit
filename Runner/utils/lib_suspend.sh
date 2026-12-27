@@ -346,6 +346,57 @@ suspend_log_cycle_evidence() {
     printf 'complete\n'
 }
 
+# suspend_wakeup_event_counts
+# Print "<name> <event_count>" for every wakeup source in /sys/class/wakeup
+# (CONFIG_PM_SLEEP), sorted by name, so two readings around a cycle can be
+# compared with suspend_wakeup_events_moved. Returns 1 when none is
+# readable.
+suspend_wakeup_event_counts() {
+    swec_out=$(for swec_d in /sys/class/wakeup/wakeup*; do
+        [ -r "$swec_d/event_count" ] || continue
+        swec_n=$(cat "$swec_d/name" 2>/dev/null) || continue
+        swec_c=$(cat "$swec_d/event_count" 2>/dev/null) || continue
+        printf '%s %s\n' "$(printf '%s' "$swec_n" | tr ' ' '_')" "$swec_c"
+    done | sort)
+    [ -n "$swec_out" ] || return 1
+    printf '%s\n' "$swec_out"
+}
+
+# suspend_wakeup_events_moved BEFORE AFTER
+# Print, space separated, "<name>+<n>" for each wakeup source whose
+# event_count grew between two suspend_wakeup_event_counts files, the most
+# active first and at most eight. Returns 1 when none grew.
+suspend_wakeup_events_moved() {
+    swem_out=$(awk 'NR == FNR { a[$1] = $2; next } ($1 in a) && $2 ~ /^[0-9]+$/ && a[$1] ~ /^[0-9]+$/ && $2 > a[$1] { print $2 - a[$1], $1 }' "$1" "$2" 2>/dev/null |
+        sort -rn | head -n 8 | awk '{ printf "%s%s+%s", sep, $2, $1; sep = " " }')
+    [ -n "$swem_out" ] || return 1
+    printf '%s\n' "$swem_out"
+}
+
+# suspend_failure_detail
+# Print what the kernel recorded about the last suspend failure and the
+# last wakeup: "last_failed=[dev=<d> errno=<e> step=<s>]" from
+# /sys/power/suspend_stats (fields it does not have are left out) and
+# "wakeup_irq=<n>(<action>)" from /sys/power/pm_wakeup_irq, which the
+# kernel sets when an interrupt aborted or ended the last suspend. Returns
+# 1 when neither is readable.
+suspend_failure_detail() {
+    sfd_out=""
+    sfd_lf=""
+    for sfd_k in dev errno step; do
+        sfd_v=$(head -n 1 "/sys/power/suspend_stats/last_failed_$sfd_k" 2>/dev/null | tr -s ' \t' '__')
+        [ -n "$sfd_v" ] && sfd_lf="${sfd_lf:+$sfd_lf }$sfd_k=$sfd_v"
+    done
+    [ -z "$sfd_lf" ] || sfd_out="last_failed=[$sfd_lf]"
+    sfd_irq=$(cat /sys/power/pm_wakeup_irq 2>/dev/null)
+    if [ -n "$sfd_irq" ]; then
+        sfd_act=$(awk -v irq="$sfd_irq:" '$1 == irq { print $NF; exit }' /proc/interrupts 2>/dev/null)
+        sfd_out="${sfd_out:+$sfd_out }wakeup_irq=$sfd_irq${sfd_act:+($sfd_act)}"
+    fi
+    [ -n "$sfd_out" ] || return 1
+    printf '%s\n' "$sfd_out"
+}
+
 # suspend_rtc_wake_cycle RTC SECONDS LOG
 # Suspends to RAM in the mode /sys/power/mem_sleep selects and wakes after
 # SECONDS through the alarm of RTC (a class name such as rtc0): with
@@ -445,7 +496,11 @@ suspend_rtc_alarm_select() {
 # own kernel log judgement), SUSPEND_CYCLE_SECONDS to the time the call
 # took and SUSPEND_CYCLE_NOTE to "rc=<n> success <a>-><b> entry=<mode>
 # fail_counters=[<before>] -> [<after>] evidence=<suspend_stats|kernel-log|
-# none>[ <detail>]". Returns 0 when the cycle completed, 1 when it did not,
+# none>[ <detail>] wakeup_events=[<name>+<n> ...]", with the kernel's
+# suspend_failure_detail appended for a cycle that did not complete and
+# for one that returned before SECONDS (an early wakeup). The wakeup
+# sources whose event_count grew during the cycle show what woke it or
+# aborted it. Returns 0 when the cycle completed, 1 when it did not,
 # 2 when the call returned 0 but neither the counters nor the kernel log
 # can tell whether it completed.
 # shellcheck disable=SC2034 # SUSPEND_CYCLE_* are this helper's output.
@@ -454,12 +509,15 @@ suspend_rtc_wake_cycle_checked() {
     srwcc_fail0=$(suspend_fail_counters || echo "unavailable")
     srwcc_mark=$(kernel_log_mark 2>/dev/null || printf '0\n')
     SUSPEND_CYCLE_MARK=$srwcc_mark
+    suspend_wakeup_event_counts >"$3-wakeup-before.txt" 2>/dev/null || : >"$3-wakeup-before.txt"
     srwcc_t0=$(get_monotonic_seconds)
     srwcc_rc=0
     suspend_rtc_wake_cycle "$1" "$2" "$3-suspend.log" || srwcc_rc=$?
     SUSPEND_CYCLE_SECONDS=$(($(get_monotonic_seconds) - srwcc_t0))
     srwcc_ok1=$(suspend_read_counter success || echo "?")
     srwcc_fail1=$(suspend_fail_counters || echo "unavailable")
+    suspend_wakeup_event_counts >"$3-wakeup-after.txt" 2>/dev/null || : >"$3-wakeup-after.txt"
+    srwcc_woke=$(suspend_wakeup_events_moved "$3-wakeup-before.txt" "$3-wakeup-after.txt" 2>/dev/null || printf 'none\n')
     kernel_log_since "$srwcc_mark" "$3-kernel.log" 2>/dev/null || : >"$3-kernel.log"
     SUSPEND_CYCLE_ENTRY=$(suspend_entry_mode "$3-kernel.log" 2>/dev/null || echo unlogged)
     SUSPEND_CYCLE_NOTE="rc=$srwcc_rc success $srwcc_ok0->$srwcc_ok1 entry=$SUSPEND_CYCLE_ENTRY fail_counters=[$srwcc_fail0] -> [$srwcc_fail1]"
@@ -486,7 +544,12 @@ suspend_rtc_wake_cycle_checked() {
                 ;;
         esac
     fi
+    SUSPEND_CYCLE_NOTE="$SUSPEND_CYCLE_NOTE wakeup_events=[$srwcc_woke]"
+    if [ "$srwcc_ret" -ne 0 ] || [ "$SUSPEND_CYCLE_SECONDS" -lt "$2" ]; then
+        srwcc_detail=$(suspend_failure_detail 2>/dev/null) &&
+            SUSPEND_CYCLE_NOTE="$SUSPEND_CYCLE_NOTE $srwcc_detail"
+    fi
     [ "$srwcc_ret" -eq 0 ] && return 0
-    grep -E 'PM: |Freezing|suspend|resume' "$3-kernel.log" 2>/dev/null | tail -n 20 >"$3-pm.log" || :
+    grep -E 'PM: |Freezing|suspend|resume|Wakeup pending|Abort' "$3-kernel.log" 2>/dev/null | tail -n 20 >"$3-pm.log" || :
     return "$srwcc_ret"
 }
