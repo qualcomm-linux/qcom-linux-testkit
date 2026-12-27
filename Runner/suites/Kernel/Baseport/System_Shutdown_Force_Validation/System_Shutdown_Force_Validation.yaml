@@ -1,0 +1,33 @@
+metadata:
+  name: System_Shutdown_Force_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Destructive. Base build. Arm the reset state and a late shutdown capture unit that must never run, publish the arm result, then power the board off with poweroff -f as the last step. After LAVA power-cycles the board, the verify phase requires a new boot, no systemd stop sequence (the capture unit never stopped, no power-off target in a persistent journal or a pstore console record holding the trigger's kernel log mark), kernel power-down when that console record exists and, on an ext4 state dir, the journal replay of its filesystem in the new boot. System_Shutdown_Validation covers the orderly power-off. Needs a board whose power LAVA controls, in an isolated job."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+  requirements:
+    - FR84382
+  build_requirement: base
+  destructive: true
+
+testkit:
+  reboot:
+    mode: power-cycle
+    minutes: 5
+
+params:
+  PHASE: "arm"
+  STATE_DIR: null
+  SHUTDOWN_WAIT: "120"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/System_Shutdown_Force_Validation
+    - ./run.sh --phase "${PHASE}" ${STATE_DIR:+--state-dir "${STATE_DIR}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh System_Shutdown_Force_Validation.res || true
+    - ./run.sh --phase trigger ${STATE_DIR:+--state-dir "${STATE_DIR}"} --shutdown-wait "${SHUTDOWN_WAIT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh System_Shutdown_Force_Trigger.res || true
