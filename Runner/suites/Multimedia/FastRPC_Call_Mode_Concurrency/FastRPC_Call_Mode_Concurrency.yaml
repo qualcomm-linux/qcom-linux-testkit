@@ -1,0 +1,31 @@
+metadata:
+  name: FastRPC_Call_Mode_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay build required (FastRPC/DSP). Overlapping FastRPC clients: WORKERS payload processes per domain x PD, all domains at once, each group; per-client verdicts, clean kernel log, remoteproc running, no leftover process. On the stock image this verifies the shipped fastrpc_test libraries per domain x PD (no call-mode selector; call-mode group coverage needs a staged payload and is an open gap; overlaps FastRPC_Runtime_Validation on the same tool, adding the kernel-log, remoteproc and lifecycle gates); SKIPs naming the missing fastrpc_test or domain"
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: Multimedia
+  requirements:
+    - PR54672
+    - PR54674
+
+params:
+  FASTRPC_TEST_BIN: ""
+  FASTRPC_TEST_SKEL_DIR: ""
+  FASTRPC_TEST_URL: ""
+  CALL_GROUPS: ""
+  DOMAIN_NAME: ""
+  FASTRPC_TEST_ARCH: ""
+  PD_MODE: "both"
+  TIMEOUT: "120"
+  WORKERS: "2"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_Call_Mode_Concurrency
+    - ./run.sh ${FASTRPC_TEST_BIN:+--bin "${FASTRPC_TEST_BIN}"} ${FASTRPC_TEST_SKEL_DIR:+--skel-dir "${FASTRPC_TEST_SKEL_DIR}"} ${FASTRPC_TEST_URL:+--url "${FASTRPC_TEST_URL}"} ${CALL_GROUPS:+--groups "${CALL_GROUPS}"} ${DOMAIN_NAME:+--domain-name "${DOMAIN_NAME}"} ${FASTRPC_TEST_ARCH:+--arch "${FASTRPC_TEST_ARCH}"} ${PD_MODE:+--pd-mode "${PD_MODE}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${WORKERS:+--workers "${WORKERS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_Call_Mode_Concurrency.res || true
