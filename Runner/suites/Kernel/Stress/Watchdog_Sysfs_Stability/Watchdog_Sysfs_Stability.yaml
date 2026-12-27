@@ -1,0 +1,21 @@
+metadata:
+  name: Watchdog_Sysfs_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Repeated read-only watchdog sysfs reads keep identical invariant attributes and valid timeout, state, timeleft and status, leak no file handles, tasks, unreclaimable slab or kernel memory, and log no new watchdog kernel errors. The device is never opened."
+  os:
+    - linux
+  scope:
+    - stability
+
+params:
+  ITERATIONS: "500"  # Read iterations over every watchdog
+  MAX_UNRECLAIM_GROWTH_KB: "4096"  # SUnreclaim growth allowed over the second half
+  MAX_KERNEL_MEM_GROWTH_KB: "16384"  # Kernel-held memory growth allowed over the second half
+  MAX_UNRECLAIM_BYTES_PER_ITERATION: "4096"  # SUnreclaim growth rate allowed per iteration
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Stress/Watchdog_Sysfs_Stability
+    - ./run.sh --iterations "${ITERATIONS}" --max-unreclaim-growth-kb "${MAX_UNRECLAIM_GROWTH_KB}" --max-kernel-mem-growth-kb "${MAX_KERNEL_MEM_GROWTH_KB}" --max-unreclaim-bytes-per-iteration "${MAX_UNRECLAIM_BYTES_PER_ITERATION}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Watchdog_Sysfs_Stability.res || true

@@ -1,0 +1,19 @@
+metadata:
+  name: Watchdog_Sysfs_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Concurrent read-only watchdog sysfs readers see identical invariant attributes and valid timeout, state, timeleft and status, finish within a bounded time and log no new watchdog kernel errors. The device is never opened."
+  os:
+    - linux
+  scope:
+    - concurrency
+
+params:
+  WORKERS: "4"
+  READS: "50"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Concurrency/Watchdog_Sysfs_Concurrency
+    - ./run.sh --workers "${WORKERS}" --reads "${READS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Watchdog_Sysfs_Concurrency.res || true
