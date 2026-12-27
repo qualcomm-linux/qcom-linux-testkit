@@ -56,6 +56,10 @@ vl_prepare() {
         test_result_finish SKIP "No unique driver-bound codec device owns a registered V4L2 node, load the iris or venus codec driver"
     fi
     log_file_with_label VIDEO-CODEC "$VL_OUT/codec-device.log"
+    # Settle the wall clock once before the first measurement: boards without an
+    # RTC step from 1970 at NTP sync. Durations use the monotonic clock.
+    ensure_reasonable_clock || true
+    wait_for_time_sync || true
     log_info "Codec device=$VL_DEVICE app=$VIDEO_APP python=$(command -v python3)"
 }
 

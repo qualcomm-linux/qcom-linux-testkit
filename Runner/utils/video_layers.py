@@ -375,7 +375,7 @@ def cmd_nals(args):
 
 def cmd_timed(args):
     cmd = args.cmd[1:] if args.cmd and args.cmd[0] == "--" else args.cmd
-    begin = time.time()
+    begin = time.monotonic()
     rc = 0
     with open(args.log, "ab") as log:
         try:
@@ -387,7 +387,7 @@ def cmd_timed(args):
         except OSError as err:
             log.write(("exec failed: %s\n" % err).encode())
             rc = 127
-    print("elapsed=%.3f rc=%d" % (time.time() - begin, rc))
+    print("elapsed=%.3f rc=%d" % (time.monotonic() - begin, rc))
     return 0
 
 
