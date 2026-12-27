@@ -1,0 +1,36 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: systemready-acs
+    description: "Report an Arm SystemReady DT ACS run, one SystemReady_ACS suite per ACS suite. Run only in the Linux of the Arm SystemReady DT ACS live image flashed with the board's firmware, after the automated ACS run; see Runner/suites/System/SystemReady_ACS/README.md. A dedicated LAVA job runs each suite as its own definition in this order."
+    os:
+        - linux
+    scope:
+        - functional
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd "$REPO_PATH/Runner/suites/System/SystemReady_ACS/SystemReady_ACS_Compliance_Validation" && ./run.sh || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh SystemReady_ACS_Compliance_Validation_cases.res || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh SystemReady_ACS_Compliance_Validation.res || true
+        - cd "$REPO_PATH/Runner/suites/System/SystemReady_ACS/SystemReady_ACS_SCT_Validation" && ./run.sh || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh SystemReady_ACS_SCT_Validation_cases.res || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh SystemReady_ACS_SCT_Validation.res || true
+        - cd "$REPO_PATH/Runner/suites/System/SystemReady_ACS/SystemReady_ACS_BSA_Validation" && ./run.sh || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh SystemReady_ACS_BSA_Validation_cases.res || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh SystemReady_ACS_BSA_Validation.res || true
+        - cd "$REPO_PATH/Runner/suites/System/SystemReady_ACS/SystemReady_ACS_FWTS_Validation" && ./run.sh || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh SystemReady_ACS_FWTS_Validation_cases.res || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh SystemReady_ACS_FWTS_Validation.res || true
+        - cd "$REPO_PATH/Runner/suites/System/SystemReady_ACS/SystemReady_ACS_DT_Validation" && ./run.sh || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh SystemReady_ACS_DT_Validation_cases.res || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh SystemReady_ACS_DT_Validation.res || true
+        - cd "$REPO_PATH/Runner/suites/System/SystemReady_ACS/SystemReady_ACS_Standalone_Validation" && ./run.sh || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh SystemReady_ACS_Standalone_Validation_cases.res || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh SystemReady_ACS_Standalone_Validation.res || true
+        - cd "$REPO_PATH/Runner/suites/System/SystemReady_ACS/SystemReady_ACS_PFDI_Validation" && ./run.sh || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh SystemReady_ACS_PFDI_Validation_cases.res || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh SystemReady_ACS_PFDI_Validation.res || true
+        - cd "$REPO_PATH/Runner/suites/System/SystemReady_ACS/SystemReady_ACS_PostScript_Validation" && ./run.sh || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh SystemReady_ACS_PostScript_Validation_cases.res || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh SystemReady_ACS_PostScript_Validation.res || true
