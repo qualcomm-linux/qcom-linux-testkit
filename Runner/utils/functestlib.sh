@@ -23611,6 +23611,94 @@ cpu_load_stop() {
     CPU_LOAD_PIDS=""
 }
 
+# cpu_rt_stall_start <seconds> <priority>
+# Starve every task below SCHED_FIFO <priority> on all online CPUs
+# (get_online_cpus) for at most <seconds>. Saves kernel.sched_rt_runtime_us
+# in CPU_RT_STALL_SAVED and sets it to -1, so RT throttling gives no time
+# back to other tasks, raises the calling shell to SCHED_FIFO <priority> + 1
+# so the loops it starts do not starve it, then starts one SCHED_FIFO
+# <priority> busy loop pinned to each online CPU with chrt and taskset. Each
+# loop ends by itself once /proc/uptime passes the deadline; boot time is
+# never stepped by NTP, so a stall nobody stops still ends. The loop PIDs go
+# in CPU_RT_STALL_PIDS, the CPUs in CPU_RT_STALL_CPUS. Stop with
+# cpu_rt_stall_stop, which also restores the runtime limit and the shell's
+# policy. Returns 2 when chrt or taskset is missing or <seconds>/<priority>
+# are invalid (1..98), 1 when the limit cannot be set or a loop did not
+# start, after stopping what started.
+# shellcheck disable=SC2034,SC2317 # CPU_RT_STALL_* are output for the caller.
+cpu_rt_stall_start() {
+    CPU_RT_STALL_PIDS=""
+    CPU_RT_STALL_CPUS=""
+    CPU_RT_STALL_SAVED=""
+    CPU_RT_STALL_REASON=""
+    if ! is_unsigned_number "$1" || [ "$1" -eq 0 ] || ! is_unsigned_number "$2" || [ "$2" -lt 1 ] || [ "$2" -gt 98 ]; then
+        CPU_RT_STALL_REASON="invalid duration '$1' or priority '$2' (1..98)"
+        return 2
+    fi
+    for crss_tool in chrt taskset; do
+        command -v "$crss_tool" >/dev/null 2>&1 && continue
+        CPU_RT_STALL_REASON="$crss_tool is not installed"
+        return 2
+    done
+    crss_rt=/proc/sys/kernel/sched_rt_runtime_us
+    CPU_RT_STALL_SAVED=$(kernel_attribute_value "$crss_rt" 2>/dev/null) || CPU_RT_STALL_SAVED=""
+    if [ -z "$CPU_RT_STALL_SAVED" ] || ! sysfs_attr_write "$crss_rt" -1 /dev/null ||
+       [ "$(kernel_attribute_value "$crss_rt" 2>/dev/null)" != -1 ]; then
+        CPU_RT_STALL_REASON="kernel.sched_rt_runtime_us could not be set to -1 (it is '$(kernel_attribute_value "$crss_rt" 2>/dev/null)')"
+        cpu_rt_stall_stop
+        return 1
+    fi
+    if ! chrt -f -p "$(($2 + 1))" "$$" >/dev/null 2>&1; then
+        CPU_RT_STALL_REASON="chrt could not raise the controlling shell $$ to SCHED_FIFO $(($2 + 1))"
+        cpu_rt_stall_stop
+        return 1
+    fi
+    crss_up=$(awk '{ printf "%d\n", $1 }' /proc/uptime 2>/dev/null) || crss_up=0
+    crss_end=$((crss_up + $1))
+    for crss_cpu in $(get_online_cpus); do
+        # shellcheck disable=SC2016 # Expanded by the loop shell.
+        chrt -f "$2" taskset -c "$crss_cpu" sh -c '
+            while read -r up _ </proc/uptime && [ "${up%%.*}" -lt "$1" ]; do :; done
+        ' rt-stall "$crss_end" >/dev/null 2>&1 &
+        CPU_RT_STALL_PIDS="${CPU_RT_STALL_PIDS:+$CPU_RT_STALL_PIDS }$!"
+        CPU_RT_STALL_CPUS="${CPU_RT_STALL_CPUS:+$CPU_RT_STALL_CPUS,}$crss_cpu"
+    done
+    sleep 1
+    for crss_pid in $CPU_RT_STALL_PIDS; do
+        kill -0 "$crss_pid" 2>/dev/null && continue
+        CPU_RT_STALL_REASON="the SCHED_FIFO loop $crss_pid exited at once (CPUs $CPU_RT_STALL_CPUS)"
+        cpu_rt_stall_stop
+        return 1
+    done
+    [ -n "$CPU_RT_STALL_PIDS" ] || {
+        CPU_RT_STALL_REASON="no online CPU was found"
+        cpu_rt_stall_stop
+        return 1
+    }
+    return 0
+}
+
+# cpu_rt_stall_stop
+# Stop and reap the cpu_rt_stall_start loops, restore
+# kernel.sched_rt_runtime_us and return the calling shell to SCHED_OTHER.
+# Safe to call twice. Returns 1 when the runtime limit could not be
+# restored.
+# shellcheck disable=SC2317
+cpu_rt_stall_stop() {
+    for crsp_pid in ${CPU_RT_STALL_PIDS:-}; do
+        kill "$crsp_pid" 2>/dev/null || true
+        wait "$crsp_pid" 2>/dev/null || true
+    done
+    CPU_RT_STALL_PIDS=""
+    chrt -o -p 0 "$$" >/dev/null 2>&1 || true
+    [ -n "${CPU_RT_STALL_SAVED:-}" ] || return 0
+    crsp_rt=/proc/sys/kernel/sched_rt_runtime_us
+    sysfs_attr_write "$crsp_rt" "$CPU_RT_STALL_SAVED" /dev/null || true
+    [ "$(kernel_attribute_value "$crsp_rt" 2>/dev/null)" = "$CPU_RT_STALL_SAVED" ] || return 1
+    CPU_RT_STALL_SAVED=""
+    return 0
+}
+
 # block_read_load_start <device-node> <sysfs-block-dir>
 # Start one background reader that keeps the device's DMA path busy until
 # block_read_load_stop: after a 1 MiB probe read, dd reads 4 MiB at offsets
