@@ -1,0 +1,27 @@
+metadata:
+  name: Diag_Mdlog_Under_Load_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Stability: diag_mdlog logs repeated test_diag -s 2 runs (paced below the rate it writes, with a 2 s per iteration pause after each run, at nice -10) for DURATION seconds under CPU, memory and storage load (stress-ng, else the functestlib shell workers); the output must grow in every WINDOW_SECONDS window, with any window without growth listed as a gap, after a baseline without load. Config 2/overlay image only: libdiag-bin (diag_mdlog, test_diag, diag_klog, diag_dci_sample) and diag-router are installed only by qcom-multimedia-proprietary-image (CORE_IMAGE_BASE_INSTALL), so dispatch with image_type=overlay; the base image SKIPs."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: System/Logging
+  requirements:
+    - PR45507
+
+params:
+  DURATION: "120"
+  WINDOW_SECONDS: "10"
+  BASELINE_WINDOWS: "3"
+  TRAFFIC_ITERATIONS: "1"
+  STOP_TIMEOUT: "10"
+  KEEP_LOGS: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Logging/Diag_Mdlog_Under_Load_Stability
+    - ./run.sh ${DURATION:+--duration "${DURATION}"} ${WINDOW_SECONDS:+--window-seconds "${WINDOW_SECONDS}"} ${BASELINE_WINDOWS:+--baseline-windows "${BASELINE_WINDOWS}"} ${TRAFFIC_ITERATIONS:+--traffic-iterations "${TRAFFIC_ITERATIONS}"} ${STOP_TIMEOUT:+--stop-timeout "${STOP_TIMEOUT}"} ${KEEP_LOGS:+--keep-logs "${KEEP_LOGS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Diag_Mdlog_Under_Load_Stability.res
