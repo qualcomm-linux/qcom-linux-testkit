@@ -204,8 +204,17 @@ vl_case() (
         log_skip "[$vc_tag] $(cat "$vc_msg")"
         exit 3
     fi
-    [ "$vc_nrc" -eq 0 ] ||
+    if [ "$vc_nrc" -ne 0 ]; then
+        case "$vc_plan" in
+            *,*)
+                # A dynamic plan: show whether the app sent the layer change.
+                log_info "[$vc_tag] encoder app dynamic control lines (setDynamicControls, layer controls):"
+                grep -E 'setDynamicControls|[Hh]ierarchical|HIER' "$vc_log" | head -n 12 | cut -c1-200 |
+                    sed 's/^/    /' | awk 'NF { print; n++ } END { if (!n) print "    (none logged)" }'
+                ;;
+        esac
         vc_fail "stream check failed plan=$vc_plan: $(grep '^FAIL' "$VL_OUT/$vc_tag.nals" | head -n 2 | tr '\n' ';')"
+    fi
     [ -s "$vc_base_file" ] || vc_fail "base layer extraction produced no file"
     # Base layer decode: hardware decoder with the staged decoder config.
     vc_dec_out="$VL_OUT/$vc_tag.base.yuv"
