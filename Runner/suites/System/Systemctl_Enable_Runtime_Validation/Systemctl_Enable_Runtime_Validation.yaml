@@ -1,0 +1,26 @@
+metadata:
+  name: Systemctl_Enable_Runtime_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional: enable --runtime and disable --runtime of a test unit. Checks is-enabled=enabled-runtime, the link under /run/systemd/system only, and its removal. Base image, root."
+  maintainer:
+    - "Qualcomm Linux Testkit"
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR69536
+
+params:
+  CTL_TIMEOUT: 20 # deadline of every systemctl call in seconds
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/Systemctl_Enable_Runtime_Validation"
+    - ./run.sh --ctl-timeout "${CTL_TIMEOUT}" || true
+    - grep -Eq '^Systemctl_Enable_Runtime_Validation (PASS|FAIL|SKIP)$' Systemctl_Enable_Runtime_Validation.res
+    - cat Systemctl_Enable_Runtime_Validation.res
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" Systemctl_Enable_Runtime_Validation.res --expected-testcase-id Systemctl_Enable_Runtime_Validation'
