@@ -1,0 +1,36 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+metadata:
+  name: Strace_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Stability of strace: repeated traced runs (token verification and exit status) and attach/detach cycles for a bounded number of iterations or duration, checking every iteration plus descriptor count, stray strace processes and sleeper health across the run. Base build (strace ships in packagegroup-qcom-utilities-debug-utils, part of qcom-console-image)."
+  maintainer:
+    - "Qualcomm Linux Testkit"
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: System
+  requirements:
+    - PR77283
+
+params:
+  REQUIRE_STRACE: "true"  # fail instead of skip when strace is absent
+  ITERATIONS: "40"  # traced run iterations
+  DURATION: "0"  # seconds to keep iterating (0 uses only --iterations); first limit reached ends the run
+  ATTACH_CYCLES: "5"  # attach/detach cycles after the run loop (needs attach permission)
+  CASE_TIMEOUT: "30"  # bound in seconds for each traced command
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/Strace_Stability"
+    - rm -f Strace_Stability.res
+    - chmod +x ./run.sh
+    - ./run.sh --require-strace "${REQUIRE_STRACE}" --iterations "${ITERATIONS}" --duration "${DURATION}" --attach-cycles "${ATTACH_CYCLES}" --timeout "${CASE_TIMEOUT}" || true
+    - grep -Eq '^Strace_Stability (PASS|FAIL|SKIP)$' Strace_Stability.res
+    - cat Strace_Stability.res
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" Strace_Stability.res --strict --expected-testcase-id Strace_Stability'
+    - if grep -Eq '^Strace_Stability FAIL$' Strace_Stability.res; then lava-test-raise 'Strace_Stability failed'; fi
