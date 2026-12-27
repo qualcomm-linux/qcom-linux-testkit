@@ -125,12 +125,19 @@ if ! check_dependencies "$GSTBIN" "$GSTINSPECT" awk grep sed; then
 fi
 OUT_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") ||
     test_result_finish FAIL "cannot create the evidence directory under $PWD/results/$TESTNAME"
+vdrc_evidence_init "$OUT_DIR"
 STACK=$(vdrc_detect_stack "$STACK")
 log_info "Test: $TESTNAME stack=$STACK evidence=$OUT_DIR"
 vdrc_kernel_begin
 
 if [ -z "$CODEC" ]; then
-    CODEC=$(vdrc_pick_codec "$CODECS") || test_result_finish SKIP "no H.264 or HEVC hardware decoder"
+    CODEC=$(vdrc_pick_codec "$CODECS")
+    pick_rc=$?
+    if [ "$pick_rc" -eq 2 ]; then
+        test_result_finish FAIL "hardware video decoder present but unusable (codec evidence above)"
+    elif [ "$pick_rc" -ne 0 ]; then
+        test_result_finish SKIP "no H.264 or HEVC hardware decoder"
+    fi
 fi
 STREAM_DIR="$OUT_DIR/streams"
 mkdir -p "$STREAM_DIR"

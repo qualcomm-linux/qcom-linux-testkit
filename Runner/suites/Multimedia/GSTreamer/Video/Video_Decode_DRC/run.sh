@@ -123,6 +123,7 @@ if ! check_dependencies "$GSTBIN" "$GSTINSPECT" awk grep sed; then
 fi
 OUT_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") ||
     test_result_finish FAIL "cannot create the evidence directory under $PWD/results/$TESTNAME"
+vdrc_evidence_init "$OUT_DIR"
 STACK=$(vdrc_detect_stack "$STACK")
 log_info "Test: $TESTNAME stack=$STACK evidence=$OUT_DIR"
 vdrc_kernel_begin

@@ -87,6 +87,28 @@ vdrc_detect_stack() {
     printf '%s\n' upstream
 }
 
+# vdrc_evidence_init <out-dir>: keep the codec kernel log snapshot under the
+# run's evidence directory. With it, a missing decoder element next to a codec
+# driver fault (gstreamer_refine_codec_probe) is a broken codec, not a SKIP.
+vdrc_evidence_init() {
+    GST_CODEC_DMESG_DIR="$1/codec-dmesg"
+    export GST_CODEC_DMESG_DIR
+}
+
+# vdrc_codec_evidence: print the video nodes and the codec driver's latest
+# kernel lines to stderr (the LAVA console), for a codec that is present but
+# unusable. Callers resolve codecs inside command substitution, so nothing may
+# reach stdout.
+vdrc_codec_evidence() {
+    vce_nodes=""
+    for vce_n in /dev/video*; do
+        [ -e "$vce_n" ] && vce_nodes="$vce_nodes $vce_n"
+    done
+    log_info "codec evidence: video nodes:${vce_nodes:- none}" >&2
+    log_info "codec evidence: last codec driver kernel lines:" >&2
+    get_kernel_log 2>/dev/null | grep -E "$GST_CODEC_MODULE_RE" | tail -n 20 | cut -c 1-300 >&2
+}
+
 # vdrc_codec_ready <codec>: set VDRC_DEC. Returns 0 when the decoder is usable,
 # 1 when it is absent (SKIP) and 2 when its probe shows a broken codec (FAIL).
 # VDRC_REASON carries the sentence for the record.
@@ -102,6 +124,16 @@ vdrc_codec_ready() {
     fi
     if gstreamer_probe_unhealthy "$vcr_rc"; then
         VDRC_REASON="$vcr_elem unusable: $(gstreamer_probe_reason "$vcr_rc")"
+        vdrc_codec_evidence
+        return 2
+    fi
+    # Every iris and venus generation decodes H.264, so a bound codec driver
+    # with no v4l2h264dec is a codec that failed to come up, never an absent
+    # feature (for example a failed runtime suspend at boot).
+    if [ "$1" = h264 ] && command -v video_runtime_stack_status >/dev/null 2>&1 &&
+        vcr_stack=$(video_runtime_stack_status); then
+        VDRC_REASON="$vcr_elem is not registered although the $vcr_stack codec driver is bound to a video node: the codec is unusable"
+        vdrc_codec_evidence
         return 2
     fi
     VDRC_REASON="$vcr_elem is not registered (no $1 hardware decoder)"
@@ -475,17 +507,26 @@ vdrc_case() {
 }
 
 # vdrc_pick_codec <comma-list>: print the first H.264/HEVC codec of the list
-# that has a decoder (and encoder) here. Returns 1 when none has.
+# that has a decoder (and encoder) here. Returns 1 when none has, and 2 when a
+# codec is present but unusable (its reason goes to stderr; run in a subshell,
+# VDRC_REASON does not reach the caller).
 vdrc_pick_codec() {
+    vpc_rc=1
     for vpc_c in $(printf '%s' "$1" | tr ',' ' '); do
         vdrc_codec_valid "$vpc_c" || continue
         [ "$vpc_c" != vp9 ] || continue
-        if vdrc_codec_ready "$vpc_c"; then
+        vdrc_codec_ready "$vpc_c"
+        vpc_r=$?
+        if [ "$vpc_r" -eq 0 ]; then
             printf '%s\n' "$vpc_c"
             return 0
         fi
+        if [ "$vpc_r" -eq 2 ]; then
+            log_warn "$VDRC_REASON" >&2
+            vpc_rc=2
+        fi
     done
-    return 1
+    return "$vpc_rc"
 }
 
 # vdrc_kernel_begin: open the kernel log window of the test. Call before the
