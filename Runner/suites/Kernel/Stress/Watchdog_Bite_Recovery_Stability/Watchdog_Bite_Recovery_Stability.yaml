@@ -1,0 +1,35 @@
+metadata:
+  name: Watchdog_Bite_Recovery_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "DESTRUCTIVE: run only in a fresh_boot job on a board reserved for destructive tests. CYCLES (default 5) APPS watchdog bites in a row, each from a sysrq panic with download_mode and kdump off and kernel.panic=0. Every next boot must report WDIOF_CARDRESET and bring every remote processor that ran before back with its rpmsg channels, QRTR services and FastRPC nodes, with no new remoteproc/PIL/SCM failure and no newly failed unit, and from cycle 2 on nothing may be lost against cycle 1's baseline and the watchdog must keep cycle 1's state. The arm phase arms cycle 1; run the verify phase after every reset, CYCLES times: each verify judges its cycle and arms the next. Needs a boot with qcom_scm.download_mode=0 (SDI disabled), else the arm phase SKIPs unless ALLOW_SDI=1."
+  os:
+    - linux
+  scope:
+    - functional
+  level: stability
+  area: Kernel/Stress
+
+testkit:
+  reboot:
+    mode: warm
+    minutes: 15
+    cycles: CYCLES
+
+params:
+  PHASE: "arm"
+  STATE_DIR: null
+  CYCLES: "5"  # Watchdog bites in a row (1..20); run the verify phase after each
+  DELAY: "15"  # Seconds the trigger step waits before the panic
+  WATCHDOG: "auto"  # auto, or the watchdogN to bite
+  FEEDER_SECONDS: "30"  # RuntimeWatchdogSec set for an armed boot when systemd does not feed the watchdog
+  ALLOW_SDI: "0"  # 1 bites even when SDI stays enabled and the target may stay in RAM dump mode
+  RECOVERY_TIMEOUT: "180"  # Seconds each verify waits for the subsystems
+  FALLBACK_REBOOT: "1"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Stress/Watchdog_Bite_Recovery_Stability
+    - ./run.sh --phase "${PHASE}" --cycles "${CYCLES}" ${STATE_DIR:+--state-dir "${STATE_DIR}"} --delay "${DELAY}" --watchdog "${WATCHDOG}" --feeder-seconds "${FEEDER_SECONDS}" --allow-sdi "${ALLOW_SDI}" --recovery-timeout "${RECOVERY_TIMEOUT}" --fallback-reboot "${FALLBACK_REBOOT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Watchdog_Bite_Recovery_Stability.res || true
+    - ./run.sh --phase trigger ${STATE_DIR:+--state-dir "${STATE_DIR}"} || true
