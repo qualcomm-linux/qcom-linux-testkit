@@ -53,3 +53,14 @@ left as SKIP with its name, so the job ends with a verdict instead of a
 timeout. Select fewer `--sequences` or raise `--budget` for a full run.
 VP9 needs resize clips under `VIDEO_CLIP_PATH` (empty by default, as in the
 sibling Video suites); without them the VP9 case SKIPs and says so.
+
+## Image applicability
+
+The codec driver behind the GStreamer `v4l2*dec` elements depends on the image, from meta-qcom packaging:
+
+| Image | Packaging | V4L2 codec driver |
+| --- | --- | --- |
+| base, `qcom-multimedia-image` | meta-qcom-distro `recipes-products/images/qcom-multimedia-image.bb` (`require qcom-console-image.bb`), no video module package | in-kernel `qcom-iris` (linux-qcom), `venus` on qrb2210 |
+| overlay, `qcom-multimedia-proprietary-image` | `qcom-multimedia-proprietary-image.bb` (`require qcom-multimedia-image.bb`, `CORE_IMAGE_BASE_INSTALL += iris-video-dlkm`), meta-qcom `recipes-kernel/iris-video-module/iris-video-dlkm_1.0.29.bb` | out-of-tree `iris_vidc` on qcm6490, qcs9100, qcs8300 and glymur (`ALTERNATIVE_PRIORITY_${PN}-bl-vidc:<machine> = "50"` blacklists the in-kernel driver), in-kernel `qcom-iris` on every other machine (`-bl-vidc` priority 150) |
+
+Both images ship a codec driver, so the suite applies to both, and LAVA runs it on `image_type=both`. Both images install `gstreamer1.0-plugins-good` (`v4l2h264dec`, `v4l2h265dec`, `v4l2vp9dec`) and `gstreamer1.0-plugins-bad` (`fakevideosink`) through `qcom-multimedia-image.bb` `CORE_IMAGE_BASE_INSTALL`. The debug and RT images are not part of the multimedia validation matrix.
