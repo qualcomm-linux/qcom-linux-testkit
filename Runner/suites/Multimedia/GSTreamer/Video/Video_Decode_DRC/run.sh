@@ -132,14 +132,14 @@ log_info "codecs=$CODECS frames=$FRAMES timeout=${TIMEOUT}s sequences: $SEQUENCE
 STREAM_DIR="$OUT_DIR/streams"
 mkdir -p "$STREAM_DIR"
 ran=0
-T_START=$(date +%s)
+T_START=$(get_monotonic_seconds)
 
 for codec in $(printf '%s' "$CODECS" | tr ',' ' '); do
     if [ "$codec" = vp9 ]; then
         continue
     fi
     for seq in $SEQUENCES; do
-        if [ $(($(date +%s) - T_START)) -ge "$BUDGET" ]; then
+        if [ $(($(get_monotonic_seconds) - T_START)) -ge "$BUDGET" ]; then
             test_result_record SKIP "$codec $seq: time budget of ${BUDGET}s used up, case not started (raise --budget or select fewer --sequences)"
             continue
         fi

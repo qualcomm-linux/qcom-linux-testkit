@@ -191,8 +191,8 @@ run_round() {
         rr_front=$(vdrc_front "$rr_codec" "$STREAM_DIR/${rr_codec}_${rr_seq}_${FRAMES}.bin" "$PACE_FPS")
         rr_log="$OUT_DIR/${rr_name}_s${rr_i}_${rr_codec}_${rr_seq}.log"
         (
-            rr_dl=$(( $(date +%s) + 300 ))
-            while [ ! -f "$rr_go" ] && [ "$(date +%s)" -lt "$rr_dl" ]; do
+            rr_dl=$(( $(get_monotonic_seconds) + 300 ))
+            while [ ! -f "$rr_go" ] && [ "$(get_monotonic_seconds)" -lt "$rr_dl" ]; do
                 sleep 0.05 2>/dev/null || sleep 1
             done
             rr_t0=$(vdrc_now_cs)

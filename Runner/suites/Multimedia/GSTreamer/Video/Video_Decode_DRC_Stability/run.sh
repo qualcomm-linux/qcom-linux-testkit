@@ -155,7 +155,7 @@ BASE=""
 log_info "start $snap0 gst-launch processes=$procs0"
 log_info "codec=$CODEC sequence=$SEQUENCE iterations=$ITERATIONS duration=${DURATION}s frames=$FRAMES"
 
-start=$(date +%s)
+start=$(get_monotonic_seconds)
 i=0
 bad=0
 while :; do
@@ -176,7 +176,7 @@ while :; do
         break
     fi
     if [ "$DURATION" -gt 0 ]; then
-        [ $(($(date +%s) - start)) -lt "$DURATION" ] || break
+        [ $(($(get_monotonic_seconds) - start)) -lt "$DURATION" ] || break
     elif [ "$i" -ge "$ITERATIONS" ]; then
         break
     fi
