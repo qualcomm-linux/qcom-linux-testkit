@@ -1,0 +1,27 @@
+metadata:
+  name: CoreSight-ETM-Hotplug-Trace
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of CoreSight ETM/ETE tracing across CPU hotplug: enable a sink and the source of each hot-pluggable CPU, offline and online that CPU CYCLES times, and check on every cycle that the source is enabled again, reports a valid trace ID and a capture holds framed trace for it, with no kernel fault. A baseline capture before the first hotplug must hold the CPU's trace (another reachable sink is tried, and each sink without it FAILs), otherwise the CPU is not cycled. Requires the debug build (distro=debug). Hot-plugs CPUs and restores them."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/DEBUG
+  requirements:
+    - PR40244
+    - PR40253
+
+params:
+  CYCLES: "3"
+  CPUS: ""
+  MAX_SECONDS: "900"
+  CONCURRENT: "0"
+  SINK: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/CoreSight-ETM-Hotplug-Trace
+    - ./run.sh --cycles "${CYCLES}" --concurrent "${CONCURRENT}" --max-seconds "${MAX_SECONDS}" ${CPUS:+--cpus "${CPUS}"} ${SINK:+--sink "${SINK}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CoreSight-ETM-Hotplug-Trace.res || true
