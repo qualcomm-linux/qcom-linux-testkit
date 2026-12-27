@@ -1,0 +1,35 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+metadata:
+  name: Strace_Attach_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional validation of strace -p: attach to a test-owned sleep loop, require a (clock_)nanosleep record within the attach window with TracerPid pointing at strace, then detach cleanly (TracerPid 0, process alive and not stopped), repeated for several cycles. Base build (strace ships in packagegroup-qcom-utilities-debug-utils, part of qcom-console-image)."
+  maintainer:
+    - "Qualcomm Linux Testkit"
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR77283
+
+params:
+  REQUIRE_STRACE: "true"  # fail instead of skip when strace is absent
+  ATTACH_WAIT_S: "5"  # seconds to see a nanosleep record after attach
+  DETACH_WAIT_S: "5"  # seconds for strace to exit after SIGTERM
+  ATTACH_CYCLES: "3"  # attach/detach cycles on the same process
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/Strace_Attach_Validation"
+    - rm -f Strace_Attach_Validation.res
+    - chmod +x ./run.sh
+    - ./run.sh --require-strace "${REQUIRE_STRACE}" --attach-wait "${ATTACH_WAIT_S}" --detach-wait "${DETACH_WAIT_S}" --cycles "${ATTACH_CYCLES}" || true
+    - grep -Eq '^Strace_Attach_Validation (PASS|FAIL|SKIP)$' Strace_Attach_Validation.res
+    - cat Strace_Attach_Validation.res
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" Strace_Attach_Validation.res --strict --expected-testcase-id Strace_Attach_Validation'
+    - if grep -Eq '^Strace_Attach_Validation FAIL$' Strace_Attach_Validation.res; then lava-test-raise 'Strace_Attach_Validation failed'; fi
