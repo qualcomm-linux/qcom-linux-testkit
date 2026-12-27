@@ -184,13 +184,13 @@ ncodec=$(printf '%s\n' "$CODECS" | awk '{ print NF }')
 base_res=$(sample_resources)
 log_info "baseline resources fds/procs/MemAvailable kB/Slab kB: $base_res size=${w}x${h} codecs=$CODECS iterations=$ITERATIONS duration=$DURATION"
 base_fds=${base_res%% *}
-start=$(date +%s)
+start=$(get_monotonic_seconds)
 iter=0
 failed=0
 printf '%s\n' "iter codec plan result fds procs MemAvailable_kB Slab_kB" >"$VL_OUT/iterations.table"
 while :; do
     if [ "$DURATION" -gt 0 ]; then
-        [ $(($(date +%s) - start)) -lt "$DURATION" ] || break
+        [ $(($(get_monotonic_seconds) - start)) -lt "$DURATION" ] || break
     else
         [ "$iter" -lt "$ITERATIONS" ] || break
     fi
