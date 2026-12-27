@@ -57,6 +57,11 @@ export VDRC_IDENT_ARGS
 TIMEOUT=240
 SEQ_A="1080p_720p"
 SEQ_B="720p_2160p"
+# Used instead of the default SEQ_B on targets whose decoder or encoder stops
+# below 2160p (the sessions still mix sizes and codecs). A sequence given with
+# --seq-a/--seq-b has no fallback.
+SEQ_A_FALLBACK=""
+SEQ_B_FALLBACK="240p_720p_1080p"
 
 usage() {
     cat <<EOF
@@ -67,7 +72,8 @@ Usage: $0 [--codecs LIST] [--sessions N] [--frames N] [--stack S]
   --codecs        Codecs the sessions rotate through (default $CODECS);
                   codecs without a decoder are left out.
   --load-workers  CPU burners of the second round, 0 disables it (default $LOAD_WORKERS).
-  --seq-a/--seq-b Sequences the sessions alternate between.
+  --seq-a/--seq-b Sequences the sessions alternate between (default $SEQ_A and
+                  $SEQ_B, or $SEQ_B_FALLBACK where the target stops below 2160p).
 EOF
 }
 
@@ -83,8 +89,8 @@ parse_args() {
                     --stack) STACK=$2 ;;
                     --load-workers) LOAD_WORKERS=$2 ;;
                     --timeout) TIMEOUT=$2 ;;
-                    --seq-a) SEQ_A=$2 ;;
-                    --seq-b) SEQ_B=$2 ;;
+                    --seq-a) SEQ_A=$2; SEQ_A_FALLBACK="" ;;
+                    --seq-b) SEQ_B=$2; SEQ_B_FALLBACK="" ;;
                 esac
                 shift 2
                 ;;
@@ -159,21 +165,20 @@ while [ "$i" -lt "$SESSIONS" ]; do
     n=$(printf '%s\n' "$usable" | wc -w)
     idx=$((i % n + 1))
     codec=$(printf '%s\n' "$usable" | awk -v n="$idx" '{ print $n }')
-    if [ $((i % 2)) -eq 0 ]; then seq="$SEQ_A"; else seq="$SEQ_B"; fi
-    vdrc_codec_ready "$codec"
-    sizes=$(vdrc_sequence_sizes "$seq")
-    if ! vdrc_sizes_fit "$(vdrc_size_limit "$VDRC_DEC")" "$sizes"; then
-        test_result_finish SKIP "session $i: $VDRC_REASON"
+    if [ $((i % 2)) -eq 0 ]; then
+        seq="$SEQ_A"; fallback="$SEQ_A_FALLBACK"
+    else
+        seq="$SEQ_B"; fallback="$SEQ_B_FALLBACK"
     fi
-    file="$STREAM_DIR/${codec}_${seq}_${FRAMES}.bin"
-    vdrc_build_stream "$codec" "$seq" "$FRAMES" "$file" "$STREAM_DIR" "$TIMEOUT"
+    vdrc_codec_ready "$codec"
+    vdrc_pick_sequence "$codec" "$seq" "$fallback" "$FRAMES" "$STREAM_DIR" "$TIMEOUT"
     brc=$?
     if [ "$brc" -eq 3 ]; then
         test_result_finish SKIP "session $i: $VDRC_REASON"
     elif [ "$brc" -ne 0 ]; then
         test_result_finish FAIL "session $i: cannot build the stream: $VDRC_REASON"
     fi
-    plan="$plan $codec:$seq"
+    plan="$plan $codec:$VDRC_SEQ"
     i=$((i + 1))
 done
 log_info "session plan:$plan"
@@ -188,7 +193,7 @@ run_round() {
         rr_codec=${rr_p%%:*}
         rr_seq=${rr_p#*:}
         vdrc_codec_ready "$rr_codec"
-        rr_front=$(vdrc_front "$rr_codec" "$STREAM_DIR/${rr_codec}_${rr_seq}_${FRAMES}.bin" "$PACE_FPS")
+        rr_front=$(vdrc_front "$rr_codec" "$(vdrc_stream_file "$STREAM_DIR" "$rr_codec" "$rr_seq" "$FRAMES")" "$PACE_FPS")
         rr_log="$OUT_DIR/${rr_name}_s${rr_i}_${rr_codec}_${rr_seq}.log"
         (
             rr_dl=$(( $(get_monotonic_seconds) + 300 ))

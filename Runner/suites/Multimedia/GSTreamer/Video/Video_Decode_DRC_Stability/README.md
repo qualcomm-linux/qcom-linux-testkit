@@ -12,7 +12,7 @@ The stream is built once, then decoded `ITERATIONS` times (or for `DURATION` sec
 
 | Option | YAML param | Default |
 |---|---|---|
-| `--sequence` | `DRC_SEQUENCE` | `1080p_2160p_1080p` |
+| `--sequence` | `DRC_SEQUENCE` (null: not passed) | `1080p_2160p_1080p`; `720p_1080p_720p` on a target whose decoder or encoder stops below 2160p (logged with the limit). A sequence you pass is used as given. |
 | `--iterations` | `ITERATIONS` | `10` |
 | `--duration` | `DURATION` | `0` (iterations) |
 | `--frames` | `DRC_FRAMES` | `30` |
@@ -23,7 +23,9 @@ The stream is built once, then decoded `ITERATIONS` times (or for `DURATION` sec
 
 ## SKIP conditions
 
-- no H.264/HEVC hardware decoder, no encoder, or a segment above the decoder size range.
+- no H.264/HEVC hardware decoder, no encoder, or a segment of the chosen sequence above the decoder or encoder size range.
+
+An encoder that does not finish building the stream within `--timeout` is a FAIL (the encoder hung), with the tail of its log and the codec driver's kernel lines on the console.
 
 ## Standalone usage
 

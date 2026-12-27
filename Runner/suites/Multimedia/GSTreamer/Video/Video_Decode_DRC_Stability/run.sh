@@ -44,6 +44,9 @@ CHECK_DEPS_RECOVER=0
 
 CODEC=""
 SEQUENCE="1080p_2160p_1080p"
+# Used instead of the default SEQUENCE on targets whose decoder or encoder
+# stops below 2160p. A sequence given with --sequence has no fallback.
+SEQUENCE_FALLBACK="720p_1080p_720p"
 ITERATIONS=10
 DURATION=0
 FRAMES=30
@@ -63,7 +66,8 @@ Usage: $0 [--codec h264|h265] [--sequence NAME] [--iterations N] [--duration SEC
   --iterations  Decodes to run (default $ITERATIONS).
   --duration    When above 0, keep decoding for this many seconds instead, at
                 least one iteration (default $DURATION).
-  --sequence    DRC sequence (default $SEQUENCE).
+  --sequence    DRC sequence (default $SEQUENCE, or $SEQUENCE_FALLBACK
+                where the target stops below 2160p).
   --codec       Codec, default the first of $CODECS with a decoder.
 EOF
 }
@@ -75,7 +79,7 @@ parse_args() {
                 [ "$#" -ge 2 ] || return 1
                 case "$1" in
                     --codec) CODEC=$2 ;;
-                    --sequence) SEQUENCE=$2 ;;
+                    --sequence) SEQUENCE=$2; SEQUENCE_FALLBACK="" ;;
                     --iterations) ITERATIONS=$2 ;;
                     --duration) DURATION=$2 ;;
                     --frames) FRAMES=$2 ;;
@@ -141,6 +145,24 @@ if [ -z "$CODEC" ]; then
 fi
 STREAM_DIR="$OUT_DIR/streams"
 mkdir -p "$STREAM_DIR"
+
+# Build the stream once, falling back from the default sequence when this
+# target cannot carry it; every iteration then decodes the same stream.
+vdrc_codec_ready "$CODEC"
+ready_rc=$?
+if [ "$ready_rc" -eq 2 ]; then
+    test_result_finish FAIL "$VDRC_REASON"
+elif [ "$ready_rc" -ne 0 ]; then
+    test_result_finish SKIP "$VDRC_REASON"
+fi
+vdrc_pick_sequence "$CODEC" "$SEQUENCE" "$SEQUENCE_FALLBACK" "$FRAMES" "$STREAM_DIR" "$TIMEOUT"
+build_rc=$?
+if [ "$build_rc" -eq 3 ]; then
+    test_result_finish SKIP "$CODEC $VDRC_SEQ: $VDRC_REASON"
+elif [ "$build_rc" -ne 0 ]; then
+    test_result_finish FAIL "$CODEC $VDRC_SEQ: cannot build the stream: $VDRC_REASON"
+fi
+SEQUENCE="$VDRC_SEQ"
 
 # Count live gst-launch processes of this shell's children.
 gst_procs() {

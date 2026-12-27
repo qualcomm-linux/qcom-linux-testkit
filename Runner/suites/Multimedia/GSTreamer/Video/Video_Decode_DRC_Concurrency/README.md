@@ -6,7 +6,7 @@ Build requirement: base and overlay builds (V4L2 stateful decoder, GStreamer wit
 
 ## What it checks
 
-`--sessions` (2 to 8) gst-launch decodes start together and are waited for individually; sessions alternate between `--seq-a` and `--seq-b` and rotate through the codecs that have a decoder. Round one runs idle, round two under `--load-workers` CPU burners (0 disables it). Every session is judged on its own log: ordered caps transitions, exact frames per segment, EOS, no error. A session that fails because the decoder refuses a second instance is a FAIL: the codec driver is expected to accept concurrent sessions. The kernel log is checked at the end.
+`--sessions` (2 to 8) gst-launch decodes start together and are waited for individually; sessions alternate between `--seq-a` and `--seq-b` (default `1080p_720p` and `720p_2160p`; on a target whose decoder or encoder stops below 2160p the default `--seq-b` becomes `240p_720p_1080p`, logged with the limit that ruled it out) and rotate through the codecs that have a decoder. Round one runs idle, round two under `--load-workers` CPU burners (0 disables it). Every session is judged on its own log: ordered caps transitions, exact frames per segment, EOS, no error. A session that fails because the decoder refuses a second instance is a FAIL: the codec driver is expected to accept concurrent sessions. The kernel log is checked at the end.
 
 Sessions are paced at 30 fps, started together on a barrier file and each records its start and end (uptime centiseconds). A round FAILs, with the intervals on the console, when the sessions share no common instant, since then concurrent DRC was not exercised.
 
