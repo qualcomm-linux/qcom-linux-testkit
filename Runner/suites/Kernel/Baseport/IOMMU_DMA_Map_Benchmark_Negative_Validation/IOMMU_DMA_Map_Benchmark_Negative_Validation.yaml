@@ -1,0 +1,24 @@
+metadata:
+  name: IOMMU_DMA_Map_Benchmark_Negative_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Negative ABI validation of the kernel DMA map benchmark ioctl (CONFIG_DMA_MAP_BENCHMARK, debug build with the driver built; a kernel without it SKIPs) on an unbound IOMMU-attached platform device bound through driver_override: after a valid call proves the node works, threads 0 and 1025, seconds 0 and 301, granule 0 and 1025, DMA direction 3, dma_trans_ns above 10 ms, an impossible NUMA node and map_mode 2 (kernels with map_mode, v7.1 on) must each fail with EINVAL, with no DMA-API error, mapping leak or IOMMU fault, and a valid call must still succeed afterwards. A kernel without CONFIG_DMA_MAP_BENCHMARK SKIPs. The device is restored on exit."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+  requirements:
+    - PR12900
+    - PR40190
+
+params:
+  SECONDS_RUN: "1"
+  DEVICE: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/IOMMU_DMA_Map_Benchmark_Negative_Validation
+    - ./run.sh --seconds "${SECONDS_RUN}" ${DEVICE:+--device "${DEVICE}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IOMMU_DMA_Map_Benchmark_Negative_Validation.res || true
