@@ -1,0 +1,26 @@
+metadata:
+  name: Watchdog_CPU_Hotplug_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Destructive, opt-in: run only on a board reserved for destructive tests, in a fresh_boot job; a failed governor switch or keepalive resets the board. Selects the noop pretimeout governor, arms the watchdog with a userspace feeder and routes the wdt_bark IRQ to the highest hot-pluggable CPU, then CYCLES times takes every hot-pluggable non-boot CPU offline and online (cpu_hotplug_cycle_once checks). After each CPU: no pretimeout event, a keepalive within two feeder periods and timeleft within timeout - 2 .. timeout. At the end one bark must still be delivered about timeout - pretimeout after the last keepalive, with the wdt_bark count rising by one. CPUs, IRQ affinity, timeout, pretimeout and governor are restored and the boot_id must be unchanged. Needs root, python3 and taskset. Base build, iq-9075-evk (lemans-evk)."
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: Kernel/Concurrency
+  requirements:
+    - PR40250
+
+params:
+  CYCLES: "3"  # Offline/online passes over the CPUs
+  TIMEOUT: "20"  # Watchdog timeout, capped to max_timeout
+  PRETIMEOUT: "10"  # Pretimeout, capped to timeout/2
+  FEED_MS: "1000"  # Keepalive period of the userspace feeder
+  RELEASE_SYSTEMD: "1"  # 1 hands a systemd RuntimeWatchdogSec hold over to the test and restores it
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Concurrency/Watchdog_CPU_Hotplug_Concurrency
+    - ./run.sh --cycles "${CYCLES}" --timeout "${TIMEOUT}" --pretimeout "${PRETIMEOUT}" --feed-ms "${FEED_MS}" --release-systemd "${RELEASE_SYSTEMD}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Watchdog_CPU_Hotplug_Concurrency.res || true
