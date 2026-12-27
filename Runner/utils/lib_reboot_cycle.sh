@@ -1025,3 +1025,541 @@ reboot_mode_unbound_reason() {
     esac
     return 0
 }
+
+# ---- Forced reboot cycles ----
+#
+# Force_Reboot suites run one or more cycles of an unclean reboot -f. arm
+# (reboot_force_arm) records the cycle and a synced payload and schedules the
+# reset; each verify (reboot_force_verify_cycle) checks the boot that followed
+# and the runner arms the next cycle until the last. A step that ends without
+# scheduling its reset while the job still expects a boot reboots in an
+# orderly way instead (reboot_cycle_finish), and a stopped run records the
+# verify steps left, so each later verify of the job reboots for the next
+# (reboot_force_unarmed). The runner sets the REBOOT_FORCE_* options, then
+# calls reboot_force_storage.
+# shellcheck disable=SC2034 # REBOOT_FORCE_* and REBOOT_CYCLE_* are shared with the runners.
+REBOOT_FORCE_PHASE=verify
+REBOOT_FORCE_TRIGGER=background
+REBOOT_FORCE_DELAY=5
+REBOOT_FORCE_BOOT_TIMEOUT=300
+REBOOT_FORCE_REQUIRE_PREV_LOG=0
+REBOOT_FORCE_PAYLOAD_KIB=1024
+REBOOT_FORCE_POLL=2
+REBOOT_FORCE_PSTORE_MOUNTED=0
+# 1 when the job still expects a boot after this step: an orderly fallback
+# reboot then follows any result that schedules no forced reset.
+REBOOT_CYCLE_RESET_EXPECTED=0
+# Verify steps the job still runs after a reset that is not issued, and the
+# step that stopped the run; reboot_cycle_finish records them.
+REBOOT_CYCLE_LEFT=""
+REBOOT_CYCLE_STOPPED=""
+REBOOT_CYCLE_OUT_DIR=""
+
+# reboot_force_storage <state-dir>
+# Initialise the cycle state in <state-dir> (reboot_state_init), which must
+# survive the reset, and set the REBOOT_FORCE_HISTORY, _PAYLOAD, _KPI_FILE,
+# _UNPROVEN, _PSTORE_AT_ARM and _FS_AT_ARM paths below it. Returns 1 with
+# REBOOT_REASON when it cannot be written or is on a RAM filesystem.
+reboot_force_storage() {
+    if ! reboot_state_init "$1"; then
+        REBOOT_REASON="No persistent cycle storage: cannot create or write $1, pass --state-dir on a persistent filesystem"
+        return 1
+    fi
+    rfs_fs=$(path_fs_type "$REBOOT_STATE_DIR" "$REBOOT_MOUNTS" || printf 'unknown\n')
+    log_info "State directory $REBOOT_STATE_DIR is on filesystem type '$rfs_fs'"
+    case "$rfs_fs" in
+        tmpfs|ramfs|devtmpfs|rootfs)
+            REBOOT_REASON="No persistent cycle storage: $REBOOT_STATE_DIR is on $rfs_fs and is lost by a reset, pass --state-dir on a persistent filesystem"
+            return 1
+            ;;
+    esac
+    REBOOT_FORCE_HISTORY="$REBOOT_STATE_DIR/history"
+    REBOOT_FORCE_PAYLOAD="$REBOOT_STATE_DIR/payload.bin"
+    REBOOT_FORCE_KPI_FILE="$REBOOT_STATE_DIR/kpi.txt"
+    REBOOT_FORCE_UNPROVEN="$REBOOT_STATE_DIR/unproven"
+    REBOOT_FORCE_PSTORE_AT_ARM="$REBOOT_STATE_DIR/pstore-at-arm.txt"
+    REBOOT_FORCE_FS_AT_ARM="$REBOOT_STATE_DIR/fs-errors-at-arm.txt"
+    return 0
+}
+
+# reboot_cycle_finish <PASS|FAIL|SKIP> [message]
+# Publish the result of a cycle step. When the job still expects a boot and no reboot -f was
+# scheduled, reboot_arm_finish schedules the orderly fallback reboot first,
+# so the next boot action of the job does not wait for a reset that never
+# comes (--fallback-reboot 0 disables it).
+reboot_cycle_finish() {
+    if [ "$REBOOT_CYCLE_RESET_EXPECTED" = 1 ]; then
+        if [ "$1" != PASS ] && [ -n "$REBOOT_CYCLE_LEFT" ]; then
+            reboot_state_set verifies_left "$REBOOT_CYCLE_LEFT" || true
+            reboot_state_set stopped_at "$REBOOT_CYCLE_STOPPED ($1)" || true
+        fi
+        rcf_log=/dev/null
+        [ -z "${REBOOT_CYCLE_OUT_DIR:-}" ] || rcf_log="$REBOOT_CYCLE_OUT_DIR/trigger.log"
+        reboot_arm_finish "$1" "${2:-}" "$rcf_log"
+    fi
+    test_result_finish "$1" "${2:-}"
+}
+
+# reboot_force_cleanup
+# Exit cleanup of a REBOOT_FORCE_PHASE step. An arm that did not schedule or record its reset clears the armed cycle,
+# so the next verify does not wait for a reset that cannot come, and removes
+# the journal mount unit and UEFI probe variable no verify will remove
+# (reboot_arm_cleanup). A verify removes the probe whatever its result.
+# A pstore mounted by this run is unmounted.
+reboot_force_cleanup() {
+    if [ "$REBOOT_FORCE_PHASE" = arm ] && [ -z "$(reboot_state_get trigger || true)" ] &&
+       [ -z "$(reboot_state_get pending || true)" ] && [ "$(reboot_state_get armed || true)" = 1 ]; then
+        reboot_state_set armed 0 || true
+        log_info "Cleanup: cleared the armed cycle because the reset was not scheduled"
+    fi
+    case "$REBOOT_FORCE_PHASE" in
+        arm) reboot_arm_cleanup "$REBOOT_CYCLE_OUT_DIR" ;;
+        verify) reboot_efi_probe_remove "$REBOOT_CYCLE_OUT_DIR" || true ;;
+    esac
+    if [ "$REBOOT_FORCE_PSTORE_MOUNTED" -eq 1 ]; then
+        umount /sys/fs/pstore 2>/dev/null || log_warn "Could not unmount the pstore mounted by this test"
+        REBOOT_FORCE_PSTORE_MOUNTED=0
+    fi
+    return 0
+}
+
+# reboot_file_sum <file>
+# Print a content checksum of <file>.
+reboot_file_sum() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" 2>/dev/null | awk '{ print $1 }'
+    else
+        cksum "$1" 2>/dev/null | awk '{ print $1 "-" $2 }'
+    fi
+}
+
+# reboot_fs_error_lines <kernel-log>
+# Print the filesystem and block error lines of a kernel log without their
+# time stamps, and block I/O lines also without device names and block
+# numbers (a LUN can enumerate under another name), so two boots compare. Journal replay and orphan
+# cleanup are expected after reboot -f and are not errors.
+reboot_fs_error_lines() {
+    grep -E 'EXT4-fs (\([^)]*\))?:? ?error|EXT4-fs.*(corrupt|inconsistent)|Remounting filesystem read-only|F2FS-fs.*(error|corrupt|inconsistent)|XFS.*(corruption|Metadata)|BTRFS (error|critical)|FAT-fs.*(error|corrupt)|SQUASHFS error|Buffer I/O error|blk_update_request: (I/O|critical)|I/O error, dev [^,]+, sector' \
+        "$1" 2>/dev/null |
+        sed -E 's/^(\[[^]]*\][[:space:]]*)+//; s/^[A-Z][a-z]{2} [ 0-9][0-9] [0-9:]{8} [^ ]+ kernel: //' |
+        sed -E '/Buffer I\/O error|blk_update_request|I\/O error, dev /{s/(dev|device) [A-Za-z0-9_]+/\1 <dev>/g; s/(block|sector) [0-9]+/\1 <n>/g}' || true
+}
+
+# reboot_force_arm <cycle> <total> <suite>
+# Record the cycle, write and sync the payload, mark the boot in a journal
+# kept across the reset (reboot_mark_boot with <suite> in the marker), and
+# schedule or record the reset as REBOOT_FORCE_TRIGGER says. Finishes the
+# result (reboot_cycle_finish) when the cycle cannot be armed.
+reboot_force_arm() {
+    rfa_cycle=$1
+    rfa_total=$2
+    reboot_state_reset || reboot_cycle_finish FAIL "Cannot write $REBOOT_STATE_FILE"
+    if ! command -v reboot >/dev/null 2>&1; then
+        reboot_cycle_finish SKIP "The reboot command is not available, so reboot -f cannot be issued"
+    fi
+    if ! yes ForceRebootValidationPayload 2>/dev/null | head -c $((PAYLOAD_KIB * 1024)) >"$REBOOT_FORCE_PAYLOAD"; then
+        reboot_cycle_finish FAIL "Cannot write the ${REBOOT_FORCE_PAYLOAD_KIB} KiB payload $REBOOT_FORCE_PAYLOAD"
+    fi
+    rfa_sum=$(reboot_file_sum "$REBOOT_FORCE_PAYLOAD")
+    reboot_mark_boot "$3" "$REBOOT_STATE_DIR"
+    case $? in
+        0) log_info "Marker $(reboot_state_get marker || true) is in the $(reboot_state_get journal || true) journal" ;;
+        1) log_warn "$REBOOT_REASON, the previous boot's log cannot be matched to this cycle" ;;
+        *) log_warn "$REBOOT_REASON; verify falls back to a pstore console record holding the marker" ;;
+    esac
+    rfa_backend=$(reboot_pstore_backend "$REBOOT_CYCLE_OUT_DIR/boot-kernel.log" || true)
+    rfa_dmesg=unknown
+    [ -z "$rfa_backend" ] || rfa_dmesg=$(reboot_pstore_dmesg_frontend "$rfa_backend")
+    log_info "pstore backend: ${rfa_backend:-none}, crash dump records: $rfa_dmesg"
+    # Filesystem error lines and the root mount mode of the armed boot: the
+    # verify phase counts only what the reset added.
+    reboot_fs_error_lines "$REBOOT_CYCLE_OUT_DIR/boot-kernel.log" >"$REBOOT_FORCE_FS_AT_ARM"
+    if [ -s "$REBOOT_FORCE_FS_AT_ARM" ]; then
+        log_file_with_label "filesystem error lines already in the armed boot (not counted after the reset)" "$REBOOT_FORCE_FS_AT_ARM" 20
+    fi
+    rfa_root=$(awk '$2 == "/" { o = $4 } END { print o }' "$REBOOT_MOUNTS" 2>/dev/null)
+    if [ "$rfa_backend" = efi_pstore ]; then
+        # efi_pstore keeps records only if the variable store keeps runtime
+        # writes across the reset; the verify phase checks this probe.
+        reboot_efi_probe_arm "$REBOOT_CYCLE_OUT_DIR" ||
+            log_warn "No UEFI variable persistence probe: $(reboot_state_get efi_probe || true)"
+    fi
+    reboot_snapshot "$REBOOT_CYCLE_OUT_DIR" || reboot_cycle_finish FAIL "Cannot record the boot state in $REBOOT_STATE_FILE"
+    reboot_pstore_list "$REBOOT_FORCE_PSTORE_AT_ARM"
+    if ! { reboot_state_set cycle "$rfa_cycle" &&
+           reboot_state_set total "$rfa_total" &&
+           reboot_state_set payload_sum "$rfa_sum" &&
+           reboot_state_set payload_kib "$REBOOT_FORCE_PAYLOAD_KIB" &&
+           reboot_state_set pstore_backend "$rfa_backend" &&
+           reboot_state_set pstore_dmesg "$rfa_dmesg" &&
+           reboot_state_set root_opts "${rfa_root:-unknown}" &&
+           reboot_state_set armed 1; }; then
+        reboot_cycle_finish FAIL "Cannot write the cycle state $REBOOT_STATE_FILE"
+    fi
+    printf '%s\n' "$(reboot_boot_id)" >>"$REBOOT_FORCE_HISTORY"
+    sync
+    log_info "Armed cycle $rfa_cycle/$rfa_total: boot_id=$(reboot_state_get pre_boot_id || true) payload_sum=$rfa_sum"
+    log_file_with_label state "$REBOOT_STATE_FILE" 40
+    case "$REBOOT_FORCE_TRIGGER" in
+        none)
+            reboot_state_set trigger "manual reboot -f" || true
+            log_info "trigger=none: run 'reboot -f' yourself, then rerun this script with --phase verify"
+            ;;
+        background)
+            # Detached, so the reset survives this shell and the YAML step end.
+            if ! reboot_schedule "$REBOOT_FORCE_DELAY" force "$REBOOT_CYCLE_OUT_DIR/trigger.log"; then
+                reboot_cycle_finish FAIL "Could not start the delayed reboot -f, setsid and nohup are unavailable"
+            fi
+            log_info "Scheduled reboot -f in ${REBOOT_FORCE_DELAY}s (pid $(reboot_state_get trigger_pid || true))"
+            ;;
+        foreground)
+            reboot_arm_pending force || reboot_cycle_finish FAIL "Cannot record the pending reboot -f in $REBOOT_STATE_FILE"
+            ;;
+    esac
+}
+
+# reboot_force_foreground_reset <message>
+# Publish PASS, then reset in the foreground (reboot_trigger_pending). Only
+# returns when the reset did not happen, with the result already published.
+reboot_force_foreground_reset() {
+    reboot_state_set arm_status PASS || true
+    test_result_finalize PASS "$1"
+    sync
+    sleep "$REBOOT_FORCE_DELAY"
+    log_info "Issuing reboot -f"
+    reboot_trigger_pending "$REBOOT_CYCLE_OUT_DIR/trigger.log"
+    log_fail "$REBOOT_REASON"
+    exit 1
+}
+
+# reboot_force_verify_cycle <cycle> <total>
+# Check one forced reset cycle and record each check: a new boot ID within
+# REBOOT_FORCE_BOOT_TIMEOUT, the synced payload intact, the state dir
+# writable, root not newly read-only, no filesystem error the armed boot did
+# not log, no pstore crash record of the armed boot, and, in the armed boot's
+# log after the marker (journal or pstore console record), no orderly stop
+# sequence and no kernel oops. Without that log the missing checks go to
+# REBOOT_FORCE_UNPROVEN, or FAIL with REBOOT_FORCE_REQUIRE_PREV_LOG=1.
+# Returns 0 when every proven check passed.
+reboot_force_verify_cycle() {
+    rfv_cycle=$1
+    rfv_total=$2
+    rfv_old=$(reboot_state_get pre_boot_id || true)
+    rfv_sum=$(reboot_state_get payload_sum || true)
+    rfv_marker=$(reboot_state_get marker || true)
+    rfv_journal=$(reboot_state_get journal || printf 'no record')
+    if [ -z "$rfv_old" ] || [ -z "$rfv_sum" ]; then
+        reboot_state_set armed 0 || true
+        test_result_record FAIL "Cycle state $REBOOT_STATE_FILE is incomplete (pre_boot_id='$rfv_old' payload_sum='$rfv_sum')"
+        log_file_with_label state "$REBOOT_STATE_FILE" 40
+        return 1
+    fi
+    # The journal mount unit of the arm phase is removed; the bind it made
+    # stays for this boot, so the armed boot's journal is still readable.
+    reboot_journal_restore || true
+
+    # 1. A new boot id within the timeout.
+    rfv_waited=0
+    rfv_now=$(reboot_boot_id)
+    while [ "$rfv_now" = "$rfv_old" ] && [ "$rfv_waited" -lt "$REBOOT_FORCE_BOOT_TIMEOUT" ]; do
+        if [ $((rfv_waited % 10)) -eq 0 ]; then
+            log_info "boot_id still $rfv_old after ${rfv_waited}s, waiting for the reset"
+        fi
+        sleep "$REBOOT_FORCE_POLL"
+        rfv_waited=$((rfv_waited + REBOOT_FORCE_POLL))
+        rfv_now=$(reboot_boot_id)
+    done
+    # The cycle is consumed once the wait is over; a verify killed by the
+    # reset during the wait leaves it armed for the next boot.
+    reboot_state_set armed 0 || true
+    if [ -z "$rfv_now" ]; then
+        test_result_record FAIL "Cannot read the boot id from /proc/sys/kernel/random/boot_id"
+        return 1
+    fi
+    if [ "$rfv_now" = "$rfv_old" ]; then
+        test_result_record FAIL "Cycle $rfv_cycle/$rfv_total: no reboot, boot_id is still $rfv_old after ${REBOOT_FORCE_BOOT_TIMEOUT}s"
+        return 1
+    fi
+    if [ -s "$REBOOT_FORCE_HISTORY" ] && grep -qxF "$rfv_now" "$REBOOT_FORCE_HISTORY"; then
+        test_result_record FAIL "Cycle $rfv_cycle/$rfv_total: boot_id $rfv_now was already used by an earlier cycle of this run"
+        return 1
+    fi
+    test_result_record PASS "Cycle $rfv_cycle/$rfv_total: boot_id changed $rfv_old -> $rfv_now, uptime $(reboot_uptime_seconds)s"
+
+    rfv_ok=0
+    # 2. Filesystem: synced payload intact, root writable, no filesystem error.
+    if [ ! -f "$REBOOT_FORCE_PAYLOAD" ]; then
+        test_result_record FAIL "Cycle $rfv_cycle/$rfv_total: payload $REBOOT_FORCE_PAYLOAD synced before the reset is missing"
+        rfv_ok=1
+    else
+        rfv_now_sum=$(reboot_file_sum "$REBOOT_FORCE_PAYLOAD")
+        if [ "$rfv_now_sum" = "$rfv_sum" ]; then
+            test_result_record PASS "Cycle $rfv_cycle/$rfv_total: payload checksum intact ($rfv_sum)"
+        else
+            test_result_record FAIL "Cycle $rfv_cycle/$rfv_total: payload checksum $rfv_now_sum, expected $rfv_sum written and synced before the reset"
+            rfv_ok=1
+        fi
+    fi
+    if printf 'probe %s\n' "$rfv_now" >"$REBOOT_STATE_DIR/probe.txt" && sync &&
+       [ "$(cat "$REBOOT_STATE_DIR/probe.txt" 2>/dev/null)" = "probe $rfv_now" ]; then
+        test_result_record PASS "Cycle $rfv_cycle/$rfv_total: $REBOOT_STATE_DIR is writable after the reset"
+    else
+        test_result_record FAIL "Cycle $rfv_cycle/$rfv_total: cannot write and read back $REBOOT_STATE_DIR/probe.txt after the reset"
+        rfv_ok=1
+    fi
+    rm -f "$REBOOT_STATE_DIR/probe.txt"
+    rfv_root_opts=$(awk '$2 == "/" { o = $4 } END { print o }' "$REBOOT_MOUNTS" 2>/dev/null)
+    rfv_root_arm=$(reboot_state_get root_opts || printf 'unknown\n')
+    case ",$rfv_root_opts," in
+        *,ro,*)
+            case ",$rfv_root_arm," in
+                *,ro,*)
+                    log_info "root mount options: $rfv_root_opts (read-only in the armed boot too, $rfv_root_arm)"
+                    ;;
+                *)
+                    test_result_record FAIL "Cycle $rfv_cycle/$rfv_total: root is mounted read-only ($rfv_root_opts) after the reset, it was '$rfv_root_arm' in the armed boot"
+                    rfv_ok=1
+                    ;;
+            esac
+            ;;
+        *)
+            log_info "root mount options: ${rfv_root_opts:-unknown} (armed boot: $rfv_root_arm)"
+            ;;
+    esac
+    kernel_boot_log_capture "$REBOOT_CYCLE_OUT_DIR/cur-kernel.log" ||
+        log_warn "The kernel log of this boot does not reach the boot banner (source ${KERNEL_BOOT_LOG_SOURCE:-none}), filesystem errors are checked in what is available"
+    # A line the armed boot logged too (an error count kept from an earlier
+    # event, a device that fails at every boot) is not caused by the reset.
+    reboot_fs_error_lines "$REBOOT_CYCLE_OUT_DIR/cur-kernel.log" >"$REBOOT_CYCLE_OUT_DIR/fs-errors-all.log"
+    if [ -f "$REBOOT_FORCE_FS_AT_ARM" ]; then
+        # Per line, only occurrences beyond the armed boot's count are new,
+        # so a new error matching a known block I/O line still counts.
+        awk 'FILENAME == ARGV[1] { base[$0]++; next } { if (++cur[$0] > base[$0]) print }' "$REBOOT_FORCE_FS_AT_ARM" "$REBOOT_CYCLE_OUT_DIR/fs-errors-all.log" >"$REBOOT_CYCLE_OUT_DIR/fs-errors.log"
+        awk 'FILENAME == ARGV[1] { base[$0]++; next } { if (++cur[$0] <= base[$0]) print }' "$REBOOT_FORCE_FS_AT_ARM" "$REBOOT_CYCLE_OUT_DIR/fs-errors-all.log" >"$REBOOT_CYCLE_OUT_DIR/fs-errors-known.log"
+        if [ -s "$REBOOT_CYCLE_OUT_DIR/fs-errors-known.log" ]; then
+            log_file_with_label "filesystem error lines the armed boot logged too (not counted)" "$REBOOT_CYCLE_OUT_DIR/fs-errors-known.log" 20
+        fi
+    else
+        log_warn "No filesystem error baseline of the armed boot ($REBOOT_FORCE_FS_AT_ARM), every error line of this boot counts"
+        cp "$REBOOT_CYCLE_OUT_DIR/fs-errors-all.log" "$REBOOT_CYCLE_OUT_DIR/fs-errors.log"
+    fi
+    grep -E 'recovering journal|orphan|mounted filesystem|recovery complete|journal replay' "$REBOOT_CYCLE_OUT_DIR/cur-kernel.log" 2>/dev/null | head -n 10 >"$REBOOT_CYCLE_OUT_DIR/fs-replay.log" || true
+    if [ -s "$REBOOT_CYCLE_OUT_DIR/fs-replay.log" ]; then
+        log_file_with_label "journal replay (expected after reboot -f)" "$REBOOT_CYCLE_OUT_DIR/fs-replay.log" 10
+    fi
+    if [ -s "$REBOOT_CYCLE_OUT_DIR/fs-errors.log" ]; then
+        log_file_with_label "filesystem errors new in this boot" "$REBOOT_CYCLE_OUT_DIR/fs-errors.log" 20
+        test_result_record FAIL "Cycle $rfv_cycle/$rfv_total: $(wc -l <"$REBOOT_CYCLE_OUT_DIR/fs-errors.log" | tr -d ' ') filesystem error lines in the new boot kernel log that the armed boot did not log, see fs-errors.log"
+        rfv_ok=1
+    else
+        test_result_record PASS "Cycle $rfv_cycle/$rfv_total: no new filesystem error in the new boot kernel log beyond journal replay"
+    fi
+
+    # 3. pstore: no crash dump of the armed boot. A crash dump record is the
+    # armed boot's when it holds the marker, also after systemd-pstore
+    # archived it under /var/lib/systemd/pstore, or when it is in
+    # /sys/fs/pstore and was not there at the arm (a dump whose kept tail no
+    # longer reaches the marker). An archive of a record that predates the
+    # arm gets a new path, so archived records count only by the marker.
+    rfv_backend=$(reboot_state_get pstore_backend || true)
+    rfv_dmesg=$(reboot_state_get pstore_dmesg || printf 'unknown\n')
+    rfv_probe=""
+    if [ "$rfv_backend" = efi_pstore ]; then
+        reboot_efi_probe_verify "$REBOOT_CYCLE_OUT_DIR"
+        case $? in
+            0) rfv_probe=kept ;;
+            1) rfv_probe="lost: $REBOOT_REASON" ;;
+            *) rfv_probe="unknown: $REBOOT_REASON" ;;
+        esac
+        log_info "UEFI variable persistence probe: $rfv_probe"
+    fi
+    : >"$REBOOT_CYCLE_OUT_DIR/pstore-crash.txt"
+    if [ -n "$rfv_marker" ]; then
+        reboot_pstore_find "$rfv_marker" dmesg >>"$REBOOT_CYCLE_OUT_DIR/pstore-crash.txt" || true
+    fi
+    reboot_pstore_records dmesg | while IFS= read -r rfv_rec; do
+        case "$rfv_rec" in
+            "${REBOOT_PSTORE_DIRS%% *}"/*) ;;
+            *) continue ;;
+        esac
+        awk -v f="$rfv_rec" '{ sub(/^[0-9]+ /, "") } $0 == f { found = 1 } END { exit !found }' "$REBOOT_FORCE_PSTORE_AT_ARM" 2>/dev/null ||
+            printf '%s\n' "$rfv_rec"
+    done >>"$REBOOT_CYCLE_OUT_DIR/pstore-crash.txt"
+    sort -u -o "$REBOOT_CYCLE_OUT_DIR/pstore-crash.txt" "$REBOOT_CYCLE_OUT_DIR/pstore-crash.txt"
+    # A dmesg record headed Shutdown, Restart, Halt or Poweroff is the dump of
+    # an orderly kernel restart (printk.always_kmsg_dump or a ramoops
+    # max_reason above panic), not a crash.
+    : >"$REBOOT_CYCLE_OUT_DIR/pstore-restart.txt"
+    while IFS= read -r rfv_rec; do
+        [ -n "$rfv_rec" ] || continue
+        if tr -d '\000' <"$rfv_rec" 2>/dev/null | head -n 3 | grep -Eq '^(Shutdown|Restart|Halt|Poweroff)#[0-9]+ Part'; then
+            printf '%s\n' "$rfv_rec" >>"$REBOOT_CYCLE_OUT_DIR/pstore-restart.txt"
+        fi
+    done <"$REBOOT_CYCLE_OUT_DIR/pstore-crash.txt"
+    if [ -s "$REBOOT_CYCLE_OUT_DIR/pstore-restart.txt" ]; then
+        log_file_with_label "pstore restart dumps (not crash records)" "$REBOOT_CYCLE_OUT_DIR/pstore-restart.txt" 20
+        awk 'FILENAME == ARGV[1] { seen[$0] = 1; next } !($0 in seen)' "$REBOOT_CYCLE_OUT_DIR/pstore-restart.txt" "$REBOOT_CYCLE_OUT_DIR/pstore-crash.txt" >"$REBOOT_CYCLE_OUT_DIR/pstore-crash.only"
+        mv -f "$REBOOT_CYCLE_OUT_DIR/pstore-crash.only" "$REBOOT_CYCLE_OUT_DIR/pstore-crash.txt"
+    fi
+    rfv_pstore_proves=0
+    if [ -s "$REBOOT_CYCLE_OUT_DIR/pstore-crash.txt" ]; then
+        log_file_with_label "pstore crash records of the armed boot" "$REBOOT_CYCLE_OUT_DIR/pstore-crash.txt" 20
+        while IFS= read -r rfv_rec; do
+            tr -d '\000' <"$rfv_rec" 2>/dev/null | head -n 40
+        done <"$REBOOT_CYCLE_OUT_DIR/pstore-crash.txt" | head -n 80
+        test_result_record FAIL "Cycle $rfv_cycle/$rfv_total: pstore holds a crash record of the armed boot ($(head -n 1 "$REBOOT_CYCLE_OUT_DIR/pstore-crash.txt")), the previous boot crashed instead of resetting cleanly"
+        rfv_ok=1
+    elif [ -z "$rfv_backend" ]; then
+        log_info "No pstore backend was registered in the armed boot, crash records were not checked"
+    elif [ "${rfv_dmesg%%:*}" = no ]; then
+        log_info "The $rfv_backend pstore backend keeps no crash dump records (${rfv_dmesg#no: }), so its holding none does not show the absence of an oops"
+    elif [ "$rfv_backend" != efi_pstore ] || [ "$rfv_probe" = kept ]; then
+        rfv_pstore_proves=1
+        test_result_record PASS "Cycle $rfv_cycle/$rfv_total: the $rfv_backend persistent store, which keeps oops and panic dumps, holds no crash record of the armed boot"
+    else
+        log_warn "The efi_pstore store holds no crash record of the armed boot, but that does not show the absence of an oops: whether the UEFI variable store keeps runtime writes across a reset is ${rfv_probe%%:*} (${rfv_probe#*: })"
+    fi
+
+    # 4. The armed boot's log after the marker: no orderly stop, no oops.
+    : >"$REBOOT_CYCLE_OUT_DIR/prev-boot.log"
+    rfv_src=""
+    rfv_off=""
+    if [ -n "$rfv_marker" ] && rfv_off=$(reboot_marker_boot_log "$rfv_marker" "$REBOOT_CYCLE_OUT_DIR/prev-kernel.log"); then
+        # The whole journal of that boot carries the service manager's stop
+        # jobs as well; its kernel part alone is the fallback.
+        journalctl -b "-$rfv_off" --no-pager -o short-monotonic >"$REBOOT_CYCLE_OUT_DIR/prev-journal.log" 2>/dev/null || true
+        if ! grep -qF -- "$rfv_marker" "$REBOOT_CYCLE_OUT_DIR/prev-journal.log" 2>/dev/null; then
+            cp "$REBOOT_CYCLE_OUT_DIR/prev-kernel.log" "$REBOOT_CYCLE_OUT_DIR/prev-journal.log"
+        fi
+        awk -v m="$rfv_marker" 'found { print } index($0, m) { found = 1 }' \
+            "$REBOOT_CYCLE_OUT_DIR/prev-journal.log" >"$REBOOT_CYCLE_OUT_DIR/prev-boot.log"
+        rfv_src="journal, boot -$rfv_off"
+        if [ "$rfv_off" -gt 1 ]; then
+            log_warn "Linux booted $((rfv_off - 1)) more time(s) between the armed boot and this one"
+        fi
+    elif [ -n "$rfv_marker" ] && rfv_recs=$(reboot_pstore_find "$rfv_marker" console); then
+        # A console record holds the kernel log only: systemd-shutdown and
+        # oops lines are there, the service manager's stop jobs are not.
+        rfv_src="pstore console"
+        while IFS= read -r rfv_rec; do
+            [ -n "$rfv_rec" ] || continue
+            tr -d '\000' <"$rfv_rec" 2>/dev/null |
+                awk -v m="$rfv_marker" 'found { print } index($0, m) { found = 1 }' >>"$REBOOT_CYCLE_OUT_DIR/prev-boot.log"
+            rfv_src="$rfv_src $rfv_rec"
+        done <<EOF
+$rfv_recs
+EOF
+    fi
+    if [ -n "$rfv_src" ]; then
+        rfv_lines=$(awk 'END { print NR }' "$REBOOT_CYCLE_OUT_DIR/prev-boot.log")
+        log_info "Previous boot log after the marker: $rfv_lines lines from $rfv_src"
+        tail -n 15 "$REBOOT_CYCLE_OUT_DIR/prev-boot.log" >"$REBOOT_CYCLE_OUT_DIR/prev-tail.log"
+        log_file_with_label "previous boot, last lines" "$REBOOT_CYCLE_OUT_DIR/prev-tail.log" 15
+        grep -E 'systemd-shutdown|Reached target.*(Shutdown|Final Step|Reboot|Power-Off)|Sending SIG(TERM|KILL) to remaining processes|Starting (Reboot|Power-Off|System Reboot)|systemd\[1\]: Shutting down' \
+            "$REBOOT_CYCLE_OUT_DIR/prev-boot.log" >"$REBOOT_CYCLE_OUT_DIR/prev-orderly.log" 2>/dev/null || true
+        if [ -s "$REBOOT_CYCLE_OUT_DIR/prev-orderly.log" ]; then
+            log_file_with_label "orderly stop sequence in the previous boot" "$REBOOT_CYCLE_OUT_DIR/prev-orderly.log" 20
+            test_result_record FAIL "Cycle $rfv_cycle/$rfv_total: the previous boot log ($rfv_src) shows an orderly stop sequence after the marker, so reboot -f did not skip service shutdown"
+            rfv_ok=1
+        else
+            test_result_record PASS "Cycle $rfv_cycle/$rfv_total: no orderly stop sequence after the marker in the previous boot log ($rfv_src, $rfv_lines lines)"
+        fi
+        grep -E 'Internal error: Oops|Unable to handle kernel|Kernel panic - not syncing|Oops: |BUG: (kernel NULL|unable to handle)' \
+            "$REBOOT_CYCLE_OUT_DIR/prev-boot.log" >"$REBOOT_CYCLE_OUT_DIR/prev-oops.log" 2>/dev/null || true
+        if [ -s "$REBOOT_CYCLE_OUT_DIR/prev-oops.log" ]; then
+            log_file_with_label "kernel oops in the previous boot" "$REBOOT_CYCLE_OUT_DIR/prev-oops.log" 30
+            test_result_record FAIL "Cycle $rfv_cycle/$rfv_total: kernel oops or panic after the marker in the previous boot log ($rfv_src), see prev-oops.log"
+            rfv_ok=1
+        else
+            test_result_record PASS "Cycle $rfv_cycle/$rfv_total: no kernel oops after the marker in the previous boot log ($rfv_src)"
+        fi
+    else
+        rfv_why="no journal keeps the armed boot (arm phase journal: $rfv_journal) and no pstore console record holds its marker ${rfv_marker:-(none was written)}"
+        if [ "$REBOOT_FORCE_REQUIRE_PREV_LOG" = 1 ]; then
+            test_result_record FAIL "Cycle $rfv_cycle/$rfv_total: the previous boot log is required (--require-prev-log 1) but $rfv_why"
+            rfv_ok=1
+        else
+            rfv_missing="no orderly stop"
+            if [ "$rfv_pstore_proves" -eq 1 ]; then
+                log_info "Cycle $rfv_cycle/$rfv_total: the absence of a kernel oops is shown by the $rfv_backend crash records instead"
+            else
+                rfv_missing="$rfv_missing, no kernel oops"
+            fi
+            log_warn "Cycle $rfv_cycle/$rfv_total: unproven ($rfv_missing): $rfv_why"
+            printf '%s: %s\n' "$rfv_cycle" "$rfv_missing" >>"$REBOOT_FORCE_UNPROVEN"
+        fi
+    fi
+    return "$rfv_ok"
+}
+
+# reboot_force_stop <cycle> <total>
+# A failed cycle ends the run. When the job has verify steps left, record
+# them, so each reboots for the next, and reboot for the next one now.
+reboot_force_stop() {
+    rm -f "$REBOOT_FORCE_HISTORY" "$REBOOT_FORCE_KPI_FILE" "$REBOOT_FORCE_UNPROVEN"
+    if [ "$1" -lt "$2" ] && [ "$REBOOT_FORCE_TRIGGER" != none ]; then
+        REBOOT_CYCLE_LEFT=$(($2 - $1))
+        REBOOT_CYCLE_STOPPED="verify of cycle $1/$2"
+        REBOOT_CYCLE_RESET_EXPECTED=1
+    fi
+}
+
+# reboot_force_unarmed
+# Finish a verify step that found no armed cycle with FAIL, since the cycle
+# it stands for was not run. A run that stopped at a failed cycle recorded
+# how many verify steps of the job are still to come; each one counts down,
+# names the cycle that stopped the run and reboots for the next.
+reboot_force_unarmed() {
+    rfu_left=$(reboot_state_get verifies_left || true)
+    if is_unsigned_number "${rfu_left:-}" && [ "$rfu_left" -gt 0 ]; then
+        rfu_left=$((rfu_left - 1))
+        REBOOT_CYCLE_STOPPED=$(reboot_state_get stopped_at || true)
+        reboot_state_set verifies_left "$rfu_left" || true
+        if [ "$rfu_left" -gt 0 ] && [ "$REBOOT_FORCE_TRIGGER" != none ]; then
+            REBOOT_CYCLE_RESET_EXPECTED=1
+        fi
+        reboot_cycle_finish FAIL "No armed cycle: the run stopped at ${REBOOT_CYCLE_STOPPED:-an earlier step}, so this cycle was not run"
+    fi
+    reboot_cycle_finish FAIL "No armed cycle in $REBOOT_STATE_DIR: the arm phase did not run, did not schedule its reset or its state was lost, so there is no reset to verify"
+}
+
+# reboot_force_unproven_note
+# Print the cycles whose previous boot log was missing, with the checks left
+# unproven, as a note for the final result, and clear the record. Prints
+# nothing when every check was proven. The caller prints the record itself
+# (REBOOT_FORCE_UNPROVEN) before, since this output is captured.
+reboot_force_unproven_note() {
+    if [ -s "$REBOOT_FORCE_UNPROVEN" ]; then
+        printf '; unproven in cycle(s) %s, because neither a journal nor a pstore console record kept the armed boot'"'"'s log (--require-prev-log 1 makes this a FAIL)\n' \
+            "$(awk -F': ' '{ printf "%s%s (%s)", sep, $1, $2; sep = ", " }' "$REBOOT_FORCE_UNPROVEN")"
+    fi
+    rm -f "$REBOOT_FORCE_UNPROVEN"
+}
+
+# reboot_boot_ready_seconds [wait-seconds]
+# Print the time systemd needed to finish booting this boot, in seconds since
+# the kernel started (FinishTimestampMonotonic), waiting up to [wait-seconds]
+# (default 120) for the boot to finish. Returns 1 with REBOOT_REASON when
+# systemctl is unavailable or the value stays unset.
+reboot_boot_ready_seconds() {
+    rbr_max=${1:-120}
+    if ! command -v systemctl >/dev/null 2>&1; then
+        REBOOT_REASON="systemctl is not available, the time-to-ready of the boot cannot be measured"
+        return 1
+    fi
+    rbr_waited=0
+    while [ "$rbr_waited" -lt "$rbr_max" ]; do
+        rbr_val=$(systemctl show -p FinishTimestampMonotonic --value 2>/dev/null)
+        case "$rbr_val" in
+            ''|*[!0-9]*|0) ;;
+            *)
+                awk -v v="$rbr_val" 'BEGIN { printf "%.3f\n", v / 1000000 }'
+                return 0
+                ;;
+        esac
+        sleep 2
+        rbr_waited=$((rbr_waited + 2))
+    done
+    REBOOT_REASON="systemd did not report FinishTimestampMonotonic within ${rbr_max}s, boot readiness cannot be measured"
+    return 1
+}
