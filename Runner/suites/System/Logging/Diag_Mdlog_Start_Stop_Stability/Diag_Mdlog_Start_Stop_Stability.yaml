@@ -1,0 +1,26 @@
+metadata:
+  name: Diag_Mdlog_Start_Stop_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Stability: CYCLES diag_mdlog start/stop cycles with the all-masks file, each with a test_diag -s 2 burst of TRAFFIC_ITERATIONS x 256 stress-test log packets (0x115F) SETTLE_SECONDS after the start and a wait until the output stops growing; every cycle must hold stress-test log packets after its SIGINT stop, stop without SIGTERM or SIGKILL and leave no diag_mdlog behind, diag-router descriptors and sockets must not grow after a warm-up cycle, and no DIAG process crash or attributed kernel fault may appear. Config 2/overlay image only: libdiag-bin (diag_mdlog, test_diag, diag_klog, diag_dci_sample) and diag-router are installed only by qcom-multimedia-proprietary-image (CORE_IMAGE_BASE_INSTALL), so dispatch with image_type=overlay; the base image SKIPs."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: System/Logging
+  requirements:
+    - PR45507
+
+params:
+  CYCLES: "20"
+  SETTLE_SECONDS: "2"
+  STOP_TIMEOUT: "10"
+  TRAFFIC_ITERATIONS: "2"
+  KEEP_LOGS: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Logging/Diag_Mdlog_Start_Stop_Stability
+    - ./run.sh ${CYCLES:+--cycles "${CYCLES}"} ${SETTLE_SECONDS:+--settle-seconds "${SETTLE_SECONDS}"} ${STOP_TIMEOUT:+--stop-timeout "${STOP_TIMEOUT}"} ${TRAFFIC_ITERATIONS:+--traffic-iterations "${TRAFFIC_ITERATIONS}"} ${KEEP_LOGS:+--keep-logs "${KEEP_LOGS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Diag_Mdlog_Start_Stop_Stability.res
