@@ -2,7 +2,8 @@
 
 Bounded repetition of hierarchical-P encode, temporal-id check and base layer decode on
 the V4L2 codec. Iteration i uses codec `CODECS[i % n]`, layer count `2 + i%3`, and every
-fourth iteration changes the layer count mid-stream. The first size of `--sizes` is used.
+fourth iteration starts with 4 layers and drops to 2 or 3 mid-stream (msm_vidc
+caps a dynamic layer count at the count the session started with). The first size of `--sizes` is used.
 
 Per iteration: the case passes (cycle, frame count, base layer decode), no codec kernel
 fault is logged, no `iris_v4l2_test` process is left, the test shell holds no more file

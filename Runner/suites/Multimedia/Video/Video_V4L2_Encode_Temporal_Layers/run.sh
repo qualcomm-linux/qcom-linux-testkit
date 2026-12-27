@@ -169,6 +169,7 @@ fcase() {
 }
 
 half=$((FRAMES / 2))
+third=$((FRAMES / 3))
 for codec in $CODECS; do
     if ! vl_find_node "$codec"; then
         test_result_record SKIP "$codec: $VL_NODE_MSG"
@@ -185,7 +186,10 @@ for codec in $CODECS; do
         fcase "$base-flat" "$codec $size no hierarchy, every frame TId 0" "$codec" "$w" "$h" "1:$FRAMES" 0 flat
         fcase "$base-refresh" "$codec $size HierP L3 with random intra refresh" "$codec" "$w" "$h" "3:$FRAMES" "$REFRESH_PERIOD"
         fcase "$base-dyn-down" "$codec $size layer count 3 to 2 mid-stream" "$codec" "$w" "$h" "3:$half,2:$half" 0
-        fcase "$base-dyn-up" "$codec $size layer count 2 to 4 mid-stream" "$codec" "$w" "$h" "2:$half,4:$half" 0
+        # Up again only to the count the session started with: msm_vidc takes the
+        # static count as the maximum (msm_vidc_adjust_static_layer_count_and_type)
+        # and clamps a larger dynamic value to it.
+        fcase "$base-dyn-up" "$codec $size layer count 4 to 2 and back to 4 mid-stream" "$codec" "$w" "$h" "4:$third,2:$third,4:$((FRAMES - 2 * third))" 0
     done
 done
 test_result_finish

@@ -55,6 +55,13 @@ iris emits prefix NALs is confirmed on the first hardware run.
   for the codec (VIDIOC_QUERYCTRL), or the layer count or size exceeds the
   reported range.
 
+The dynamic cases change the layer control mid-stream: 3 to 2 layers, and 4
+to 2 and back to 4. A session can only go back up to the count it started
+with, because msm_vidc takes the static count as the maximum and clamps a
+larger dynamic value to it. On a dynamic-case FAIL the console shows the
+encoder app's dynamic control lines, so you can tell whether the change
+reached the driver.
+
 A FAIL is a wrong temporal-id cycle, a wrong frame count, a base layer decode
 error, an ignored dynamic layer change, an encoder error, or a codec kernel fault.
 

@@ -197,7 +197,8 @@ while :; do
     codec=$(printf '%s\n' "$CODECS" | awk -v n=$((iter % ncodec + 1)) '{ print $n }')
     layers=$((2 + iter % 3))
     case $((iter % 4)) in
-        3) plan="$layers:$half,$((2 + layers % 3)):$half" ;;
+        # Down from 4 layers: msm_vidc caps a dynamic count at the start count.
+        3) plan="4:$half,$((2 + iter % 2)):$half" ;;
         *) plan="$layers:$FRAMES" ;;
     esac
     vl_find_node "$codec" || true
