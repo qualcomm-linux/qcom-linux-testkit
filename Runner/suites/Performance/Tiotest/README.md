@@ -130,7 +130,7 @@ Earlier versions ran the random pair with `-k 1 -k 3`, which skips both
 random tests, so `rndwr` and `rndrd` were the sequential Write and Read
 rates of a 1 MB file. The `rndwr_*` and `rndrd_*` KPIs now measure random
 I/O and are expected to be lower; compare them with earlier results and
-the `tiotest_baseline.conf` values with this in mind.
+any baseline file with this in mind.
 
 ---
 
@@ -223,12 +223,27 @@ The runner also supports an optional strict check:
 
 ---
 
+## Verdict and KPI rows
+
+Without a baseline the verdict is that tiotest ran: every run exited 0 with
+no consistency or I/O error, every expected row has a nonzero rate, the
+report parsed into rates (a run whose rates do not parse is a FAIL with the
+log tail), and the integrity pass matched every block. The rates are not
+judged. The log prints, per thread count and mode, a `KPI tiotest` row with
+the average MB/s and IOPS, the iteration count, the storage
+(`STORAGE <dir> fstype= device= disk= model= rotational=`) and, for the
+reads, where they came from: tiotest reads each file right after writing
+it, so a dataset (threads x file size) within MemAvailable is read from
+the page cache (`source=page-cache (...)`), a larger one from the device.
+
 ## Optional Baseline Gating
 
-If you provide a baseline file, the runner can evaluate average KPIs vs baseline with allowed deviation.
+Gating is opt-in: pass a baseline file and the runner FAILs a KPI average
+outside its goal. `tiotest_baseline.conf` is an example; its values were
+met only on tmpfs and on UFS 4 class storage, so derive goals for the
+storage under test before using it.
 
-- Baseline auto-detect: `./tiotest_baseline.conf` (same folder as `run.sh`)
-- Or pass: `--baseline /path/to/tiotest_baseline.conf`
+- Pass: `--baseline /path/to/tiotest_baseline.conf` (YAML `BASELINE_FILE`)
 - Control deviation: `--delta 0.10` (10%)
 
 Example:
@@ -270,7 +285,7 @@ rndrd	4	3127.443	800625	0.003	0.133	0.00000	0.00000
 
 ## Baseline and gating
 
-The runner can gate measured averages against a baseline file (default: `tiotest_baseline.conf`).
+With `--baseline FILE` the runner gates measured averages against it (see `tiotest_baseline.conf` for the format).
 
 ### Baseline file format
 

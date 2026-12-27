@@ -210,10 +210,10 @@ fi
 : >"$RES_FILE"
 mkdir -p "$OUT_DIR" 2>/dev/null || true
 
-# Baseline auto-detect
-if [ -z "$BASELINE_FILE" ] && [ -f "$SCRIPT_DIR/tiotest_baseline.conf" ]; then
-  BASELINE_FILE="$SCRIPT_DIR/tiotest_baseline.conf"
-fi
+# Baseline gating is opt-in (--baseline FILE, YAML BASELINE_FILE): the
+# example thresholds in tiotest_baseline.conf were met only on tmpfs, and no
+# absolute rate holds across storage parts. Without a baseline the suite
+# verifies that tiotest ran and its report parsed, and reports the rates.
 
 # Space a file-system run needs: tiotest writes one file of the run's file
 # size per thread and removes it when it exits, so the most threads times
@@ -373,7 +373,9 @@ tiotest_check_log() {
   perf_tiotest_verify_result "$tcl_log" "${3:-}" "$TIOTEST_DIR"
   tcl_rc=$?
   if [ "$tcl_rc" -eq 1 ]; then
-    log_fail "$tcl_label: tiotest reported a failure: $PERF_TIOTEST_VERIFY_REASON (log $tcl_log)"
+    log_fail "$tcl_label: tiotest reported a failure: $PERF_TIOTEST_VERIFY_REASON (log tail below)"
+    tail -n 40 "$tcl_log" >"$tcl_log.tail" 2>/dev/null || true
+    log_file_with_label "tiotest $tcl_label" "$tcl_log.tail" 40
     tool_fail=$((tool_fail + 1))
     if [ -z "$tool_fail_reason" ]; then
       tool_fail_reason="$tcl_label: $PERF_TIOTEST_VERIFY_REASON"
@@ -388,6 +390,22 @@ tiotest_check_log() {
 
 summary="$OUT_DIR/tiotest_summary.txt"
 metrics="$OUT_DIR/tiotest_metrics.tsv"
+parse_fail=0
+parse_fail_reason=""
+# What the KPIs measure: the storage behind TIOTEST_DIR and, per thread
+# count, whether the read-back can come from the page cache.
+if [ "$USE_RAW" = "1" ]; then
+  TIO_STORAGE="raw device $TIOTEST_DIR"
+else
+  mkdir -p "$TIOTEST_DIR" 2>/dev/null || true
+  TIO_STORAGE="$TIOTEST_DIR $(perf_storage_device_desc "$TIOTEST_DIR")"
+fi
+log_info "STORAGE $TIO_STORAGE"
+if [ -n "$BASELINE_FILE" ]; then
+  log_info "Baseline gating on: $BASELINE_FILE (delta $ALLOWED_DEVIATION)"
+else
+  log_info "Baseline gating off (opt-in with --baseline FILE, for example $SCRIPT_DIR/tiotest_baseline.conf): the rates are reported as KPI rows, the verdict is that tiotest ran, verified its data and its report parsed"
+fi
 : >"$summary"
 : >"$metrics"
 
@@ -438,8 +456,11 @@ for tt in $THREADS_LIST; do
         "$OFFSET_MB" "$OFFSET_FIRST" \
         "$logf_seq" "$metrics"
       then
-        log_warn "tiotest: seq pair metrics missing threads=$tt iter=$it (see $logf_seq)"
-        suite_rc=1
+        log_fail "tiotest: the seq report did not parse into Write/Read rates threads=$tt iter=$it (log tail below)"
+        tail -n 40 "$logf_seq" >"$logf_seq.tail" 2>/dev/null || true
+        log_file_with_label "tiotest seq threads=$tt iter=$it" "$logf_seq.tail" 40
+        parse_fail=$((parse_fail + 1))
+        [ -n "$parse_fail_reason" ] || parse_fail_reason="seq threads=$tt iter=$it"
       fi
       tiotest_check_log "seq threads=$tt iter=$it" "$logf_seq" "Write Read" || true
     fi
@@ -453,8 +474,11 @@ for tt in $THREADS_LIST; do
         "$OFFSET_MB" "$OFFSET_FIRST" \
         "$logf_rnd" "$metrics"
       then
-        log_warn "tiotest: rnd metrics missing threads=$tt iter=$it (see $logf_rnd)"
-        suite_rc=1
+        log_fail "tiotest: the rnd report did not parse into Random Write/Read rates threads=$tt iter=$it (log tail below)"
+        tail -n 40 "$logf_rnd" >"$logf_rnd.tail" 2>/dev/null || true
+        log_file_with_label "tiotest rnd threads=$tt iter=$it" "$logf_rnd.tail" 40
+        parse_fail=$((parse_fail + 1))
+        [ -n "$parse_fail_reason" ] || parse_fail_reason="rnd threads=$tt iter=$it"
       fi
       tiotest_check_log "rnd threads=$tt iter=$it" "$logf_rnd" "Random_Write Random_Read" || true
     fi
@@ -483,6 +507,21 @@ for tt in $THREADS_LIST; do
         log_info "ITER_SUMMARY threads=$tt iter=$it/$ITERATIONS mode=$mode mbps=$(perf_norm_metric "$mbps") iops=$(perf_norm_metric "$iops") lat=hidden"
       fi
     done
+  done
+
+  # -------- KPI rows per thread --------
+  # tiotest reads each file right after writing it; the drop before each
+  # iteration does not reach that read, so a dataset within MemAvailable is
+  # read from the page cache.
+  read_src=$(perf_read_cache_state "$(awk -v t="$tt" -v s="$SEQ_FILE_SIZE_MB" 'BEGIN { printf "%.0f\n", t * s * 1024 }')")
+  read_src_rnd=$(perf_read_cache_state "$(awk -v t="$tt" -v s="$RND_FILE_SIZE_MB" 'BEGIN { printf "%.0f\n", t * s * 1024 }')")
+  for mode in $MODE_LIST; do
+    case "$mode" in
+      seqrd) src=$read_src ;;
+      rndrd) src=$read_src_rnd ;;
+      *) src="write" ;;
+    esac
+    log_info "KPI tiotest threads=$tt mode=$mode avg_mbps=$(perf_norm_metric "$(perf_values_avg "$OUT_DIR/${mode}_mbps_t${tt}.values")") avg_iops=$(perf_norm_metric "$(perf_values_avg "$OUT_DIR/${mode}_iops_t${tt}.values")") iterations=$(grep -c . "$OUT_DIR/${mode}_mbps_t${tt}.values" 2>/dev/null) source=$src storage=$TIO_STORAGE"
   done
 
   # -------- Averages per thread --------
@@ -612,6 +651,11 @@ if [ "$tool_fail" -ne 0 ]; then
   echo "$TESTNAME FAIL" >"$RES_FILE"
   exit 1
 fi
+if [ "$parse_fail" -ne 0 ]; then
+  log_fail "$TESTNAME FAIL - the tiotest report did not parse into rates in $parse_fail run(s), first: $parse_fail_reason"
+  echo "$TESTNAME FAIL" >"$RES_FILE"
+  exit 1
+fi
 
 # latency strict check applies only when we actually collected latency
 if [ "$HIDE_LATENCY" != "1" ]; then
@@ -630,6 +674,10 @@ if [ -n "$BASELINE_FILE" ] && [ "$gate_fail" -ne 0 ]; then
   exit 1
 fi
 
-log_pass "$TESTNAME PASS"
+if [ -n "$BASELINE_FILE" ]; then
+  log_pass "$TESTNAME PASS - tiotest ran without errors, its report parsed and every KPI met $BASELINE_FILE"
+else
+  log_pass "$TESTNAME PASS - tiotest ran without errors and its report parsed; the rates are in the KPI rows above (no baseline gating)"
+fi
 echo "$TESTNAME PASS" >"$RES_FILE"
 exit "$suite_rc"
