@@ -59,7 +59,7 @@ GST_ELEM_HW_FAULT=4
 #     error -5"), so it never reaches the point of mentioning firmware
 # The second shape prints no firmware wording whatsoever, so matching only the
 # first silently reports a dead codec as an unsupported one.
-GST_CODEC_FAULT_RE="${GST_CODEC_FAULT_RE:-(qcom-iris|qcom-venus|venus_core|video-codec).*(firmware download failed|core init failed|initializing firmware|probe with driver [^ ]+ failed|probe of [^ ]+ failed)}"
+GST_CODEC_FAULT_RE="${GST_CODEC_FAULT_RE:-(qcom-iris|qcom-venus|venus_core|video-codec).*(firmware download failed|core init failed|initializing firmware|probe with driver [^ ]+ failed|probe of [^ ]+ failed|failed to suspend|failed to resume)}"
 
 # Where has_element() remembers probe outcomes. This has to be a file, not a
 # shell variable: the callers resolve elements inside command substitution
