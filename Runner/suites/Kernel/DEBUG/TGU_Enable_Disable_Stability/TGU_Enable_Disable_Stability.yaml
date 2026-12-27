@@ -1,0 +1,21 @@
+metadata:
+  name: TGU_Enable_Disable_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation: repeated enable and disable cycles of each Trigger Generation Unit with the neutral reset dataset, verifying every read-back and the runtime PM release"
+  os:
+    - linux
+  scope:
+    - coresight
+    - stability
+  level: stability
+  area: Kernel/DEBUG
+
+params:
+  CYCLES: "20"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TGU_Enable_Disable_Stability
+    - ./run.sh --cycles "${CYCLES}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TGU_Enable_Disable_Stability.res || true
