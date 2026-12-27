@@ -1,0 +1,26 @@
+metadata:
+  name: Ptest_Package_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base build with the ptest distro feature: measure the ptest-runner wall time of PACKAGE over warm-up and sample runs and report median, min and max in ms with tests per second. MAX_MEDIAN_S is an optional goal, 0 disables it."
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: System
+  requirements:
+    - PR77283
+
+params:
+  PACKAGE: "strace"  # package under test
+  TIMEOUT: "900"  # ptest-runner -t timeout in seconds
+  EXPECTED_FAIL: ""  # comma separated FAIL names accepted as known
+  WARMUP: "1"  # discarded warm-up runs
+  SAMPLES: "2"  # measured runs
+  MAX_MEDIAN_S: "0"  # optional median goal in seconds, 0 = none
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Ptest_Package_KPI
+    - ./run.sh ${PACKAGE:+--package "${PACKAGE}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${EXPECTED_FAIL:+--expected-fail "${EXPECTED_FAIL}"} ${WARMUP:+--warmup "${WARMUP}"} ${SAMPLES:+--samples "${SAMPLES}"} ${MAX_MEDIAN_S:+--max-median-s "${MAX_MEDIAN_S}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Ptest_Package_KPI.res || true
