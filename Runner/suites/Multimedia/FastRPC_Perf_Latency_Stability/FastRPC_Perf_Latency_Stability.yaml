@@ -1,0 +1,33 @@
+metadata:
+  name: FastRPC_Perf_Latency_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay build required (FastRPC/DSP payload). Repeat every selected FastRPC test group on every DSP domain and signed/unsigned PD for ITERATIONS rounds (and at least DURATION seconds), asserting a pass, clean kernel-log delta and running remoteproc each round, stable runner file descriptors, and reporting the first failing iteration."
+  os:
+    - linux
+  scope:
+    - functional
+  level: stability
+  area: Multimedia
+  requirements:
+    - PR54672
+    - PR54674
+
+params:
+  FASTRPC_TEST_BIN: "/usr/bin/fastrpc_test"  # FastRPC test binary (stock fastrpc_test of the overlay image)
+  FASTRPC_TEST_SKEL_DIR: ""  # directory with the DSP test skeletons
+  FASTRPC_TEST_URL: ""  # tarball with the payload, fetched via extract_tar_from_url
+  FASTRPC_TEST_ARGS: "-d {DOMAIN} -t {GROUP} -U {PD}"  # binary arguments, tokens {DOMAIN} {PD} {GROUP}
+  FASTRPC_DOMAINS: "auto"  # auto or names/ids (adsp,cdsp,cdsp1,gdsp0)
+  FASTRPC_PDS: "both"  # both, signed or unsigned
+  FASTRPC_GROUPS: "linux"  # test groups (-t value of fastrpc_test)
+  ITERATIONS: "2"  # rounds over the whole matrix
+  DURATION: "0"  # minimum seconds to keep iterating, 0 disables
+  TIMEOUT: "60"  # seconds bound per group run
+  BUDGET: "600"  # overall wall-clock cap in seconds, 0 disables; cells not run are reported
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_Perf_Latency_Stability
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_Perf_Latency_Stability.res || true
