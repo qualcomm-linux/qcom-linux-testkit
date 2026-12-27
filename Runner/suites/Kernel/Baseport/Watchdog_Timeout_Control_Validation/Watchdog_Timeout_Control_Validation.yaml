@@ -1,0 +1,23 @@
+metadata:
+  name: Watchdog_Timeout_Control_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Opens each watchdog with Runner/utils/watchdog_ioctl_client.py and, while pinging it, sets every timeout from min_timeout to max_timeout (pretimeout 0 meanwhile) and checks WDIOC_SETTIMEOUT, WDIOC_GETTIMEOUT, sysfs timeout, state and timeleft; checks 0 and max_timeout + 1 are refused with EINVAL; sets pretimeout 0, 1, timeout/2 and timeout - 1 and checks timeout and timeout + 1 are refused with EINVAL (EOPNOTSUPP without WDIOF_PRETIMEOUT); restores both; switches the card off and on twice with WDIOC_SETOPTIONS; stops it with the magic close. Every short timeout or early pretimeout is left within the same client command. nowayout=1 records SKIP. A watchdog that systemd holds for RuntimeWatchdogSec is handed over (RELEASE_SYSTEMD=1) and restored. Needs root and python3. Base build, all boards."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+  requirements:
+    - PR40250
+
+params:
+  RELEASE_SYSTEMD: "1"  # 1 hands a systemd RuntimeWatchdogSec hold over to the test and restores it
+  RT_PRIORITY: "50"  # SCHED_FIFO priority of the ioctl client, 0 for a normal task
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Watchdog_Timeout_Control_Validation
+    - ./run.sh --release-systemd "${RELEASE_SYSTEMD}" --rt-priority "${RT_PRIORITY}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Watchdog_Timeout_Control_Validation.res || true
