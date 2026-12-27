@@ -138,6 +138,11 @@ log_info "Evidence directory: $RESULT_DIR"
 log_info "Thermal validation: checking DT declarations, runtime zones, trips, cooling bindings, and optional controlled-load response"
 log_info "Configuration: load_enable=$THERMAL_LOAD_ENABLE load_seconds=${THERMAL_LOAD_SECONDS}s workers=$THERMAL_LOAD_WORKERS recovery_seconds=${THERMAL_RECOVERY_SECONDS}s min_rise_mC=$THERMAL_MIN_RISE_MC"
 log_info "[THERMAL-SELECTION] capability=dynamic load_policy=$THERMAL_LOAD_ENABLE"
+# Settle the wall clock once before the first measurement (RTC, then the
+# kernel build time, then a running time sync); durations stay on the
+# monotonic clock, since the wall clock can still step at NTP sync.
+ensure_reasonable_clock || log_warn "The system clock could not be set past 2020, wall-clock timestamps in this log are not reliable"
+wait_for_time_sync || true
 
 for thermal_value in \
     "$THERMAL_LOAD_SECONDS" \

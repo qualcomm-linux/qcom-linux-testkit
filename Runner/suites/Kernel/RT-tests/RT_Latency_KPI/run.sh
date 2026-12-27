@@ -158,6 +158,11 @@ fi
 OUT_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") ||
     test_result_finish FAIL "Cannot create evidence under CWD=$PWD"
 log_info "Evidence: $OUT_DIR"
+# Settle the wall clock once before the first measurement (RTC, then the
+# kernel build time, then a running time sync); durations stay on the
+# monotonic clock, since the wall clock can still step at NTP sync.
+ensure_reasonable_clock || log_warn "The system clock could not be set past 2020, wall-clock timestamps in this log are not reliable"
+wait_for_time_sync || true
 
 if ! rt_preempt_rt_gate "$OUT_DIR/rt-identity.txt"; then
     [ "$REQUIRED" -eq 1 ] && test_result_finish FAIL "$RT_GATE_REASON"
