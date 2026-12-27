@@ -62,6 +62,10 @@ vrf_prepare() {
     else
         VRF_DECODER="iris_v4l2_test hardware decode (no FFmpeg)"
     fi
+    # Settle the wall clock once before the first measurement: boards without an
+    # RTC step from 1970 at NTP sync. Durations use the monotonic clock.
+    ensure_reasonable_clock || true
+    wait_for_time_sync || true
     return 0
 }
 
