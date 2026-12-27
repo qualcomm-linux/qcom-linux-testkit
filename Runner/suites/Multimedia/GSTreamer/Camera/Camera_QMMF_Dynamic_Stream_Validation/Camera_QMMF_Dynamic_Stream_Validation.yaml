@@ -1,0 +1,38 @@
+metadata:
+  name: camera-qmmf-dynamic-stream-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional test of adding and removing qtiqmmfsrc video streams while the pipeline is PLAYING. A base stream runs for the whole test; over several cycles further streams are requested from the video_%u pads of the running element, linked, held and released again. Every pad request, link and release must succeed without a bus error, every added stream must negotiate its caps and deliver at its requested rate, and the base stream must keep delivering without a long gap while the camera is reconfigured. A static pipeline with the same streams runs first. Needs python3 with the GStreamer bindings (gstreamer1.0-python). Config 2/overlay image only (camera-service, gst-plugins-imsdk-prop)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/GSTreamer/Camera
+  requirements:
+    - PR77237
+    - FR80160
+    - PR77236
+    - PR77226
+    - FR58213
+    - PR80497
+    - FR45293
+
+params:
+  CAM_QMMF_CAMERA: "0" # camera id
+  CAM_QMMF_FORMAT: "NV12" # NV12 or NV12_Q08C (UBWC)
+  CAM_QMMF_BASE_STREAM: "1280x720@30" # stream WIDTHxHEIGHT@FPS that runs for the whole test
+  CAM_QMMF_STREAMS: "1920x1080@30 640x480@30" # 1 to 3 streams WIDTHxHEIGHT@FPS added and removed while PLAYING
+  CAM_QMMF_CYCLES: "3" # add and remove cycles
+  CAM_QMMF_HOLD: "6" # seconds with the added streams, and without them, per cycle
+  CAM_QMMF_FPS_TOLERANCE: "10" # allowed rate deviation in percent
+  CAM_QMMF_MAX_GAP_MS: "1000" # longest allowed gap between frames, the base stream included
+  CAM_QMMF_SERVER_SOCKET: "/run/cam_server/le_cam_socket" # camera service socket that must be listening
+  CAM_QMMF_SERVER_WAIT: "10" # seconds allowed for that socket to listen
+  CAM_QMMF_REQUIRE: "0" # 1 = FAIL instead of SKIP when qtiqmmfsrc, camera-service or the python3 GStreamer bindings are missing
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/Camera/Camera_QMMF_Dynamic_Stream_Validation
+    - ./run.sh --camera "${CAM_QMMF_CAMERA:-0}" --format "${CAM_QMMF_FORMAT:-NV12}" --base-stream "${CAM_QMMF_BASE_STREAM:-1280x720@30}" --streams "${CAM_QMMF_STREAMS:-1920x1080@30 640x480@30}" --cycles "${CAM_QMMF_CYCLES:-3}" --hold "${CAM_QMMF_HOLD:-6}" --fps-tolerance "${CAM_QMMF_FPS_TOLERANCE:-10}" --max-gap-ms "${CAM_QMMF_MAX_GAP_MS:-1000}" --server-socket "${CAM_QMMF_SERVER_SOCKET:-/run/cam_server/le_cam_socket}" --server-wait "${CAM_QMMF_SERVER_WAIT:-10}" --require "${CAM_QMMF_REQUIRE:-0}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Camera_QMMF_Dynamic_Stream_Validation.res || true
