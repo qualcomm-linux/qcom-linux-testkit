@@ -1,0 +1,26 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: DeviceTree_HW_Capability_KPI
+    description: "Measure the cost of reading the runtime device-tree root identity (compatible, model, msm-id, board-id) in microseconds per snapshot (OPS per sample) and of hashing /sys/firmware/fdt with SHA-256 in microseconds per hash (HASH_OPS per sample), median/min/max over SAMPLES samples after a warm-up; times include process spawn. Base build, default workload. Optional goals MAX_IDENTITY_US and MAX_FDT_HASH_MS."
+    os:
+        - linux
+    scope:
+        - functional
+    level: kpi
+    area: Kernel/KPI
+    requirements:
+        - PR79893
+
+params:
+    SAMPLES: "7"
+    OPS: "20"
+    HASH_OPS: "20"
+    MAX_IDENTITY_US: ""
+    MAX_FDT_HASH_MS: ""
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/KPI/DeviceTree_HW_Capability_KPI
+        - ./run.sh ${SAMPLES:+--samples "${SAMPLES}"} ${OPS:+--ops "${OPS}"} ${HASH_OPS:+--hash-ops "${HASH_OPS}"} ${MAX_IDENTITY_US:+--max-identity-us "${MAX_IDENTITY_US}"} ${MAX_FDT_HASH_MS:+--max-fdt-hash-ms "${MAX_FDT_HASH_MS}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh DeviceTree_HW_Capability_KPI.res || true
