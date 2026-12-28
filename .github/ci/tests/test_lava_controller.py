@@ -10,6 +10,7 @@ import io
 from pathlib import Path, PurePosixPath
 import json
 import os
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -722,6 +723,126 @@ class PreparationTests(OfflineTest):
             preparation.validate_target_templates(plans, ["Not A Name"])
         self.assertNotIsInstance(raised.exception, preparation.TargetUnavailable)
 
+
+    def prepare_ostree(self, distro, bundle=None, missing=False):
+        """Prepare the OSTree fixture suite on fixture-board from the producer run PRODUCER."""
+        output = self.folder / f"ostree-{distro}-{missing}"
+        output.mkdir()
+        controller.save_json(output / "context.json", self.pins)
+        controller.save_json(output / "target-matrix.json", {"selected": ["fixture-board"], "plans_revision": PLAN})
+        url = f"https://github.com/{controller.REPOSITORY}/archive/{self.merge}.tar.gz"
+        real_catalogue = preparation.catalogue
+
+        def catalogue(source):
+            owners, documents, by_suite = real_catalogue(source)
+            documents[OSTREE_YAML] = ostree_documents()[OSTREE_YAML]
+            by_suite[OSTREE_SUITE] = [OSTREE_YAML]
+            return sorted([*owners, OSTREE_SUITE], key=len, reverse=True), documents, by_suite
+
+        def render(plans, target, context, config, **kwargs):
+            context.update(expected_device_type=target, excluded_definitions=[])
+            job = template_jobs()["pre-merge-basic"] | {"device_type": target}
+            job["actions"][0]["deploy"]["rootfs_image"] = "image/rootfs.img"
+            job["actions"][3]["test"]["definitions"][0]["repository"] = url
+            return {"pre-merge-basic": job}, []
+
+        requested = []
+
+        def download(artifact, access=None, download_path=None):
+            requested.append(artifact)
+            # The controller probe fills its own access lazily, the dispatcher's is the LAVA token.
+            self.assertIn(access.get("qli_token"), {None, "fixture-secret"})
+            if artifact.endswith(".ostreecommit.tar.zst"):
+                if missing:
+                    raise preparation.ArtifactUnavailable(
+                        f"Required artifact unavailable: {preparation.urlsplit(artifact).path}, HTTP 404")
+                if download_path is not None:
+                    Path(download_path).write_bytes(bundle)
+                    return dict(sha256sum=hashlib.sha256(bundle).hexdigest(), bytes=len(bundle))
+            return None
+
+        gh = Mock()
+        gh.get.return_value = self.pr | {"base": {"sha": self.merge, "ref": "main"}}
+        run_url = "https://github.com/example/meta-qcom/actions/runs/50703221506"
+        image = PRODUCER + f"{distro}/fixture-board/qcom-multimedia-image-fixture-board.rootfs.qcomflash.tar.gz"
+        build = dict(id=50703221506, attempt=1, prefix=PRODUCER, url=run_url,
+                     images={"fixture-board": image}, image_jobs={"fixture-board": 77})
+        lava = Mock()
+        lava.get.return_value = {"token": "fixture-secret"}
+        stdout = io.StringIO()
+        image_distro = "meta-qcom-main" if distro == "qcom-distro" else distro
+        with patch.dict(os.environ, {"PR_REVISION": self.head, "LAVA_PLANS_PATH": "/fixture-plans",
+                                     "IMAGE_DISTRO": image_distro, "TEST_NAMES": "OSTree_Commit_Example",
+                                     "QLI_S3_TOKEN": "fixture-secret"}), \
+                patch.object(preparation, "github", return_value=gh), \
+                patch.object(preparation, "lava", return_value=lava), \
+                patch.object(preparation, "previous_request", return_value=None), \
+                patch.object(preparation, "artifact_token_name", return_value="fixture-token-name"), \
+                patch.object(preparation, "validate_target_templates"), \
+                patch.object(preparation, "select_build", return_value=build), \
+                patch.object(preparation, "check_download", side_effect=download), \
+                patch.object(preparation, "resolve_flash_variants", return_value={}), \
+                patch.object(preparation, "catalogue", side_effect=catalogue), \
+                patch.object(preparation, "render_baseline", side_effect=render), \
+                redirect_stdout(stdout):
+            try:
+                preparation.prepare(output)
+                error = None
+            except ValueError as failure:
+                error = str(failure)
+        manifest = json.loads((output / "manifest.json").read_text())
+        jobs = {row["file"]: (output / row["file"]).read_text() for row in manifest["jobs"]}
+        return manifest, jobs, error, requested, stdout.getvalue()
+
+    def test_prepare_stages_the_same_runs_commit_bundle_on_catchall(self):
+        bundle = ostree_bundle(self.folder / "bundle")
+        manifest, jobs, error, requested, output = self.prepare_ostree("qcom-distro-catchall", bundle)
+        self.assertIsNone(error)
+        commit_url = PRODUCER + ("qcom-distro-catchall/fixture-board/"
+                                 "qcom-multimedia-proprietary-image-fixture-board.rootfs.ostreecommit.tar.zst")
+        # The bundle comes from the flashed image's run, distro and machine.
+        self.assertIn(commit_url, requested)
+        (text,) = jobs.values()
+        job = yaml.safe_load(text)
+        overlay = job["actions"][0]["deploy"]["qcomflash"]["overlays"]["testkit-ostree-commit-proprietary"]
+        self.assertEqual(overlay, dict(
+            url=commit_url, sha256sum=hashlib.sha256(bundle).hexdigest(), format="file",
+            path="/home/testkit-media/ostree/qcom-multimedia-proprietary-image-fixture-board.rootfs.ostreecommit.tar.zst",
+            headers={"QLIAuthorization": "fixture-token-name"}))
+        (definition,) = [item for item in preparation.entries(job) if item["path"] == OSTREE_YAML]
+        self.assertEqual(definition["params"]["OSTREE_COMMIT_PROPRIETARY"], overlay["path"])
+        # The OSTree hand-off binds the staged directory from the physical sysroot.
+        login = job["actions"][2]["boot"]["auto_login"]["login_commands"]
+        self.assertTrue(any("source=/sysroot/home/testkit-media" in command for command in login))
+        pin = manifest["media_assets"]["ostree_commit:fixture-board:proprietary"]
+        self.assertEqual((pin["ref"], pin["checksum"], pin["url"]), ("fixture-board", COMMIT, commit_url))
+        # The rendered job and the manifest name the token, never its value.
+        self.assertNotIn("fixture-secret", text)
+        self.assertNotIn("fixture-secret", json.dumps(manifest))
+        self.assertIn(f"ref fixture-board, commit {COMMIT}", output)
+
+    def test_prepare_refuses_ostree_suites_on_qcom_distro(self):
+        manifest, jobs, error, requested, output = self.prepare_ostree("qcom-distro")
+        self.assertEqual(jobs, {})
+        self.assertIn("No runnable PR tests: OSTree suites need an OSTree (qcom-distro-catchall) image", error)
+        self.assertIn(f"fixture-board: {OSTREE_YAML}: OSTree suites need an OSTree (qcom-distro-catchall) image",
+                      manifest["exclusions"])
+        self.assertEqual(len(manifest["exclusions"]), len(set(manifest["exclusions"])))
+        (row,) = manifest["selections"]
+        self.assertEqual(row["disposition"], "excluded: OSTree suites need an OSTree (qcom-distro-catchall) image")
+        self.assertFalse([url for url in requested if url.endswith(".ostreecommit.tar.zst")])
+        self.assertIn(f"Excluded {OSTREE_YAML}: OSTree suites need", output)
+
+    def test_prepare_excludes_a_board_whose_producer_job_published_no_bundle(self):
+        manifest, jobs, error, requested, output = self.prepare_ostree("qcom-distro-catchall", missing=True)
+        self.assertEqual(jobs, {})
+        (reason,) = manifest["unavailable_targets"]
+        self.assertIn("fixture-board (base/pre-merge-basic): Required artifact unavailable", reason)
+        self.assertIn("HTTP 404", reason)
+        self.assertIn("producer run 50703221506-1, job "
+                      "https://github.com/example/meta-qcom/actions/runs/50703221506/job/77", reason)
+        self.assertIn("No LAVA jobs prepared", error)
+        self.assertIn(f"SKIP {reason}", output)
 
 class TargetSelectionTests(OfflineTest):
     def select(self, requested, settings, config_targets=None, excluded=None):
@@ -2172,7 +2293,7 @@ class TestkitDeclaration(unittest.TestCase):
         reboot = {"mode": "warm"}
         self.assertEqual(preparation.testkit_declaration({"testkit": {"reboot": reboot}}, "x.yaml"), {"reboot": reboot})
         for bad in ({}, {"unknown": {}}, {"reboot": "warm"}, ["reboot"]):
-            with self.assertRaisesRegex(ValueError, "testkit may contain only reboot mappings"):
+            with self.assertRaisesRegex(ValueError, "testkit may contain only ostree_commit, reboot mappings"):
                 preparation.testkit_declaration({"testkit": bad}, "x.yaml")
 
     def test_registered_key(self):
@@ -2183,6 +2304,318 @@ class TestkitDeclaration(unittest.TestCase):
             self.assertIsNone(preparation.reboot_declaration(document, "x.yaml"))
         finally:
             preparation.TESTKIT_KEYS.discard("example")
+
+OSTREE_SUITE = "Runner/suites/System/OSTree_Commit_Example"
+OSTREE_YAML = f"{OSTREE_SUITE}/OSTree_Commit_Example.yaml"
+PRODUCER = "https://qli-prod-artifacts.qualcomm.com/qcom-prd-gh-artifacts/qualcomm-linux/meta-qcom/50703221506-1/"
+COMMIT = "c0" * 32
+
+
+def ostree_documents(variants=("proprietary",), reboot=None, params=None, steps=None):
+    """An OSTree commit suite YAML that passes one OSTREE_COMMIT_<VARIANT> param per variant."""
+    names = [preparation.ostree_commit_parameter(variant) for variant in variants]
+    document = {"metadata": {"name": "OSTree_Commit_Example", "format": "Lava-Test Test Definition 1.0"},
+                "testkit": {"ostree_commit": {"variants": list(variants)}},
+                "params": {name: None for name in names} if params is None else params,
+                "run": {"steps": steps or [f"cd {OSTREE_SUITE}"] +
+                        [f'./run.sh --commit "${{{name}}}" || true' for name in names]}}
+    if reboot:
+        document["testkit"]["reboot"] = reboot
+        document["params"].update(PHASE="arm", STATE_DIR=None)
+        if reboot.get("cycles"):
+            document["params"][reboot["cycles"]] = "2"
+        document["run"]["steps"][-1] = (document["run"]["steps"][-1][:-len(" || true")] +
+                                        ' --phase "${PHASE}" --state-dir "${STATE_DIR}" || true')
+    return {OSTREE_YAML: document, DEFINITION: {"metadata": {"name": "Example"}, "run": {"steps": ["./run.sh"]}}}
+
+
+def ostree_bundle(folder, refs=None, commits=(COMMIT,), mode="archive-z2", extra=(), raw=None):
+    """A zstd-compressed tar of an archive-mode OSTree repository, as image_types_ostree.bbclass publishes it."""
+    folder.mkdir(parents=True, exist_ok=True)
+    tar_path, zst_path = folder / "repo.tar", folder / "repo.tar.zst"
+    refs = {"fixture-board": COMMIT} if refs is None else refs
+    with tarfile.open(tar_path, "w") as archive:
+        def add(name, payload=b"", kind=tarfile.REGTYPE, **fields):
+            info = tarfile.TarInfo(name)
+            info.type, info.size = kind, len(payload) if kind == tarfile.REGTYPE else 0
+            for key, value in fields.items():
+                setattr(info, key, value)
+            archive.addfile(info, io.BytesIO(payload) if kind == tarfile.REGTYPE else None)
+        add(".", kind=tarfile.DIRTYPE, mode=0o755)
+        add("./config", f"[core]\nrepo_version=1\nmode={mode}\n".encode())
+        for ref, checksum in refs.items():
+            add(f"./refs/heads/{ref}", checksum.encode() + b"\n")
+        for checksum in commits:
+            add(f"./objects/{checksum[:2]}/{checksum[2:]}.commit", b"commit")
+            add(f"./objects/{checksum[:2]}/{'ab' * 31}.dirtree", b"tree")
+        for name, kind, fields in extra:
+            add(name, b"x" if kind == tarfile.REGTYPE else b"", kind, **fields)
+    if raw is not None:
+        zst_path.write_bytes(raw)
+    else:
+        subprocess.run(["zstd", "-q", "-f", "-o", str(zst_path), str(tar_path)], check=True)
+    return zst_path.read_bytes()
+
+
+class OstreeCommitDeclarationTests(unittest.TestCase):
+    def test_declared_variants_and_reboot_are_returned(self):
+        reboot = {"mode": "warm", "minutes": 9, "cycles": "CYCLES"}
+        documents = ostree_documents(("base", "proprietary"), reboot=reboot)
+        document = documents[OSTREE_YAML]
+        self.assertIn("ostree_commit", preparation.TESTKIT_KEYS)
+        self.assertEqual(preparation.ostree_commit_variants(document, OSTREE_YAML), ("base", "proprietary"))
+        self.assertEqual(preparation.reboot_declaration(document, OSTREE_YAML), reboot)
+        plain = documents[DEFINITION]
+        self.assertEqual(preparation.ostree_commit_variants(plain, DEFINITION), ())
+        self.assertIsNone(preparation.reboot_declaration(plain, DEFINITION))
+
+    def test_variants_map_to_the_published_image_names(self):
+        self.assertEqual(preparation.OSTREE_COMMIT_IMAGES, {"base": "qcom-multimedia-image",
+                                                            "proprietary": "qcom-multimedia-proprietary-image"})
+        self.assertEqual(preparation.ostree_commit_parameter("proprietary"), "OSTREE_COMMIT_PROPRIETARY")
+
+    def test_invalid_declarations_are_rejected(self):
+        base = ostree_documents()[OSTREE_YAML]
+        cases = []
+        for variants in ([], ["overlay"], ["base", "base"], "base", [1]):
+            document = deepcopy(base)
+            document["testkit"]["ostree_commit"]["variants"] = variants
+            cases.append((document, "variants must be a nonempty list"))
+        document = deepcopy(base)
+        document["testkit"]["ostree_commit"]["image"] = "x"
+        cases.append((document, "variants must be a nonempty list"))
+        document = deepcopy(base)
+        document["testkit"]["install"] = {}
+        cases.append((document, "only ostree_commit, reboot mappings"))
+        document = deepcopy(base)
+        document["testkit"] = {}
+        cases.append((document, "only ostree_commit, reboot mappings"))
+        cases.append((ostree_documents(params={})[OSTREE_YAML], "declare the OSTREE_COMMIT_PROPRIETARY param"))
+        cases.append((ostree_documents(steps=["./run.sh"])[OSTREE_YAML], "pass it in run.steps"))
+        for document, message in cases:
+            with self.subTest(message=message, declaration=document["testkit"]), \
+                    self.assertRaisesRegex(ValueError, message):
+                preparation.ostree_commit_variants(document, OSTREE_YAML)
+
+
+class OstreeCommitUrlTests(unittest.TestCase):
+    def test_bundle_url_follows_the_flashed_images_run_distro_and_machine(self):
+        gh = Mock()
+        steps = [{"name": name, "conclusion": "success"} for name in (
+            "Kas build images", "Stage build artifacts for publishing", "Upload artifacts to S3 bucket")]
+        gh.pages.return_value = [dict(name="build / rb3gen2-core-kit/qcom-distro-catchall", run_attempt=1, id=77,
+                                      status="completed", conclusion="success", steps=steps,
+                                      html_url="https://github.com/example/run/job/77")]
+        run = dict(id=50703221506, run_attempt=1)
+        config = {"artifact_prefix": PRODUCER[:-len("50703221506-1/")]}
+        for image in preparation.OSTREE_COMMIT_IMAGES.values():
+            prefix, urls, unavailable, jobs = preparation.board_images(
+                gh, "/repos/example/actions", config, run, ["rb3gen2-core-kit"], "qcom-distro-catchall", image)
+            self.assertEqual((prefix, unavailable, jobs), (PRODUCER, {}, {"rb3gen2-core-kit": 77}))
+            build = dict(prefix=prefix, images=urls)
+            variant = next(key for key, value in preparation.OSTREE_COMMIT_IMAGES.items() if value == image)
+            commit = preparation.ostree_commit_url(build, "qcom-distro-catchall", "rb3gen2-core-kit", variant)
+            self.assertEqual(commit, PRODUCER + f"qcom-distro-catchall/rb3gen2-core-kit/{image}-rb3gen2-core-kit"
+                                                ".rootfs.ostreecommit.tar.zst")
+            # Same run, distro and machine as the flashed image, only the file type differs.
+            self.assertEqual(commit.replace(".rootfs.ostreecommit.tar.zst", ".rootfs.qcomflash.tar.gz"),
+                             urls["rb3gen2-core-kit"])
+
+    def test_fallback_boards_use_their_own_producer_run(self):
+        older = PRODUCER.replace("50703221506-1", "50600000000-2")
+        build = dict(prefix=PRODUCER, prefixes={"fixture-board": older, "other-board": PRODUCER})
+        self.assertTrue(preparation.ostree_commit_url(build, "qcom-distro-catchall", "fixture-board", "base")
+                        .startswith(older + "qcom-distro-catchall/fixture-board/qcom-multimedia-image-"))
+        self.assertTrue(preparation.ostree_commit_url(build, "qcom-distro-catchall", "new-board", "base")
+                        .startswith(PRODUCER))
+        build.update(id=1, attempt=1, url="https://example.invalid/run", image_jobs={"fixture-board": 5},
+                     fallbacks={"fixture-board": dict(id=50600000000, attempt=2, url="https://example.invalid/older")})
+        self.assertEqual(preparation.producer_job_reference(build, "fixture-board"),
+                         "producer run 50600000000-2, job https://example.invalid/older/job/5")
+
+
+class OstreeCommitBundleTests(unittest.TestCase):
+    NAME = "ostree_commit:fixture-board:proprietary"
+    URL = PRODUCER + "qcom-distro-catchall/fixture-board/qcom-multimedia-proprietary-image-fixture-board.rootfs.ostreecommit.tar.zst"
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.folder = Path(temporary.name)
+
+    def inspect(self, payload, saved=None, cache=None, error=None):
+        def download(url, access, download_path=None):
+            self.assertEqual(url, self.URL)
+            if error:
+                raise error
+            if download_path is not None:
+                Path(download_path).write_bytes(payload)
+                return dict(sha256sum=hashlib.sha256(payload).hexdigest(), bytes=len(payload))
+        access = {"qli_token": "fixture-secret"}
+        with patch.object(preparation, "check_download", side_effect=download) as fetch, \
+                redirect_stdout(io.StringIO()):
+            metadata = preparation.media_asset(self.NAME, {self.NAME: self.URL}, saved,
+                                               {} if cache is None else cache, access, access)
+        fetch.assert_called_once()
+        return metadata
+
+    def test_bundle_is_pinned_with_its_ref_and_commit(self):
+        payload = ostree_bundle(self.folder / "ok")
+        metadata = self.inspect(payload)
+        self.assertEqual(metadata["ref"], "fixture-board")
+        self.assertEqual(metadata["checksum"], COMMIT)
+        self.assertEqual(metadata["refs"], {"fixture-board": COMMIT})
+        self.assertEqual(metadata["commits"], 1)
+        self.assertEqual(metadata["sha256sum"], hashlib.sha256(payload).hexdigest())
+        self.assertNotIn("fixture-secret", json.dumps(metadata))
+        # A rerun keeps the pinned bundle and refuses a changed one.
+        self.assertEqual(self.inspect(payload, saved={self.NAME: metadata}), metadata)
+        changed = ostree_bundle(self.folder / "changed", refs={"fixture-board": "d1" * 32}, commits=("d1" * 32,))
+        with self.assertRaisesRegex(ValueError, "changed since the original attempt"):
+            self.inspect(changed, saved={self.NAME: metadata})
+
+    def test_a_bundle_with_several_refs_is_refused(self):
+        # The suites receive only the path and use the bundle's only ref.
+        other = "e2" * 32
+        payload = ostree_bundle(self.folder / "two", refs={"fixture-board": COMMIT, "other": other},
+                                commits=(COMMIT, other))
+        with self.assertRaisesRegex(ValueError, "has refs fixture-board, other, expected the one OSTREE_BRANCHNAME ref"):
+            self.inspect(payload)
+
+    def test_malformed_bundles_are_rejected(self):
+        other = "e2" * 32
+        for name, payload, message in (
+                ("ambiguous", dict(refs={"a": COMMIT, "b": COMMIT}), "expected the one OSTREE_BRANCHNAME ref"),
+                ("norefs", dict(refs={}), "has refs none"),
+                ("dangling", dict(refs={"fixture-board": other}), "which the bundle lacks"),
+                ("notcommit", dict(refs={"fixture-board": "main"}), "not a commit checksum"),
+                ("bare", dict(mode="bare"), "not an archive-mode OSTree repository"),
+                ("symlink", dict(extra=[("./objects/link", tarfile.SYMTYPE, {"linkname": "/etc"})]), "Unsafe entry"),
+                ("absolute", dict(extra=[("/etc/passwd", tarfile.REGTYPE, {})]), "Unsafe entry"),
+                ("setuid", dict(extra=[("./tmp/x", tarfile.REGTYPE, {"mode": 0o4755})]), "Unsafe entry"),
+                ("corrupt", dict(raw=b"(\xb5/\xfd" + b"\0" * 32), "")):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, message):
+                self.inspect(ostree_bundle(self.folder / name, **payload))
+
+    def test_missing_bundle_stays_an_unavailable_artifact(self):
+        cache = {}
+        missing = preparation.ArtifactUnavailable("Required artifact unavailable: /x, HTTP 404")
+        for _ in range(2):
+            with self.assertRaises(preparation.ArtifactUnavailable):
+                self.inspect(b"", cache=cache, error=missing) if not cache else \
+                    preparation.media_asset(self.NAME, {}, None, cache, {}, {})
+        denied = RuntimeError("Artifact access denied: /x, HTTP 403")
+        with self.assertRaises(ValueError) as raised:
+            self.inspect(b"", error=denied)
+        self.assertNotIsInstance(raised.exception, preparation.ArtifactUnavailable)
+
+
+class OstreeCommitStagingTests(unittest.TestCase):
+    BUNDLES = {variant: dict(url=PRODUCER + f"qcom-distro-catchall/fixture-board/{image}-fixture-board"
+                                            ".rootfs.ostreecommit.tar.zst",
+                             sha256sum=str(index) * 64, ref="fixture-board", checksum=COMMIT)
+               for index, (variant, image) in enumerate(preparation.OSTREE_COMMIT_IMAGES.items(), 1)}
+
+    def job(self, documents, params=None, reboot=False):
+        job = template_jobs()["pre-merge-basic"]
+        job["actions"][0]["deploy"]["rootfs_image"] = "image/rootfs.img"
+        if reboot:
+            jobs = {"pre-merge-basic": job}
+            manifest = preparation.append_tests(
+                jobs, {OSTREE_SUITE: [OSTREE_YAML]}, documents, {OSTREE_SUITE: [OSTREE_YAML]},
+                {}, RebootPreparationTests.config, SOURCE_URL, include_meta_qcom=False, ostree_image=True)
+            self.assertEqual(manifest[0]["disposition"], "added with warm reboot")
+            return manifest, jobs
+        job["actions"][-1]["test"]["definitions"].append(
+            {"name": "OSTree_Commit_Example", "path": OSTREE_YAML, "repository": SOURCE_URL, "from": "url",
+             "params": dict(params or {})})
+        return job
+
+    def stage(self, job, documents):
+        resolve = Mock(side_effect=self.BUNDLES.__getitem__)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            preparation.stage_ostree_commits(job, documents, resolve, "fixture-token-name")
+        self.output = output.getvalue()
+        return resolve
+
+    def test_declared_variants_are_staged_as_authenticated_file_overlays(self):
+        documents = ostree_documents(("base", "proprietary"))
+        job = self.job(documents)
+        resolve = self.stage(job, documents)
+        self.assertEqual(sorted(call.args[0] for call in resolve.call_args_list), ["base", "proprietary"])
+        overlays = job["actions"][0]["deploy"]["qcomflash"]["overlays"]
+        for variant, image in preparation.OSTREE_COMMIT_IMAGES.items():
+            overlay = overlays[f"testkit-ostree-commit-{variant}"]
+            path = f"/home/testkit-media/ostree/{image}-fixture-board.rootfs.ostreecommit.tar.zst"
+            self.assertEqual(overlay, dict(url=self.BUNDLES[variant]["url"], sha256sum=self.BUNDLES[variant]["sha256sum"],
+                                           format="file", path=path, headers={"QLIAuthorization": "fixture-token-name"}))
+        definition = preparation.entries(job)[-1]
+        self.assertEqual(definition["params"], {
+            "OSTREE_COMMIT_BASE": overlays["testkit-ostree-commit-base"]["path"],
+            "OSTREE_COMMIT_PROPRIETARY": overlays["testkit-ostree-commit-proprietary"]["path"]})
+        self.assertEqual(preparation.entries(job)[0].get("params", {}), {})
+        self.assertIn(f"(ref fixture-board, commit {COMMIT})", self.output)
+        # The hand-off binds the staged directory on OSTree boots.
+        preparation.prepare_ostree_handoff(job)
+        login = job["actions"][2]["boot"]["auto_login"]["login_commands"]
+        self.assertTrue(any("destination=/home/testkit-media" in command for command in login))
+        self.assertNotIn("fixture-secret", yaml.safe_dump(job))
+
+    def test_every_reboot_phase_receives_the_staged_path(self):
+        documents = ostree_documents(reboot={"mode": "warm", "minutes": 9, "cycles": "CYCLES"})
+        manifest, jobs = self.job(documents, reboot=True)
+        job = next(iter(jobs.values()))
+        self.stage(job, documents)
+        phases = [item for item in preparation.entries(job) if item["path"] == OSTREE_YAML]
+        self.assertEqual([item["params"]["PHASE"] for item in phases], ["arm", "verify", "verify"])
+        self.assertEqual({item["params"]["OSTREE_COMMIT_PROPRIETARY"] for item in phases},
+                         {"/home/testkit-media/ostree/qcom-multimedia-proprietary-image-fixture-board"
+                          ".rootfs.ostreecommit.tar.zst"})
+
+    def test_explicit_path_is_kept_and_plain_jobs_are_unchanged(self):
+        documents = ostree_documents()
+        job = self.job(documents, params={"OSTREE_COMMIT_PROPRIETARY": "/data/commit.tar.zst"})
+        before = deepcopy(job)
+        resolve = self.stage(job, documents)
+        resolve.assert_not_called()
+        self.assertEqual(job, before)
+        self.assertIn("sets OSTREE_COMMIT_PROPRIETARY=/data/commit.tar.zst", self.output)
+        plain = template_jobs()["pre-merge-basic"]
+        self.stage(plain, documents)
+        self.assertEqual(plain, template_jobs()["pre-merge-basic"])
+
+    def test_a_job_without_one_qdl_rootfs_is_refused_unchanged(self):
+        documents = ostree_documents()
+        job = self.job(documents)
+        del job["actions"][0]["deploy"]["rootfs_image"]
+        before = deepcopy(job)
+        with self.assertRaisesRegex(ValueError, "one QDL rootfs deployment"):
+            self.stage(job, documents)
+        self.assertEqual(job, before)
+
+
+class OstreeCommitSelectionTests(unittest.TestCase):
+    def append(self, documents, ostree_image):
+        jobs = template_jobs()
+        output = io.StringIO()
+        with redirect_stdout(output):
+            manifest = preparation.append_tests(jobs, {OSTREE_SUITE: [OSTREE_YAML]}, documents,
+                                                {OSTREE_SUITE: [OSTREE_YAML]}, {}, RebootPreparationTests.config,
+                                                SOURCE_URL, include_meta_qcom=False, ostree_image=ostree_image)
+        return jobs, manifest, output.getvalue()
+
+    def test_non_ostree_images_exclude_the_suite_visibly(self):
+        jobs, manifest, output = self.append(ostree_documents(), ostree_image=False)
+        self.assertEqual(jobs, {})
+        self.assertEqual(manifest[0]["disposition"], "excluded: " + preparation.OSTREE_IMAGE_REQUIRED)
+        self.assertEqual(preparation.OSTREE_IMAGE_REQUIRED, "OSTree suites need an OSTree (qcom-distro-catchall) image")
+        self.assertIn(preparation.OSTREE_IMAGE_REQUIRED, output)
+
+    def test_ostree_images_append_the_suite(self):
+        jobs, manifest, _ = self.append(ostree_documents(), ostree_image=True)
+        self.assertEqual(manifest[0]["disposition"], "appended")
+        self.assertEqual([item["path"] for item in preparation.entries(jobs["pre-merge-basic"])][-1], OSTREE_YAML)
 
 
 if __name__ == "__main__":

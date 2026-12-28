@@ -72,6 +72,16 @@ OSTREE_WORKSPACE = "/var/lib/lava-testkit"
 # next reset, so its timeout may be skipped like the arm phase's.
 REBOOT_CYCLES_MAX = 20
 REBOOT_MODES = ("warm", "power-cycle", "crashdump")
+# For a suite that declares testkit.ostree_commit (see ostree_commit_variants),
+# the controller pins the <image>-<machine>.rootfs.ostreecommit.tar.zst bundle
+# that the flashed image's producer run published for the same distro and
+# machine, stages it unchanged as a file below OSTREE_COMMIT_DIR (the OSTree
+# hand-off binds /home/testkit-media) and sets the param to that path.
+OSTREE_COMMIT_IMAGES = {"base": "qcom-multimedia-image", "proprietary": "qcom-multimedia-proprietary-image"}
+OSTREE_COMMIT_DIR = "/home/testkit-media/ostree"
+# Only this image profile boots OSTree (qcom-base + selinux + sota).
+OSTREE_DISTRO = "qcom-distro-catchall"
+OSTREE_IMAGE_REQUIRED = "OSTree suites need an OSTree (qcom-distro-catchall) image"
 # A suite below VIDEO_SUITES_DIR that is not in STAGED_TOOL_SUITES opts in to
 # staging through the YAML defaults of its parameters, see video_opt_ins. Its
 # iris tool follows VIDEO_TOOL_USE, the runner prefers an installed
@@ -381,6 +391,9 @@ def media_asset(name, urls, saved, cache, access, dispatcher_access):
             if name in STAGED_TOOLS:
                 cache[name] = standalone_tool(name, url, pinned, access, dispatcher_access)
                 return cache[name]
+            if name.startswith("ostree_commit:"):
+                cache[name] = ostree_commit_asset(name, url, pinned, access, dispatcher_access)
+                return cache[name]
             if dispatcher_access is not access and dispatcher_access.get("qli_token") != access.get("qli_token"):
                 check_download(url, dispatcher_access)
             with tempfile.TemporaryDirectory(prefix="testkit-media-") as temporary:
@@ -471,10 +484,111 @@ def media_asset(name, urls, saved, cache, access, dispatcher_access):
                 cache[name] = metadata
         except (ValueError, RuntimeError, OSError, tarfile.TarError, EOFError, zlib.error) as error:
             # Avoid retrying a bad bundle for every board or image variant.
-            cache[name] = str(error)
+            # Keep ArtifactUnavailable, a missing object excludes only its board.
+            cache[name] = error if isinstance(error, ArtifactUnavailable) else str(error)
+    if isinstance(cache[name], ArtifactUnavailable):
+        raise ArtifactUnavailable(str(cache[name]))
     if isinstance(cache[name], str):
         raise ValueError(cache[name])
     return cache[name]
+
+
+def ostree_commit_url(build, distro, target, variant):
+    """The commit bundle the flashed image's producer published for this distro and machine."""
+    prefix = build.get("prefixes", {}).get(target, build.get("prefix", ""))
+    return prefix + f"{distro}/{target}/{OSTREE_COMMIT_IMAGES[variant]}-{target}.rootfs.ostreecommit.tar.zst"
+
+
+def producer_job_reference(build, target):
+    """Name the producer run and board job whose published files a target uses."""
+    run = build.get("fallbacks", {}).get(target) or build
+    job = build.get("image_jobs", {}).get(target)
+    reference = f"producer run {run.get('id')}-{run.get('attempt')}"
+    if job and run.get("url"):
+        return f"{reference}, job {run['url']}/job/{job}"
+    return reference + (f", {run['url']}" if run.get("url") else "")
+
+
+def ostree_commit_asset(name, url, pinned, access, dispatcher_access):
+    """Pin one OSTree commit bundle: download it once, inspect the repository, retain only metadata."""
+    target = name.split(":")[1]
+    if dispatcher_access is not access and dispatcher_access.get("qli_token") != access.get("qli_token"):
+        check_download(url, dispatcher_access)
+    with tempfile.TemporaryDirectory(prefix="testkit-ostree-") as temporary:
+        archive_path = Path(temporary) / "commit.tar.zst"
+        metadata = check_download(url, access, download_path=archive_path)
+        metadata.update(url=url, **inspect_ostree_commit(archive_path, name, target))
+    if pinned and any(metadata.get(key) != value for key, value in pinned.items()):
+        raise ValueError(f"{name} bundle changed since the original attempt, start a new workflow run")
+    print(f"Media verified: {name}, {metadata['bytes']} bytes, SHA256 {metadata['sha256sum']}, "
+          f"ref {metadata['ref']} -> {metadata['checksum']}")
+    return metadata
+
+
+def inspect_ostree_commit(path, name, target):
+    """Read the refs and commit objects of a tarred OSTree repository without extracting it."""
+    try:
+        process = subprocess.Popen(["zstd", "-dcq", "--", str(path)], stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE)
+    except OSError:
+        raise ValueError(f"{name}: zstd is required on the controller to inspect OSTree commit bundles") from None
+    refs, commits, config = {}, set(), b""
+    expanded = 0
+    deadline = time.monotonic() + 300
+    try:
+        with tarfile.open(fileobj=process.stdout, mode="r|") as archive:
+            for count, member in enumerate(archive, start=1):
+                entry = PurePosixPath(member.name)
+                if (entry.is_absolute() or ".." in entry.parts or "\\" in member.name or
+                        not (member.isfile() or member.isdir()) or member.mode & 0o7000 or member.issparse()):
+                    raise ValueError(f"Unsafe entry in {name} bundle: {member.name}")
+                expanded += member.size
+                if count > 1000000 or expanded > 16 * 1024 ** 3 or time.monotonic() > deadline:
+                    raise ValueError(f"{name} bundle exceeds inspection limits (1000000 entries, 16 GiB, 5 minutes)")
+                parts = entry.parts
+                if not member.isfile():
+                    continue
+                if parts == ("config",):
+                    config = archive.extractfile(member).read(65536)
+                elif parts[:2] == ("refs", "heads") and len(parts) > 2:
+                    value = archive.extractfile(member).read(129).decode("ascii", "replace").strip()
+                    refs["/".join(parts[2:])] = value
+                elif (len(parts) == 3 and parts[0] == "objects" and re.fullmatch(r"[0-9a-f]{2}", parts[1]) and
+                      re.fullmatch(r"[0-9a-f]{62}\.commit", parts[2])):
+                    commits.add(parts[1] + parts[2][:62])
+        # Read to the end so zstd verifies the whole frame and its checksum.
+        while process.stdout.read(1024 * 1024):
+            if time.monotonic() > deadline:
+                raise ValueError(f"{name} bundle exceeds the 5 minute inspection limit")
+    finally:
+        process.stdout.close()
+        try:
+            process.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+    if process.returncode != 0:
+        detail = process.stderr.read(500).decode("utf-8", "replace").strip()
+        raise ValueError(f"{name} bundle is not a valid zstd stream: {detail or f'exit {process.returncode}'}")
+    process.stderr.close()
+    mode = re.search(rb"^mode\s*=\s*(\S+)", config, re.MULTILINE)
+    if not mode or mode.group(1) not in {b"archive-z2", b"archive"}:
+        raise ValueError(f"{name} bundle is not an archive-mode OSTree repository (config mode "
+                         f"{mode.group(1).decode('ascii', 'replace') if mode else 'missing'})")
+    for ref, checksum in sorted(refs.items()):
+        if not re.fullmatch(r"[0-9a-f]{64}", checksum):
+            raise ValueError(f"{name} bundle ref {ref} holds {checksum!r}, not a commit checksum")
+        if checksum not in commits:
+            raise ValueError(f"{name} bundle ref {ref} names commit {checksum}, which the bundle lacks")
+    # The build commits one branch, OSTREE_BRANCHNAME, the machine name by
+    # default (meta-updater sota.bbclass). The suites get only the bundle path
+    # and use its only ref, so a bundle with several refs is refused here.
+    if len(refs) != 1:
+        raise ValueError(f"{name} bundle has refs {', '.join(sorted(refs)) or 'none'}, "
+                         f"expected the one OSTREE_BRANCHNAME ref (by default {target})")
+    (ref,) = refs
+    return dict(ref=ref, checksum=refs[ref], refs=dict(sorted(refs.items())),
+                commits=len(commits), expanded_bytes=expanded)
 
 
 def yaml_parameter_use(document, parameter):
@@ -658,6 +772,54 @@ def stage_media(job, documents, resolve, token_name, standalone_tools=()):
             destination = bundles[name].get("directory", VIDEO_CLIPS_PATH)
         definition.setdefault("params", {})[parameter] = destination
         print(f"Media staged: {definition['name']} uses {parameter}={destination}")
+
+
+def stage_ostree_commits(job, documents, resolve, token_name):
+    """Stage the OSTree commit bundles that the job's definitions declare, as rootfs file overlays.
+
+    resolve(variant) returns the pinned bundle metadata of this job's board.
+    """
+    required = []
+    for definition in entries(job):
+        params = effective_params(definition, documents)
+        for variant in ostree_commit_variants(documents[definition["path"]], definition["path"]):
+            parameter = ostree_commit_parameter(variant)
+            if params.get(parameter):
+                print(f"Media not staged: {definition['name']} sets {parameter}={params[parameter]}")
+                continue
+            required.append((definition, variant, parameter))
+    if not required:
+        return
+    # Commit bundles only exist for QDL-flashed OSTree images.
+    images = [action["deploy"]["qcomflash"] for action in job["actions"]
+              if action.get("deploy", {}).get("to") == "qdl" and action["deploy"].get("rootfs_image") and
+              "qcomflash" in action["deploy"]]
+    if len(images) != 1:
+        raise ValueError("OSTree commit staging requires one QDL rootfs deployment")
+    bundles = {variant: resolve(variant) for variant in sorted({variant for _, variant, _ in required})}
+    image = deepcopy(images[0])
+    image.setdefault("format", "ext4")
+    overlays = image.setdefault("overlays", {})
+    if image.pop("apply-overlay", False):
+        overlays["lava"] = True
+    paths = {}
+    for variant, bundle in bundles.items():
+        key = f"testkit-ostree-commit-{variant}"
+        if key in overlays:
+            raise ValueError(f"Template already declares the {key} overlay")
+        # A file overlay keeps the compressed bundle, the suite extracts it on
+        # the grown sysroot. Its name keeps the published file name.
+        paths[variant] = f"{OSTREE_COMMIT_DIR}/{PurePosixPath(urlsplit(bundle['url']).path).name}"
+        overlay = dict(url=bundle["url"], sha256sum=bundle["sha256sum"], format="file", path=paths[variant])
+        if urlsplit(bundle["url"]).hostname == "qli-prod-artifacts.qualcomm.com":
+            overlay["headers"] = {"QLIAuthorization": token_name}
+        overlays[key] = overlay
+    images[0].clear()
+    images[0].update(image)
+    for definition, variant, parameter in required:
+        definition.setdefault("params", {})[parameter] = paths[variant]
+        print(f"OSTree commit staged: {definition['name']} uses {parameter}={paths[variant]} "
+              f"(ref {bundles[variant]['ref']}, commit {bundles[variant]['checksum']})")
 
 
 def prepare_ostree_handoff(job):
@@ -1610,6 +1772,35 @@ def reboot_declaration(document, path):
     return reboot
 
 
+# Suite YAMLs that install a published OSTree commit declare
+#   testkit: {ostree_commit: {variants: [base, proprietary]}}
+# and one OSTREE_COMMIT_<VARIANT> param per variant that run.steps passes on.
+TESTKIT_KEYS.add("ostree_commit")
+
+
+def ostree_commit_parameter(variant):
+    return "OSTREE_COMMIT_" + variant.upper()
+
+
+def ostree_commit_variants(document, path):
+    """Return the validated OSTree commit variants a suite YAML installs, empty when none."""
+    commit = testkit_declaration(document, path).get("ostree_commit")
+    if commit is None:
+        return ()
+    variants = commit.get("variants")
+    if (set(commit) != {"variants"} or not isinstance(variants, list) or not variants or
+            not all(isinstance(variant, str) and variant in OSTREE_COMMIT_IMAGES for variant in variants) or
+            len(set(variants)) != len(variants)):
+        raise ValueError(f"{path}: testkit.ostree_commit.variants must be a nonempty list of distinct "
+                         f"{', '.join(OSTREE_COMMIT_IMAGES)}")
+    for variant in variants:
+        parameter = ostree_commit_parameter(variant)
+        if not all(yaml_parameter_use(document, parameter)):
+            raise ValueError(f"{path}: an ostree_commit suite must declare the {parameter} param "
+                             "and pass it in run.steps")
+    return tuple(variants)
+
+
 def reboot_cycles(params, reboot, path):
     """Return the number of resets of a reboot suite from its effective params."""
     if not reboot.get("cycles"):
@@ -1697,7 +1888,7 @@ def group_for(suite):
 
 
 def append_tests(jobs, affected, documents, by_suite, selections, config, source_url, source=None,
-                 include_meta_qcom=True, excluded_definitions=()):
+                 include_meta_qcom=True, excluded_definitions=(), ostree_image=False):
     manifest = []
     selected = set()
     baseline = [(group, definition) for group, job in jobs.items() for definition in entries(job)]
@@ -1782,6 +1973,12 @@ def append_tests(jobs, affected, documents, by_suite, selections, config, source
             if group not in jobs or excluded:
                 manifest.append(dict(suite=suite, path=path, group=group, reasons=sorted(reasons),
                                      disposition="excluded by target template"))
+                continue
+            if ostree_commit_variants(documents[path], path) and not ostree_image:
+                # Never a silent skip: the manifest and the log name the reason.
+                print(f"Excluded {path}: {OSTREE_IMAGE_REQUIRED}", flush=True)
+                manifest.append(dict(suite=suite, path=path, group=group, params=params, reasons=sorted(reasons),
+                                     disposition=f"excluded: {OSTREE_IMAGE_REQUIRED}"))
                 continue
             required_group = group_for(suite)
             required_tags = set(jobs.get(required_group, {}).get("tags", []))
@@ -2042,6 +2239,14 @@ def prepare(folder):
                             saved=previous.get("media_assets") if previous else None,
                             cache=media_cache, access=access, dispatcher_access=dispatcher_access)
     standalone_tools = standalone_tool_names(media_urls)
+    ostree_image = not native and distro.split("_", 1)[0] == OSTREE_DISTRO
+
+    def resolve_commit(target, variant):
+        name = f"ostree_commit:{target}:{variant}"
+        return media_asset(name, {name: ostree_commit_url(build, distro, target, variant)},
+                           saved=previous.get("media_assets") if previous else None,
+                           cache=media_cache, access=access, dispatcher_access=dispatcher_access)
+
     (folder / "jobs").mkdir()
     baseline_job_count = 0
     verified_image_urls = set()
@@ -2124,7 +2329,14 @@ def prepare(folder):
                         raise ValueError(f"Missing baseline YAML in PR: {definition['path']}")
         selection = append_tests(jobs, affected, documents, by_suite, selections, config, source_url, source,
                                  include_meta_qcom=include_meta_qcom,
-                                 excluded_definitions=context["excluded_definitions"])
+                                 excluded_definitions=context["excluded_definitions"],
+                                 ostree_image=ostree_image)
+        # One line per board, image variant and suite, prefixed like the template exclusions.
+        for row in selection:
+            line = f"{target}: {row['path']}: {OSTREE_IMAGE_REQUIRED}"
+            line = f"{variant}: {line}" if image_type == "both" else line
+            if row["disposition"] == f"excluded: {OSTREE_IMAGE_REQUIRED}" and line not in manifest["exclusions"]:
+                manifest["exclusions"].append(line)
         pr_definitions = {(row["execution_group"], name) for row in selection
                           for name in row.get("definitions", [])}
         if not include_meta_qcom:
@@ -2154,6 +2366,19 @@ def prepare(folder):
                     stage_media(job, documents, resolve_media, token_name, standalone_tools)
                 except ValueError as error:
                     preparation_error = f"Media setup for {target}/{variant}/{group}: {error}"
+                    print(preparation_error)
+            if not native and not preparation_error:
+                try:
+                    stage_ostree_commits(job, documents, partial(resolve_commit, target), token_name)
+                except ArtifactUnavailable as error:
+                    # The producer job of this board published no commit bundle.
+                    reason = (f"{target} ({variant}/{group}): {error}, not published by "
+                              f"{producer_job_reference(build, target)}")
+                    print(f"SKIP {reason}", flush=True)
+                    manifest["unavailable_targets"].append(reason)
+                    continue
+                except ValueError as error:
+                    preparation_error = f"OSTree commit setup for {target}/{variant}/{group}: {error}"
                     print(preparation_error)
             if not native:
                 prepare_ostree_handoff(job)
@@ -2228,6 +2453,9 @@ def prepare(folder):
         if manifest["unavailable_targets"]:
             raise ValueError("No LAVA jobs prepared, selected targets have unavailable images or prerequisites: " +
                              " | ".join(manifest["unavailable_targets"]))
+        ostree_excluded = [item for item in manifest["exclusions"] if item.endswith(OSTREE_IMAGE_REQUIRED)]
+        if ostree_excluded:
+            raise ValueError(f"No runnable PR tests: {OSTREE_IMAGE_REQUIRED}. Excluded: " + " | ".join(ostree_excluded))
         raise ValueError("No runnable PR tests for the selected targets. Check exclusions or provide suite selections.")
     if len(manifest["jobs"]) > job_limit:
         raise ValueError(f"Prepared {len(manifest['jobs'])} jobs exceeds the {job_limit} job budget")
