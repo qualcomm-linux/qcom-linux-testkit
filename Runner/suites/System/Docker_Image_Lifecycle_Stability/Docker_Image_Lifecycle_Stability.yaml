@@ -1,0 +1,29 @@
+metadata:
+    name: Docker_Image_Lifecycle_Stability
+    format: Lava-Test Test Definition 1.0
+    description: "Base image (docker through packagegroup-container when the virtualization distro feature is set); SKIP when docker is absent. Repeated docker save, rmi, load and container run cycles on one scratch image with per-cycle checks of the image ID, listing and exit status, and run-wide checks of dockerd open files, dockerd and containerd VmRSS growth, used space of the docker root and daemon responsiveness."
+    os:
+        - linux
+    scope:
+        - stability
+    level: stability
+    area: System
+    requirements:
+        - PR78561
+
+params:
+    IMAGE: ""  # local source image, default the first runnable local image
+    IMAGE_TAR: ""  # docker save archive providing the source image (loaded when absent, removed at the end)
+    CMD_TIMEOUT: "120"  # deadline of every docker command in seconds
+    ITERATIONS: "10"  # cycles
+    DURATION: "0"  # seconds to keep cycling, 0 uses ITERATIONS only
+    FD_GROWTH_MAX: "32"  # allowed growth of dockerd open files after the first cycle
+    SPACE_GROWTH_KB: "65536"  # allowed growth of used kB in the docker root
+    MEM_GROWTH_KB: "65536"  # allowed dockerd+containerd VmRSS growth after cycle 1, kB
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/System/Docker_Image_Lifecycle_Stability
+        - ./run.sh ${IMAGE:+--image "${IMAGE}"} ${IMAGE_TAR:+--image-tar "${IMAGE_TAR}"} ${CMD_TIMEOUT:+--cmd-timeout "${CMD_TIMEOUT}"} ${ITERATIONS:+--iterations "${ITERATIONS}"} ${DURATION:+--duration "${DURATION}"} ${FD_GROWTH_MAX:+--fd-growth-max "${FD_GROWTH_MAX}"} ${SPACE_GROWTH_KB:+--space-growth-kb "${SPACE_GROWTH_KB}"} ${MEM_GROWTH_KB:+--mem-growth-kb "${MEM_GROWTH_KB}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Docker_Image_Lifecycle_Stability.res
