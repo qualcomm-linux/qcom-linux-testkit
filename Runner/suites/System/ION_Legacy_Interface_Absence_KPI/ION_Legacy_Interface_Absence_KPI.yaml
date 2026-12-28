@@ -1,0 +1,25 @@
+metadata:
+  name: ION_Legacy_Interface_Absence_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Median, min and max duration of the legacy ION absence scan (base image)"
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: System
+  requirements:
+    - PR77290
+
+params:
+  SAMPLES: "5"  # Timed scans
+  WARMUP: "1"  # Untimed scans
+  FULL_FIND: "0"  # 1 includes root find
+  MAX_SCAN_MS: null  # Optional goal, no default
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/ION_Legacy_Interface_Absence_KPI
+    - ./run.sh --samples "${SAMPLES}" --warmup "${WARMUP}" --full-find "${FULL_FIND}" ${MAX_SCAN_MS:+--max-scan-ms "${MAX_SCAN_MS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ION_Legacy_Interface_Absence_KPI.res || true
