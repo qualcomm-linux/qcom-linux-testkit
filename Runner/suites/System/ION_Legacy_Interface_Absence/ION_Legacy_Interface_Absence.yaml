@@ -1,0 +1,23 @@
+metadata:
+  name: ION_Legacy_Interface_Absence
+  format: "Lava-Test Test Definition 1.0"
+  description: "No libion.so* in ldconfig, standard lib dirs or the root file system (base image)"
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR77290
+
+params:
+  FULL_FIND: "1"  # 1 also finds over the whole root file system
+  FIND_TIMEOUT: "120"  # Seconds bound for the root find
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/ION_Legacy_Interface_Absence
+    - ./run.sh --full-find "${FULL_FIND}" --find-timeout "${FIND_TIMEOUT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ION_Legacy_Interface_Absence.res || true
