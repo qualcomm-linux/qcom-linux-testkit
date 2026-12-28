@@ -1,0 +1,49 @@
+metadata:
+  name: sdcard-boot-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: |
+    Base build. DESTRUCTIVE: repartitions and reflashes the SD card and reboots
+    the target. Phased reset suite: the first run arms (finds the SD card that is
+    not the boot disk, wipes it, creates the GPT ESP/boot/rootfs layout, formats,
+    copies the images from SD_IMAGE_DIR or SD_IMAGE_URL, compares a sha256 per
+    partition, records the PARTUUIDs and stages the state into the SD rootfs),
+    publishes the result and reboots as its last step. The testkit.reboot
+    declaration (mode warm) has the PR controller run an arm phase, wait for
+    the login after that self-reboot, then run a verify phase of the same
+    definition, which checks the SD boot (new boot_id, root and ESP PARTUUIDs,
+    root= and is-system-running). The target must boot from the SD card after
+    the reboot (SD boot priority on the selected units), so dispatch with
+    fresh_boot on units with an SD card.
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport/Storage
+  requirements:
+    - PR78573
+
+testkit:
+  reboot:
+    mode: warm
+    minutes: 10
+
+params:
+  PHASE: auto # arm, verify, trigger or auto
+  STATE_DIR: /var/lib/SDCard_Boot_Validation # persistent state, staged into the SD rootfs
+  SD_DEVICE: "" # SD block device name, default detected
+  SD_IMAGE_DIR: "" # payload directory (efi.bin|esp.img, boot.img, rootfs.img|rootfs.ext4)
+  SD_IMAGE_URL: "" # or a tar archive with the same files
+  ESP_MIB: 256 # ESP size of the default layout
+  BOOT_MIB: 1024 # boot partition size of the default layout
+  REBOOT_DELAY: 20 # s between the trigger step and the reboot
+  SYSTEM_TIMEOUT: 180 # s to reach is-system-running = running
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Storage/SDCard_Boot_Validation
+    - ./run.sh --phase "${PHASE}" --state-dir "${STATE_DIR}" --sd-device "${SD_DEVICE}" --image-dir "${SD_IMAGE_DIR}" --esp-mib "${ESP_MIB}" --boot-mib "${BOOT_MIB}" --system-timeout "${SYSTEM_TIMEOUT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh SDCard_Boot_Validation.res || true
+    # Last step: reboot when the arm phase left a reboot pending
+    - ./run.sh --phase trigger --state-dir "${STATE_DIR}" --reboot-delay "${REBOOT_DELAY}" || true
