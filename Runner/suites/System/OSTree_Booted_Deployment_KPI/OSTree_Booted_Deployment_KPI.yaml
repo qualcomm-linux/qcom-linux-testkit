@@ -1,0 +1,24 @@
+metadata:
+  name: OSTree_Booted_Deployment_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Latency of ostree admin status (median, min, max in ms) on the booted deployment. OSTree/sota distro image required (qcom-distro-sota, qcom-distro-sota-cfs); other images SKIP because /run/ostree-booted or ostree is absent."
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: System
+  requirements:
+    - PR78569
+
+params:
+  SAMPLES: "10"
+  WARMUP: "2"
+  MAX_MEDIAN_MS: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/OSTree_Booted_Deployment_KPI
+    - ./run.sh ${SAMPLES:+--samples "${SAMPLES}"} ${WARMUP:+--warmup "${WARMUP}"} ${MAX_MEDIAN_MS:+--max-median-ms "${MAX_MEDIAN_MS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh OSTree_Booted_Deployment_KPI.res || true
