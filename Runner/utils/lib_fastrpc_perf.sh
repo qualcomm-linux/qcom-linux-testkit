@@ -345,6 +345,16 @@ fpp_cell() {
     fi
     if [ -n "$fc_reason" ]; then
         FPP_CELL_REASON="$fc_reason"
+        # The deciding payload line (e.g. "ERROR 0x80000416: Unable to create
+        # FastRPC session") can sit above the tail, so print the error lines
+        # first (first 20), then the FastRPC/remoteproc kernel lines of the run
+        # (last 20), then the tail.
+        log_info "Error lines of $fc_log (first 20):"
+        grep -E 'ERROR 0x|Unable to|error code|^[[:space:]]*\[FAIL\]' "$fc_log" 2>/dev/null | head -n 20 |
+            while IFS= read -r fc_line; do log_info "  ! $fc_line"; done
+        log_info "FastRPC/remoteproc kernel lines during the run (last 20):"
+        grep -Ei 'fastrpc|remoteproc|q6v5|compute-cb|PDM:' "$fc_kdir/kernel-during-test.log" 2>/dev/null | tail -n 20 |
+            while IFS= read -r fc_line; do log_info "  k $fc_line"; done
         log_info "Last lines of $fc_log:"
         tail -n 25 "$fc_log" | while IFS= read -r fc_line; do log_info "  | $fc_line"; done
         return 0
