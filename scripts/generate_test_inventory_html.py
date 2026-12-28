@@ -2,13 +2,14 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: BSD-3-Clause
 
+import argparse
 import html
 import json
 import os
 import sys
 from collections import defaultdict
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import requests
 import yaml
@@ -157,11 +158,112 @@ def discover_definitions():
             "Definition Name": metadata.get("name") or path.stem,
             "Definition Path": path.relative_to(REPO_ROOT).as_posix(),
             "Description": metadata.get("description") or "",
+            "Level": str(metadata.get("level") or ""),
+            "Declared Area": definition_area(metadata, path.relative_to(REPO_ROOT).as_posix()),
+            "Requirements": requirement_ids(metadata.get("requirements")),
             "Parameters": params,
             "Steps": steps,
         })
         definitions.append(definition)
     return definitions
+
+
+def requirement_ids(value):
+    """The requirement ids a definition lists, in order and without duplicates."""
+    if not isinstance(value, list):
+        return []
+    return list(dict.fromkeys(str(item).strip() for item in value if str(item).strip()))
+
+
+def definition_area(metadata, path):
+    """metadata.area when declared, else the suite path under Runner/suites without the suite directory."""
+    if metadata.get("area"):
+        return str(metadata["area"])
+    parent = PurePosixPath(path).parent.parent
+    try:
+        return parent.relative_to("Runner/suites").as_posix()
+    except ValueError:
+        return ""
+
+
+LEVEL_ORDER = ("smoke", "functional", "concurrency", "stress", "stability", "kpi")
+
+
+def level_key(level):
+    return (LEVEL_ORDER.index(level) if level in LEVEL_ORDER else len(LEVEL_ORDER), level)
+
+
+def requirement_matrix(definitions):
+    """{requirement id: definitions listing it}, ids sorted."""
+    matrix = defaultdict(list)
+    for definition in definitions:
+        for requirement in definition["Requirements"]:
+            matrix[requirement].append(definition)
+    return {key: matrix[key] for key in sorted(matrix)}
+
+
+def requirement_summary(definitions):
+    """Machine-readable requirement coverage: per id, its levels and definitions."""
+    return {
+        requirement: {
+            "levels": sorted({row["Level"] for row in rows if row["Level"]}, key=level_key),
+            "definitions": [
+                {"name": str(row["Definition Name"]), "path": row["Definition Path"], "level": row["Level"],
+                 "area": row["Declared Area"]}
+                for row in sorted(rows, key=lambda row: (level_key(row["Level"]), row["Definition Path"]))
+            ],
+        }
+        for requirement, rows in requirement_matrix(definitions).items()
+    }
+
+
+def build_requirement_sections(definitions):
+    """One block per requirement id listing the definitions that validate it, by level."""
+    matrix = requirement_summary(definitions)
+    if not matrix:
+        return '<div class="hint">No test definition lists requirements yet.</div>'
+    blocks = []
+    for requirement, data in matrix.items():
+        cells = []
+        for row in data["definitions"]:
+            url = f"{REPO_WEB}/blob/main/{row['path']}"
+            cells.append(
+                "<tr>"
+                f"<td>{h(row['level'] or 'not set')}</td>"
+                f"<td>{html_link(row['name'], url)}<div class=\"hint\"><code>{h(row['path'])}</code></div></td>"
+                f"<td>{h(row['area'])}</td>"
+                "</tr>"
+            )
+        rows = "".join(cells)
+        levels = ", ".join(data["levels"]) or "no level declared"
+        blocks.append(f"""
+<details class="fa-block" data-functional-area="{h(requirement)}">
+  <summary>
+    <span class="summary-title">{h(requirement)}</span>
+    <span class="summary-count">{len(data["definitions"])} definition(s)</span>
+    <span class="hint">{h(levels)}</span>
+  </summary>
+  <div class="table-wrap inventory-table-wrap">
+    <table class="inventory-table">
+      <thead><tr><th>Level</th><th>Test definition</th><th>Area</th></tr></thead>
+      <tbody>{rows}</tbody>
+    </table>
+  </div>
+</details>
+""")
+    return f"""
+<section class="area-section" data-area="requirements">
+  <details class="area-block" open>
+    <summary>
+      <span class="summary-title">Requirements</span>
+      <span class="summary-count">{len(matrix)} requirement(s)</span>
+    </summary>
+    <div class="fa-container">
+      {''.join(blocks)}
+    </div>
+  </details>
+</section>
+"""
 
 
 def mark_open_pr_tests(tests):
@@ -993,6 +1095,7 @@ def build_html(
     <nav class="view-switch" aria-label="Inventory view">
       <a href="#definitions" aria-current="page">Test definitions (YAML)</a>
       <a href="#suites">Suites (run.sh)</a>
+      <a href="#requirements">Requirements (PR/FR)</a>
     </nav>
 
     <div id="inventory-suites" class="inventory-view hidden">
@@ -1080,6 +1183,24 @@ def build_html(
         <div class="hint">Null, empty strings, zero and false are shown separately. A YAML definition can emit multiple testcase results at runtime.</div>
       </div>
     </div>
+
+    <div id="inventory-requirements" class="inventory-view hidden">
+      <div class="cards">
+        <div class="card"><div class="label">Requirements with test definitions</div><div class="value">__REQUIREMENT_COUNT__</div></div>
+        <div class="card"><div class="label">Definitions listing requirements</div><div class="value">__MAPPED_DEFINITION_COUNT__</div></div>
+        <div class="card"><div class="label">Definitions without requirements</div><div class="value">__UNMAPPED_DEFINITION_COUNT__</div></div>
+      </div>
+      <div class="section">
+        <h2>Requirement coverage</h2>
+        <p>Each PR or FR id that a definition on main lists under <code>metadata.requirements</code>, with the definitions validating it and their <code>metadata.level</code>. A requirement with only some levels listed has no definition at the others yet. Definitions without requirements are not shown.</p>
+        <div class="toolbar">
+          <input class="filter-input" type="search" aria-label="Filter requirements" placeholder="Filter by requirement id, level, definition or area...">
+          <div class="count">Visible requirement entries: <span class="visible-count">__REQUIREMENT_ENTRY_COUNT__</span></div>
+        </div>
+        <div class="inventory-sections">__REQUIREMENT_SECTIONS_HTML__</div>
+        <div class="empty-state hidden">No requirements match the current filter.</div>
+      </div>
+    </div>
   </div>
 
   <script>
@@ -1160,12 +1281,13 @@ def build_html(
         });
 
         visibleCount.textContent = visibleTests;
-        emptyState.classList.toggle('hidden', visibleTests !== 0);
+        emptyState.classList.toggle('hidden', visibleTests !== 0 || q === '');
         inventorySections.classList.toggle('hidden', visibleTests === 0 && q !== '');
       }
 
       function selectView() {
-        const selected = location.hash === '#suites' ? 'suites' : 'definitions';
+        const named = {'#suites': 'suites', '#requirements': 'requirements'};
+        const selected = named[location.hash] || 'definitions';
         views.forEach((view) => view.classList.toggle('hidden', view.id !== 'inventory-' + selected));
         document.querySelectorAll('.view-switch a').forEach((link) => {
           if (link.hash === '#' + selected) link.setAttribute('aria-current', 'page');
@@ -1203,12 +1325,25 @@ def build_html(
         .replace("__DEFINED_SUITE_COUNT__", str(len({row["Suite Path"] for row in definitions})))
         .replace("__DEFINITION_CHART_HTML__", build_functional_area_chart(definitions))
         .replace("__DEFINITION_SECTIONS_HTML__", build_sections(definitions, definitions=True))
+        .replace("__REQUIREMENT_COUNT__", str(len(requirement_matrix(definitions))))
+        .replace("__MAPPED_DEFINITION_COUNT__", str(sum(1 for row in definitions if row["Requirements"])))
+        .replace("__REQUIREMENT_ENTRY_COUNT__", str(sum(len(row["Requirements"]) for row in definitions)))
+        .replace("__UNMAPPED_DEFINITION_COUNT__", str(sum(1 for row in definitions if not row["Requirements"])))
+        .replace("__REQUIREMENT_SECTIONS_HTML__", build_requirement_sections(definitions))
     )
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Write the test inventory HTML page to stdout.")
+    parser.add_argument("--requirements-json", metavar="PATH",
+                        help="also write the requirement coverage (id -> levels and definitions) as JSON")
+    args = parser.parse_args()
     tests = discover_tests()
     definitions = discover_definitions()
+    if args.requirements_json:
+        with open(args.requirements_json, "w", encoding="utf-8") as handle:
+            json.dump(requirement_summary(definitions), handle, indent=2, sort_keys=True)
+            handle.write("\n")
     open_pr_numbers = mark_open_pr_tests(tests)
 
     tests = sorted(
