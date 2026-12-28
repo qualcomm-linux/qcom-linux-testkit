@@ -23699,6 +23699,69 @@ cpu_rt_stall_stop() {
     return 0
 }
 
+# sched_fair_server_disable
+# Since the fair-class deadline server (kernel/sched/deadline.c, 50 ms of
+# every 1 s per CPU by default), SCHED_OTHER tasks keep running while
+# SCHED_FIFO tasks use a CPU even with kernel.sched_rt_runtime_us=-1, so a
+# real-time stall no longer starves them. Save the runtime of each online
+# CPU's debugfs sched/fair_server/cpuN/runtime (nanoseconds) in
+# SCHED_FAIR_SERVER_SAVED ("cpu:ns ...") and write 0 to each, which the
+# kernel logs as "Fair server disabled on CPU N". Mounts debugfs when none is
+# mounted (debugfs_root_mount_owned). Undo with sched_fair_server_restore,
+# also from cleanup. Sets SCHED_FAIR_SERVER_REASON. Returns 0 when every CPU
+# reads 0; 2 when debugfs has no sched/fair_server (a kernel without the
+# server, where RT throttling alone decides); 1 when debugfs is unavailable
+# or a write did not take, after restoring what was changed.
+# shellcheck disable=SC2034,SC2317 # SCHED_FAIR_SERVER_* are output for the caller.
+sched_fair_server_disable() {
+    SCHED_FAIR_SERVER_SAVED=""
+    SCHED_FAIR_SERVER_REASON=""
+    if ! debugfs_root_mount_owned; then
+        SCHED_FAIR_SERVER_REASON="debugfs is not mounted and cannot be mounted on /sys/kernel/debug (CONFIG_DEBUG_FS=$(kernel_config_state CONFIG_DEBUG_FS 2>/dev/null || printf 'unknown'))"
+        return 1
+    fi
+    sfsd_dir="$DEBUGFS_ROOT/sched/fair_server"
+    if [ ! -d "$sfsd_dir" ]; then
+        SCHED_FAIR_SERVER_REASON="$sfsd_dir is absent: this kernel has no fair deadline server"
+        debugfs_release_owned_mount || true
+        return 2
+    fi
+    for sfsd_cpu in $(get_online_cpus); do
+        sfsd_file="$sfsd_dir/cpu$sfsd_cpu/runtime"
+        sfsd_old=$(kernel_attribute_value "$sfsd_file" 2>/dev/null) || sfsd_old=""
+        if ! is_unsigned_number "$sfsd_old"; then
+            SCHED_FAIR_SERVER_REASON="$sfsd_file is unreadable ('$sfsd_old')"
+            sched_fair_server_restore || true
+            return 1
+        fi
+        SCHED_FAIR_SERVER_SAVED="${SCHED_FAIR_SERVER_SAVED:+$SCHED_FAIR_SERVER_SAVED }$sfsd_cpu:$sfsd_old"
+        if ! sysfs_attr_write "$sfsd_file" 0 /dev/null || [ "$(kernel_attribute_value "$sfsd_file" 2>/dev/null)" != 0 ]; then
+            SCHED_FAIR_SERVER_REASON="$sfsd_file could not be set to 0 (it reads '$(kernel_attribute_value "$sfsd_file" 2>/dev/null)')"
+            sched_fair_server_restore || true
+            return 1
+        fi
+    done
+    SCHED_FAIR_SERVER_DIR=$sfsd_dir
+    return 0
+}
+
+# sched_fair_server_restore
+# Write back the runtimes saved by sched_fair_server_disable, check that each
+# reads back, and release a debugfs mount it made. Safe to call twice.
+# Returns 1 when a runtime was not restored.
+# shellcheck disable=SC2317
+sched_fair_server_restore() {
+    sfsr_rc=0
+    for sfsr_pair in ${SCHED_FAIR_SERVER_SAVED:-}; do
+        sfsr_file="${SCHED_FAIR_SERVER_DIR:-$DEBUGFS_ROOT/sched/fair_server}/cpu${sfsr_pair%%:*}/runtime"
+        sysfs_attr_write "$sfsr_file" "${sfsr_pair#*:}" /dev/null || true
+        [ "$(kernel_attribute_value "$sfsr_file" 2>/dev/null)" = "${sfsr_pair#*:}" ] || sfsr_rc=1
+    done
+    [ "$sfsr_rc" -ne 0 ] || SCHED_FAIR_SERVER_SAVED=""
+    debugfs_release_owned_mount || true
+    return "$sfsr_rc"
+}
+
 # block_read_load_start <device-node> <sysfs-block-dir>
 # Start one background reader that keeps the device's DMA path busy until
 # block_read_load_stop: after a 1 MiB probe read, dd reads 4 MiB at offsets
