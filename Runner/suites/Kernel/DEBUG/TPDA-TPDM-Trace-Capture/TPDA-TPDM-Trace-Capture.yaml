@@ -1,0 +1,20 @@
+metadata:
+  name: TPDA-TPDM-Trace-Capture
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of TPDM trace capture through a TPDA: every enabled TPDA device-tree node registers a CoreSight link, and integration-test data from one runtime-discovered TPDM to TPDA route reaches every readable sink that TPDA reaches under one trace ID found against a control capture, the same ID on every sink and across ITERATIONS repeated captures, with file handle, slab and task health and a clean CoreSight kernel log. Only one route is exercised, the first with a readable sink or TPDM"
+  os:
+    - linux
+  scope:
+    - functional
+    - stress
+
+params:
+  TPDM: null
+  ITERATIONS: "5"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TPDA-TPDM-Trace-Capture
+    - ./run.sh --iterations "${ITERATIONS}" ${TPDM:+--tpdm "$TPDM"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TPDA-TPDM-Trace-Capture.res || true

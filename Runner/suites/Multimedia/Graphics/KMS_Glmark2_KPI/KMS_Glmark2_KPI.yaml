@@ -1,0 +1,26 @@
+metadata:
+  name: KMS_Glmark2_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "KPI of glmark2-es2-drm on the msm KMS display: one warm-up then SAMPLES measured runs per variant (onscreen and --off-screen), reporting min/median/max glmark2 score and per-scene FPS in a table under results/. GOAL_SCORE and GOAL_FPS are optional goals. Base or overlay build."
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Multimedia/Graphics
+  requirements:
+    - PR02836
+
+params:
+  DURATION: "5"
+  SAMPLES: "3"
+  GOAL_SCORE: ""
+  GOAL_FPS: ""
+  VARIANTS: onscreen,offscreen
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/KMS_Glmark2_KPI
+    - ./run.sh --duration "${DURATION}" --samples "${SAMPLES}" --variants "${VARIANTS}" ${GOAL_SCORE:+--goal-score "$GOAL_SCORE"} ${GOAL_FPS:+--goal-fps "$GOAL_FPS"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KMS_Glmark2_KPI.res || true

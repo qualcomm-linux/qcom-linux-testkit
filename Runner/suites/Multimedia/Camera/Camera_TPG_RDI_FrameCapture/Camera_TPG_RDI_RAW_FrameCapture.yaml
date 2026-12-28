@@ -1,0 +1,24 @@
+metadata:
+  name: camera-tpg-rdi-raw-frame-capture
+  format: "Lava-Test Test Definition 1.0"
+  description: "Capture RAW frames through one dynamically selected CAMSS TPG, CSID and RDI route per media device, then restore the original camera state. ROUTES=all enables exhaustive coverage. This does not validate a physical sensor."
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  FRAMES: "5"
+  TIMEOUT: "60"
+  ROUTES: "single"
+  FORMAT: null
+  WIDTH: null
+  HEIGHT: null
+  PATTERN: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Camera/Camera_TPG_RDI_FrameCapture
+    - ./run.sh --capture-method yavta --frames "${FRAMES}" --timeout "${TIMEOUT}" ${ROUTES:+--routes "${ROUTES}"} ${FORMAT:+--format "${FORMAT}"} ${WIDTH:+--width "${WIDTH}"} ${HEIGHT:+--height "${HEIGHT}"} ${PATTERN:+--pattern "${PATTERN}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Camera_TPG_RDI_RAW_FrameCapture.res || true

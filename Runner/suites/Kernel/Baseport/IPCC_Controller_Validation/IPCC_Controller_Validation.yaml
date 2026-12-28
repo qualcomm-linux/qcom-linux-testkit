@@ -1,0 +1,18 @@
+metadata:
+  name: IPCC_Controller_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate the Qualcomm IPCC controllers: DT nodes, qcom-ipcc binding of every enabled controller, ipcc irq domain consistency, summary interrupt and delivery, counter monotonicity with no interrupt removed, and kernel log health. Base build."
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  REQUIRED: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/IPCC_Controller_Validation
+    - ./run.sh --required "${REQUIRED}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IPCC_Controller_Validation.res

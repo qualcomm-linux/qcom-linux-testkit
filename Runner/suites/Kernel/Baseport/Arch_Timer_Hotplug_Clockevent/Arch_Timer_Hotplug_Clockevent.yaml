@@ -1,0 +1,20 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: Arch_Timer_Hotplug_Clockevent
+    description: "Take each hot-pluggable non-boot CPU offline and online a bounded number of times and check the ARM arch timer CPU hotplug callbacks: clockevent released while offline, arch_sys_timer registered again with the same set_next_event and handler, per-CPU arch_timer PPI firing again, no hotplug or arch_timer kernel warnings; every CPU is restored online on exit. Default build."
+    os:
+        - linux
+    scope:
+        - functional
+
+params:
+    HOTPLUG_ITERATIONS: "3"  # offline/online cycles per CPU
+    HOTPLUG_TIMEOUT: "600"  # bound for the whole run, in seconds
+    HOTPLUG_CPUS: null  # Linux CPU list to cycle, default every hot-pluggable CPU except CPU0
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Baseport/Arch_Timer_Hotplug_Clockevent
+        - ./run.sh ${HOTPLUG_ITERATIONS:+--iterations "${HOTPLUG_ITERATIONS}"} ${HOTPLUG_TIMEOUT:+--timeout "${HOTPLUG_TIMEOUT}"} ${HOTPLUG_CPUS:+--cpus "${HOTPLUG_CPUS}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Arch_Timer_Hotplug_Clockevent.res || true

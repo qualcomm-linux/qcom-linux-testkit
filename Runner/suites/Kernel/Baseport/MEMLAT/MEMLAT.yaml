@@ -1,7 +1,7 @@
 metadata:
   name: memlat
   format: "Lava-Test Test Definition 1.0"
-  description: "Test memory latency"
+  description: "MEMLAT: every SCMI memlat devfreq bus (or CPU OPP bandwidth vote) must raise its median frequency or vote under a memory-latency load above its idle range (FAIL when a bus stays at its top with every CPU capped at its minimum frequency, SKIP when at its top while idle without that cap)"
   os:
     - linux
   scope:

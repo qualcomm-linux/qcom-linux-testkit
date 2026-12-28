@@ -1,0 +1,24 @@
+metadata:
+  name: ETR-SMMU-Capture-KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of CoreSight TMC-ETR capture KPI behind the SMMU: capture wall time and trace bytes (median, min, max after warm-up) per ETR and flat or scatter-gather buffer mode, each sample checked for source trace in its oldest and newest DECODE_BYTES; a TIME_BUDGET guard publishes the verdict"
+  os:
+    - linux
+  scope:
+    - performance
+
+params:
+  SAMPLES: "5"
+  WARMUP: "1"
+  BUFFER_SIZE: "0x400000"
+  MAX_CAPTURE_MS: ""
+  MIN_BYTES: ""
+  DECODE_BYTES: "0x40000"
+  TIME_BUDGET: "840"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/ETR-SMMU-Capture-KPI
+    - ./run.sh --samples "${SAMPLES}" --warmup "${WARMUP}" --buffer-size "${BUFFER_SIZE}" ${MAX_CAPTURE_MS:+--max-capture-ms "${MAX_CAPTURE_MS}"} ${MIN_BYTES:+--min-bytes "${MIN_BYTES}"} --decode-bytes "${DECODE_BYTES}" --time-budget "${TIME_BUDGET}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ETR-SMMU-Capture-KPI.res || true

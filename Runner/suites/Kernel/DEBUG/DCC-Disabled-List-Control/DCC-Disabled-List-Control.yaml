@@ -1,0 +1,21 @@
+metadata:
+  name: DCC-Disabled-List-Control
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of the Qualcomm DCC disabled-list control: program a free link list, leave it disabled, fire the software trigger several times and require the DCC SRAM to stay unchanged with no captured words, then enable the same list and require a capture, disable it again and restore the driver default lists. Debug build (distro=debug, qcom_debug.config) required."
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  LIST: "auto"
+  ADDRESS: null
+  WORDS: null
+  TRIGGERS: "5"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/DCC-Disabled-List-Control
+    - ./run.sh ${LIST:+--list "${LIST}"} ${ADDRESS:+--address "${ADDRESS}"} ${WORDS:+--words "${WORDS}"} --triggers "${TRIGGERS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh DCC-Disabled-List-Control.res || true

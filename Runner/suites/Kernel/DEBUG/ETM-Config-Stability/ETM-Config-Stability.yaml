@@ -1,0 +1,18 @@
+metadata:
+  name: ETM-Config-Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of etm4x sysfs configuration Stability on every CPU trace source (debug build required). Attributes are restored afterwards."
+  os:
+    - linux
+  scope:
+    - stability
+
+params:
+  ITERATIONS: "200"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/ETM-Config-Stability
+    - ./run.sh --iterations "${ITERATIONS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ETM-Config-Stability.res || true

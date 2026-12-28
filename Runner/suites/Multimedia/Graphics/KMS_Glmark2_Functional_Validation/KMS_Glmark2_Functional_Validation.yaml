@@ -1,0 +1,25 @@
+metadata:
+  name: KMS_Glmark2_Functional_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional validation of glmark2-es2-drm on the msm KMS display: stops Weston like KMSCube, runs a bounded scene list onscreen and with --off-screen, checks the hardware renderer (Adreno and /dev/kgsl-3d0 held on the overlay build), per-scene FPS, numeric score, CRTC mode and GPU/KMS kernel faults, then restores Weston. Needs a connected display for the onscreen variant. Base or overlay build."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/Graphics
+  requirements:
+    - PR02836
+
+params:
+  DURATION: "5"
+  SCENES: ""
+  TIMEOUT: "auto"
+  VARIANTS: onscreen,offscreen
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/KMS_Glmark2_Functional_Validation
+    - ./run.sh --duration "${DURATION}" --timeout "${TIMEOUT}" --variants "${VARIANTS}" ${SCENES:+--scenes "$SCENES"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KMS_Glmark2_Functional_Validation.res || true

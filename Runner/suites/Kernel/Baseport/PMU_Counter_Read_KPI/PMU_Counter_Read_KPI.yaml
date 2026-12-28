@@ -1,0 +1,20 @@
+metadata:
+  name: PMU_Counter_Read_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Measure Arm PMU counter read latency (us per read, median/min/max after warm-up)"
+  os:
+    - linux
+  scope:
+    - performance
+
+params:
+  SAMPLES: "7"
+  WARMUP: "1"
+  MAX_READ_US: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/PMU_Counter_Read_KPI
+    - ./run.sh --samples "${SAMPLES}" --warmup "${WARMUP}" ${MAX_READ_US:+--max-read-us "${MAX_READ_US}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh PMU_Counter_Read_KPI.res || true

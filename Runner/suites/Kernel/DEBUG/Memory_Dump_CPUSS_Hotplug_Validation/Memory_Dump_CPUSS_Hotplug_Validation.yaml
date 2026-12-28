@@ -1,0 +1,20 @@
+metadata:
+  name: Memory_Dump_CPUSS_Hotplug_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of the Memory Dump V2 CPUSS dump table across CPU hotplug: per-CPU SPR regions and the CPUSS register list stay unchanged and configurable while a CPU is offlined and onlined"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  REQUIRED: "0"
+  MAX_CPUS: "2"
+  CYCLES: "2"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/Memory_Dump_CPUSS_Hotplug_Validation
+    - ./run.sh --required "${REQUIRED}" --max-cpus "${MAX_CPUS}" --cycles "${CYCLES}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Memory_Dump_CPUSS_Hotplug_Validation.res || true

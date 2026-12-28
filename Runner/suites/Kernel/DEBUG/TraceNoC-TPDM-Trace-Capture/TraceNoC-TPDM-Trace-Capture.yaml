@@ -1,0 +1,18 @@
+metadata:
+  name: TraceNoC-TPDM-Trace-Capture
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation: verify every enabled Qualcomm TraceNoC DT node registers a CoreSight link and that TPDM integration-test data routed through a TraceNoC reaches a sink tagged with the TraceNoC trace ID."
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  TPDM: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TraceNoC-TPDM-Trace-Capture
+    - ./run.sh ${TPDM:+--tpdm "${TPDM}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TraceNoC-TPDM-Trace-Capture.res || true

@@ -1,0 +1,19 @@
+metadata:
+  name: Memory_Dump_SPR_Config_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of runtime configuration of the per-CPU SPR dump lists through the Memory Dump V2 msm_mem_dump spr_config and sprs_register_reset interfaces"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  REQUIRED: "0"
+  FILL_LIMIT: "4096"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Memory_Dump_SPR_Config_Validation
+    - ./run.sh ${REQUIRED:+--required "$REQUIRED"} ${FILL_LIMIT:+--fill-limit "$FILL_LIMIT"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Memory_Dump_SPR_Config_Validation.res || true

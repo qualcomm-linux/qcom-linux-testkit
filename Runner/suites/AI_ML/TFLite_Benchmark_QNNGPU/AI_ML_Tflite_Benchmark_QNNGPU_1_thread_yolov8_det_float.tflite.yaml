@@ -1,0 +1,27 @@
+metadata:
+  name: AI_ML_Tflite_Benchmark_QNNGPU_1_thread_yolov8_det_float.tflite
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay benchmark of the YOLOv8 detection float TFLite graph through the QNN GPU external delegate"
+  os:
+    - linux
+  scope:
+    - performance
+
+params:
+  TFLITE_TIMEOUT: "120"
+  TFLITE_BENCHMARK_BINARY: null
+  # Absolute DUT path to the YOLOv8 detection float TFLite graph, not a URL.
+  TFLITE_MODEL: null
+  # Graph file name in the LAVA PR workflow's AI/ML model bundle. The workflow
+  # stages that bundle and sets TFLITE_MODEL when it is empty. Null disables staging.
+  TFLITE_MODEL_ASSET: "yolov8_det_float.tflite"
+  TFLITE_CONFIGURATION: "auto"
+  TFLITE_DELEGATE_LIBRARY: null
+  TFLITE_DELEGATE_OPTIONS: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/AI_ML/TFLite_Benchmark_QNNGPU
+    - ./run.sh --timeout "${TFLITE_TIMEOUT:-120}" --configuration "${TFLITE_CONFIGURATION:-auto}" ${TFLITE_MODEL:+--model "$TFLITE_MODEL"} ${TFLITE_BENCHMARK_BINARY:+--benchmark "$TFLITE_BENCHMARK_BINARY"} ${TFLITE_DELEGATE_LIBRARY:+--delegate "$TFLITE_DELEGATE_LIBRARY"} ${TFLITE_DELEGATE_OPTIONS:+--delegate-options "$TFLITE_DELEGATE_OPTIONS"} || true
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" AI_ML_Tflite_Benchmark_QNNGPU_1_thread_yolov8_det_float.tflite.res'

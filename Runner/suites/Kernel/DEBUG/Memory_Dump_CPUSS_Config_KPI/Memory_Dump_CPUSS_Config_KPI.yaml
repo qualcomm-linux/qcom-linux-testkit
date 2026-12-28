@@ -1,0 +1,25 @@
+metadata:
+  name: Memory_Dump_CPUSS_Config_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of Memory Dump V2 CPUSS dump table KPIs on an idle system: spr_config and register_config write time, listing read time and reset time in microseconds per operation, min/median/max over several samples with optional goals"
+  os:
+    - linux
+  scope:
+    - performance
+
+params:
+  REQUIRED: "0"
+  SAMPLES: "7"
+  BATCH: "50"
+  WARMUP: "1"
+  MAX_SPR_WRITE_US: "0"
+  MAX_REG_WRITE_US: "0"
+  MAX_READ_US: "0"
+  MAX_RESET_US: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/Memory_Dump_CPUSS_Config_KPI
+    - ./run.sh --required "${REQUIRED}" --samples "${SAMPLES}" --batch "${BATCH}" --warmup "${WARMUP}" --max-spr-write-us "${MAX_SPR_WRITE_US}" --max-reg-write-us "${MAX_REG_WRITE_US}" --max-read-us "${MAX_READ_US}" --max-reset-us "${MAX_RESET_US}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Memory_Dump_CPUSS_Config_KPI.res || true

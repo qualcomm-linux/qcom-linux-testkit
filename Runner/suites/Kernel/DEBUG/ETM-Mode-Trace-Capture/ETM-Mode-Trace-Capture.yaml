@@ -1,0 +1,24 @@
+metadata:
+  name: ETM-Mode-Trace-Capture
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of CPU trace capture with each etm4x mode feature (cycle-accurate, timestamp, context ID, return stack, branch broadcast, VMID) into a reachable sink, and (EXCLUDE_BOTH=1) with exclude-kernel plus exclude-user producing less trace than the baseline. mode is restored afterwards. Debug build required. EXCLUDE_BOTH=1 adds the exclude-kernel plus exclude-user case (off by default, the driver warns for it)."
+  os:
+    - linux
+  scope:
+    - functional
+  build_requirement: debug
+  level: functional
+  area: Kernel/DEBUG
+  requirements:
+    - PR40244
+
+params:
+  SOURCE: null
+  EXCLUDE_BOTH: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/ETM-Mode-Trace-Capture
+    - ./run.sh ${SOURCE:+--source "${SOURCE}"} --exclude-both "${EXCLUDE_BOTH}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ETM-Mode-Trace-Capture.res || true

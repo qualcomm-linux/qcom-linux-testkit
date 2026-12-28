@@ -181,7 +181,7 @@ fi
 # --------- Module inventory ---------
 MODULES_LIST="qcom_camss videodev mc v4l2_fwnode v4l2_async videobuf2_common videobuf2_v4l2 videobuf2_dma_contig videobuf2_dma_sg videobuf2_memops"
 
-CAMCC_MODULES="$(awk '{print $1}' /proc/modules 2>/dev/null | grep -E 'camcc|cam_cc|glymur_camcc|kaanapali_camcc|sc7280_camcc|camcc_sc7280' | tr '\n' ' ')"
+CAMCC_MODULES="$(awk '{print $1}' /proc/modules 2>/dev/null | grep -E 'camcc|cam_cc' | tr '\n' ' ')"
 if [ -n "$CAMCC_MODULES" ]; then
     MODULES_LIST="$MODULES_LIST $CAMCC_MODULES"
 fi
@@ -218,15 +218,6 @@ if [ -n "$missing_mods" ]; then
     log_warn "[MODULES] Not found:"
     for m in $missing_mods; do
         [ -n "$m" ] && log_info " - $m"
-    done
-fi
-
-# Sensor modules, best-effort.
-SENSOR_MODS="$(awk '{print $1}' /proc/modules 2>/dev/null | grep -E '^(imx|ov|gc|ar)[0-9]+' | tr '\n' ' ')"
-if [ -n "$SENSOR_MODS" ]; then
-    log_info "[MODULES] Sensors:"
-    for s in $SENSOR_MODS; do
-        log_info " - $s"
     done
 fi
 
@@ -271,16 +262,9 @@ while [ "$DISCOVERY_ATTEMPT" -le 5 ]; do
         udevadm settle --timeout=5 >/dev/null 2>&1 || true
     fi
 
-    CANDIDATE_MEDIA_NODES="$(detect_media_node 2>/dev/null || true)"
-
-    for m in /dev/media*; do
-        [ -e "$m" ] || continue
-
-        case " $CANDIDATE_MEDIA_NODES " in
-            *" $m "*) ;;
-            *) CANDIDATE_MEDIA_NODES="$CANDIDATE_MEDIA_NODES $m" ;;
-        esac
-    done
+    # Only qcom-camss media character devices can carry an RDI graph.
+    CANDIDATE_MEDIA_NODES="$(camera_rdi_camss_media_nodes 2>/dev/null | tr '\n' ' ')"
+    CANDIDATE_MEDIA_NODES="${CANDIDATE_MEDIA_NODES% }"
 
     if [ -n "$CANDIDATE_MEDIA_NODES" ]; then
         FINAL_MEDIA_NODES="$CANDIDATE_MEDIA_NODES"
@@ -299,8 +283,13 @@ while [ "$DISCOVERY_ATTEMPT" -le 5 ]; do
 
         log_info "Checking media node for RDI pipeline: $candidate"
 
-        media-ctl -d "$candidate" -r >/dev/null 2>&1 || true
-        log_info "Media graph reset (-r) done on $candidate"
+        media-ctl -d "$candidate" -r >/dev/null 2>&1
+        MEDIA_RESET_RC=$?
+        if [ "$MEDIA_RESET_RC" -eq 0 ]; then
+            log_info "Media graph reset (-r) done on $candidate"
+        else
+            log_warn "Media graph reset (-r) failed on $candidate, rc=$MEDIA_RESET_RC"
+        fi
         sleep 0.2
 
         media-ctl -p -d "$candidate" >"$CANDIDATE_TOPO_FILE" 2>"$CANDIDATE_MEDIA_CTL_ERR_FILE"
@@ -361,13 +350,155 @@ while [ "$DISCOVERY_ATTEMPT" -le 5 ]; do
 done
 
 if [ -z "$FINAL_MEDIA_NODES" ]; then
-    log_skip "$TESTNAME SKIP – Media node not found"
+    log_skip "$TESTNAME SKIP - No qcom-camss media device found"
     echo "$TESTNAME SKIP" >"$RES_FILE"
     exit 2
 fi
 
+# --------- Sensor inventory from the DT media graph ---------
+# Loaded modules do not prove a sensor probed or joined the CAMSS graph.
+# Follow CAMSS remote-endpoint links instead of SoC, bus or sensor names.
+CAMSS_DT_NODES=""
+for media in $FINAL_MEDIA_NODES; do
+    media_of="$(camera_rdi_media_of_node "$media" 2>/dev/null || true)"
+    [ -n "$media_of" ] && CAMSS_DT_NODES="$CAMSS_DT_NODES $media_of"
+done
+
+SENSOR_INVENTORY_FILE="$DEBUG_DIR/sensor_inventory.txt"
+: >"$SENSOR_INVENTORY_FILE"
+if [ -n "$CAMSS_DT_NODES" ]; then
+    # shellcheck disable=SC2086
+    camera_rdi_sensor_inventory $CAMSS_DT_NODES >"$SENSOR_INVENTORY_FILE" 2>/dev/null || true
+else
+    log_info "[SENSOR] CAMSS DT node unavailable, sensor graph checks skipped"
+fi
+
+SENSOR_LINKED=0
+SENSOR_FAULTS=0
+SENSOR_FAULT_REASON=""
+SENSOR_DMESG_REGEX=""
+
+sensor_dmesg_add() {
+    case "$1" in
+        ''|-|unbound|*[!A-Za-z0-9_-]*) return 0 ;;
+    esac
+    case "|$SENSOR_DMESG_REGEX|" in
+        *"|$1|"*) return 0 ;;
+    esac
+    SENSOR_DMESG_REGEX="${SENSOR_DMESG_REGEX:+$SENSOR_DMESG_REGEX|}$1"
+}
+
+sensor_fault() {
+    SENSOR_FAULTS=$((SENSOR_FAULTS + 1))
+    log_warn "[SENSOR] $1"
+    [ -n "$SENSOR_FAULT_REASON" ] || SENSOR_FAULT_REASON="$1"
+}
+
+# Explain an unbound sensor: a supplier without a driver blocks the probe
+# through fw_devlink, a modalias no module matches never probes, and only
+# the remaining cases are probe failures.
+sensor_unbound_reason() {
+    sur_dev=""
+    for sur_path in /sys/bus/*/devices/"$1"; do
+        [ -d "$sur_path" ] && sur_dev=$sur_path && break
+    done
+    sur_blocked=""
+    sur_module=""
+    if [ -n "$sur_dev" ]; then
+        # The bus controller driver logs transfer errors such as timeouts.
+        sur_up=$(readlink -f "$sur_dev" 2>/dev/null || true)
+        while [ -n "$sur_up" ] && [ "$sur_up" != / ]; do
+            sur_up=$(dirname "$sur_up")
+            if [ -L "$sur_up/driver" ]; then
+                sur_bus_driver=$(camera_rdi_dt_device_driver "$sur_up")
+                log_info "[SENSOR] $1 bus=${sur_up##*/}:$sur_bus_driver"
+                sensor_dmesg_add "$sur_bus_driver"
+                break
+            fi
+        done
+        sur_lines=$(camera_rdi_dt_device_blockers "$sur_dev")
+        while IFS= read -r sur_line; do
+            [ -n "$sur_line" ] || continue
+            log_info "[SENSOR] $1 $sur_line"
+            case "$sur_line" in
+                supplier=*:unbound*)
+                    sur_sup=${sur_line#supplier=}
+                    sur_sup=${sur_sup%%:unbound*}
+                    sur_blocked="${sur_blocked:+$sur_blocked }$sur_sup"
+                    ;;
+                module=none) sur_module=none ;;
+                module=*:loaded)
+                    sur_module=loaded
+                    sur_mod=${sur_line#module=}
+                    sensor_dmesg_add "${sur_mod%%:*}"
+                    ;;
+                module=*:not-loaded) [ "$sur_module" = loaded ] || sur_module=${sur_line#module=} ;;
+            esac
+        done <<EOF_SUR
+$sur_lines
+EOF_SUR
+    fi
+
+    if [ -n "$sur_blocked" ]; then
+        sensor_fault "Sensor $1 ($2) probe is blocked, supplier(s) without a bound driver: $sur_blocked"
+    elif [ "$sur_module" = none ]; then
+        sensor_fault "Sensor $1 has no bound driver, no kernel module alias matches compatible $2"
+    elif [ -n "$sur_module" ] && [ "$sur_module" != loaded ]; then
+        sensor_fault "Sensor $1 ($2) has no bound driver, its module ${sur_module%%:*} is not loaded"
+    else
+        sensor_fault "Sensor $1 ($2) has no bound driver, sensor probe failed"
+    fi
+}
+
+while IFS=' ' read -r state device driver parent dt_node compat; do
+    [ -n "$state" ] || continue
+    log_info "[SENSOR] state=$state device=$device driver=$driver parent=$parent dt=$dt_node compatible=$compat"
+    case "$state" in
+        disabled|link:*) continue ;;
+    esac
+
+    SENSOR_LINKED=$((SENSOR_LINKED + 1))
+    model="${compat%% *}"
+    sensor_dmesg_add "${model#*,}"
+    sensor_dmesg_add "$driver"
+    sensor_dmesg_add "${parent##*:}"
+
+    case "$state" in
+        no-device)
+            sensor_fault "Sensor $dt_node is enabled but no device was created, parent ${parent}"
+            ;;
+        unbound)
+            sensor_unbound_reason "$device" "$compat"
+            ;;
+        bound)
+            if ! grep -F -q " $device (" "$DEBUG_DIR"/topology_*.txt 2>/dev/null; then
+                sensor_fault "Sensor $device bound to $driver is missing from the CAMSS media graph"
+            fi
+            ;;
+    esac
+done <"$SENSOR_INVENTORY_FILE"
+
+log_info "[SENSOR] linked=$SENSOR_LINKED faults=$SENSOR_FAULTS"
+if [ "$SENSOR_FAULTS" -gt 0 ]; then
+    camera_rdi_log_async_state || true
+fi
+if [ -n "$SENSOR_DMESG_REGEX" ]; then
+    scan_dmesg_errors "$DEBUG_DIR/sensor_dmesg" "$SENSOR_DMESG_REGEX" "$DMESG_EXCLUDE" || true
+    # On a fault, show every recent line from these drivers. The error scan
+    # skips timeouts and treats missing supplies as benign, yet both explain
+    # a sensor that never answers on its bus.
+    if [ "$SENSOR_FAULTS" -gt 0 ] && [ -s "$DEBUG_DIR/sensor_dmesg/dmesg_snapshot.log" ]; then
+        grep -E "^(\[[^]]+\][[:space:]]*)*($SENSOR_DMESG_REGEX)[[:space:]]" \
+            "$DEBUG_DIR/sensor_dmesg/dmesg_snapshot.log" 2>/dev/null \
+            | tail -n 40 >"$DEBUG_DIR/sensor_klog.txt"
+        while IFS= read -r klog_line; do
+            [ -n "$klog_line" ] && log_info "[SENSOR-KLOG] $klog_line"
+        done <"$DEBUG_DIR/sensor_klog.txt"
+    fi
+fi
+
 if [ -z "$MEDIA_NODE" ] || [ -z "$PYTHON_PIPELINES" ]; then
-    log_skip "$TESTNAME SKIP – No valid RDI pipelines found on any media node"
+    log_info "No valid RDI pipelines found on any media node"
     log_info "[DEBUG] Final media node list checked: $FINAL_MEDIA_NODES"
 
     for media in $FINAL_MEDIA_NODES; do
@@ -417,6 +548,17 @@ if [ -z "$MEDIA_NODE" ] || [ -z "$PYTHON_PIPELINES" ]; then
         log_info "[VDEV] $vdev driver=${v4l2_driver:-unknown} card=${v4l2_card:-unknown}"
     done
 
+    if [ "$SENSOR_FAULTS" -gt 0 ]; then
+        log_fail "$TESTNAME FAIL - $SENSOR_FAULT_REASON"
+        echo "$TESTNAME FAIL" >"$RES_FILE"
+        exit 1
+    fi
+
+    if [ "$SENSOR_LINKED" -eq 0 ]; then
+        log_skip "$TESTNAME SKIP - No enabled camera sensor is linked to CAMSS in the device tree"
+    else
+        log_skip "$TESTNAME SKIP - No valid RDI pipelines found on any media node"
+    fi
     echo "$TESTNAME SKIP" >"$RES_FILE"
     exit 2
 fi
@@ -623,6 +765,11 @@ $line"
 done <"$TMP_PIPELINES_FILE"
 
 if [ "$PASS" -eq 0 ] && [ "$FAIL" -eq 0 ] && [ "$SKIP" -eq 0 ]; then
+    if [ "$SENSOR_FAULTS" -gt 0 ]; then
+        log_fail "$TESTNAME FAIL - $SENSOR_FAULT_REASON"
+        echo "$TESTNAME FAIL" >"$RES_FILE"
+        exit 1
+    fi
     log_skip "$TESTNAME SKIP – No pipeline blocks were processed"
     log_info "[DEBUG] Parser output file: ${PARSER_OUT_FILE:-unknown}"
     log_info "[DEBUG] Topology file: ${TOPO_FILE:-unknown}"
@@ -639,6 +786,12 @@ if [ "$PASS" -eq 0 ] && [ "$FAIL" -eq 0 ] && [ "$SKIP" -eq 0 ]; then
 fi
 
 log_info "Test Summary: Passed: $PASS, Failed: $FAIL, Skipped: $SKIP"
+
+if [ "$SENSOR_FAULTS" -gt 0 ]; then
+    log_fail "$TESTNAME FAIL - $SENSOR_FAULTS linked sensor(s) not usable: $SENSOR_FAULT_REASON"
+    echo "$TESTNAME FAIL" >"$RES_FILE"
+    exit 1
+fi
 
 if [ "$PASS" -gt 0 ]; then
     echo "$TESTNAME PASS" >"$RES_FILE"

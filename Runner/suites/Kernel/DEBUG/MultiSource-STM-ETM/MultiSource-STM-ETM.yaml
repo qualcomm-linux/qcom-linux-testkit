@@ -1,16 +1,24 @@
 metadata:
   name: MultiSource-STM-ETM
   format: "Lava-Test Test Definition 1.0"
-  description: "Validates concurrent STM and ETM trace collection across multiple cores."
+  description: "Debug build validation of concurrent STM and ETM trace collection: the STM, written through /dev/stm0, and ETM_COUNT CPU trace sources (ETMv4 or ETE) spread across clusters, never every CPU source, trace at the same time into each TMC sink they reach, with the test shell on an untraced CPU; each source's trace ID must carry its own data, CPU sources an alignment synchronization packet, and the CoreSight kernel log is checked"
   os:
     - linux
   scope:
     - coresight
     - kernel
 
+params:
+  ETM_COUNT: null  # CPU trace sources traced with the STM, runner default 2 (fewer than every CPU source)
+  ETM_SOURCES: null  # comma-separated source names, e.g. etm0,etm4, instead of the runtime selection
+  SINK: null  # test only this sink, e.g. tmc_etf0
+  WORKLOAD: "2000"  # shell loop iterations of each pinned CPU workload
+  STM_MESSAGES: "200"  # 32-byte STM messages written during the CPU workloads
+  BUFFER_SIZE: "0x1000000"  # ETR buffer size during the captures, restored afterwards
+
 run:
   steps:
     - REPO_PATH=$PWD || true
     - cd Runner/suites/Kernel/DEBUG/MultiSource-STM-ETM || true
-    - ./run.sh || true
+    - ./run.sh ${ETM_COUNT:+--etm-count "${ETM_COUNT}"} ${ETM_SOURCES:+--etms "${ETM_SOURCES}"} ${SINK:+--sink "${SINK}"} --workload "${WORKLOAD}" --stm-messages "${STM_MESSAGES}" ${BUFFER_SIZE:+--buffer-size "${BUFFER_SIZE}"} || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh MultiSource-STM-ETM.res || true

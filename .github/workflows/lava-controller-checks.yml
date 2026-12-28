@@ -1,0 +1,48 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+name: LAVA controller checks
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/lava*'
+      - '.github/ci/lava*'
+      - '.github/ci/lava-distros/**'
+      - '.github/ci/tests/**'
+      - 'scripts/generate_test_inventory_html.py'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/lava*'
+      - '.github/ci/lava*'
+      - '.github/ci/lava-distros/**'
+      - '.github/ci/tests/**'
+      - 'scripts/generate_test_inventory_html.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lava-controller-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # Default PR checkout tests the proposed merge, never a privileged trigger.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.11'
+      - name: Install controller test dependencies
+        run: python -m pip install -r .github/ci/lava-controller-requirements.txt
+      - name: Test preparation, scheduling and reporting without hardware or secrets
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python -m unittest discover -s .github/ci/tests -v

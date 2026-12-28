@@ -1,0 +1,21 @@
+metadata:
+  name: PMU_Counter_Stability_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Repeat Arm PMU perf_event_open, count and close cycles, asserting the count on every iteration plus no fd leak and bounded SUnreclaim trend (MemAvailable logged only), with a TIME_BUDGET guard that publishes the verdict"
+  os:
+    - linux
+  scope:
+    - stability
+
+params:
+  ITERATIONS: "50"
+  LOOPS: "2000000"
+  MIN_COUNT: "100000"
+  TIME_BUDGET: "840"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/PMU_Counter_Stability_Validation
+    - ./run.sh --iterations "${ITERATIONS}" --loops "${LOOPS}" --min-count "${MIN_COUNT}" --time-budget "${TIME_BUDGET}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh PMU_Counter_Stability_Validation.res || true

@@ -1,0 +1,18 @@
+metadata:
+  name: Kernel_PAuth_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate kernel-side pointer authentication configuration and boot capability, with an opt-in LKDTM CORRUPT_PAC exercise"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  EXERCISE: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Kernel_PAuth_Validation
+    - ./run.sh --exercise "${EXERCISE}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Kernel_PAuth_Validation.res || true

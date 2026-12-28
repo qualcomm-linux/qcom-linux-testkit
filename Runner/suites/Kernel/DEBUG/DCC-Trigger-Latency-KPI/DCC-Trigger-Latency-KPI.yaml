@@ -1,0 +1,24 @@
+metadata:
+  name: DCC-Trigger-Latency-KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build KPI of the Qualcomm DCC software trigger: trigger completion, SRAM readback and trigger-to-readback time in microseconds (median, minimum, maximum after warm-up) on one free link list capturing a safe register, with optional median goals, restoring the driver default lists"
+  os:
+    - linux
+  scope:
+    - performance
+
+params:
+  SAMPLES: "30"
+  WARMUP: "3"
+  LIST: "auto"
+  ADDRESS: null
+  WORDS: null
+  MAX_TRIGGER_US: null
+  MAX_READBACK_US: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/DCC-Trigger-Latency-KPI
+    - ./run.sh --samples "${SAMPLES}" --warmup "${WARMUP}" ${LIST:+--list "${LIST}"} ${ADDRESS:+--address "${ADDRESS}"} ${WORDS:+--words "${WORDS}"} ${MAX_TRIGGER_US:+--max-trigger-us "${MAX_TRIGGER_US}"} ${MAX_READBACK_US:+--max-readback-us "${MAX_READBACK_US}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh DCC-Trigger-Latency-KPI.res || true

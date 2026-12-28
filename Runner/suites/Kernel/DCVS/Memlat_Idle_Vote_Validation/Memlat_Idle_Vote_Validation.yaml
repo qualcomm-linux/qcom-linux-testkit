@@ -1,0 +1,20 @@
+metadata:
+  name: Memlat_Idle_Vote_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Memory-latency (memlat) votes of an idle system: with no load and the CPUs idle, no L3/LLCC/DDR vote may hold its top level for half of the samples or more (median); the top and floor levels are measured by pinning each CPU policy (CPU OPP path) or read from available_frequencies (SCMI devfreq path); on the CPU OPP path the sampler runs on a CPU outside the policy being judged"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  SETTLE_S: "10"  # Quiet time before sampling
+  WINDOW_S: "20"  # Idle sampling window
+  MAX_BUSY_PCT: "20"  # CPU busy percent above which a policy is not idle
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/Memlat_Idle_Vote_Validation
+    - ./run.sh ${SETTLE_S:+--settle-s "${SETTLE_S}"} ${WINDOW_S:+--window-s "${WINDOW_S}"} ${MAX_BUSY_PCT:+--max-busy-pct "${MAX_BUSY_PCT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Memlat_Idle_Vote_Validation.res || true

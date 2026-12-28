@@ -1,0 +1,27 @@
+metadata:
+  name: Vulkan_Vkmark_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 1/2 base or overlay. Starts CLIENTS vkmark wayland clients together on the one GPU and compositor, then again under full CPU load; each must score with all scene FPS, clients leave a start gate together and share a common window of at least OVERLAP_PCT of the shortest run, compositor must survive and no GPU fault."
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: Multimedia/Graphics
+  requirements:
+    - PR29830
+
+params:
+  SIZE: "1920x1080"
+  SCENES: "vertex texture shading cube clear effect2d desktop"
+  SCENE_DURATION: "5"
+  WAIT_SECS: "10"
+  CLIENTS: "2"
+  OVERLAP_PCT: "50"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/Vulkan_Vkmark_Concurrency
+    - SIZE="${SIZE}" SCENES="${SCENES}" SCENE_DURATION="${SCENE_DURATION}" WAIT_SECS="${WAIT_SECS}" CLIENTS="${CLIENTS}" OVERLAP_PCT="${OVERLAP_PCT}" ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Vulkan_Vkmark_Concurrency.res || true

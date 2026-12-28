@@ -1,0 +1,22 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: sched-pelt-util-signal-validation
+    description: "Functional validation of the PELT util_avg signal (duty-cycle ordering, decay across idle) and nice-weight CPU share. Default (base) build."
+    os:
+        - linux
+    scope:
+        - functional
+
+params:
+    CPU: "auto"
+    PERIODS: "75"
+    SHARE_SECONDS: "6"
+    MIN_SHARE: "2.0"
+    STEP_MARGIN: "1.2"
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Scheduler/Sched_PELT_Util_Signal_Validation
+        - ./run.sh --cpu "${CPU}" --periods "${PERIODS}" --share-seconds "${SHARE_SECONDS}" --min-share "${MIN_SHARE}" --step-margin "${STEP_MARGIN}" || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Sched_PELT_Util_Signal_Validation.res || true

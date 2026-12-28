@@ -1,0 +1,21 @@
+metadata:
+  name: adsp-remoteproc-sysfs-concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Concurrency validation of ADSP remoteproc sysfs: overlapping reader and coredump-writer workers under CPU background load, no DSP stop or crash. Default build."
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  REQUIRE: 0 # 1 = FAIL instead of SKIP when no ADSP remoteproc exists
+  WORKERS: 4 # capped at 2 x nproc
+  ITERATIONS: 200 # passes per worker
+  LOAD: 1 # 1 = nproc busy loops in the background
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/ADSP_Remoteproc_Sysfs_Concurrency
+    - ./run.sh --require "${REQUIRE}" --workers "${WORKERS}" --iterations "${ITERATIONS}" --load "${LOAD}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ADSP_Remoteproc_Sysfs_Concurrency.res || true

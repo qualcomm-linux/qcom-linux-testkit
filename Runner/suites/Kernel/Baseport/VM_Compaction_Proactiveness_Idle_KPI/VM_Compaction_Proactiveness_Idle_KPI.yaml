@@ -1,0 +1,25 @@
+metadata:
+  name: VM_Compaction_Proactiveness_Idle_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "KPI of idle-board compaction activity under the current vm.compaction_proactiveness: compact_migrate_scanned, compact_daemon_wake and kcompactd scheduling per interval with median, min and max (base image)"
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Kernel/Baseport
+  requirements:
+    - PR3205819
+
+params:
+  SAMPLES: "5"  # Intervals
+  INTERVAL: "10"  # Seconds per interval
+  WARMUP: "5"  # Seconds before sampling
+  MAX_SCAN_MEDIAN: null  # Optional goal, no default
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/VM_Compaction_Proactiveness_Idle_KPI
+    - ./run.sh --samples "${SAMPLES}" --interval "${INTERVAL}" --warmup "${WARMUP}" ${MAX_SCAN_MEDIAN:+--max-scan-median "${MAX_SCAN_MEDIAN}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh VM_Compaction_Proactiveness_Idle_KPI.res || true

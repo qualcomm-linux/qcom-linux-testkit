@@ -1,0 +1,24 @@
+metadata:
+  name: CMA_Alloc_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of concurrent CMA allocation: several clients write the debugfs alloc control of one area together, used must equal the sum of the successful allocations, an oversubscribed phase admits only what fits, and a concurrent free restores the baseline. Needs CONFIG_CMA_DEBUGFS (debug build)"
+  os:
+    - linux
+  scope:
+    - functional
+  level: concurrency
+  area: Kernel/Baseport
+  requirements:
+    - PR40232
+
+params:
+  WORKERS: "4"
+  PAGES: "16"
+  AREA: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/CMA_Alloc_Concurrency
+    - ./run.sh --workers "${WORKERS}" --pages "${PAGES}" ${AREA:+--area "${AREA}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CMA_Alloc_Concurrency.res || true

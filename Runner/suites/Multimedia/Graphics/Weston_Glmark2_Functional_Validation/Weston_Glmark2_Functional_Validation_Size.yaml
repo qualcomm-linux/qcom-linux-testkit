@@ -1,0 +1,32 @@
+metadata:
+  name: Weston_Glmark2_Functional_Validation_Size
+  format: "Lava-Test Test Definition 1.0"
+  description: "Run bounded glmark2-es2-wayland scenes under Weston with --size 1920x1080: every scene reports FPS and frame time, the score is numeric, the renderer is the Qualcomm GPU driver (FD/Turnip/Adreno, never llvmpipe), the process holds /dev/kgsl-3d0 on the overlay stack and no msm/KGSL fault is logged. Base and overlay builds. SKIP without a connected display."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/Graphics
+  requirements:
+    - PR02823
+    - PR02836
+    - PR02932
+    - PR26260
+    - PR26366
+    - PR39480
+    - PR55095
+
+params:
+  DURATION: "5"
+  SCENES: "auto"
+  SIZE: "1920x1080"
+  MIN_SCORE: ""
+  GRAPHICS_FLAG: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/Weston_Glmark2_Functional_Validation
+    - ./run.sh --variant size --duration "${DURATION}" --scenes "${SCENES}" --size "${SIZE}" ${MIN_SCORE:+--min-score "${MIN_SCORE}"} ${GRAPHICS_FLAG} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Weston_Glmark2_Functional_Validation_Size.res || true

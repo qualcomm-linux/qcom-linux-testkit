@@ -76,6 +76,15 @@ def record_failure(folder, stage, failure):
     return message
 
 
+# Reads are retried with 1, 2, 4 and 8 second pauses, about 15 s in total.
+READ_ATTEMPTS = 5
+# The collection step authenticates once. A transient outage at that moment
+# would otherwise mark every finished job as unavailable.
+COLLECT_LOGIN_ATTEMPTS = 3
+COLLECT_RETRY_SECONDS = 30
+TRANSIENT_STATUSES = {429, 500, 502, 503, 504}
+
+
 class APIError(RuntimeError):
     """Retain HTTP status so definition rejections do not hide service failures."""
 
@@ -97,7 +106,7 @@ class API:
         url = urljoin(self.base + "/", path)
         if (urlsplit(url).scheme, urlsplit(url).netloc) != (urlsplit(self.base).scheme, urlsplit(self.base).netloc):
             raise ValueError("API pagination or request escaped its origin")
-        attempts = 3 if method in {"GET", "HEAD"} else 1
+        attempts = READ_ATTEMPTS if method in {"GET", "HEAD"} else 1
         for attempt in range(attempts):
             try:
                 response = self.session.request(method, url, timeout=(15, 60), **kwargs)
@@ -105,10 +114,10 @@ class API:
                 if attempt + 1 == attempts:
                     raise RuntimeError(f"{method} {urlsplit(url).path}: connection failed or timed out") from None
             else:
-                if response.status_code not in {429, 500, 502, 503, 504} or attempt + 1 == attempts:
+                if response.status_code not in TRANSIENT_STATUSES or attempt + 1 == attempts:
                     break
                 response.close()
-            time.sleep(2 ** attempt)
+            time.sleep(min(2 ** attempt, 8))
         if not response.ok:
             # Do not print response bodies, headers or signed download URLs.
             message = f"{method} {urlsplit(url).path}: HTTP {response.status_code}"
@@ -153,6 +162,17 @@ class API:
 
 def github():
     return API(GITHUB, os.environ.get("GH_TOKEN", ""))
+
+
+def head_validation_state(gh, sha):
+    """Latest controller-owned LAVA PR validation status for this exact head, or None."""
+    # Commit statuses are listed newest first. Only the trusted controller's own
+    # status counts, a PR-controlled job cannot suppress an approval run.
+    for status in gh.pages(f"/repos/{REPOSITORY}/commits/{sha}/statuses", per_page=100):
+        if (status.get("context") == "LAVA PR validation" and
+                status.get("creator", {}).get("login") == "github-actions[bot]"):
+            return status.get("state")
+    return None
 
 
 def dispatch_approval():
@@ -227,6 +247,13 @@ def dispatch_approval():
               check.get("app", {}).get("slug") == "github-actions"]
     if any(check.get("conclusion") != "failure" for check in claims):
         print("This approval already has an automatic dispatch. Submit a new approval or use a manual run for another validation.")
+        return
+    # Another dispatch, for example the review agent's after code LGTM or a manual
+    # run, may already validate this exact head. Do not repeat a pending or passing
+    # validation. A failed, cancelled or timed-out one still re-runs on approval.
+    if head_validation_state(gh, sha) in {"pending", "success"}:
+        print("This head already has a pending or passing LAVA PR validation. No duplicate jobs dispatched. "
+              "Use a manual run for another validation of the same head.")
         return
     image_type = os.environ.get("LAVA_APPROVAL_IMAGE_TYPE", "").strip() or "both"
     if image_type not in {"base", "overlay", "both"}:
@@ -353,6 +380,81 @@ def update_validation_status(gh, context, status, summary, conclusion=None):
         gh.request("POST", f"{endpoint}/statuses/{context['sha']}", json=payload)
 
 
+def test_revision(gh, pr, sha):
+    """Pin GitHub's merge candidate of the PR head, preferring the current base.
+
+    GitHub rebuilds merge candidates lazily after the base branch moves, and can
+    leave one on an older base for hours. Once bounded retries do not reach the
+    current base, a candidate whose base is an ancestor of it is tested and its
+    real base is reported, the report then warns that the base has changed.
+    """
+    if sha != pr["head"]["sha"]:
+        # Keep explicit historical revisions available for debugging. They are
+        # not evidence for integrating the current PR into the current base.
+        return dict(tested_sha=sha, tested_repository=pr["head"]["repo"]["full_name"],
+                    source_mode="historical-head")
+    # PR metadata and its merge candidate can lag behind an updated branch.
+    base = gh.get(f"/repos/{REPOSITORY}/git/ref/heads/main")["object"]["sha"]
+    if not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{40}", base):
+        raise ValueError("Base branch revision must be a full commit SHA")
+    older = None
+    for attempt in range(3):
+        merge = pr.get("merge_commit_sha")
+        if pr.get("mergeable") is False:
+            raise ValueError("PR has merge conflicts, rebase or resolve them before hardware validation")
+        if isinstance(merge, str) and re.fullmatch(r"[0-9a-f]{40}", merge):
+            commit = gh.get(f"/repos/{REPOSITORY}/git/commits/{merge}")
+            parents = [parent["sha"] for parent in commit.get("parents", [])]
+            if parents == [base, sha]:
+                return dict(tested_sha=merge, tested_repository=REPOSITORY,
+                            base_sha=base, source_mode="base-plus-pr")
+            if len(parents) == 2 and parents[1] == sha and re.fullmatch(r"[0-9a-f]{40}", parents[0]):
+                older = (merge, parents[0])
+        if attempt < 2:
+            time.sleep(2)
+            pr = gh.get(f"/repos/{REPOSITORY}/pulls/{pr['number']}")
+            if pr["head"]["sha"] != sha:
+                break
+    else:
+        if older and pr["head"]["sha"] == sha:
+            merge, parent = older
+            # Only an older revision of the base branch, never another branch or a rewritten base.
+            status = gh.get(f"/repos/{REPOSITORY}/compare/{parent}...{base}", per_page=1).get("status")
+            if status in {"ahead", "identical"}:
+                return dict(tested_sha=merge, tested_repository=REPOSITORY,
+                            base_sha=parent, source_mode="base-plus-pr")
+    raise ValueError("The exact base-plus-PR merge is not available yet. Retry after GitHub finishes "
+                     "updating the PR, no hardware jobs were submitted")
+
+
+VALIDATION_SLOTS = 3
+VALIDATE_JOB = re.compile(r"validate(?: \(slot ([1-9])\))?")
+
+
+def free_validation_slot(gh, run_id, run_number):
+    """Lowest queue no other active validation run holds, else the run-number queue."""
+    fallback = (int(run_number) - 1) % VALIDATION_SLOTS + 1
+    endpoint = f"/repos/{REPOSITORY}/actions"
+    busy = set()
+    try:
+        runs = gh.get(f"{endpoint}/workflows/lava-pr-validation.yml/runs", per_page=50)["workflow_runs"]
+        for run in runs:
+            if str(run.get("id")) == run_id or run.get("status") == "completed":
+                continue
+            # The validate job name carries the queue it waits on or holds.
+            for job in gh.pages(f"{endpoint}/runs/{run['id']}/jobs", key="jobs", per_page=100):
+                match = VALIDATE_JOB.fullmatch(job.get("name", ""))
+                if match and job.get("status") != "completed":
+                    # Runs started before queue-named jobs used the run-number queue.
+                    busy.add(int(match.group(1)) if match.group(1) else
+                             (int(run["run_number"]) - 1) % VALIDATION_SLOTS + 1)
+    except (APIError, KeyError, TypeError) as error:
+        print(f"Validation queue lookup failed ({error}), using queue {fallback}")
+        return fallback
+    free = [slot for slot in range(1, VALIDATION_SLOTS + 1) if slot not in busy]
+    return free[0] if free else fallback
+
+
 def begin_request(folder):
     """Bind the PR SHA before waiting for a runner, without executing PR code."""
     gh = github()
@@ -362,9 +464,6 @@ def begin_request(folder):
     number = os.environ["PR_NUMBER"]
     if any(not re.fullmatch(r"[1-9][0-9]{0,19}", value) for value in (run_id, attempt, run_number, number)):
         raise ValueError("Invalid run, attempt, workflow run number or PR number")
-    # Run numbers distribute new requests over three queues and stay fixed on
-    # reruns. GitHub holds each queue's lock for the entire validation job.
-    validation_slot = (int(run_number) - 1) % 3 + 1
     pr = gh.get(f"/repos/{REPOSITORY}/pulls/{number}")
     if pr["state"] != "open" or pr["base"]["ref"] != "main":
         raise ValueError("Select an open PR targeting main")
@@ -377,6 +476,14 @@ def begin_request(folder):
         raise ValueError("revision must be a full lowercase commit SHA")
     if previous and previous["pr"] != int(number):
         raise ValueError("Rerun PR differs from the saved request")
+    # A new request takes the lowest idle queue of three. A rerun keeps its
+    # saved queue, older requests used the run-number queue. GitHub holds
+    # each queue's lock for the entire validation job.
+    validation_slot = previous.get("validation_slot") if previous else None
+    if previous and validation_slot not in range(1, VALIDATION_SLOTS + 1):
+        validation_slot = (int(run_number) - 1) % VALIDATION_SLOTS + 1
+    if not previous:
+        validation_slot = free_validation_slot(gh, run_id, run_number)
     baseline_input = os.environ.get("INCLUDE_META_QCOM", "true").lower()
     if baseline_input not in {"true", "false"}:
         raise ValueError("include_meta_qcom must be true or false")
@@ -387,8 +494,19 @@ def begin_request(folder):
     if comparison.get("status") not in {"identical", "ahead"}:
         raise ValueError("Requested revision is not an ancestor of the current PR head")
     context = dict(pr=int(number), sha=sha, run_id=run_id, run_attempt=attempt, lava_url=LAVA,
-                   include_meta_qcom=include_meta_qcom,
+                   include_meta_qcom=include_meta_qcom, validation_slot=validation_slot,
                    submit_requested=os.environ.get("SUBMIT_REQUEST", "false") == "true")
+    if previous:
+        # Do not silently change what an existing run tests when it is retried.
+        context.update({key: previous[key] for key in
+                        ("tested_sha", "tested_repository", "base_sha", "source_mode", "controller_sha")
+                        if key in previous})
+    else:
+        context.update(test_revision(gh, pr, sha))
+        controller = os.environ["GITHUB_SHA"]
+        if not re.fullmatch(r"[0-9a-f]{40}", controller):
+            raise ValueError("Controller revision must be a full commit SHA")
+        context["controller_sha"] = controller
     save_json(folder / "context.json", context)
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         output.write(f"sha={sha}\ncontext_attempt={attempt}\n")
@@ -438,7 +556,7 @@ def resolve_request():
         # own outcome so reporting errors do not become hardware failures.
         validators = [job for job in gh.pages(
             f"{endpoint}/runs/{run_id}/attempts/{attempt}/jobs", key="jobs", per_page=100)
-            if job.get("name") == "validate" and str(job.get("run_id")) == run_id
+            if VALIDATE_JOB.fullmatch(job.get("name", "")) and str(job.get("run_id")) == run_id
             and str(job.get("run_attempt")) == attempt]
         if len(validators) != 1 or validators[0].get("status") != "completed":
             raise ValueError("The completed validation job could not be identified for this attempt")
@@ -538,10 +656,15 @@ def job_details(api, job):
     return job
 
 
+def request_identity(manifest):
+    """Bind saved progress and results to one immutable workflow request."""
+    return dict(run_id=manifest["run_id"], run_attempt=str(manifest.get("run_attempt", "1")),
+                sha=manifest.get("sha", ""), request_digest=digest(manifest))
+
+
 def execution_state(folder, manifest):
     """Accept saved job IDs only from this immutable workflow request."""
-    identity = dict(run_id=manifest["run_id"], run_attempt=str(manifest.get("run_attempt", "1")),
-                    sha=manifest.get("sha", ""), request_digest=digest(manifest))
+    identity = request_identity(manifest)
     path = folder / "execution.json"
     if path.is_file():
         state = json.loads(path.read_text(encoding="utf-8"))
@@ -555,6 +678,56 @@ def execution_state(folder, manifest):
         if "request_digest" in state:
             raise ValueError("Execution evidence does not match the immutable request")
     return identity | dict(jobs={}, error="", started=False)
+
+
+def collected_state(folder, manifest):
+    """Results collected for this request while its jobs finished, keyed by request entry."""
+    identity = request_identity(manifest)
+    try:
+        data = json.loads((folder / "collected.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+    if (not isinstance(data, dict) or not isinstance(data.get("jobs"), dict) or
+            any(data.get(name) != value for name, value in identity.items())):
+        data = identity | dict(jobs={})
+    return data
+
+
+def save_collected(folder, manifest, key, job, rows, observed):
+    """Keep the results of a finished job in case the collection step cannot reach LAVA."""
+    data = collected_state(folder, manifest)
+    data["jobs"][key] = dict(id=job["id"], rows=rows, observed=observed)
+    save_json(folder / "collected.json", data)
+
+
+def saved_collection(folder, manifest, key, job_id):
+    """Results saved for this request and LAVA job when it finished, or None."""
+    saved = collected_state(folder, manifest)["jobs"].get(key)
+    if (job_id is None or not isinstance(saved, dict) or saved.get("id") != job_id or
+            not isinstance(saved.get("rows"), list) or not isinstance(saved.get("observed"), list)):
+        return None
+    return saved["rows"], saved["observed"]
+
+
+def collection_api():
+    """Authenticate for collection, retrying connection failures and transient HTTP errors."""
+    error = ""
+    for attempt in range(COLLECT_LOGIN_ATTEMPTS):
+        try:
+            return lava(), ""
+        except APIError as failure:
+            error = str(failure)
+            if failure.status not in TRANSIENT_STATUSES:
+                break
+        except (requests.RequestException, RuntimeError) as failure:
+            error = str(failure)
+        except ValueError as failure:
+            return None, str(failure)
+        if attempt + 1 < COLLECT_LOGIN_ATTEMPTS:
+            print(f"LAVA unavailable for result collection ({error}), retrying in "
+                  f"{COLLECT_RETRY_SECONDS} s", flush=True)
+            time.sleep(COLLECT_RETRY_SECONDS)
+    return None, error
 
 
 def matching_jobs(api, entry, include_active=False, known_id=None):
@@ -718,6 +891,16 @@ def validate_jobs(api, folder, manifest):
                   if item["path"] in definition_errors]
         if entry.get("preparation_error"):
             errors.append(entry["preparation_error"])
+        # The server's schema check does not enforce the dispatcher's
+        # DEFAULT_TEST_NAME_CLASS from lava_common.constants. Check every
+        # actual job definition, including retained template definitions.
+        for action in job.get("actions", []):
+            for item in action.get("test", {}).get("definitions", []):
+                name = item.get("name")
+                if not isinstance(name, str) or not re.fullmatch(r"[\w-]+", name):
+                    errors.append(f"Invalid LAVA test definition name {name!r} "
+                                  f"in {entry['file']} ({item.get('path', 'inline')}). "
+                                  "Use only letters, digits, underscores or hyphens")
         error = definition_validation_error(api, "/api/v0.2/jobs/validate/", {
             "definition": definition, "strict": True,
         }, "Job valid.")
@@ -918,6 +1101,8 @@ def run_jobs(folder, manifest):
             if not matches:
                 raise RuntimeError(f"LAVA results missing for {result_target(entry)} {entry['group']}")
             rows, evidence = collect_results(api, matches[0], entry)
+            if matches[0]["state"] in TERMINAL:
+                save_collected(folder, manifest, entry["key"], matches[0], rows, evidence)
             issues = [row for row in rows if row["errors"] or row["counts"].get("fail")]
             if not rows or issues:
                 failures += 1
@@ -988,6 +1173,111 @@ def unsubmitted_results(entry, error, precheck=False, skip=False):
             for name in definition.get("expected") or [Path(definition["path"]).stem]]
 
 
+def timed_out_definitions(job, observed):
+    """Identify an interrupted run and later actions from a fatal shell timeout.
+
+    Missing results alone do not establish whether a test started. Only use
+    LAVA's terminal job error, failed run record and matching action level for
+    a sequential, single-node definition. Other failures remain unclassified.
+    """
+    if (job.get("state") != "Finished" or job.get("health") != "Incomplete" or
+            job.get("multinode_definition")):
+        return {}
+    try:
+        definition = yaml.safe_load(job.get("definition", ""))
+        records = [dict(case=case, metadata=yaml.safe_load(case.get("metadata") or "{}"))
+                   for suite in observed if suite["suite"] == "lava" for case in suite["cases"]]
+    except (yaml.YAMLError, TypeError):
+        return {}
+    if not isinstance(definition, dict) or any(not isinstance(record["metadata"], dict) for record in records):
+        return {}
+    if not any(record["case"]["name"] == "job" and record["case"]["result"].lower() == "fail" and
+               re.fullmatch(r"lava-test-shell timed out after \d+ seconds",
+                            str(record["metadata"].get("error_msg", ""))) for record in records):
+        return {}
+    actions = definition.get("actions", [])
+    if not isinstance(actions, list) or any(not isinstance(action, dict) or "repeat" in action for action in actions):
+        return {}
+    positions = {}
+    for index, action in enumerate(actions, 1):
+        test = action.get("test")
+        if test is None:
+            continue
+        if (not isinstance(test, dict) or test.get("failure_retry", 1) != 1 or
+                test.get("namespace", "common") != "common"):
+            return {}
+        timeout = test.get("timeout", {})
+        if not isinstance(timeout, dict) or timeout.get("skip"):
+            return {}
+        definitions = test.get("definitions", [])
+        # Multiple definitions within an action need finer-grained evidence.
+        if not isinstance(definitions, list) or len(definitions) != 1:
+            return {}
+        item = definitions[0]
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str) or item["name"] in positions:
+            return {}
+        positions[item["name"]] = index
+    runs = {}
+    for record in records:
+        name = re.sub(r"^\d+_", "", record["case"]["name"])
+        if name in positions and record["metadata"].get("uuid"):
+            runs.setdefault(name, []).append(record["case"])
+    failed = [name for name, cases in runs.items() if len(cases) == 1 and cases[0]["result"].lower() == "fail"]
+    if len(failed) != 1:
+        return {}
+    name = failed[0]
+    position = positions[name]
+    if any(positions[run] > position or len(cases) != 1 for run, cases in runs.items()):
+        return {}
+    if not any(record["case"]["name"] == "lava-test-shell" and
+               record["case"]["result"].lower() == "fail" and
+               str(record["metadata"].get("level", "")) == f"{position}.1"
+               for record in records):
+        return {}
+    return {item: "INTERRUPTED" if item == name else "NOT RUN"
+            for item, index in positions.items() if index >= position}
+
+
+def case_metadata(case):
+    try:
+        metadata = yaml.safe_load(case.get("metadata") or "{}")
+    except yaml.YAMLError:
+        return {}
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def reboot_arm_positions(job, names):
+    """Map reboot arm definition names to their test action positions in the saved job."""
+    try:
+        definition = yaml.safe_load(job.get("definition") or "")
+    except yaml.YAMLError:
+        return {}
+    actions = definition.get("actions", []) if isinstance(definition, dict) else []
+    positions = {}
+    for index, action in enumerate(actions if isinstance(actions, list) else [], 1):
+        test = action.get("test") if isinstance(action, dict) else None
+        for item in test.get("definitions", []) if isinstance(test, dict) else []:
+            if isinstance(item, dict) and item.get("name") in names:
+                positions[item["name"]] = index
+    return positions
+
+
+def crashdump_verdict(arm_cases, lava_cases):
+    """Derive a crash-dump suite result from its arm phase and LAVA's ramdump case."""
+    results = {case["result"].lower() for case in arm_cases}
+    ramdump = [case["result"].lower() for case in lava_cases if case["name"] == "ramdump"]
+    if "fail" in results:
+        return "fail", "The arm phase failed, so the crash dump was not validated"
+    if results <= {"skip"}:
+        return "skip", ""
+    if ramdump and all(result == "pass" for result in ramdump):
+        return "pass", ""
+    if ramdump:
+        return "fail", "The board entered crash-dump mode but LAVA's ramdump capture failed"
+    return "fail", ("LAVA recorded no ramdump: the board did not reach crash-dump mode "
+                    "after the arm phase, or the worker cannot publish dumps")
+
+
 def collect_results(api, job, entry):
     """Count functional results, retaining infrastructure and missing evidence."""
     observed = []
@@ -995,6 +1285,15 @@ def collect_results(api, job, entry):
         cases = list(api.pages(
             f"/api/v0.2/jobs/{job['id']}/suites/{suite['id']}/tests/", limit=100))
         observed.append({"suite": suite["name"], "cases": cases})
+    execution = timed_out_definitions(job, observed)
+    lava_cases = [case for suite in observed if suite["suite"] == "lava" for case in suite["cases"]]
+    # Reboot suites (lava_pr_prepare.REBOOT_MODES) run an arm phase whose test
+    # action may legitimately end in a skipped timeout when the board resets.
+    arm_names = {definition["name"] for definition in entry["definitions"]
+                 if definition.get("reboot", {}).get("phase") == "arm"}
+    arm_positions = reboot_arm_positions(job, arm_names) if arm_names else {}
+    job_error = next((str(case_metadata(case).get("error_msg", "")) for case in lava_cases
+                      if case["name"] == "job" and case["result"].lower() == "fail"), "")
     rows = []
     for definition in entry["definitions"]:
         # LAVA prefixes definition names with the test action ordinal.
@@ -1017,11 +1316,50 @@ def collect_results(api, job, entry):
             errors.append("No executed PASS/FAIL validation")
         if any(result not in {"pass", "fail", "skip"} for result in counts):
             errors.append("Unexpected result status")
+        status = execution.get(definition["name"]) if not cases and not candidates else None
+        if status:
+            errors = (["Execution interrupted by a fatal LAVA shell timeout"] if status == "INTERRUPTED" else
+                      ["Not run after an earlier test action timed out"])
+        reboot = definition.get("reboot")
+        if reboot and reboot["phase"] == "arm":
+            # Publish the arm phase as <Suite>_Arm; the suite's own row is the verdict.
+            arm_cases = cases
+            cases = [case if case["name"].endswith("_Arm") else case | {"name": case["name"] + "_Arm"}
+                     for case in cases]
+            errors = [error for error in errors if error not in {"No results", "No executed PASS/FAIL validation"}]
+            if not cases:
+                errors.append("The arm phase published no result before the board reset")
+            if reboot["mode"] == "crashdump":
+                names = definition.get("expected") or sorted({case["name"] for case in arm_cases})
+                name = re.sub(r"-arm$", "", definition["name"])
+                if not arm_cases:
+                    rows.append(dict(target=result_target(entry), group=entry["group"],
+                                     coverage=definition["coverage"], name=name, display_name=Path(definition["path"]).stem,
+                                     definition_name=name, counts={}, job=job["id"], tests=[], execution_status=None,
+                                     errors=["No crash-dump verdict: the arm phase published no result"]))
+                else:
+                    result, reason = crashdump_verdict(arm_cases, lava_cases)
+                    verdicts = [dict(name=case_name, result=result) for case_name in names]
+                    rows.append(dict(target=result_target(entry), group=entry["group"],
+                                     coverage=definition["coverage"], name=name, counts={result: len(verdicts)},
+                                     errors=[], reason=reason, job=job["id"], tests=verdicts, execution_status=None))
+        elif reboot and reboot["phase"] == "verify" and not cases:
+            status = "INTERRUPTED"
+            errors = [f"The verify phase did not run: the board did not return to a login shell after the "
+                      f"{reboot['mode']} reset" + (f" ({job_error})" if job_error else "")]
         rows.append(dict(target=result_target(entry), group=entry["group"],
                          coverage=definition["coverage"], name=definition["name"],
-                         counts=dict(counts), errors=errors, job=job["id"], tests=cases))
+                         counts=dict(counts), errors=errors, job=job["id"], tests=cases,
+                         execution_status=status))
     infrastructure = [case for suite in observed if suite["suite"] == "lava"
                       for case in suite["cases"] if case["result"].lower() == "fail"]
+    if arm_positions:
+        # A reset during the arm phase ends its shell and test action, by design.
+        levels = {str(position) for position in arm_positions.values()}
+        runs = {name for name in arm_positions}
+        infrastructure = [case for case in infrastructure
+                          if str(case_metadata(case).get("level", "")).split(".", 1)[0] not in levels and
+                          re.sub(r"^\d+_", "", case["name"]) not in runs]
     if job["state"] != "Finished" or job["health"] != "Complete" or infrastructure:
         rows.append(dict(target=result_target(entry), group=entry["group"], coverage="Job",
                          name="Deploy/boot/execution", counts={}, job=job["id"],
@@ -1076,9 +1414,11 @@ def result_matrix(rows, targets, by_group=True, lava_url=LAVA, compact=False):
                 qualifiers = [row.get("definition_name", row["name"]), row["group"]]
                 label += " (" + ", ".join(dict.fromkeys(value for value in qualifiers if value != label)) + ")"
             sources.setdefault(label, set()).add("Default" if row["coverage"] == "Baseline" else "PR")
-        value = grouped.setdefault((label, row["target"]), {"counts": Counter(), "errors": [], "jobs": set()})
+        value = grouped.setdefault((label, row["target"]),
+                                   {"counts": Counter(), "errors": [], "jobs": set(), "execution": []})
         value["counts"].update(row["counts"])
         value["errors"].extend(row["errors"])
+        value["execution"].append(row.get("execution_status"))
         if row["job"]:
             value["jobs"].add(row["job"])
     title = "Test group" if by_group else "Test" if compact else "Test/configuration"
@@ -1086,7 +1426,7 @@ def result_matrix(rows, targets, by_group=True, lava_url=LAVA, compact=False):
         return ["No functional test results are available."]
     columns = [title] + (["Source"] if mixed else []) + [cell(target) for target in targets]
     lines = ["| " + " | ".join(columns) + " |", "|" + "---|" * len(columns)]
-    colors = {"PASS": "🟢", "FAIL": "🔴", "SKIP": "🟡", "ERROR": "🔴", "NOT RUN": "⚪"}
+    colors = {"PASS": "🟢", "FAIL": "🔴", "SKIP": "🟡", "ERROR": "🔴", "NOT RUN": "⚪", "INTERRUPTED": "🔴"}
     for label in sorted({label for label, target in grouped}):
         values = [cell(label)]
         if mixed:
@@ -1099,6 +1439,8 @@ def result_matrix(rows, targets, by_group=True, lava_url=LAVA, compact=False):
             counts = value["counts"]
             if counts["fail"]:
                 status = "FAIL"
+            elif not any(counts.values()) and set(value["execution"]) <= {"INTERRUPTED", "NOT RUN"}:
+                status = "INTERRUPTED" if "INTERRUPTED" in value["execution"] else "NOT RUN"
             elif value["errors"]:
                 status = ("SKIP" if counts["skip"] and not counts["pass"] and
                           set(value["errors"]) == {"No executed PASS/FAIL validation"} else "ERROR")
@@ -1129,16 +1471,10 @@ def collect_jobs(folder, manifest):
         raise ValueError("Cannot recover OSS jobs through Foundries, use the original OSS workflow revision")
     rows, evidence = [], []
     cleanup_complete = True
-    identity = dict(run_id=manifest["run_id"], run_attempt=str(manifest.get("run_attempt", "1")),
-                    sha=manifest["sha"], request_digest=digest(manifest))
+    identity = request_identity(manifest)
     state = execution_state(folder, manifest)
     save_json(folder / "results.json", identity | dict(rows=rows, evidence=evidence, cleanup_complete=False))
-    api_error = ""
-    try:
-        api = lava()
-    except (requests.RequestException, RuntimeError, ValueError) as error:
-        api = None
-        api_error = str(error)
+    api, api_error = collection_api()
     for entry in manifest["jobs"]:
         known = state["jobs"].get(entry["key"], {})
         terminal = known.get("state") in TERMINAL
@@ -1172,16 +1508,72 @@ def collect_jobs(folder, manifest):
             rows.extend(result)
             evidence.append({"job": job["id"], "results": raw})
         except (requests.RequestException, RuntimeError, ValueError) as error:
-            if not terminal:
-                cleanup_complete = False
-            rows.append(dict(target=result_target(entry), group=entry["group"], coverage="Job",
-                             name="Collection", counts={}, job=known.get("id"), errors=[str(error)]))
+            # A finished job's results were already collected while waiting for it.
+            saved = saved_collection(folder, manifest, entry["key"], known.get("id")) if terminal else None
+            if saved is not None:
+                print(f"{result_target(entry)} {entry['group']}: LAVA collection failed ({error}), "
+                      f"using the results collected when job {known['id']} finished", flush=True)
+                rows.extend(saved[0])
+                evidence.append({"job": known["id"], "results": saved[1]})
+            else:
+                if not terminal:
+                    cleanup_complete = False
+                rows.append(dict(target=result_target(entry), group=entry["group"], coverage="Job",
+                                 name="Collection", counts={}, job=known.get("id"), errors=[str(error)]))
         save_json(folder / "results.json", identity | dict(rows=rows, evidence=evidence, cleanup_complete=False))
     if state.get("error"):
         rows.append(dict(target="All", group="Controller", coverage="Workflow",
                          name="Validation controller", counts={}, job=None, errors=[state["error"]]))
     save_json(folder / "results.json", identity | dict(rows=rows, evidence=evidence, cleanup_complete=cleanup_complete))
     return 0
+
+
+def testcase_rows(rows, entries):
+    """Use consistent public names without inventing results on missing targets.
+
+    A single observed name may label missing evidence for the same definition
+    and parameters on another target. Conflicting or multi-case observations
+    retain the YAML fallback, explicit expected names always take precedence.
+    """
+    definitions = {(result_target(entry), entry["group"], definition["name"]): definition
+                   for entry in entries for definition in entry.get("definitions", [])}
+    identities = {key: (key[1], definition["path"], definition.get("repository"), definition.get("revision"),
+                       digest(definition.get("params", {})))
+                  for key, definition in definitions.items()}
+    observed_names = {}
+    for row in rows:
+        identity = identities.get((row["target"], row["group"], row["name"]))
+        if identity is not None and row.get("tests"):
+            observed_names.setdefault(identity, set()).add(tuple(sorted({case["name"] for case in row["tests"]})))
+    case_rows = []
+    for row in rows:
+        key = (row["target"], row["group"], row["name"])
+        definition = definitions.get(key, {})
+        if not row.get("tests"):
+            names = definition.get("expected")
+            observed = observed_names.get(identities.get(key), set())
+            if not names and len(observed) == 1:
+                candidate = next(iter(observed))
+                if len(candidate) == 1:
+                    names = list(candidate)
+            if not names:
+                names = [row.get("display_name", Path(definition["path"]).stem if definition else row["name"])]
+            # Unsubmitted/precheck rows were already expanded to one row per
+            # expected case. Do not multiply those rows a second time.
+            if row.get("display_name") and definition.get("expected"):
+                names = [row["display_name"]]
+            case_rows.extend(row | {"display_name": name,
+                                    "definition_name": row.get("definition_name", row["name"])}
+                             for name in names)
+        elif row["errors"] and row["errors"] != ["No executed PASS/FAIL validation"]:
+            case_rows.append(row | {"counts": {}, "display_name": row["name"] + " (validation)"})
+        for case in row.get("tests", []):
+            result = case["result"].lower()
+            case_rows.append(row | {"name": row["name"] + " / " + case["name"],
+                                    "display_name": case["name"], "definition_name": row["name"],
+                                    "counts": {result: 1}, "execution_status": None,
+                                    "errors": [] if result in {"pass", "fail", "skip"} else ["Unexpected result status"]})
+    return case_rows
 
 
 def finish_jobs(folder, manifest, lifecycle=True):
@@ -1268,6 +1660,16 @@ def finish_jobs(folder, manifest, lifecycle=True):
         lines[2] += ", PR tests only"
     if manifest.get("build"):
         lines.append(f"[Nightly {manifest['build']['id']}]({manifest['build']['url']})")
+        for target, older in sorted(manifest["build"].get("fallbacks", {}).items()):
+            lines.append(f"{target}: last good images from [nightly {older['id']}]({older['url']}), "
+                         f"created {older['created_at']}")
+    provenance = []
+    for label, key in (("Controller", "controller_sha"), ("Base", "base_sha"), ("Tested code", "tested_sha")):
+        if manifest.get(key):
+            provenance.append(f"{label}: `{manifest[key]}`")
+    if manifest.get("source_mode") == "historical-head":
+        provenance.append("Historical PR revision only, not a current base-plus-PR validation.")
+    lines += provenance
     notices = []
     if not manifest["submit_requested"]:
         lines[3] = "Result: **Preparation only, no hardware validation requested**"
@@ -1281,6 +1683,15 @@ def finish_jobs(folder, manifest, lifecycle=True):
         notices.append("PR access is unavailable. Results are retained in this workflow for publication recovery.")
     elif pr["head"]["sha"] != manifest["sha"]:
         notices.append("The PR head has changed. These results apply only to the commit above.")
+    if manifest.get("source_mode") == "base-plus-pr":
+        try:
+            current_base = gh.get(f"/repos/{REPOSITORY}/git/ref/heads/main")["object"]["sha"]
+        except (requests.RequestException, RuntimeError, ValueError):
+            notices.append("The current base revision could not be checked. Results apply only to the pinned revisions above.")
+        else:
+            if current_base != manifest["base_sha"]:
+                notices.append("The base branch has changed. These results apply to the pinned base-plus-PR "
+                               "revision above, review affected changes before requesting another hardware run.")
     lines += notices
     workflow_url = f"https://github.com/{REPOSITORY}/actions/runs/{os.environ.get('GITHUB_RUN_ID', manifest['run_id'])}"
     targets = sorted({result_target(entry) for entry in manifest.get("jobs", [])})
@@ -1302,31 +1713,7 @@ def finish_jobs(folder, manifest, lifecycle=True):
             row["errors"] or row["counts"].get("fail") for row in rows if row["coverage"] != "Workflow"):
         notices.append("Workflow did not complete successfully. See the workflow artifacts.")
         lines += [notices[-1], ""]
-    # Missing results need the same public names as prechecks, not LAVA's
-    # generated definition IDs. Keep those IDs for configuration disambiguation.
-    result_names = {(result_target(entry), entry["group"], definition["name"]):
-                    definition.get("expected") or [Path(definition["path"]).stem]
-                    for entry in manifest.get("jobs", []) for definition in entry.get("definitions", [])}
-    case_rows = []
-    for row in rows:
-        if not row.get("tests"):
-            names = ([row["display_name"]] if row.get("display_name") else
-                     result_names.get((row["target"], row["group"], row["name"]), [row["name"]]))
-            case_rows.extend(row | {"display_name": name,
-                                    "definition_name": row.get("definition_name", row["name"])}
-                             for name in names)
-        elif row["errors"]:
-            case_rows.append(row | {
-                "counts": {}, "display_name": row["name"] + " (validation)"})
-        for case in row.get("tests", []):
-            result = case["result"].lower()
-            case_rows.append(row | {"name": row["name"] + " / " + case["name"],
-                                    "display_name": case["name"], "definition_name": row["name"],
-                                    "counts": {result: 1},
-                                    "errors": [] if result in {"pass", "fail", "skip"} else ["Unexpected result status"]})
-    # A SKIP row already exposes the lack of execution, avoid a duplicate ERROR row.
-    summary_rows = [row for row in case_rows if not (
-        row.get("tests") and not row["counts"] and row["errors"] == ["No executed PASS/FAIL validation"])]
+    summary_rows = testcase_rows(rows, manifest.get("jobs", []))
     functional = {"Baseline", "PR change", "PR addition"}
     test_rows = [row for row in summary_rows if row["coverage"] in functional]
     table_lines = result_matrix(test_rows, targets, by_group=False, lava_url=lava_url, compact=True) + [""]
@@ -1356,6 +1743,8 @@ def finish_jobs(folder, manifest, lifecycle=True):
     pr_lines = [marker, f"<!-- testkit-lava-attempt:{attempt} -->",
                 f"## Test run [workflow]({workflow_url})",
                 f"## Test jobs for commit `{manifest['sha']}`", ""]
+    if provenance:
+        pr_lines += provenance + [""]
     if failed or not manifest["submit_requested"]:
         pr_lines += [lines[3], ""]
     if manifest.get("include_meta_qcom") is False:
@@ -1366,7 +1755,8 @@ def finish_jobs(folder, manifest, lifecycle=True):
     if image_type == "native":
         build_label = f"{build_label.title()} {manifest['build']['release']} ({manifest['build']['variant']})"
     variants = ("base", "overlay") if image_type == "both" else (
-        "overlay" if image_type in {"proprietary", "overlay"} else "base",)
+        "overlay" if image_type in {"proprietary", "overlay"} else
+        "container-orchestration" if image_type == "container-orchestration" else "base",)
     definitions = {(result_target(entry), entry["group"], definition["name"]):
                    (definition.get("path", definition["name"]), digest(definition.get("params", {})))
                    for entry in manifest.get("jobs", []) for definition in entry.get("definitions", [])}

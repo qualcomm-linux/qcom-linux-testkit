@@ -1,0 +1,25 @@
+metadata:
+  name: IPCC_Interrupt_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Bounded Qualcomm IPCC stability loop: after the ipcc interrupt set settles (unchanged over 3 s, no remoteproc crashed, at most 60 s), each iteration runs concurrent QRTR lookup bursts that drive GLINK traffic and asserts glink-smem IPCC interrupts arrive and those of the IPCRTR edges keep counting, counters stay monotonic, no interrupt is removed and every bound IPCC controller stays bound, logging the controller(s) that delivered them; interrupts registered later by a booting remoteproc are logged and adopted. Then checks unreclaimable slab, sockets in use and kernel log regressions. Base build."
+  os:
+    - linux
+  scope:
+    - stability
+
+params:
+  ITERATIONS: "30"
+  INTERVAL: "1"
+  BURST: "8"
+  CLIENTS: "2"
+  LOOKUP_TIMEOUT: "5"
+  MAX_SLAB_GROWTH_KB: "8192"
+  MAX_SOCKET_GROWTH: "32"
+  REQUIRED: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Stress/IPCC_Interrupt_Stability
+    - ./run.sh --iterations "${ITERATIONS}" --interval "${INTERVAL}" --burst "${BURST}" --clients "${CLIENTS}" --lookup-timeout "${LOOKUP_TIMEOUT}" --max-slab-growth-kb "${MAX_SLAB_GROWTH_KB}" --max-socket-growth "${MAX_SOCKET_GROWTH}" --required "${REQUIRED}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IPCC_Interrupt_Stability.res

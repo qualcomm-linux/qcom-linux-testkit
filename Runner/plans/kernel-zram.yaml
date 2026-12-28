@@ -1,0 +1,23 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: kernel-zram
+    description: "ZRAM enablement: block integrity, swap under reclaim, concurrent I/O stress and compression KPIs"
+    os:
+        - linux
+    scope:
+        - functional
+        - stress
+        - performance
+
+run:
+    steps:
+        - cd Runner
+        - $PWD/suites/Kernel/Baseport/ZRAM_Block_Integrity_Validation/run.sh || true
+        - $PWD/utils/send-to-lava.sh $PWD/suites/Kernel/Baseport/ZRAM_Block_Integrity_Validation/ZRAM_Block_Integrity_Validation.res || true
+        - $PWD/suites/Kernel/Baseport/ZRAM_Swap_Reclaim_Validation/run.sh || true
+        - $PWD/utils/send-to-lava.sh $PWD/suites/Kernel/Baseport/ZRAM_Swap_Reclaim_Validation/ZRAM_Swap_Reclaim_Validation.res || true
+        - $PWD/suites/Kernel/Baseport/ZRAM_Concurrent_IO_Stress/run.sh || true
+        - $PWD/utils/send-to-lava.sh $PWD/suites/Kernel/Baseport/ZRAM_Concurrent_IO_Stress/ZRAM_Concurrent_IO_Stress.res || true
+        - $PWD/suites/Kernel/Baseport/ZRAM_Compression_KPI/run.sh || true
+        - $PWD/utils/send-to-lava.sh $PWD/suites/Kernel/Baseport/ZRAM_Compression_KPI/ZRAM_Compression_KPI.res || true
+        - $PWD/utils/result_parse.sh

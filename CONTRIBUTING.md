@@ -164,8 +164,12 @@ from a driver, firmware, service, or configuration failure.
 
 `test_result_record` logs the message and updates counters.
 Without an explicit verdict, `test_result_finish` selects FAIL if any check
-failed, otherwise PASS if any check passed, otherwise SKIP. It writes the result
-and exits zero so the next LAVA step can publish it. Complete cleanup before
+failed, otherwise PASS if any check passed, otherwise SKIP. Its final FAIL or
+SKIP line repeats the first recorded FAIL or SKIP reason, so give every FAIL
+and SKIP record a message that says what was checked, what was found and what
+it depends on, for example the missing driver capability, DT node, config
+option, package or fixture. It writes the result and exits zero so the next
+LAVA step can publish it. Complete cleanup before
 finalization or through a suitable exit trap. Consumers must read the result
 file rather than interpret shell exit zero as PASS.
 

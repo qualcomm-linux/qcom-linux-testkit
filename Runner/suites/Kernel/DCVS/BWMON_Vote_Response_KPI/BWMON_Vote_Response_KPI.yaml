@@ -1,0 +1,23 @@
+metadata:
+  name: BWMON_Vote_Response_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Measure the qcom-bwmon interconnect vote rise and fall times under memory bandwidth load on every CPU, with optional median goals"
+  os:
+    - linux
+  scope:
+    - performance
+
+params:
+  CYCLES: "10"
+  IDLE_MS: "2000"
+  RISE_MS: "3000"
+  FALL_MS: "3000"
+  MAX_RISE_MS: ""
+  MAX_FALL_MS: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/BWMON_Vote_Response_KPI
+    - ./run.sh --cycles "${CYCLES}" --idle-ms "${IDLE_MS}" --rise-ms "${RISE_MS}" --fall-ms "${FALL_MS}" ${MAX_RISE_MS:+--max-rise-ms "${MAX_RISE_MS}"} ${MAX_FALL_MS:+--max-fall-ms "${MAX_FALL_MS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh BWMON_Vote_Response_KPI.res || true

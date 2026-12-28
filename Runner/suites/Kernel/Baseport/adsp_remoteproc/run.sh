@@ -58,15 +58,17 @@ BOOT_TO=10 # Passive boot-readiness deadline per instance (s)
 POLL_I="${POLL_I:-1}" # state poll interval (s)
 PRE_STOP_DELAY="${PRE_STOP_DELAY:-30}" # FIXED delay before stopping ADSP (seconds)
 FATAL_ON_UNSUSPENDED="${FATAL_ON_UNSUSPENDED:-0}" # 1 = abort if audio not suspended/unsupported after delay
+SSR_CYCLES="${SSR_CYCLES:-1}" # stop/start cycles per instance when SSR is enabled
 
 # --- CLI ----------------------------------------------------------------------
-# Default: do NOT do SSR (stop/start). Enable explicitly with --ssr
-DO_SSR=0
+# Default: do NOT do SSR (stop/start). Enable explicitly with --ssr or SSR=1
+DO_SSR="${SSR:-0}"
 
 usage() {
-    echo "Usage: $0 [--boot-to SEC] [--ssr] [--pre-stop-delay SEC] [--fatal-on-unsuspended] [--stop-to SEC] [--start-to SEC] [--poll-i SEC]" >&2
+    echo "Usage: $0 [--boot-to SEC] [--ssr] [--ssr-cycles N] [--pre-stop-delay SEC] [--fatal-on-unsuspended] [--stop-to SEC] [--start-to SEC] [--poll-i SEC]" >&2
     echo " --boot-to SEC Passive boot-readiness timeout (default: $BOOT_TO, 0 samples immediately)" >&2
     echo " --ssr Perform ADSP stop/start (SSR). Default: OFF" >&2
+    echo " --ssr-cycles N Stop/start cycles per instance with --ssr (default: $SSR_CYCLES)" >&2
     echo " --pre-stop-delay SEC Delay before stop when --ssr is used (default: $PRE_STOP_DELAY)" >&2
     echo " --fatal-on-unsuspended Abort if audio not suspended/unsupported after delay (only meaningful with --ssr)" >&2
     echo " --stop-to SEC Stop timeout (default: $STOP_TO)" >&2
@@ -87,6 +89,15 @@ parse_args() {
             --ssr)
                 DO_SSR=1
                 shift
+                ;;
+            --ssr-cycles)
+                if [ $# -lt 2 ]; then
+                    log_fail "Missing value for --ssr-cycles"
+                    usage
+                    test_result_finish FAIL "Invalid or incomplete argument, see usage"
+                fi
+                SSR_CYCLES="$2"
+                shift 2
                 ;;
             --pre-stop-delay)
                 if [ $# -lt 2 ]; then
@@ -139,6 +150,21 @@ parse_args() {
                 ;;
         esac
     done
+    case "$DO_SSR" in
+        0|1)
+            ;;
+        *)
+            test_result_finish FAIL "SSR must be 0 or 1"
+            ;;
+    esac
+    case "$SSR_CYCLES" in
+        ''|*[!0-9]*|0|0[0-9]*)
+            test_result_finish FAIL "--ssr-cycles requires a positive decimal count without leading zeros"
+            ;;
+    esac
+    if [ "${#SSR_CYCLES}" -gt 4 ] || [ "$SSR_CYCLES" -gt 1000 ]; then
+        test_result_finish FAIL "--ssr-cycles must not exceed 1000"
+    fi
     for ssr_seconds in "$STOP_TO" "$START_TO"; do
         case "$ssr_seconds" in
             ''|*[!0-9]*|0|0[0-9]*)
@@ -157,6 +183,21 @@ parse_args() {
     if [ "${#BOOT_TO}" -gt 5 ] || [ "$BOOT_TO" -gt 86400 ]; then
         test_result_finish FAIL "--boot-to must not exceed 86400 seconds"
     fi
+    case "$PRE_STOP_DELAY" in
+        ''|*[!0-9]*|0[0-9]*)
+            test_result_finish FAIL "--pre-stop-delay requires whole decimal seconds without leading zeros"
+            ;;
+    esac
+    if [ "${#PRE_STOP_DELAY}" -gt 5 ] || [ "$PRE_STOP_DELAY" -gt 86400 ]; then
+        test_result_finish FAIL "--pre-stop-delay must not exceed 86400 seconds"
+    fi
+    case "$FATAL_ON_UNSUSPENDED" in
+        0|1)
+            ;;
+        *)
+            test_result_finish FAIL "FATAL_ON_UNSUSPENDED must be 0 or 1"
+            ;;
+    esac
     if ! command -v awk >/dev/null 2>&1; then
         test_result_finish SKIP "DSP poll validation requires image-provided awk"
     fi
@@ -170,7 +211,7 @@ parse_args() {
 parse_args "$@"
 
 log_info "Tunables: BOOT_TO=$BOOT_TO STOP_TO=$STOP_TO START_TO=$START_TO POLL_I=$POLL_I PRE_STOP_DELAY=$PRE_STOP_DELAY FATAL_ON_UNSUSPENDED=$FATAL_ON_UNSUSPENDED"
-log_info "SSR control: DO_SSR=$DO_SSR (0=no stop/start, 1=do stop/start)"
+log_info "SSR control: DO_SSR=$DO_SSR (0=no stop/start, 1=do stop/start) SSR_CYCLES=$SSR_CYCLES"
 
 if ! CHECK_DEPS_NO_EXIT=1 check_dependencies awk sleep readlink basename mkdir mktemp date grep sed wc tr cat cp find rm; then
     test_result_finish SKIP "DSP readiness requires image-provided shell and sysfs diagnostic tools"
@@ -312,10 +353,20 @@ discover_audio_stack_and_snapshot
 
 # --- Check DT presence for ADSP -----------------------------------------------
 entries=$(get_remoteproc_by_firmware "$FW" "" all) || entries=""
-if [ -z "$entries" ] && ! dt_has_remoteproc_fw "$FW"; then
-    log_skip "$TESTNAME SKIP – $FW not described in DT"
-    log_info "Writing to file $RES_FILE"
-    test_result_finish SKIP
+if [ -z "$entries" ]; then
+    dt_has_remoteproc_fw "$FW"
+    case $? in
+        0)
+            ;;
+        1)
+            log_skip "$TESTNAME SKIP – $FW not described in DT"
+            log_info "Writing to file $RES_FILE"
+            test_result_finish SKIP
+            ;;
+        *)
+            test_result_finish FAIL "No $FW remoteproc found, and the runtime DT could not be scanned to tell whether one is enabled"
+            ;;
+    esac
 fi
 log_info "DT indicates $FW is present"
 
@@ -355,86 +406,129 @@ while IFS='|' read -r rpath rstate rfirm rname; do
     fi
 
     if [ "$DO_SSR" -eq 1 ]; then
-        # ---- Fixed pre-stop delay (always wait PRE_STOP_DELAY seconds) -----------
-        log_info "$inst_id: waiting ${PRE_STOP_DELAY}s before remoteproc stop (fixed delay)"
-        [ "$PRE_STOP_DELAY" -gt 0 ] && sleep "$PRE_STOP_DELAY"
-
-        # Optional gating: after the fixed delay, ensure PM is OK before stopping
-        if [ "$FATAL_ON_UNSUSPENDED" -eq 1 ]; then
-            if [ "$(audio_pm_snapshot_ok)" -ne 1 ]; then
-                log_fail "Audio not in suspended/unsupported state after ${PRE_STOP_DELAY}s (FATAL_ON_UNSUSPENDED=1), aborting before stop"
-                log_info "Writing to file $RES_FILE"
-                test_result_finish FAIL
+        cycle=1
+        while [ "$cycle" -le "$SSR_CYCLES" ]; do
+            # Single-cycle runs keep the historical artifact layout
+            cycle_dir="$OUT_DIR/$inst_id"
+            if [ "$SSR_CYCLES" -gt 1 ]; then
+                cycle_dir="$OUT_DIR/$inst_id/cycle$cycle"
+                log_info "$inst_id: SSR cycle $cycle/$SSR_CYCLES"
             fi
-        fi
+            # ---- Fixed pre-stop delay (always wait PRE_STOP_DELAY seconds) -----------
+            log_info "$inst_id: waiting ${PRE_STOP_DELAY}s before remoteproc stop (fixed delay)"
+            [ "$PRE_STOP_DELAY" -gt 0 ] && sleep "$PRE_STOP_DELAY"
 
-        # Helpful dmesg snapshots
-        scan_dmesg_errors "$OUT_DIR/$inst_id/before-stop" "remoteproc|qcom.*pas|qcom_q6v5" "not a crash|non-fatal" || true
-        (
-            cd "$OUT_DIR" || exit 1
-            dump_rproc_logs "$rpath" before-stop "$OUT_DIR/$inst_id/before-stop/dmesg_snapshot.log"
-        )
+            # Optional gating: after the fixed delay, ensure PM is OK before stopping
+            if [ "$FATAL_ON_UNSUSPENDED" -eq 1 ]; then
+                if [ "$(audio_pm_snapshot_ok)" -ne 1 ]; then
+                    log_fail "Audio not in suspended/unsupported state after ${PRE_STOP_DELAY}s (FATAL_ON_UNSUSPENDED=1), aborting before stop"
+                    log_info "Writing to file $RES_FILE"
+                    test_result_finish FAIL
+                fi
+            fi
 
-        # ---- Stop ADSP -----------------------------------------------------------
-        t0="$(date +%s)"
-        log_info "$inst_id: stopping"
-        SSR_OWNED_PATH="$rpath"
-        if stop_remoteproc "$rpath" "$STOP_TO" "$POLL_I"; then
-            t1="$(date +%s)"
-            log_pass "$inst_id: stop PASS ($((t1 - t0))s)"
-            stop_res="PASS"
-        else
+            # Helpful dmesg snapshots
+            scan_dmesg_errors "$cycle_dir/before-stop" "remoteproc|qcom.*pas|qcom_q6v5" "not a crash|non-fatal" || true
             (
                 cd "$OUT_DIR" || exit 1
-                dump_rproc_logs "$rpath" after-stop-fail
+                dump_rproc_logs "$rpath" before-stop "$cycle_dir/before-stop/dmesg_snapshot.log"
             )
-            log_fail "$inst_id: stop FAIL"
-            stop_res="FAIL"
-            inst_fail=$((inst_fail + 1))
-            RESULT_LINES="$RESULT_LINES $inst_id: boot=$boot_res, stop=$stop_res, start=$start_res, ping=$ping_res"
-            cleanup_ssr || test_result_finish FAIL "DSP restoration failed"
-            continue
-        fi
 
-        (
-            cd "$OUT_DIR" || exit 1
-            dump_rproc_logs "$rpath" after-stop
-        )
-        (
-            cd "$OUT_DIR" || exit 1
-            dump_rproc_logs "$rpath" before-start
-        )
+            # ---- Stop ADSP -----------------------------------------------------------
+            t0="$(date +%s)"
+            log_info "$inst_id: stopping"
+            SSR_OWNED_PATH="$rpath"
+            if stop_remoteproc "$rpath" "$STOP_TO" "$POLL_I"; then
+                t1="$(date +%s)"
+                log_pass "$inst_id: stop PASS ($((t1 - t0))s)"
+                stop_res="PASS"
+            else
+                (
+                    cd "$OUT_DIR" || exit 1
+                    dump_rproc_logs "$rpath" after-stop-fail
+                )
+                log_fail "$inst_id: stop FAIL"
+                test_result_record FAIL "$inst_id: SSR cycle $cycle/$SSR_CYCLES: stop failed"
+                stop_res="FAIL"
+                inst_fail=$((inst_fail + 1))
+                RESULT_LINES="$RESULT_LINES $inst_id: boot=$boot_res, stop=$stop_res, start=$start_res, ping=$ping_res"
+                cleanup_ssr || test_result_finish FAIL "DSP restoration failed"
+                continue 2
+            fi
 
-        # ---- Start ADSP ----------------------------------------------------------
-        t2="$(date +%s)"
-        log_info "$inst_id: starting"
-        if start_remoteproc "$rpath" "$START_TO" "$POLL_I"; then
-            t3="$(date +%s)"
-            log_pass "$inst_id: start PASS ($((t3 - t2))s)"
-            start_res="PASS"
-            SSR_OWNED_PATH=""
-            if ! wait_remoteproc_boot_ready "$rpath" "$START_TO" "$POLL_I" "$OUT_DIR/$inst_id/restart-health" running; then
+            (
+                cd "$OUT_DIR" || exit 1
+                dump_rproc_logs "$rpath" after-stop
+            )
+            (
+                cd "$OUT_DIR" || exit 1
+                dump_rproc_logs "$rpath" before-start
+            )
+
+            # ---- Start ADSP ----------------------------------------------------------
+            t2="$(date +%s)"
+            log_info "$inst_id: starting"
+            if start_remoteproc "$rpath" "$START_TO" "$POLL_I"; then
+                t3="$(date +%s)"
+                log_pass "$inst_id: start PASS ($((t3 - t2))s)"
+                start_res="PASS"
+                SSR_OWNED_PATH=""
+                if ! wait_remoteproc_boot_ready "$rpath" "$START_TO" "$POLL_I" "$cycle_dir/restart-health" running; then
+                    start_res="FAIL"
+                    inst_fail=$((inst_fail + 1))
+                    test_result_record FAIL "$inst_id: fatal or incomplete post-restart health"
+                fi
+            else
+                (
+                    cd "$OUT_DIR" || exit 1
+                    dump_rproc_logs "$rpath" after-start-fail
+                )
+                log_fail "$inst_id: start FAIL"
+                test_result_record FAIL "$inst_id: SSR cycle $cycle/$SSR_CYCLES: start failed"
                 start_res="FAIL"
                 inst_fail=$((inst_fail + 1))
-                test_result_record FAIL "$inst_id: fatal or incomplete post-restart health"
+                RESULT_LINES="$RESULT_LINES $inst_id: boot=$boot_res, stop=$stop_res, start=$start_res, ping=$ping_res"
+                cleanup_ssr || test_result_finish FAIL "DSP restoration failed"
+                continue 2
             fi
-        else
+
             (
                 cd "$OUT_DIR" || exit 1
-                dump_rproc_logs "$rpath" after-start-fail
+                dump_rproc_logs "$rpath" after-start
             )
-            log_fail "$inst_id: start FAIL"
-            start_res="FAIL"
-            inst_fail=$((inst_fail + 1))
-            RESULT_LINES="$RESULT_LINES $inst_id: boot=$boot_res, stop=$stop_res, start=$start_res, ping=$ping_res"
-            cleanup_ssr || test_result_finish FAIL "DSP restoration failed"
-            continue
-        fi
 
-        (
-            cd "$OUT_DIR" || exit 1
-            dump_rproc_logs "$rpath" after-start
-        )
+            # ---- Kernel health after the restart --------------------------------
+            scan_dmesg_errors "$cycle_dir/after-start" "remoteproc|qcom.*pas|qcom_q6v5" "not a crash|non-fatal" || true
+            kernel_fault_scan "$cycle_dir/before-stop/dmesg_snapshot.log" \
+                "$cycle_dir/after-start/dmesg_snapshot.log" \
+                "$cycle_dir/kernel_faults.log"
+            kfs_rc=$?
+            case "$kfs_rc" in
+                0)
+                    log_file_with_label_escaped KERNEL-FAULT "$cycle_dir/kernel_faults.log"
+                    test_result_record FAIL "$inst_id: kernel faults during SSR cycle $cycle, see $cycle_dir/kernel_faults.log"
+                    if [ "$start_res" != "FAIL" ]; then
+                        start_res="FAIL"
+                        inst_fail=$((inst_fail + 1))
+                    fi
+                    ;;
+                1)
+                    log_pass "$inst_id: no kernel faults during SSR cycle $cycle"
+                    ;;
+                *)
+                    test_result_record FAIL "$inst_id: kernel fault scan unavailable for SSR cycle $cycle, provide readable timestamped kernel logs, see $cycle_dir"
+                    if [ "$start_res" != "FAIL" ]; then
+                        start_res="FAIL"
+                        inst_fail=$((inst_fail + 1))
+                    fi
+                    ;;
+            esac
+            if [ "$start_res" = "FAIL" ]; then
+                break
+            fi
+            test_result_record PASS "$inst_id: SSR cycle $cycle/$SSR_CYCLES: stop $((t1 - t0))s, start $((t3 - t2))s"
+            cycle=$((cycle + 1))
+        done
     else
         log_info "$inst_id: SSR disabled (--ssr not set). Skipping stop/start."
         stop_res="SKIPPED"

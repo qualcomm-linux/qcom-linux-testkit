@@ -1,0 +1,25 @@
+metadata:
+  name: CMA_Alloc_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of CMA allocation stability: repeated alloc/free cycles over every CMA area with rotating sizes, accounting asserted on each iteration, no leak of used pages or file descriptors, no new kernel faults. Needs CONFIG_CMA_DEBUGFS (debug build)"
+  os:
+    - linux
+  scope:
+    - functional
+  level: stability
+  area: Kernel/Baseport
+  requirements:
+    - PR40232
+
+params:
+  ITERATIONS: "50"
+  DURATION: "0"
+  SLAB_GROWTH_KB: "8192"
+  TIME_BUDGET: "600"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/CMA_Alloc_Stability
+    - ./run.sh --iterations "${ITERATIONS}" --duration "${DURATION}" --slab-growth-kb "${SLAB_GROWTH_KB}" --time-budget "${TIME_BUDGET}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CMA_Alloc_Stability.res || true

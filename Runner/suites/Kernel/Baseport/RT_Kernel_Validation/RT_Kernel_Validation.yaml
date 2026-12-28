@@ -1,0 +1,19 @@
+metadata:
+  name: RT_Kernel_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate the PREEMPT_RT kernel identity, forced interrupt threading, RT tuning command-line arguments and the absence of atomic-context bugs"
+  os:
+    - linux
+  scope:
+    - functional
+    - preempt-rt
+
+params:
+  REQUIRED: "0"  # 1 reports FAIL instead of SKIP when the kernel is not PREEMPT_RT
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/RT_Kernel_Validation
+    - ./run.sh ${REQUIRED:+--required "${REQUIRED}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh RT_Kernel_Validation.res || true

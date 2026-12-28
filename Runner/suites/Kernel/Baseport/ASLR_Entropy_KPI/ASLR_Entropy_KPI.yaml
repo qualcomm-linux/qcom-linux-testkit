@@ -1,0 +1,23 @@
+metadata:
+  name: ASLR_Entropy_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "KPI: userspace ASLR entropy in bits of the stack, mmap base, vDSO, PIE base and brk offset over fresh executions, checked against the kernel randomization width for vm.mmap_rnd_bits, with optional per-region goals"
+  os:
+    - linux
+  scope:
+    - performance
+
+params:
+  LAUNCHES: "512"  # Fresh executions to sample
+  GOAL_STACK_BITS: null  # Optional entropy goals in bits
+  GOAL_MMAP_BITS: null
+  GOAL_VDSO_BITS: null
+  GOAL_PIE_BITS: null
+  GOAL_BRK_BITS: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/ASLR_Entropy_KPI
+    - ./run.sh --launches "${LAUNCHES}" ${GOAL_STACK_BITS:+--goal-stack-bits "${GOAL_STACK_BITS}"} ${GOAL_MMAP_BITS:+--goal-mmap-bits "${GOAL_MMAP_BITS}"} ${GOAL_VDSO_BITS:+--goal-vdso-bits "${GOAL_VDSO_BITS}"} ${GOAL_PIE_BITS:+--goal-pie-bits "${GOAL_PIE_BITS}"} ${GOAL_BRK_BITS:+--goal-brk-bits "${GOAL_BRK_BITS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ASLR_Entropy_KPI.res || true

@@ -1,0 +1,15 @@
+metadata:
+  name: Peripheral_Memory_Map_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate that every /proc/iomem region claimed by a platform or AMBA (CoreSight) driver lies inside the translated device-tree reg of its device"
+  os:
+    - linux
+  scope:
+    - functional
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Peripheral_Memory_Map_Validation
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Peripheral_Memory_Map_Validation.res || true

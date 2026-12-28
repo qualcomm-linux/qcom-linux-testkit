@@ -1,0 +1,19 @@
+metadata:
+  name: BWMON_CPU_Hotplug_Vote_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate that qcom-bwmon votes return to their settled idle vote (the lower median of three idle windows) after a memory load stops while the last CPU cluster is offline, and rise again under load after the cluster returns"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  LOAD_SECONDS: "5"
+  FALL_SECONDS: "4"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/BWMON_CPU_Hotplug_Vote_Validation
+    - ./run.sh --load-seconds "${LOAD_SECONDS}" --fall-seconds "${FALL_SECONDS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh BWMON_CPU_Hotplug_Vote_Validation.res || true

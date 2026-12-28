@@ -1,0 +1,23 @@
+metadata:
+  name: Memory_Dump_CPUSS_Concurrency_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of concurrent Memory Dump V2 CPUSS dump table clients: parallel SPR writers on separate and shared CPU regions, system register writers, readers and CPU burner load with per-client correctness and a clean kernel log"
+  os:
+    - linux
+  scope:
+    - functional
+    - concurrency
+
+params:
+  REQUIRED: "0"
+  WORKERS: "4"
+  OPS: "25"
+  LOAD: "1"
+  TIMEOUT: "120"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/Memory_Dump_CPUSS_Concurrency_Validation
+    - ./run.sh --required "${REQUIRED}" --workers "${WORKERS}" --ops "${OPS}" --load "${LOAD}" --timeout "${TIMEOUT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Memory_Dump_CPUSS_Concurrency_Validation.res || true

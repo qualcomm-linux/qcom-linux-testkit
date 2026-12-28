@@ -1,0 +1,38 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+name: CPUFreq Runner Regression Tests
+
+on:
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - "Runner/init_env"
+      - "Runner/utils/functestlib.sh"
+      - "Runner/utils/lib_performance.sh"
+      - "Runner/suites/Kernel/Baseport/CPUFreq_Validation/run.sh"
+      - "Runner/suites/Kernel/DCVS/Freq_Scaling/run.sh"
+      - "tests/cpufreq_runners.sh"
+      - ".github/workflows/cpufreq-runner-tests.yml"
+
+  push:
+    branches: [ "main" ]
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cpufreq-runners:
+    name: CPUFreq runners against fake sysfs and devicetree
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Run regression cases with dash
+        run: dash tests/cpufreq_runners.sh

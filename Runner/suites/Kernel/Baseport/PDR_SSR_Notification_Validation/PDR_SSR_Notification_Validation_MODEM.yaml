@@ -1,0 +1,23 @@
+metadata:
+  name: PDR_SSR_Notification_Validation_MODEM
+  format: "Lava-Test Test Definition 1.0"
+  description: "Crash-restart the modem remote processor and check that its PDR notifiers unregister and register again, PDR clients recover and the PD locator keeps its domain list; SKIP when the target has no running modem with a registered PDR notifier"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  PDR_SSR_EXERCISE: "1"
+  PDR_SSR_PROCESSORS: "modem"
+  PDR_SSR_MODE: "crash"
+  PDR_SSR_ROUNDS: "1"
+  PDR_SSR_TIMEOUT: "60"
+  PDR_SSR_RES_SUFFIX: "MODEM"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/PDR_SSR_Notification_Validation
+    - ./run.sh ${PDR_SSR_EXERCISE:+--exercise "${PDR_SSR_EXERCISE}"} ${PDR_SSR_PROCESSORS:+--processors "${PDR_SSR_PROCESSORS}"} ${PDR_SSR_MODE:+--mode "${PDR_SSR_MODE}"} ${PDR_SSR_ROUNDS:+--rounds "${PDR_SSR_ROUNDS}"} ${PDR_SSR_TIMEOUT:+--timeout "${PDR_SSR_TIMEOUT}"} ${PDR_SSR_RES_SUFFIX:+--res-suffix "${PDR_SSR_RES_SUFFIX}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh PDR_SSR_Notification_Validation${PDR_SSR_RES_SUFFIX:+_${PDR_SSR_RES_SUFFIX}}.res

@@ -1,0 +1,28 @@
+metadata:
+  name: CPUFreq_Transition_Latency_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Measure per policy, logging the policy CPUs' busy share, the time from a frequency request (userspace scaling_setspeed, else scaling_min/max pinning under the performance governor, not while a cpufreq cooling device of the policy is active) until cpuinfo_cur_freq (else scaling_cur_freq) reports the target, for extreme and adjacent table pairs up and down: median/p90/max us against a ceiling, labelled measured=hw_vote (polled from a policy CPU, which keeps the domain active) or measured=request_path, with LMh throttling (backed by interrupt or baseline evidence) and cooling caps reported apart, no PASS for a direction without measured transitions, and cpuinfo_transition_latency as context. Base build."
+  os:
+    - linux
+  scope:
+    - performance
+  level: kpi
+  area: Kernel/KPI
+  requirements:
+    - PR43018
+
+params:
+  CPUFREQ_POLICIES: null  # space separated policy names to measure, default every policy
+  TRANSITION_ITERATIONS: "5"  # request sequences per policy (about 11 requests each)
+  TRANSITION_METHOD: "auto"  # auto, setspeed (userspace governor) or minmax (limit pinning, performance governor)
+  TRANSITION_CEILING_US: "20000"  # fail a policy whose slowest transition is above this, in us
+  TRANSITION_TIMEOUT_MS: "500"  # fail a request whose target is not reported within this
+  TRANSITION_DWELL_MS: "20"  # time held at each reached target
+  TRANSITION_MAX_RUNTIME_S: "300"  # bound for all measurements
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/KPI/CPUFreq_Transition_Latency_KPI
+    - ./run.sh ${CPUFREQ_POLICIES:+--policies "${CPUFREQ_POLICIES}"} ${TRANSITION_ITERATIONS:+--iterations "${TRANSITION_ITERATIONS}"} ${TRANSITION_METHOD:+--method "${TRANSITION_METHOD}"} ${TRANSITION_CEILING_US:+--ceiling-us "${TRANSITION_CEILING_US}"} ${TRANSITION_TIMEOUT_MS:+--timeout-ms "${TRANSITION_TIMEOUT_MS}"} ${TRANSITION_DWELL_MS:+--dwell-ms "${TRANSITION_DWELL_MS}"} ${TRANSITION_MAX_RUNTIME_S:+--max-runtime "${TRANSITION_MAX_RUNTIME_S}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CPUFreq_Transition_Latency_KPI.res || true

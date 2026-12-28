@@ -3,6 +3,8 @@
 Validates every runtime ADSP remoteproc discovered by the existing DT and
 firmware helpers. Requires image-provided tools, works without systemd and does
 not install packages. Existing applicability and optional RPMsg checks are retained.
+Without an ADSP remoteproc, the test only skips when a scan of the runtime DT
+finds no enabled ADSP, and fails when the DT could not be scanned.
 
 ```sh
 cd Runner/suites/Kernel/Baseport/adsp_remoteproc
@@ -42,8 +44,37 @@ only on a suitable validation setup.
 ./run.sh --boot-to 30 --ssr --stop-to 10 --start-to 20
 ```
 
+`SSR=1` in the environment selects SSR like `--ssr`, so a LAVA job can enable it
+through the definition parameters.
+
+`--ssr-cycles N`, or `SSR_CYCLES=N`, repeats the stop/start N times per
+instance, default 1, at most 1000, and stops at the first failed cycle. Each
+cycle waits `--pre-stop-delay` before stopping. A multi-cycle run keeps the
+artifacts of each cycle under `<remoteproc-id>/cycle<N>/`.
+
+```sh
+./run.sh --ssr --ssr-cycles 10 --pre-stop-delay 0
+```
+
+After each restart, the kernel log is also checked for faults that no driver
+tags with the instance name and that a stop or a recovery can cause elsewhere:
+oopses, BUG and WARNING splats, lockups, RCU stalls, lockdep and refcount
+reports, KASAN reports, SErrors, SMMU context faults and DSP-reported NoC
+errors. Any of these logged since the snapshot taken before the stop fails the
+cycle, with the lines in `kernel_faults.log`, which are replayed on the console
+with LAVA protocol records escaped. The check needs a readable kernel log with
+printk timestamps that still holds the end of the snapshot taken before the
+stop. Without these, the check is unavailable, and that also fails the cycle.
+
+Each cycle is recorded as a result of its own, with the stop and start times of
+a passing cycle, or the step that failed.
+
 ADSP also retains `--pre-stop-delay` (30 seconds) and
 `--fatal-on-unsuspended` for explicit SSR. These do not delay passive boot checks.
+`--pre-stop-delay` uses whole decimal seconds without leading zeros, at most
+86400, and `FATAL_ON_UNSUSPENDED` in the environment must be 0 or 1.
+
+The LAVA definition passes each of its parameters on to `run.sh`.
 
 Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 SPDX-License-Identifier: BSD-3-Clause

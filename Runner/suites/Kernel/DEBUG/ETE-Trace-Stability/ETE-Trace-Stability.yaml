@@ -1,0 +1,23 @@
+metadata:
+  name: ETE-Trace-Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of Armv9 ETE trace stability: repeated enable, capture and disable of one ETE source into its sysfs sink for ITERATIONS or DURATION, each capture checked for the source trace ID and an alignment synchronization packet, with source, sink and CPU idle-state release, file handle, slab and task health and the kernel log checked, reporting the first failing capture"
+  os:
+    - linux
+  scope:
+    - functional
+    - stress
+
+params:
+  ITERATIONS: "0"
+  DURATION: "120"
+  SOURCE: null
+  BUFFER_SIZE: "0x10000"
+  HEALTH_EVERY: "10"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/ETE-Trace-Stability
+    - ./run.sh --iterations "${ITERATIONS}" --duration "${DURATION}" ${SOURCE:+--source "${SOURCE}"} --buffer-size "${BUFFER_SIZE}" --health-every "${HEALTH_EVERY}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ETE-Trace-Stability.res || true

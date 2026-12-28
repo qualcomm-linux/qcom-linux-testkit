@@ -1,0 +1,30 @@
+metadata:
+  name: Vulkan_Vkmark_Score_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 1/2 base or overlay. KPI: vkmark score (points) and per-scene FPS per winsys at 1920x1080, warm-up plus samples, median/min/max/CV table in results/vkmark_kpi.csv. Optional MIN_SCORE and MIN_SCENE_FPS goals."
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Multimedia/Graphics
+  requirements:
+    - PR29830
+
+params:
+  WINSYS_LIST: "wayland,kms"
+  SIZE: "1920x1080"
+  SCENES: "vertex texture shading cube clear effect2d desktop"
+  SCENE_DURATION: "5"
+  WAIT_SECS: "10"
+  WARMUP: "1"
+  SAMPLES: "5"
+  MIN_SCORE: ""
+  MIN_SCENE_FPS: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/Vulkan_Vkmark_Score_KPI
+    - WINSYS_LIST="${WINSYS_LIST}" SIZE="${SIZE}" SCENES="${SCENES}" SCENE_DURATION="${SCENE_DURATION}" WAIT_SECS="${WAIT_SECS}" WARMUP="${WARMUP}" SAMPLES="${SAMPLES}" MIN_SCORE="${MIN_SCORE}" MIN_SCENE_FPS="${MIN_SCENE_FPS}" ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Vulkan_Vkmark_Score_KPI.res || true

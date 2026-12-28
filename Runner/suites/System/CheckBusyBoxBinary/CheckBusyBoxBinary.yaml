@@ -1,0 +1,24 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+metadata:
+  name: check_busybox_binary
+  format: "Lava-Test Test Definition 1.0"
+  description: "Verify an executable BusyBox binary is available"
+  maintainer:
+    - "Qualcomm Linux Testkit"
+
+params:
+  REQUIRE_BUSYBOX: "false"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/CheckBusyBoxBinary"
+    - rm -f check_busybox_binary.res
+    - chmod +x ./run.sh
+    - REQUIRE_BUSYBOX="${REQUIRE_BUSYBOX:-false}" ./run.sh || true
+    - grep -Eq '^check_busybox_binary (PASS|FAIL|SKIP)$' check_busybox_binary.res
+    - cat check_busybox_binary.res
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" check_busybox_binary.res --strict --expected-testcase-id check_busybox_binary'
+    - if grep -Eq '^check_busybox_binary FAIL$' check_busybox_binary.res; then lava-test-raise 'check_busybox_binary failed'; fi

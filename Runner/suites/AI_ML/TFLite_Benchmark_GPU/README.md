@@ -10,6 +10,11 @@ Carmel PPA, or copy models from a network share. On Yocto, provision
 `inception_v3_quantized.tflite` and pass its path with `--model` or
 `TFLITE_MODEL`.
 
+`AI_ML_Tflite_Benchmark_GPU_1_thread_googlenet_quantized.tflite.yaml` runs the
+same benchmark with `googlenet-w8a8.tflite` and publishes that result name with
+`--result-name`. It passes `--no-fetch-model`, because the fetch path supplies
+only Inception V3.
+
 Supported desktop distributions may explicitly use `--fetch-model` to obtain
 the official Qualcomm AI Hub Models Inception V3 TFLite `w8a8` asset. The
 reviewed default is public release `0.63.0`. Retrieval uses existing target

@@ -1,0 +1,19 @@
+metadata:
+  name: EUD_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate the Qualcomm Embedded USB Debugger driver binding, interrupt and sysfs controls, with an opt-in enable and disable exercise"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  EXERCISE: "0"  # 1 toggles EUD enable and restores it, the USB device link can drop meanwhile
+  REQUIRED: "0"  # 1 reports FAIL instead of SKIP when the target has no EUD node or driver
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/USB/EUD_Validation
+    - ./run.sh --exercise "${EXERCISE}" --required "${REQUIRED}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh EUD_Validation.res

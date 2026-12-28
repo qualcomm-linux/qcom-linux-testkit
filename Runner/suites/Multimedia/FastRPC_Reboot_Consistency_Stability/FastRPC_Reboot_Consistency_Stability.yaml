@@ -1,0 +1,30 @@
+metadata:
+  name: fastrpc-reboot-consistency-stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay build required. DESTRUCTIVE: reboots the target. Stability of FastRPC across repeated reboots: every one of CYCLES (default 10) boots must reproduce the baseline domain x PD matrix, subtest counts and DSP firmware identity with no FastRPC/DSP kernel fault. Dispatch with fresh_boot and repeat this definition CYCLES + 1 times."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Multimedia
+  requirements:
+    - PR54670
+
+params:
+  CYCLES: 10 # reboot cycles to verify (1 to 100)
+  STATE_DIR: /var/tmp/FastRPC_Reboot_Consistency_Stability # persistent across reboots
+  BIN_DIR: /usr/bin # directory containing fastrpc_test
+  TIMEOUT: 120 # timeout of each fastrpc_test run (s)
+  READY_TO: 60 # wait for the DSP domain set to settle after boot (s)
+  MAX_FIRST_SUCCESS: 0 # goal for the uptime of the first successful run (s), 0 = report only
+  REBOOT_DELAY: 20 # s between the trigger step returning and the reboot (0 to 3600)
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_Reboot_Consistency_Stability
+    - ./run.sh --phase auto --cycles "${CYCLES}" --state-dir "${STATE_DIR}" --bin-dir "${BIN_DIR}" --timeout "${TIMEOUT}" --ready-timeout "${READY_TO}" --max-first-success "${MAX_FIRST_SUCCESS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_Reboot_Consistency_Stability.res || true
+    # Last step: reboot when this run left a reboot pending
+    - ./run.sh --phase trigger --state-dir "${STATE_DIR}" --reboot-delay "${REBOOT_DELAY}" || true

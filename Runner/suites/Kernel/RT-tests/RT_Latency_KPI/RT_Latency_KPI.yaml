@@ -1,0 +1,32 @@
+metadata:
+  name: RT_Latency_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "PREEMPT_RT kernel only (meta-qcom linux-qcom-rt or linux-qcom-next-rt build), SKIPs on other kernels: measure per-CPU SCHED_FIFO timer wakeup latency (min/avg/p99/max in us) with cyclictest or the bundled fallback, idle and under a mixed CPU, memory, storage and network load, median/min/max over several samples with a histogram summary and an optional maximum latency goal"
+  os:
+    - linux
+  scope:
+    - performance
+    - preempt-rt
+
+params:
+  DURATION: null  # seconds per sample, runner default 20
+  SAMPLES: null  # samples per scenario after the warm-up, runner default 3
+  WARMUP: null  # discarded warm-up seconds per scenario, runner default 5
+  INTERVAL_US: null  # wakeup period per thread, runner default 1000
+  PRIORITY: null  # SCHED_FIFO priority of the first thread, runner default 95
+  HISTOGRAM_US: null  # histogram range, runner default 1000
+  LATENCY_CPUS: null  # CPU list to measure, default all online CPUs
+  LOAD: null  # 0 measures idle only, runner default 1
+  MEM_MB: null  # memory load buffer in MiB, runner default 64
+  IO_MB: null  # storage load file in MiB, runner default 64
+  MAX_LATENCY_GOAL_US: null  # FAIL when the worst latency exceeds this many us
+  ENGINE: null  # auto, cyclictest or python, runner default auto
+  CYCLICTEST: null  # path of the cyclictest binary
+  REQUIRED: "0"  # 1 reports FAIL instead of SKIP when the kernel is not PREEMPT_RT
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/RT-tests/RT_Latency_KPI
+    - ./run.sh ${DURATION:+--duration "${DURATION}"} ${SAMPLES:+--samples "${SAMPLES}"} ${WARMUP:+--warmup "${WARMUP}"} ${INTERVAL_US:+--interval "${INTERVAL_US}"} ${PRIORITY:+--priority "${PRIORITY}"} ${HISTOGRAM_US:+--histogram "${HISTOGRAM_US}"} ${LATENCY_CPUS:+--cpus "${LATENCY_CPUS}"} ${LOAD:+--load "${LOAD}"} ${MEM_MB:+--mem-mb "${MEM_MB}"} ${IO_MB:+--io-mb "${IO_MB}"} ${MAX_LATENCY_GOAL_US:+--max-latency-goal-us "${MAX_LATENCY_GOAL_US}"} ${ENGINE:+--engine "${ENGINE}"} ${CYCLICTEST:+--cyclictest "${CYCLICTEST}"} ${REQUIRED:+--required "${REQUIRED}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh RT_Latency_KPI.res || true

@@ -10147,7 +10147,7 @@ EOF
       arwp_previous="$arwp_payload"
       if [ "$arwp_payload" -ge "$arwp_goal" ] &&
          { [ -z "$arwp_completion" ] || [ -f "$arwp_completion" ]; }; then
-        arwp_reason=requested-duration-collected
+        arwp_reason="requested-duration-collected"
         break
       fi
     fi
@@ -12238,4 +12238,418 @@ audio_validate_recording_result() {
   fi
 
   return 0
+}
+
+
+# audio_alsa_card_identity <stable-card-id>
+# Print one index|resolved-device|sysfs-inode record, reject missing/ambiguous IDs.
+audio_alsa_card_identity() (
+    count=0
+    record=""
+    for card in /sys/class/sound/card*; do
+        [ -r "$card/id" ] || continue
+        [ "$(cat "$card/id")" = "$1" ] || continue
+        index=${card##*/card}
+        case "$index" in
+            ''|*[!0-9]*)
+                continue
+                ;;
+        esac
+        device=$(readlink -f "$card/device") || exit 1
+        [ -d "$device" ] || exit 1
+        inode=$(stat -L -c %i "$card") || exit 1
+        count=$((count + 1))
+        record="$index|$device|$inode"
+    done
+    [ "$count" -eq 1 ] || exit 1
+    printf '%s\n' "$record"
+)
+
+# audio_alsa_card_uses_remoteproc <card-device> <remoteproc-owner>
+# Prove ownership using a runtime supplier or enabled sound-dai DT references
+# below the selected DSP. Return 0 for a link, 1 otherwise, diagnostics on stderr.
+# No card/DSP names are inferred and no device or mixer state is changed.
+audio_alsa_card_uses_remoteproc() (
+    card=$(readlink -f "$1") || exit 1
+    owner=$(readlink -f "$2") || exit 1
+    [ -d "$card" ] && [ -d "$owner" ] || exit 1
+    case "$card" in
+        "$owner"/*)
+            exit 0
+            ;;
+    esac
+    for link in "$card"/supplier:*; do
+        [ -L "$link/supplier" ] || continue
+        supplier=$(readlink -f "$link/supplier") || continue
+        case "$supplier" in
+            "$owner"/*)
+                exit 0
+                ;;
+        esac
+    done
+
+    # ASoC does not guarantee a device-link for every bound DAI component.
+    # Follow the same first sound-dai phandle that qcom_snd_parse_of consumes.
+    # Registration of the playback card is checked by the caller, DT alone
+    # does not establish that the card or DSP is ready for a recovery test.
+    for tool in find od tr; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            printf '%s\n' "[AUDIO-DISCOVERY] No supplier link and DT ownership requires $tool" >&2
+            exit 1
+        fi
+    done
+    card_node=$(readlink -f "$card/of_node") || exit 1
+    owner_node=$(readlink -f "$owner/of_node") || exit 1
+    [ -d "$card_node" ] && [ -d "$owner_node" ] || exit 1
+    dt_node_enabled "$card_node" && dt_node_enabled "$owner_node" || exit 1
+    providers=$(find "$owner_node" -type f \( -name phandle -o -name linux,phandle \)) || exit 1
+    references=$(find "$card_node" -type f -name sound-dai) || exit 1
+    while IFS= read -r reference; do
+        case "$reference" in
+            "$card_node"/*/cpu/sound-dai|"$card_node"/*/platform/sound-dai)
+                ;;
+            *)
+                continue
+                ;;
+        esac
+        reference_node=${reference%/*}
+        dt_node_enabled "$reference_node" || continue
+        cells=$(dt_property_hex "$reference_node" sound-dai) || continue
+        case "$cells" in
+            ''|*[!0-9a-f]*)
+                continue
+                ;;
+        esac
+        if [ "${#cells}" -lt 8 ] || [ "$((${#cells} % 8))" -ne 0 ]; then
+            continue
+        fi
+        handle=$(printf '%.8s' "$cells")
+        case "$handle" in
+            00000000|ffffffff)
+                continue
+                ;;
+        esac
+        while IFS= read -r provider; do
+            [ -n "$provider" ] || continue
+            provider_node=${provider%/*}
+            value=$(dt_property_hex "$provider_node" "${provider##*/}") || continue
+            [ "$value" = "$handle" ] || continue
+            dt_node_enabled "$provider_node" || continue
+            arguments=$(dt_property_hex "$provider_node" '#sound-dai-cells') || continue
+            case "$arguments" in
+                ''|*[!0-9a-f]*)
+                    continue
+                    ;;
+            esac
+            [ "${#arguments}" -eq 8 ] || continue
+            [ "${#cells}" -ge "$(((0x$arguments + 1) * 8))" ] || continue
+            printf '%s\n' "[AUDIO-DISCOVERY] DT ownership card=$card sound-dai=$reference provider=$provider_node DSP=$owner" >&2
+            exit 0
+        done <<EOF
+$providers
+EOF
+    done <<EOF
+$references
+EOF
+    exit 1
+)
+
+# audio_alsa_card_index_by_id <card-id-or-index>
+# Print the ALSA card index for a stable card ID, or a numeric index as is
+# when that card is registered. Return 1 when no registered card matches.
+audio_alsa_card_index_by_id() (
+    case "$1" in
+        '')
+            exit 1
+            ;;
+        *[!0-9]*)
+            for card in /sys/class/sound/card*; do
+                [ -r "$card/id" ] || continue
+                [ "$(cat "$card/id")" = "$1" ] || continue
+                printf '%s\n' "${card##*/card}"
+                exit 0
+            done
+            exit 1
+            ;;
+    esac
+    [ -d "/sys/class/sound/card$1" ] || exit 1
+    printf '%s\n' "$1"
+)
+
+# audio_alsa_recovery_pcm <card-index> [pcm-number]
+# Print pcm|ucm-card|ucm-device for a registered playback PCM. Prefer the
+# speaker HiFi device that the image UCM declares for this card, then an
+# override or the only PCM, then one uniquely enabled runtime mixer route.
+# The UCM fields are empty unless the caller must enable that UCM device
+# before playback. Never changes a route or picks the first PCM. Return 1
+# when unavailable or ambiguous, diagnostics on stderr.
+audio_alsa_recovery_pcm() (
+    card_index="$1"
+    requested="${2:-}"
+    count=0
+    selected=""
+    for path in /proc/asound/card"$card_index"/pcm*p; do
+        [ -d "$path" ] || continue
+        pcm=${path##*/pcm}
+        pcm=${pcm%p}
+        case "$pcm" in
+            ''|*[!0-9]*)
+                continue
+                ;;
+        esac
+        printf '%s\n' "[AUDIO-DISCOVERY] card=$card_index playback_pcm=$pcm" >&2
+        if [ -n "$requested" ] && [ "$pcm" != "$requested" ]; then
+            continue
+        fi
+        count=$((count + 1))
+        selected="$pcm"
+    done
+    if [ "$count" -eq 0 ]; then
+        printf '%s\n' "No registered playback PCM=${requested:-auto} on card=$card_index" >&2
+        exit 1
+    fi
+
+    # The image UCM HiFi speaker device names the PCM it routes, and enabling
+    # it provisions the same route the audio server uses.
+    ucm=""
+    if command -v alsaucm >/dev/null 2>&1; then
+        ucm=$(audio_alsa_find_ucm_playback_route speakers 2>/dev/null) || ucm=""
+    fi
+    if [ -n "$ucm" ]; then
+        IFS='|' read -r ucm_pcm ucm_card ucm_device <<UCM_ROUTE
+$ucm
+UCM_ROUTE
+        ucm_index=$(audio_alsa_card_index_by_id "$(audio_alsa_device_card "$ucm_pcm")") || ucm_index=""
+        ucm_number=${ucm_pcm##*,}
+        ucm_number=${ucm_number#DEV=}
+        printf '%s\n' "[AUDIO-DISCOVERY] UCM card=$ucm_card device='$ucm_device' PlaybackPCM=$ucm_pcm card_index=${ucm_index:-unregistered}" >&2
+        if [ "$ucm_index" = "$card_index" ] && [ -d "/proc/asound/card$card_index/pcm${ucm_number}p" ] &&
+            { [ -z "$requested" ] || [ "$requested" = "$ucm_number" ]; }; then
+            printf '%s|%s|%s\n' "$ucm_number" "$ucm_card" "$ucm_device"
+            exit 0
+        fi
+    fi
+    if [ "$count" -eq 1 ]; then
+        printf '%s||\n' "$selected"
+        exit 0
+    fi
+
+    # Reuse the DAI/topology mapping, but do not select its lowest-numbered
+    # frontend because recovery must reuse the already provisioned route.
+    routes=$(audio_alsa_route_candidates "$card_index" playback) || exit 1
+    selected=""
+    while IFS='|' read -r device mixer; do
+        case "$device" in
+            "plughw:$card_index,"*)
+                pcm=${device##*,}
+                ;;
+            *)
+                continue
+                ;;
+        esac
+        case "$pcm" in
+            ''|*[!0-9]*)
+                continue
+                ;;
+        esac
+        [ -d "/proc/asound/card$card_index/pcm${pcm}p" ] || continue
+        if [ -n "$mixer" ]; then
+            control=$(audio_exec_with_timeout 5s env LC_ALL=C amixer -c "$card_index" \
+                cget "iface=MIXER,name=$mixer" 2>&1) || {
+                printf '%s\n' "Cannot read playback route '$mixer': $control" >&2
+                exit 1
+            }
+            printf '%s\n' "[AUDIO-DISCOVERY] card=$card_index PCM=$pcm mixer=$mixer" "$control" >&2
+            if ! printf '%s\n' "$control" | awk '
+                /type=BOOLEAN/ { boolean = 1 }
+                /^[[:space:]]*: values=/ {
+                    sub(/^[[:space:]]*: values=/, "")
+                    gsub(/[[:space:]]/, "")
+                    enabled = ($0 ~ /^(on|1)(,(on|1))*$/)
+                }
+                END { exit !(boolean && enabled) }
+            '; then
+                continue
+            fi
+        fi
+        if [ -n "$selected" ] && [ "$selected" != "$pcm" ]; then
+            printf '%s\n' "Multiple enabled playback PCMs on card=$card_index, use --pcm to select the provisioned route" "$routes" >&2
+            exit 1
+        fi
+        selected="$pcm"
+    done <<ROUTES
+$routes
+ROUTES
+    if [ -z "$selected" ]; then
+        printf '%s\n' "No UCM speaker device and no unique enabled playback route on card=$card_index, provision a route and select --pcm if needed" >&2
+        exit 1
+    fi
+    printf '%s||\n' "$selected"
+)
+
+# audio_alsa_recovery_selection <remoteproc-inventory> [card-id] [pcm-number] [processor]
+# Use the list_remoteproc_instances path|name|firmware|state inventory,
+# optionally narrowed to one processor by its remoteproc name or owner device
+# name. Print exactly one card-id|index|device|inode|pcm|ucm-card|ucm-device|
+# path|name|firmware|state|owner record. Read only, retain ambiguity even for
+# an offline DSP. Return 1 for absent or ambiguous evidence and 2 when the
+# requested processor is not registered, diagnostics on stderr.
+audio_alsa_recovery_selection() (
+    inventory="$1"
+    requested_card="${2:-}"
+    requested_pcm="${3:-}"
+    requested_processor="${4:-}"
+    [ -r "$inventory" ] || exit 1
+    candidates=""
+    while IFS='|' read -r rproc name firmware state; do
+        [ -n "$rproc" ] || continue
+        owner=$(readlink -f "$rproc/device" 2>/dev/null) || continue
+        [ -d "$owner" ] || continue
+        if [ -n "$requested_processor" ] && [ "$requested_processor" != "$name" ] &&
+            [ "$requested_processor" != "${owner##*/}" ]; then
+            continue
+        fi
+        candidates="$candidates$rproc|$name|$firmware|$state|$owner
+"
+    done <"$inventory"
+    if [ -n "$requested_processor" ] && [ -z "$candidates" ]; then
+        printf '%s\n' "Requested processor=$requested_processor is not a registered remoteproc" >&2
+        exit 2
+    fi
+    count=0
+    selection=""
+    for card in /sys/class/sound/card*; do
+        [ -r "$card/id" ] || continue
+        card_id=$(cat "$card/id") || continue
+        [ -z "$requested_card" ] || [ "$card_id" = "$requested_card" ] || continue
+        identity=$(audio_alsa_card_identity "$card_id") || continue
+        IFS='|' read -r card_index card_device card_inode <<CARD_IDENTITY
+$identity
+CARD_IDENTITY
+        # Ignore capture-only cards and explicitly excluded PCM endpoints.
+        playback=0
+        for path in /proc/asound/card"$card_index"/pcm*p; do
+            [ -d "$path" ] || continue
+            pcm=${path##*/pcm}
+            pcm=${pcm%p}
+            case "$pcm" in
+                ''|*[!0-9]*)
+                    continue
+                    ;;
+            esac
+            if [ -z "$requested_pcm" ] || [ "$pcm" = "$requested_pcm" ]; then
+                playback=1
+            fi
+        done
+        [ "$playback" -eq 1 ] || continue
+        linked=0
+        while IFS='|' read -r rproc name firmware state owner; do
+            [ -n "$owner" ] || continue
+            audio_alsa_card_uses_remoteproc "$card_device" "$owner" || continue
+            printf '%s\n' "[AUDIO-DISCOVERY] card=$card_id index=$card_index device=$card_device remoteproc=$rproc name=$name owner=$owner state=$state" >&2
+            linked=1
+            count=$((count + 1))
+            selection="$card_id|$identity|$rproc|$name|$firmware|$state|$owner"
+        done <<CANDIDATES
+$candidates
+CANDIDATES
+        if [ "$linked" -eq 0 ]; then
+            printf '%s\n' "[AUDIO-DISCOVERY] card=$card_id has no component link to the selected remoteproc inventory" >&2
+        fi
+    done
+    if [ "$count" -ne 1 ]; then
+        printf '%s\n' "Found $count card/DSP ownership pairs, require a unique runtime link or narrow selection with --card-id and --processor" >&2
+        exit 1
+    fi
+    IFS='|' read -r card_id card_index card_device card_inode rproc name firmware state owner <<SELECTION
+$selection
+SELECTION
+    route=$(audio_alsa_recovery_pcm "$card_index" "$requested_pcm") || exit 1
+    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+        "$card_id" "$card_index" "$card_device" "$card_inode" "$route" \
+        "$rproc" "$name" "$firmware" "$state" "$owner"
+)
+
+# audio_alsa_pcm_owned_running <card-index> <pcm-number> <pid>
+# Confirm the selected playback PCM is RUNNING and owned by the spawned client.
+audio_alsa_pcm_owned_running() (
+    for status in /proc/asound/card"$1"/pcm"$2"p/sub*/status; do
+        [ -r "$status" ] || continue
+        if awk -F : -v expected="$3" '
+            $1 ~ /^state[[:space:]]*$/ {gsub(/[[:space:]]/, "", $2); running=($2=="RUNNING")}
+            $1 ~ /^owner_pid[[:space:]]*$/ {gsub(/[[:space:]]/, "", $2); owned=($2==expected)}
+            END {exit !(running && owned)}
+        ' "$status"; then
+            exit 0
+        fi
+    done
+    exit 1
+)
+
+# audio_alsa_restore_mixer_state <card-id> <card-device> <state-file> <timeout-seconds> <log-file>
+# Restore a saved alsactl state to the selected card only, after checking the
+# stable card ID still resolves to the same runtime device. Bounded through
+# run_with_bounded_timeout, call it directly. Returns 0 when restored.
+audio_alsa_restore_mixer_state() {
+    aarms_identity=$(audio_alsa_card_identity "$1") || return 1
+    aarms_device=$(printf '%s\n' "$aarms_identity" | cut -d'|' -f2)
+    [ "$aarms_device" = "$2" ] || return 1
+    run_with_bounded_timeout "$4" alsactl --no-init-fallback -f "$3" restore "$1" \
+        >"$5" 2>&1 </dev/null
+}
+
+# audio_alsa_validate_raw_playback <log-file> <card-id> <pcm> <seconds> <rate> <channels> <timeout-seconds>
+# Bound an ALSA hardware playback of S16_LE silence and reject early success
+# or recovered xruns. Uses the caller's selected route without changing mixer
+# or service configuration. Call it directly, not in a command substitution.
+audio_alsa_validate_raw_playback() {
+    aavrp_started=$(get_monotonic_seconds)
+    run_with_bounded_timeout "$7" aplay -D "hw:CARD=$2,DEV=$3" -t raw -f S16_LE \
+        -r "$5" -c "$6" -d "$4" /dev/zero >"$1" 2>&1 </dev/null || return 1
+    aavrp_elapsed=$(($(get_monotonic_seconds) - aavrp_started))
+    log_info "Playback=${1##*/} requested_seconds=$4 observed_seconds=$aavrp_elapsed"
+    [ "$aavrp_elapsed" -ge "$(($4 - 1))" ] || return 1
+    ! grep -Eiq 'underrun|xrun|error|failed' "$1"
+}
+
+# audio_pipewire_play_file <timeout-seconds> <target> <wav-file>
+# Play one WAV to a PipeWire sink in the selected audio session through the
+# image pw-play, or pw-cat --playback, bounded by audio_exec_with_timeout.
+# Client output goes to stdout/stderr. Returns the client status, 124 at the
+# deadline, or 127 when the image provides no PipeWire playback client.
+audio_pipewire_play_file() {
+    if command -v pw-play >/dev/null 2>&1; then
+        audio_run_with_timeout_as_test_user --require-session "$1" pw-play -v --target "$2" "$3"
+    elif command -v pw-cat >/dev/null 2>&1; then
+        audio_run_with_timeout_as_test_user --require-session "$1" pw-cat --playback -v --target "$2" "$3"
+    else
+        printf '%s\n' 'No PipeWire playback client, provide pw-play or pw-cat' >&2
+        return 127
+    fi
+}
+
+# audio_pipewire_validate_playback <log-file> <target> <wav-file> <seconds> <timeout-seconds>
+# Play a WAV of <seconds> to the selected PipeWire sink and require the client
+# to report streaming without a stream error, then to finish after the clip
+# duration. A client still draining at the deadline after the full duration
+# passes, as in AudioPlayback. Call it directly, not in a command substitution.
+audio_pipewire_validate_playback() {
+    apvp_started=$(get_monotonic_seconds)
+    apvp_status=0
+    audio_pipewire_play_file "$5" "$2" "$3" >"$1" 2>&1 </dev/null || apvp_status=$?
+    apvp_elapsed=$(($(get_monotonic_seconds) - apvp_started))
+    log_info "Playback=${1##*/} target=$2 requested_seconds=$4 observed_seconds=$apvp_elapsed status=$apvp_status"
+    grep -Eq 'paused -> streaming|stream time:' "$1" || return 1
+    ! grep -Eq -- '-> error|stream node [0-9]+ error' "$1" || return 1
+    case "$apvp_status" in
+        0)
+            [ "$apvp_elapsed" -ge "$(($4 - 1))" ]
+            ;;
+        124)
+            [ "$apvp_elapsed" -ge "$4" ]
+            ;;
+        *)
+            return 1
+            ;;
+    esac
 }

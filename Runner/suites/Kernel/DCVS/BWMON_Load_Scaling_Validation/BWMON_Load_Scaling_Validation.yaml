@@ -1,0 +1,20 @@
+metadata:
+  name: BWMON_Load_Scaling_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Load one CPU cluster at a time with one, half and all of its CPUs, then all CPUs, and check every qcom-bwmon monitor raises its vote for some load and never drops more than one OPP while the offered load grows (a drop its own measured bandwidth fell with is unverified)"
+  os:
+    - linux
+  scope:
+    - functional
+    - performance
+
+params:
+  STEP_SECONDS: "4"
+  REST_SECONDS: "3"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/BWMON_Load_Scaling_Validation
+    - ./run.sh --step-seconds "${STEP_SECONDS}" --rest-seconds "${REST_SECONDS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh BWMON_Load_Scaling_Validation.res || true

@@ -2,7 +2,7 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: BSD-3-Clause
 
-# tflite_benchmark_defaults <cpu|gpu|qnn-htp>
+# tflite_benchmark_defaults <cpu|gpu|qnn-htp|qnn-gpu>
 # Initializes the selected fixed benchmark profile and public override policy.
 tflite_benchmark_defaults() {
     TFLITE_BENCH_PROFILE="$1"
@@ -60,6 +60,8 @@ tflite_benchmark_defaults() {
         TFLITE_BENCH_DELEGATE_OPTIONS_SOURCE="environment"
     fi
 
+    TFLITE_BENCH_RESULT_NAME=""
+    TFLITE_BENCH_OCL_ICD_FILENAMES=""
     TFLITE_BENCH_THREADS=1
     TFLITE_BENCH_BACKEND="cpu"
     TFLITE_BENCH_SUPPORTED_CONFIGURATIONS="config1,config2"
@@ -80,6 +82,15 @@ tflite_benchmark_defaults() {
             TFLITE_BENCH_AI_HUB_PRECISION=""
             if [ -z "$TFLITE_BENCH_DELEGATE_OPTIONS" ]; then
                 TFLITE_BENCH_DELEGATE_OPTIONS="backend_type:htp;"
+            fi
+            ;;
+        qnn-gpu)
+            TFLITE_BENCH_BACKEND="qnn-gpu"
+            TFLITE_BENCH_SUPPORTED_CONFIGURATIONS="config2"
+            TFLITE_BENCH_AI_HUB_MODEL_ID=""
+            TFLITE_BENCH_AI_HUB_PRECISION=""
+            if [ -z "$TFLITE_BENCH_DELEGATE_OPTIONS" ]; then
+                TFLITE_BENCH_DELEGATE_OPTIONS="backend_type:gpu;"
             fi
             ;;
         *)
@@ -108,8 +119,9 @@ tflite_benchmark_usage() {
         "  --config1, --base             Require Config 1/base policy" \
         "  --config2, --overlay          Require Config 2/overlay policy" \
         "  --auto                        Detect from the installed QNN runtime" \
-        "  --delegate PATH_OR_NAME       QNN HTP profile only" \
-        "  --delegate-options OPTIONS    QNN HTP profile only" \
+        "  --delegate PATH_OR_NAME       QNN HTP and QNN GPU profiles only" \
+        "  --delegate-options OPTIONS    QNN HTP and QNN GPU profiles only" \
+        "  --result-name NAME            Result name for a model variant definition" \
         "  --timeout SECONDS" \
         "  -h, --help" \
         "Fixed profile: $TFLITE_BENCH_PROFILE" \
@@ -202,6 +214,18 @@ tflite_benchmark_parse_args() {
                 else
                     TFLITE_BENCH_DELEGATE_OPTIONS_SOURCE="profile-default"
                 fi
+                shift 2
+                ;;
+            --result-name)
+                [ "$#" -ge 2 ] || return 2
+                case "$2" in
+                    ''|*[!A-Za-z0-9_.-]*)
+                        log_error "Invalid --result-name: $2"
+                        return 2
+                        ;;
+                esac
+                # shellcheck disable=SC2034 # The suite runner reads it.
+                TFLITE_BENCH_RESULT_NAME="$2"
                 shift 2
                 ;;
             --timeout)
@@ -564,9 +588,11 @@ tflite_benchmark_log_package() {
 # Logs mapped installed package versions without modifying package state.
 tflite_benchmark_log_inventory() {
     tflite_package_set="ai-ml-tflite"
-    if [ "$TFLITE_BENCH_PROFILE" = "qnn-htp" ]; then
-        tflite_package_set="ai-ml-qnn"
-    fi
+    case "$TFLITE_BENCH_PROFILE" in
+        qnn-htp|qnn-gpu)
+            tflite_package_set="ai-ml-qnn"
+            ;;
+    esac
 
     tflite_mapped_packages=$(pkg_lookup_package_set "$tflite_package_set" || true)
     if [ -z "$tflite_mapped_packages" ]; then
@@ -715,7 +741,7 @@ tflite_benchmark_validate_accelerator() {
             TFLITE_BENCH_DELEGATION="gpu-complete"
             return 0
             ;;
-        qnn-htp)
+        qnn-htp|qnn-gpu)
             if ! grep -q 'EXTERNAL delegate created' \
                 "$TFLITE_BENCH_RUN_LOG" 2>/dev/null; then
                 return 20
@@ -728,7 +754,7 @@ tflite_benchmark_validate_accelerator() {
                 "$TFLITE_BENCH_RUN_LOG" 2>/dev/null; then
                 return 22
             fi
-            TFLITE_BENCH_DELEGATION="qnn-htp-complete"
+            TFLITE_BENCH_DELEGATION="$TFLITE_BENCH_PROFILE-complete"
             return 0
             ;;
     esac
@@ -761,11 +787,17 @@ tflite_benchmark_run_command() {
                     --num_runs=100 \
                     --num_threads=1
             ;;
-        qnn-htp)
+        qnn-htp|qnn-gpu)
+            # The OpenCL ICD selection applies only to this benchmark process.
+            if [ -n "$TFLITE_BENCH_OCL_ICD_FILENAMES" ]; then
+                set -- env "OCL_ICD_FILENAMES=$TFLITE_BENCH_OCL_ICD_FILENAMES" "$TFLITE_BENCH_BINARY"
+            else
+                set -- "$TFLITE_BENCH_BINARY"
+            fi
             run_with_timeout_log \
                 "$TFLITE_BENCH_TIMEOUT" \
                 "$TFLITE_BENCH_RUN_LOG" \
-                "$TFLITE_BENCH_BINARY" \
+                "$@" \
                     "--graph=$TFLITE_BENCH_MODEL" \
                     "--external_delegate_path=$TFLITE_BENCH_DELEGATE_LIBRARY" \
                     "--external_delegate_options=$TFLITE_BENCH_DELEGATE_OPTIONS" \
@@ -868,7 +900,7 @@ tflite_benchmark_execute() {
             test_result_finish
             ;;
         3)
-            if [ "$TFLITE_BENCH_PROFILE" = "qnn-htp" ]; then
+            if [ -z "$TFLITE_BENCH_AI_HUB_MODEL_ID" ]; then
                 test_result_record "FAIL" "AI Hub Models does not publish a fetchable YOLOv8 asset because of upstream licensing, side-load the graph and use --model"
             else
                 test_result_record "FAIL" "AI Hub model fetching is supported only on Debian, Ubuntu, CentOS, RHEL, Fedora, Rocky Linux, and AlmaLinux, os=$TFLITE_BENCH_OS_ID"
@@ -900,7 +932,21 @@ tflite_benchmark_execute() {
 
     TFLITE_BENCH_DELEGATE_LIBRARY="none"
     TFLITE_BENCH_BACKEND_LIBRARY="none"
-    if [ "$TFLITE_BENCH_PROFILE" = "qnn-htp" ]; then
+    case "$TFLITE_BENCH_PROFILE" in
+        qnn-htp)
+            tflite_qnn_backend_library=libQnnHtp.so
+            tflite_qnn_backend_label="QNN HTP"
+            ;;
+        qnn-gpu)
+            tflite_qnn_backend_library=libQnnGpu.so
+            tflite_qnn_backend_label="QNN GPU"
+            ;;
+        *)
+            tflite_qnn_backend_library=""
+            tflite_qnn_backend_label=""
+            ;;
+    esac
+    if [ -n "$tflite_qnn_backend_library" ]; then
         if ! tflite_benchmark_resolve_library \
             "$TFLITE_BENCH_DELEGATE_OVERRIDE" \
             libQnnTFLiteDelegate.so; then
@@ -913,11 +959,28 @@ tflite_benchmark_execute() {
         fi
         TFLITE_BENCH_DELEGATE_LIBRARY="$TFLITE_BENCH_LIBRARY"
 
-        if ! tflite_benchmark_resolve_library "" libQnnHtp.so; then
-            test_result_record "FAIL" "QNN TFLite delegate is installed but the HTP backend library is missing, required=libQnnHtp.so"
+        if ! tflite_benchmark_resolve_library "" "$tflite_qnn_backend_library"; then
+            if [ "$TFLITE_BENCH_PROFILE" = "qnn-gpu" ]; then
+                test_result_record "SKIP" "QNN GPU backend is not installed with the QNN TFLite delegate, required=libQnnGpu.so from the QAIRT runtime"
+            else
+                test_result_record "FAIL" "QNN TFLite delegate is installed but the HTP backend library is missing, required=libQnnHtp.so"
+            fi
             test_result_finish
         fi
         TFLITE_BENCH_BACKEND_LIBRARY="$TFLITE_BENCH_LIBRARY"
+    fi
+    if [ "$TFLITE_BENCH_PROFILE" = "qnn-gpu" ]; then
+        # Pin the Adreno OpenCL ICD for the QNN GPU backend unless the caller
+        # already selected ICDs. The ICD loader otherwise uses vendor files.
+        if [ -n "${OCL_ICD_FILENAMES:-}" ]; then
+            tflite_ocl_icd_source="environment"
+        elif tflite_benchmark_resolve_library "" libOpenCL_adreno.so.1; then
+            TFLITE_BENCH_OCL_ICD_FILENAMES="$TFLITE_BENCH_LIBRARY"
+            tflite_ocl_icd_source="adreno-library"
+        else
+            tflite_ocl_icd_source="icd-loader-vendors"
+        fi
+        log_info "[TFLITE-OPENCL] ocl_icd_filenames=${TFLITE_BENCH_OCL_ICD_FILENAMES:-${OCL_ICD_FILENAMES:-unset}} source=$tflite_ocl_icd_source"
     fi
 
     "$TFLITE_BENCH_BINARY" --help >"$TFLITE_BENCH_HELP_LOG" 2>&1 || true
@@ -928,7 +991,7 @@ tflite_benchmark_execute() {
                 test_result_finish
             fi
             ;;
-        qnn-htp)
+        qnn-htp|qnn-gpu)
             if ! tflite_benchmark_supports external_delegate_path ||
                ! tflite_benchmark_supports external_delegate_options; then
                 test_result_record "SKIP" "Installed TFLite benchmark does not expose the external delegate interface, executable=$TFLITE_BENCH_BINARY artifact=$TFLITE_BENCH_HELP_LOG"
@@ -938,8 +1001,8 @@ tflite_benchmark_execute() {
     esac
 
     log_info "[TFLITE-DISCOVERY] benchmark=$TFLITE_BENCH_BINARY model=$TFLITE_BENCH_MODEL delegate=$TFLITE_BENCH_DELEGATE_LIBRARY backend_library=$TFLITE_BENCH_BACKEND_LIBRARY"
-    if [ "$TFLITE_BENCH_PROFILE" = "qnn-htp" ]; then
-        log_info "[TFLITE-QNN] backend=htp options_source=$TFLITE_BENCH_DELEGATE_OPTIONS_SOURCE adsp_library_path=${ADSP_LIBRARY_PATH:-unset}"
+    if [ -n "$tflite_qnn_backend_library" ]; then
+        log_info "[TFLITE-QNN] backend=${TFLITE_BENCH_BACKEND#qnn-} options=$TFLITE_BENCH_DELEGATE_OPTIONS options_source=$TFLITE_BENCH_DELEGATE_OPTIONS_SOURCE adsp_library_path=${ADSP_LIBRARY_PATH:-unset}"
     fi
     log_info "Running benchmark_model with operator profiling and 100 runs"
 
@@ -1011,11 +1074,11 @@ tflite_benchmark_execute() {
             test_result_finish
             ;;
         21)
-            test_result_record "FAIL" "QNN HTP benchmark did not confirm complete delegate execution, artifact=$TFLITE_BENCH_RUN_LOG"
+            test_result_record "FAIL" "$tflite_qnn_backend_label benchmark did not confirm complete delegate execution, artifact=$TFLITE_BENCH_RUN_LOG"
             test_result_finish
             ;;
         22)
-            test_result_record "FAIL" "QNN HTP profiling did not report TfLiteQnnDelegate execution, artifact=$TFLITE_BENCH_RUN_LOG"
+            test_result_record "FAIL" "$tflite_qnn_backend_label profiling did not report TfLiteQnnDelegate execution, artifact=$TFLITE_BENCH_RUN_LOG"
             test_result_finish
             ;;
         *)
