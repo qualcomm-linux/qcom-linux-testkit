@@ -1,0 +1,53 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+name: Suite metadata
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Runner/suites/**.yaml'
+      - 'Runner/suites/**.yml'
+      - '.github/ci/check_suite_metadata.py'
+      - '.github/ci/tests/test_suite_metadata.py'
+      - '.github/workflows/suite-metadata.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'Runner/suites/**.yaml'
+      - 'Runner/suites/**.yml'
+      - '.github/ci/check_suite_metadata.py'
+      - '.github/ci/tests/test_suite_metadata.py'
+      - '.github/workflows/suite-metadata.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: suite-metadata-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  metadata:
+    name: Check suite level, area and requirements
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: python -m pip install -r .github/ci/lava-pr-requirements.txt
+      - name: Test the checker
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python -m unittest discover -s .github/ci/tests -p 'test_suite_metadata.py' -v
+      - name: Check test definitions
+        env:
+          BASE_REVISION: ${{ github.event.pull_request.base.sha }}
+        run: python .github/ci/check_suite_metadata.py
