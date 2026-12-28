@@ -1,0 +1,24 @@
+metadata:
+    name: Docker_Image_Lifecycle_Validation
+    format: Lava-Test Test Definition 1.0
+    description: "Base image (docker through packagegroup-container when the virtualization distro feature is set); SKIP when docker is absent. Sanity of the docker image lifecycle on a scratch image committed from a local source image: docker images lists repo:tag with its image ID, docker save writes a tar with manifest.json, config and layers, docker rmi makes the image absent, docker load prints Loaded image and restores the same image ID, a container of the loaded image runs and exits 0, rmi of an image used by a container is refused without -f and the final rmi cleans up."
+    os:
+        - linux
+    scope:
+        - functional
+    level: functional
+    area: System
+    requirements:
+        - PR78561
+
+params:
+    IMAGE: ""  # local source image, default the first runnable local image
+    IMAGE_TAR: ""  # docker save archive providing the source image (loaded when absent, removed at the end)
+    CMD_TIMEOUT: "120"  # deadline of every docker command in seconds
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/System/Docker_Image_Lifecycle_Validation
+        - ./run.sh ${IMAGE:+--image "${IMAGE}"} ${IMAGE_TAR:+--image-tar "${IMAGE_TAR}"} ${CMD_TIMEOUT:+--cmd-timeout "${CMD_TIMEOUT}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Docker_Image_Lifecycle_Validation.res
