@@ -1,0 +1,24 @@
+metadata:
+    name: Docker_Image_Remove_Negative
+    format: Lava-Test Test Definition 1.0
+    description: "Base image (docker through packagegroup-container when the virtualization distro feature is set); SKIP when docker is absent. docker image remove, load and save error paths: missing, invalid and unknown image references, image used by stopped and running containers, rmi -f, multi-tag removal by ID and by tag, random, empty, missing and truncated archives, save of a missing image and to an unwritable path."
+    os:
+        - linux
+    scope:
+        - functional
+    level: functional
+    area: System
+    requirements:
+        - PR78561
+
+params:
+    IMAGE: ""  # local source image, default the first runnable local image
+    IMAGE_TAR: ""  # docker save archive providing the source image (loaded when absent, removed at the end)
+    CMD_TIMEOUT: "120"  # deadline of every docker command in seconds
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/System/Docker_Image_Remove_Negative
+        - ./run.sh ${IMAGE:+--image "${IMAGE}"} ${IMAGE_TAR:+--image-tar "${IMAGE_TAR}"} ${CMD_TIMEOUT:+--cmd-timeout "${CMD_TIMEOUT}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Docker_Image_Remove_Negative.res
