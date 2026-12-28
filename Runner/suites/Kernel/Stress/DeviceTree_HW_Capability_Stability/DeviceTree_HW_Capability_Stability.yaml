@@ -1,0 +1,23 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: DeviceTree_HW_Capability_Stability
+    description: "Repeat the runtime device-tree identity read for ITERATIONS passes (or DURATION seconds) and assert on every pass that compatible, model, msm-id, board-id and the /sys/firmware/fdt sha256 equal the baseline, the shell file descriptor count is unchanged and no new OF/devicetree kernel error appears. Base build."
+    os:
+        - linux
+    scope:
+        - functional
+    level: stability
+    area: Kernel/Stress
+    requirements:
+        - PR79893
+
+params:
+    ITERATIONS: "50"
+    DURATION: "0"
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Stress/DeviceTree_HW_Capability_Stability
+        - ./run.sh ${ITERATIONS:+--iterations "${ITERATIONS}"} ${DURATION:+--duration "${DURATION}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh DeviceTree_HW_Capability_Stability.res || true
