@@ -1,0 +1,25 @@
+metadata:
+  name: sdcard-boot-stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base build. Read-only stability of the SD card: repeated read-back of the boot area against a baseline checksum, card still listed, no fd or memory growth, no new mmc kernel fault."
+  os:
+    - linux
+  scope:
+    - stress
+  level: stability
+  area: Kernel/Stress
+  requirements:
+    - PR78573
+
+params:
+  SD_DEVICE: "" # SD block device name, default detected
+  READ_MIB: 4 # MiB per region
+  ITERATIONS: 20 # iterations
+  DURATION: 0 # seconds cap, 0 = iterations only
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Stress/SDCard_Boot_Stability
+    - ./run.sh --sd-device "${SD_DEVICE}" --read-mib "${READ_MIB}" --iterations "${ITERATIONS}" --duration "${DURATION}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh SDCard_Boot_Stability.res || true
