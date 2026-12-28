@@ -1,0 +1,23 @@
+metadata:
+  name: sdcard-boot-detect-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base build. Read-only pre-flight of the SD boot flow: SD card detected (mmc type SD), not the boot/root disk, capacity agrees between sysfs and blockdev, repeated reads are stable."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport/Storage
+  requirements:
+    - PR78573
+
+params:
+  SD_DEVICE: "" # SD block device name, default detected
+  READ_MIB: 4 # MiB read twice and compared
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Storage/SDCard_Boot_Detect_Validation
+    - ./run.sh --sd-device "${SD_DEVICE}" --read-mib "${READ_MIB}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh SDCard_Boot_Detect_Validation.res || true
