@@ -1,0 +1,211 @@
+#!/bin/sh
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+SCRIPT_DIR="$(
+    cd "$(dirname "$0")" || exit 1
+    pwd
+)"
+
+TESTNAME="Kubernetes_Control_Plane_Recovery_Validation"
+RES_FILE="$SCRIPT_DIR/${TESTNAME}.res"
+
+write_early_fail() {
+    echo "$TESTNAME FAIL" > "$RES_FILE"
+    echo "[FAIL] $1" >&2
+    exit 0
+}
+
+INIT_ENV=""
+SEARCH="$SCRIPT_DIR"
+
+while [ "$SEARCH" != "/" ]; do
+    if [ -f "$SEARCH/init_env" ]; then
+        INIT_ENV="$SEARCH/init_env"
+        break
+    fi
+    SEARCH=$(dirname "$SEARCH")
+done
+
+if [ -z "$INIT_ENV" ]; then
+    write_early_fail "Could not find init_env, starting at $SCRIPT_DIR"
+fi
+
+if [ -z "${__INIT_ENV_LOADED:-}" ]; then
+    # shellcheck disable=SC1090
+    . "$INIT_ENV"
+    __INIT_ENV_LOADED=1
+fi
+
+# shellcheck disable=SC1091
+. "$TOOLS/functestlib.sh"
+# shellcheck disable=SC1091
+. "$TOOLS/lib_k8s.sh"
+
+test_result_init "$TESTNAME" "$RES_FILE" || exit 1
+k8s_defaults
+K8S_OUT_DIR="$SCRIPT_DIR/results"
+: "${RC_COMPONENTS:=kube-scheduler kube-controller-manager kube-apiserver etcd}"
+
+usage() {
+    cat <<USAGE
+Usage: $0 [options]
+  --components "LIST"      control plane components to kill (default "kube-scheduler kube-controller-manager kube-apiserver etcd")
+
+USAGE
+    k8s_usage_common
+}
+
+bad_option() {
+    echo "[FAIL] $1" >&2
+    usage >&2
+    test_result_finish FAIL "$1"
+}
+
+on_exit() {
+    on_exit_status=$?
+    trap - EXIT
+    trap '' HUP INT TERM
+    if [ "$K8S_TOUCHED" = 1 ]; then
+        k8s_teardown || log_warn "exit teardown: $K8S_FAIL_REASON"
+    fi
+    if [ "${TEST_RESULT_FINALIZED:-0}" != 1 ]; then
+        test_result_finalize FAIL "run ended before a verdict (exit status $on_exit_status, interrupted or aborted)" || true
+    fi
+    if ! bounded_timeout_cancel; then
+        on_exit_status=1
+    fi
+    if [ "${__RUN_STDOUT_ACTIVE:-0}" -eq 1 ]; then
+        _runner_stdout_cleanup "$on_exit_status"
+    fi
+    exit "$on_exit_status"
+}
+
+trap 'on_exit' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --components)
+            [ $# -ge 2 ] || bad_option "missing value for $1"
+            RC_COMPONENTS="$2"
+            shift 2
+            ;;
+        *)
+            if [ $# -ge 2 ] && k8s_common_opt "$1" "$2"; then
+                shift 2
+            else
+                bad_option "unknown option or missing value: $1"
+            fi
+            ;;
+    esac
+done
+
+if ! bad_value=$(k8s_validate_common); then
+    bad_option "$bad_value"
+fi
+
+
+mkdir -p "$K8S_OUT_DIR" || bad_option "cannot create $K8S_OUT_DIR"
+
+log_info "Starting Kubernetes_Control_Plane_Recovery_Validation on $(uname -n) kernel $(uname -r)"
+log_info "kubeadm: $(kubeadm version -o short 2>/dev/null || echo unavailable), kubectl: $(kubectl version --client 2>/dev/null | head -n 1 || echo unavailable)"
+log_info "selection: pod_cidr=$K8S_POD_CIDR cri_socket=${K8S_CRI_SOCKET:-auto} image_repository=${K8S_IMAGE_REPOSITORY:-none} image_tar=${K8S_IMAGE_TAR:-none} test_image=$K8S_TEST_IMAGE wait_timeout=${K8S_WAIT_TIMEOUT}s init_timeout=${K8S_INIT_TIMEOUT}s"
+
+
+if ! k8s_preflight; then
+    test_result_finish SKIP "$K8S_SKIP_REASON"
+fi
+k8s_clock_prepare
+k8s_fault_begin
+
+if ! k8s_bringup_verified; then
+    k8s_teardown || true
+    test_result_finish
+fi
+
+restarts_of() {
+    k8s_kc -n kube-system get pods -l "component=$1" -o 'jsonpath={.items[0].status.containerStatuses[0].restartCount}' 2>/dev/null
+}
+
+restarted() {
+    rs_now=$(restarts_of "$RC_COMP") || return 1
+    [ -n "$rs_now" ] || return 1
+    [ "$rs_now" -gt "$RC_BEFORE" ] || return 1
+    k8s_component_running "$RC_COMP"
+}
+
+for RC_COMP in $RC_COMPONENTS; do
+    RC_BEFORE=$(restarts_of "$RC_COMP")
+    pids=$(k8s_pids_of "$RC_COMP")
+    log_info "$RC_COMP: restartCount=$RC_BEFORE pids='$pids'"
+    if [ -z "$RC_BEFORE" ] || [ -z "$pids" ]; then
+        test_result_record FAIL "$RC_COMP Running but restartCount '$RC_BEFORE' or process (pids '$pids') not found on the host"
+        continue
+    fi
+    # shellcheck disable=SC2086
+    kill -9 $pids 2>/dev/null
+    log_info "cmd: kill -9 $pids ($RC_COMP)"
+    if k8s_wait_for "$K8S_WAIT_TIMEOUT" "$RC_COMP restarted by kubelet" restarted; then
+        new_pids=$(k8s_pids_of "$RC_COMP")
+        log_info "$RC_COMP: restartCount=$(restarts_of "$RC_COMP") new pids='$new_pids' recovery ${K8S_WAIT_MS}ms"
+        test_result_record PASS "$RC_COMP killed, restarted by kubelet and Running again in ${K8S_WAIT_MS}ms"
+    else
+        test_result_record FAIL "$RC_COMP did not restart within ${K8S_WAIT_TIMEOUT}s after kill -9 (restartCount before $RC_BEFORE, now '$(restarts_of "$RC_COMP")')"
+        k8s_diag
+    fi
+    if k8s_wait_for "$K8S_WAIT_TIMEOUT" "node Ready after $RC_COMP restart" k8s_node_ready; then
+        test_result_record PASS "node Ready after $RC_COMP restart"
+    else
+        test_result_record FAIL "node not Ready ${K8S_WAIT_TIMEOUT}s after $RC_COMP restart"
+    fi
+done
+
+marker="testkit-after-recovery-$$"
+if k8s_run_pod tk-recovered "$marker" &&
+   k8s_wait_for "$K8S_WAIT_TIMEOUT" "pod tk-recovered Running" k8s_pod_is_running tk-recovered &&
+   k8s_pod_logs_have tk-recovered "$marker"; then
+    test_result_record PASS "after every component restart a new pod is scheduled, Running and logs its marker"
+else
+    test_result_record FAIL "new pod after the component restarts not Running with its log, phase '$(k8s_pod_phase tk-recovered)'"
+    k8s_kc describe pod tk-recovered 2>&1 | tail -n 20
+fi
+
+if command -v systemctl >/dev/null 2>&1; then
+    api_before=$(k8s_pids_of kube-apiserver)
+    log_info "cmd: systemctl restart kubelet (apiserver pids before: $api_before)"
+    if systemctl restart kubelet; then
+        if k8s_wait_for "$K8S_WAIT_TIMEOUT" "node Ready after kubelet restart" k8s_node_ready; then
+            api_after=$(k8s_pids_of kube-apiserver)
+            if [ "$api_before" = "$api_after" ] && k8s_all_components_running && k8s_pod_is_running tk-recovered; then
+                test_result_record PASS "kubelet restart: node Ready, static pods and the workload pod untouched (apiserver pids $api_after)"
+            else
+                test_result_record FAIL "after kubelet restart apiserver pids '$api_before' -> '$api_after' or a component or tk-recovered is not Running"
+                k8s_diag
+            fi
+        else
+            test_result_record FAIL "node not Ready ${K8S_WAIT_TIMEOUT}s after systemctl restart kubelet"
+            k8s_diag
+        fi
+    else
+        test_result_record FAIL "systemctl restart kubelet failed"
+    fi
+else
+    test_result_record SKIP "systemctl not found, kubelet restart case not run"
+fi
+
+k8s_teardown_record || true
+
+if ! k8s_fault_end "$K8S_OUT_DIR"; then
+    test_result_record FAIL "kernel fault attributed to the networking or container path during the run, see $K8S_OUT_DIR/kernel-faults.log"
+    head -n 40 "$K8S_OUT_DIR/kernel-faults.log" 2>/dev/null
+else
+    test_result_record PASS "no kernel fault attributed to veth, bridge, netfilter, overlay or cgroup during the run"
+fi
+test_result_finish
