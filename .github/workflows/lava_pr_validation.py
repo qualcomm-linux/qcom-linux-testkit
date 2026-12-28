@@ -429,30 +429,41 @@ def test_revision(gh, pr, sha):
 
 VALIDATION_SLOTS = 3
 VALIDATE_JOB = re.compile(r"validate(?: \(slot ([1-9])\))?")
+# Workflow run statuses that may still wait on or hold a validation queue.
+ACTIVE_RUN_STATUSES = ("requested", "queued", "pending", "waiting", "in_progress")
 
 
 def free_validation_slot(gh, run_id, run_number):
-    """Lowest queue no other active validation run holds, else the run-number queue."""
+    """Queue with the fewest active and pending validations, lowest first, else the run-number queue."""
     fallback = (int(run_number) - 1) % VALIDATION_SLOTS + 1
     endpoint = f"/repos/{REPOSITORY}/actions"
-    busy = set()
+    load = dict.fromkeys(range(1, VALIDATION_SLOTS + 1), 0)
+    runs = {}
     try:
-        runs = gh.get(f"{endpoint}/workflows/lava-pr-validation.yml/runs", per_page=50)["workflow_runs"]
-        for run in runs:
-            if str(run.get("id")) == run_id or run.get("status") == "completed":
+        # List every run that is not completed, however old, not just the newest page. Read all
+        # listings before any jobs: runs move between statuses (in_progress while the request
+        # job runs, pending while validate waits on its queue), and pages are offsets.
+        for status in ACTIVE_RUN_STATUSES:
+            for run in gh.pages(f"{endpoint}/workflows/lava-pr-validation.yml/runs", key="workflow_runs",
+                                per_page=100, status=status):
+                runs.setdefault(str(run["id"]), run)
+        runs.pop(str(run_id), None)
+        for run in runs.values():
+            if run.get("status") == "completed":
                 continue
             # The validate job name carries the queue it waits on or holds.
             for job in gh.pages(f"{endpoint}/runs/{run['id']}/jobs", key="jobs", per_page=100):
                 match = VALIDATE_JOB.fullmatch(job.get("name", ""))
                 if match and job.get("status") != "completed":
                     # Runs started before queue-named jobs used the run-number queue.
-                    busy.add(int(match.group(1)) if match.group(1) else
-                             (int(run["run_number"]) - 1) % VALIDATION_SLOTS + 1)
-    except (APIError, KeyError, TypeError) as error:
+                    slot = (int(match.group(1)) if match.group(1) else
+                            (int(run["run_number"]) - 1) % VALIDATION_SLOTS + 1)
+                    if slot in load:
+                        load[slot] += 1
+    except (RuntimeError, KeyError, TypeError, ValueError) as error:
         print(f"Validation queue lookup failed ({error}), using queue {fallback}")
         return fallback
-    free = [slot for slot in range(1, VALIDATION_SLOTS + 1) if slot not in busy]
-    return free[0] if free else fallback
+    return min(load, key=lambda slot: (load[slot], slot))
 
 
 def begin_request(folder):
@@ -476,7 +487,7 @@ def begin_request(folder):
         raise ValueError("revision must be a full lowercase commit SHA")
     if previous and previous["pr"] != int(number):
         raise ValueError("Rerun PR differs from the saved request")
-    # A new request takes the lowest idle queue of three. A rerun keeps its
+    # A new request takes the shortest of three queues, lowest on a tie. A rerun keeps its
     # saved queue, older requests used the run-number queue. GitHub holds
     # each queue's lock for the entire validation job.
     validation_slot = previous.get("validation_slot") if previous else None

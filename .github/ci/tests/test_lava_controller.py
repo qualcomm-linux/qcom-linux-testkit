@@ -173,10 +173,10 @@ class RevisionTests(OfflineTest):
                 if mode == "merged":
                     previous.update(pins)
                 gh = Mock()
-                gh.get.side_effect = [pull_request(), {"workflow_runs": []}, {"status": "identical"},
+                gh.get.side_effect = [pull_request(), {"status": "identical"},
                                       {"object": {"sha": BASE}}, {"parents": [{"sha": BASE}, {"sha": HEAD}]}]
-                if previous:
-                    gh.get.side_effect = [item for item in gh.get.side_effect if "workflow_runs" not in item]
+                # No other run waits on or holds a queue.
+                gh.pages.return_value = []
                 with patch.object(controller, "github", return_value=gh), \
                         patch.object(controller, "previous_request", return_value=previous), \
                         patch.object(controller, "update_validation_status"):
@@ -191,12 +191,54 @@ class RevisionTests(OfflineTest):
                     self.assertEqual({key: saved[key] for key in pins}, pins)
 
 
+class FakeRunsGitHub:
+    """Serve workflow runs filtered by status in pages of per_page, and jobs per run."""
+
+    def __init__(self, runs, jobs, error=None):
+        self.runs, self.jobs, self.error = runs, jobs, error
+        self.calls, self.events = [], []
+
+    def get(self, path, **params):
+        raise AssertionError("Queue lookup must page through runs")
+
+    def pages(self, path, key=None, **params):
+        self.calls.append((path, params))
+        if self.error:
+            raise self.error
+        if path.endswith("/jobs"):
+            self.events.append(("jobs", path.split("/")[-2]))
+            yield from self.jobs.get(path.split("/")[-2], [])
+            return
+        self.assert_runs_query(path, key, params)
+        matching = [run for run in self.runs if run["status"] == params["status"]]
+        for start in range(0, len(matching), params["per_page"]):
+            self.events.append(("runs", params["status"], start))
+            yield from matching[start:start + params["per_page"]]
+
+    @staticmethod
+    def assert_runs_query(path, key, params):
+        if not path.endswith("/workflows/lava-pr-validation.yml/runs") or key != "workflow_runs":
+            raise AssertionError(f"Unexpected request {path}")
+        if params.get("status") not in controller.ACTIVE_RUN_STATUSES:
+            raise AssertionError(f"Unexpected run status filter {params}")
+
+
 class ValidationSlotTests(OfflineTest):
     def api(self, runs, jobs):
-        gh = Mock()
-        gh.get.return_value = {"workflow_runs": runs}
-        gh.pages.side_effect = lambda path, **params: jobs.get(path.split("/")[-2], [])
-        return gh
+        for number, run in enumerate(runs, 1):
+            run.setdefault("run_number", 1000 + number)
+        return FakeRunsGitHub(runs, jobs)
+
+    def queued(self, first_id, counts):
+        """Runs with one validate job each: counts maps queue -> (active, pending)."""
+        runs, jobs, run_id = [], {}, first_id
+        for slot, (active, pending) in counts.items():
+            for state in ["in_progress"] * active + ["pending"] * pending:
+                runs.append({"id": run_id, "status": "in_progress" if state == "in_progress" else "queued"})
+                jobs[str(run_id)] = [{"name": "request", "status": "completed"},
+                                     {"name": f"validate (slot {slot})", "status": state}]
+                run_id += 1
+        return runs, jobs
 
     def test_lowest_idle_queue_is_selected(self):
         runs = [{"id": 1, "status": "in_progress"}, {"id": 2, "status": "queued"},
@@ -205,6 +247,10 @@ class ValidationSlotTests(OfflineTest):
                 "2": [{"name": "validate (slot 3)", "status": "queued"}],
                 "3": [{"name": "validate (slot 2)", "status": "completed"}],
                 "123": [{"name": "validate (slot 2)", "status": "queued"}]}
+        self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "381"), 2)
+
+    def test_free_queue_beats_shorter_busy_queues(self):
+        runs, jobs = self.queued(1, {1: (1, 5), 3: (1, 0)})
         self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "381"), 2)
 
     def test_finished_jobs_do_not_hold_a_queue(self):
@@ -221,15 +267,91 @@ class ValidationSlotTests(OfflineTest):
                 "2": [{"name": "validate (slot 1)", "status": "in_progress"}]}
         self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "384"), 3)
 
-    def test_busy_or_unreadable_queues_fall_back_to_the_run_number(self):
-        runs = [{"id": slot, "status": "in_progress"} for slot in (1, 2, 3)]
-        jobs = {str(slot): [{"name": f"validate (slot {slot})", "status": "in_progress"}] for slot in (1, 2, 3)}
-        self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "380"), 2)
-        gh = Mock()
-        gh.get.side_effect = controller.APIError("GET runs: HTTP 502", 502)
-        with redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(controller.free_validation_slot(gh, "123", "381"), 3)
-        self.assertIn("using queue 3", output.getvalue())
+    def test_all_busy_takes_the_shortest_queue(self):
+        # The lab backlog: queue 2 is long and queue 3 short, whatever the run number says.
+        runs, jobs = self.queued(1, {1: (1, 11), 2: (1, 25), 3: (1, 3)})
+        for run_number in ("380", "381", "382"):
+            with self.subTest(run_number=run_number):
+                self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", run_number), 3)
+
+    def test_legacy_jobs_count_toward_their_queue_length(self):
+        runs, jobs = self.queued(1, {1: (1, 0), 2: (1, 0), 3: (1, 0)})
+        # Legacy run 382 waits on queue 1, so queue 2 is now the shortest.
+        runs.append({"id": 50, "status": "queued", "run_number": 382})
+        jobs["50"] = [{"name": "validate", "status": "pending"}]
+        self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "390"), 2)
+
+    def test_equal_queues_take_the_lowest(self):
+        for counts, expected in (({1: (1, 2), 2: (1, 2), 3: (1, 2)}, 1),
+                                 ({1: (1, 4), 2: (1, 2), 3: (1, 2)}, 2)):
+            with self.subTest(counts=counts):
+                runs, jobs = self.queued(1, counts)
+                self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "381"), expected)
+
+    def test_old_pending_run_beyond_the_newest_page_is_counted(self):
+        # 120 newer completed runs push the old pending run out of the newest 50.
+        runs = [{"id": 1000 + index, "status": "completed"} for index in range(120)]
+        busy, jobs = self.queued(1, {1: (1, 0), 3: (1, 0)})
+        busy[1]["status"] = "waiting"
+        old_runs, old_jobs = [], {}
+        for index in range(150):
+            # Old runs, oldest last as GitHub lists them, all pending on queue 2.
+            old_runs.append({"id": 500 + index, "status": "queued"})
+            old_jobs[str(500 + index)] = [{"name": "validate (slot 2)", "status": "pending"}]
+        jobs.update(old_jobs)
+        for run in runs:
+            jobs[str(run["id"])] = [{"name": "validate (slot 2)", "status": "completed"}]
+        gh = self.api(runs + busy + old_runs, jobs)
+        self.assertEqual(controller.free_validation_slot(gh, "123", "381"), 1)
+        statuses = [params["status"] for path, params in gh.calls if path.endswith("/runs")]
+        self.assertEqual(sorted(statuses), sorted(controller.ACTIVE_RUN_STATUSES))
+        counted = {path.split("/")[-2] for path, _ in gh.calls if path.endswith("/jobs")}
+        self.assertIn("649", counted)
+        self.assertFalse(counted & {str(run["id"]) for run in runs})
+        # Every listing page is read before any jobs, so a run changing status or shifting
+        # page offsets meanwhile is still listed.
+        kinds = [event[0] for event in gh.events]
+        self.assertIn(("runs", "queued", 100), gh.events)
+        self.assertEqual(kinds, sorted(kinds, key=lambda kind: kind != "runs"))
+
+    def test_run_listed_under_two_statuses_counts_once(self):
+        # Queue lengths 2, 1, 2: counting the queue 2 run twice would make every queue equal.
+        runs, jobs = self.queued(1, {1: (1, 1), 2: (1, 0), 3: (1, 1)})
+        gh = self.api(runs, jobs)
+        real_pages = gh.pages
+
+        def pages(path, key=None, **params):
+            if path.endswith("/runs") and params["status"] == "pending":
+                # The run changed status between the two queries.
+                yield dict(runs[2], status="pending")
+                return
+            yield from real_pages(path, key, **params)
+
+        gh.pages = pages
+        self.assertEqual(controller.free_validation_slot(gh, "123", "381"), 2)
+
+    def test_unreadable_queues_fall_back_to_the_run_number(self):
+        for error in (controller.APIError("GET runs: HTTP 502", 502),
+                      RuntimeError("GET runs: connection failed or timed out"), KeyError("workflow_runs")):
+            with self.subTest(error=error):
+                gh = FakeRunsGitHub([], {}, error=error)
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(controller.free_validation_slot(gh, "123", "381"), 3)
+                self.assertIn("using queue 3", output.getvalue())
+
+    def test_error_after_partial_counts_still_falls_back(self):
+        runs, jobs = self.queued(1, {1: (1, 0), 2: (1, 0)})
+        gh = self.api(runs, jobs)
+        real_pages = gh.pages
+
+        def pages(path, key=None, **params):
+            if path.endswith("/runs") and params["status"] == "waiting":
+                raise controller.APIError("GET runs: HTTP 503", 503)
+            yield from real_pages(path, key, **params)
+
+        gh.pages = pages
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(controller.free_validation_slot(gh, "123", "380"), 2)
 
     def test_rerun_keeps_its_saved_queue(self):
         for saved_slot, expected in ((3, 3), (None, 1)):
