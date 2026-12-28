@@ -74,8 +74,7 @@ OSTREE_STATUS=$?
 if [ "$BOUNDED_TIMEOUT_EXPIRED" -eq 1 ]; then
     fail_test "ostree admin status exceeded the 15-second limit; see $TIMEOUT_LOG"
 fi
-OSTREE_OUTPUT=$(cat "$STATUS_LOG" 2>&1)
-if [ $? -ne 0 ]; then
+if ! OSTREE_OUTPUT=$(cat "$STATUS_LOG" 2>&1); then
     fail_test "Could not read ostree admin status output from $STATUS_LOG"
 fi
 

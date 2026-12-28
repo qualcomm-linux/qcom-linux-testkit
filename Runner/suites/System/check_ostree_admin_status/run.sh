@@ -74,8 +74,7 @@ OSTREE_STATUS_RC=$?
 if [ "$BOUNDED_TIMEOUT_EXPIRED" -eq 1 ]; then
     fail_test "ostree admin status exceeded the 15-second limit; see $TIMEOUT_LOG"
 fi
-OSTREE_STATUS=$(cat "$STATUS_LOG" 2>&1)
-if [ $? -ne 0 ]; then
+if ! OSTREE_STATUS=$(cat "$STATUS_LOG" 2>&1); then
     fail_test "Could not read ostree admin status output from $STATUS_LOG"
 fi
 
@@ -94,15 +93,23 @@ if [ "$ACTIVE_COUNT" -ne 1 ]; then
 fi
 
 ACTIVE_LINE=$(printf '%s\n' "$OSTREE_STATUS" | grep '^\* ')
-set -f
-set -- $ACTIVE_LINE
-set +f
-if [ "$#" -ne 3 ] || [ "$1" != "*" ]; then
+ACTIVE_IFS=$IFS
+ACTIVE_MARKER=""
+ACTIVE_NAME=""
+ACTIVE_DEPLOYMENT_ID=""
+ACTIVE_EXTRA=""
+IFS=' '
+read -r ACTIVE_MARKER ACTIVE_NAME ACTIVE_DEPLOYMENT_ID ACTIVE_EXTRA <<EOF
+$ACTIVE_LINE
+EOF
+IFS=$ACTIVE_IFS
+if [ "$ACTIVE_MARKER" != "*" ] || [ -z "$ACTIVE_NAME" ] ||
+   [ -z "$ACTIVE_DEPLOYMENT_ID" ] || [ -n "$ACTIVE_EXTRA" ]; then
     fail_test "Could not parse the active deployment line from ostree admin status"
 fi
 
-OS_NAME=$2
-DEPLOYMENT_ID=$3
+OS_NAME=$ACTIVE_NAME
+DEPLOYMENT_ID=$ACTIVE_DEPLOYMENT_ID
 case "$OS_NAME" in
     poky|nodistro) ;;
     *) fail_test "Unsupported active OSTree deployment name: $OS_NAME" ;;
