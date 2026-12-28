@@ -1,0 +1,32 @@
+metadata:
+    name: Docker_Image_Lifecycle_KPI
+    format: Lava-Test Test Definition 1.0
+    description: "Base image (docker through packagegroup-container when the virtualization distro feature is set); SKIP when docker is absent. Time of docker save, rmi, load and container start (docker run --rm exits 0) of one scratch image with warm-up, several verified samples and median, min and max in ms plus save and load throughput in MB/s."
+    os:
+        - linux
+    scope:
+        - kpi
+    level: kpi
+    area: System
+    requirements:
+        - PR78561
+
+params:
+    IMAGE: ""  # local source image, default the first runnable local image
+    IMAGE_TAR: ""  # docker save archive providing the source image (loaded when absent, removed at the end)
+    CMD_TIMEOUT: "120"  # deadline of every docker command in seconds
+    SAMPLES: "7"  # measured cycles
+    WARMUP: "1"  # discarded cycles
+    MAX_SAVE_MS: ""  # optional goal
+    MAX_RMI_MS: ""  # optional goal
+    MAX_LOAD_MS: ""  # optional goal
+    MAX_RUN_MS: ""  # optional goal
+    MIN_SAVE_MBPS: ""  # optional goal
+    MIN_LOAD_MBPS: ""  # optional goal
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/System/Docker_Image_Lifecycle_KPI
+        - ./run.sh ${IMAGE:+--image "${IMAGE}"} ${IMAGE_TAR:+--image-tar "${IMAGE_TAR}"} ${CMD_TIMEOUT:+--cmd-timeout "${CMD_TIMEOUT}"} ${SAMPLES:+--samples "${SAMPLES}"} ${WARMUP:+--warmup "${WARMUP}"} ${MAX_SAVE_MS:+--max-save-ms "${MAX_SAVE_MS}"} ${MAX_RMI_MS:+--max-rmi-ms "${MAX_RMI_MS}"} ${MAX_LOAD_MS:+--max-load-ms "${MAX_LOAD_MS}"} ${MAX_RUN_MS:+--max-run-ms "${MAX_RUN_MS}"} ${MIN_SAVE_MBPS:+--min-save-mbps "${MIN_SAVE_MBPS}"} ${MIN_LOAD_MBPS:+--min-load-mbps "${MIN_LOAD_MBPS}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Docker_Image_Lifecycle_KPI.res
