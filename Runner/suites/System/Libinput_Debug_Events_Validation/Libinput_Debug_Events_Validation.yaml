@@ -1,0 +1,24 @@
+metadata:
+  name: libinput_debug_events
+  format: "Lava-Test Test Definition 1.0"
+  description: "Check that libinput debug-events starts, announces DEVICE_ADDED for every tagged event node within a bounded run and fails cleanly for a nonexistent --device. Uses the libinput tool when present, else the library API through a python3 ctypes client (libinput-tools is not packaged). Base build."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR77283
+
+params:
+  REQUIRE_LIBINPUT: "false"  # FAIL instead of SKIP when libinput.so.10 is absent
+  EVENTS_SECONDS: "3"  # seconds debug-events runs (libinput tool path only, ignored by the ctypes fallback)
+  LIBINPUT_TIMEOUT: "20"  # bound in seconds of every libinput command
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Libinput_Debug_Events_Validation
+    - ./run.sh ${REQUIRE_LIBINPUT:+--require-libinput "${REQUIRE_LIBINPUT}"} ${EVENTS_SECONDS:+--seconds "${EVENTS_SECONDS}"} ${LIBINPUT_TIMEOUT:+--timeout "${LIBINPUT_TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Libinput_Debug_Events_Validation.res || true

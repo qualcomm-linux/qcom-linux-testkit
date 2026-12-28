@@ -1,0 +1,27 @@
+metadata:
+  name: libinput_device_enumeration_kpi
+  format: "Lava-Test Test Definition 1.0"
+  description: "Measure libinput path-context creation and add-all-nodes time in milliseconds over SAMPLES after WARMUP passes with median, min and max reported; optional goals MAX_ADD_MS and MAX_CREATE_MS apply to the medians. Base build."
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: System
+  requirements:
+    - PR77283
+
+params:
+  REQUIRE_LIBINPUT: "false"  # FAIL instead of SKIP when libinput.so.10 is absent
+  SAMPLES: "20"  # measured passes
+  WARMUP: "3"  # discarded warm-up passes
+  MAX_ADD_MS: ""  # optional goal for the median add time (ms)
+  MAX_CREATE_MS: ""  # optional goal for the median context creation time (ms)
+  LIBINPUT_TIMEOUT: "60"  # bound in seconds of the client
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Libinput_Device_Enumeration_KPI
+    - ./run.sh ${REQUIRE_LIBINPUT:+--require-libinput "${REQUIRE_LIBINPUT}"} ${SAMPLES:+--samples "${SAMPLES}"} ${WARMUP:+--warmup "${WARMUP}"} ${MAX_ADD_MS:+--max-add-ms "${MAX_ADD_MS}"} ${MAX_CREATE_MS:+--max-create-ms "${MAX_CREATE_MS}"} ${LIBINPUT_TIMEOUT:+--timeout "${LIBINPUT_TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Libinput_Device_Enumeration_KPI.res || true
