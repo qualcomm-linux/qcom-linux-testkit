@@ -1346,11 +1346,39 @@ validate_per_cpu_interrupt_active() {
 }
 
 # --- Test case directory lookup ---
+# A name can also be a path relative to the suites directory, for example
+# Multimedia/GSTreamer/AI_ML, which selects exactly that suite.
 find_test_case_by_name() {
     test_name=$1
     base_dir="${__RUNNER_SUITES_DIR:-$ROOT_DIR/suites}"
-    # Only search under the SUITES directory!
-    testpath=$(find "$base_dir" -type d -iname "$test_name" -print -quit 2>/dev/null)
+    case "$test_name" in
+        */../*|../*|*/..|..)
+            # Never leave the suites directory.
+            echo ""
+            return 0
+            ;;
+        */*)
+            test_name=${test_name#./}
+            testpath="$base_dir/${test_name#Runner/suites/}"
+            [ -d "$testpath" ] || testpath=""
+            echo "$testpath"
+            return 0
+            ;;
+    esac
+    # Only search under the SUITES directory! A category directory can share a
+    # suite's name (AI_ML and Multimedia/GSTreamer/AI_ML), so the first match
+    # that holds a run.sh wins, else the first match as before.
+    testpath=$(find "$base_dir" -type d -iname "$test_name" 2>/dev/null | {
+        first_dir=""
+        while IFS= read -r found_dir; do
+            [ -n "$first_dir" ] || first_dir="$found_dir"
+            if [ -f "$found_dir/run.sh" ]; then
+                printf '%s\n' "$found_dir"
+                exit 0
+            fi
+        done
+        printf '%s\n' "$first_dir"
+    })
     echo "$testpath"
 }
 
