@@ -1571,14 +1571,31 @@ def invokes_helper(document, helper):
     return False
 
 
-def reboot_declaration(document, path):
-    """Return the validated reboot declaration of a suite YAML, or None."""
+# Declarations a suite YAML may carry under its top-level testkit mapping. A
+# feature adds its key next to its own validator, for example
+# TESTKIT_KEYS.add("name"), so features do not edit a shared list.
+TESTKIT_KEYS = {"reboot"}
+
+
+def testkit_declaration(document, path):
+    """Return the testkit mapping of a suite YAML, empty when it declares none.
+
+    Every key must be a registered declaration whose value is a mapping. Each
+    feature validates the contents of its own key."""
     declaration = document.get("testkit")
     if declaration is None:
+        return {}
+    if (not isinstance(declaration, dict) or not declaration or set(declaration) - TESTKIT_KEYS or
+            not all(isinstance(value, dict) for value in declaration.values())):
+        raise ValueError(f"{path}: testkit may contain only {', '.join(sorted(TESTKIT_KEYS))} mappings")
+    return declaration
+
+
+def reboot_declaration(document, path):
+    """Return the validated reboot declaration of a suite YAML, or None."""
+    reboot = testkit_declaration(document, path).get("reboot")
+    if reboot is None:
         return None
-    if not isinstance(declaration, dict) or set(declaration) != {"reboot"} or not isinstance(declaration["reboot"], dict):
-        raise ValueError(f"{path}: testkit must contain only a reboot mapping")
-    reboot = declaration["reboot"]
     if set(reboot) - {"mode", "minutes", "cycles"} or reboot.get("mode") not in REBOOT_MODES:
         raise ValueError(f"{path}: testkit.reboot.mode must be one of {', '.join(REBOOT_MODES)}")
     minutes = reboot.get("minutes")

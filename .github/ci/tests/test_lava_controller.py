@@ -2165,5 +2165,25 @@ class StandaloneToolTests(unittest.TestCase):
         self.assertEqual(preparation.standalone_tool_names(legacy), ())
         self.assertEqual(preparation.standalone_tool_names({}), ())
 
+
+class TestkitDeclaration(unittest.TestCase):
+    def test_declarations(self):
+        self.assertEqual(preparation.testkit_declaration({}, "x.yaml"), {})
+        reboot = {"mode": "warm"}
+        self.assertEqual(preparation.testkit_declaration({"testkit": {"reboot": reboot}}, "x.yaml"), {"reboot": reboot})
+        for bad in ({}, {"unknown": {}}, {"reboot": "warm"}, ["reboot"]):
+            with self.assertRaisesRegex(ValueError, "testkit may contain only reboot mappings"):
+                preparation.testkit_declaration({"testkit": bad}, "x.yaml")
+
+    def test_registered_key(self):
+        preparation.TESTKIT_KEYS.add("example")
+        try:
+            document = {"testkit": {"example": {"a": 1}}}
+            self.assertEqual(preparation.testkit_declaration(document, "x.yaml"), {"example": {"a": 1}})
+            self.assertIsNone(preparation.reboot_declaration(document, "x.yaml"))
+        finally:
+            preparation.TESTKIT_KEYS.discard("example")
+
+
 if __name__ == "__main__":
     unittest.main()
