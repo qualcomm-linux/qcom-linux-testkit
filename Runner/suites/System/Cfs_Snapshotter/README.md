@@ -37,6 +37,7 @@ The checks run in order and the test stops at the first failure:
 7. The container's own root mount, read from `/proc/<task pid>/mountinfo`,
    is an overlay mounted with `verity=require`. This check is skipped when
    `ocicfs version` reports a verity state other than `enabled`.
+8. The container writes a file in its root and reads it back.
 
 Because check 4 already stored the image, the `ctr` pull in check 6 takes the
 snapshotter's fast path. Layer conversion through the cfs differ is not

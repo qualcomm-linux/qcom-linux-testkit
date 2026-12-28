@@ -540,5 +540,13 @@ else
     test_result_record PASS "The container's root overlay is mounted with verity=require"
 fi
 
+# ---------- 8. Container root is writable ----------
+if ! run_logged ctr-write 30 ctr --address "$CTR_ADDRESS" -n "$CTR_NAMESPACE" task exec --exec-id cfs-write "$CTR_CONTAINER" \
+        /bin/sh -c 'echo cfs-write-ok >/cfs-write-test && cat /cfs-write-test' ||
+   ! grep -qx 'cfs-write-ok' "$PWD/ctr-write.log"; then
+    fail_check "Could not write a file in the container's root and read it back"
+fi
+test_result_record PASS "The container wrote a file in its root and read it back"
+
 log_info "Completed $TESTNAME test"
 test_result_finish
