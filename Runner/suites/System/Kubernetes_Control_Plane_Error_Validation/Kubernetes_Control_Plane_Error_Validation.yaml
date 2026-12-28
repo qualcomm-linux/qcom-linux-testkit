@@ -1,0 +1,30 @@
+metadata:
+  name: Kubernetes_Control_Plane_Error_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Error and boundary paths of the kubeadm control plane: invalid pod CIDR and missing runtime socket rejected by kubeadm init dry run, kubeadm reset -f on a clean node, absent image with imagePullPolicy Never, failing container exit code, duplicate and absent pod names, API validation of an invalid pod. Container orchestration image required (qcom-container-orchestration-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR78566
+
+params:
+  K8S_POD_CIDR: "10.244.0.0/16"
+  K8S_CRI_SOCKET: null
+  KUBE_IMAGE_REPOSITORY: null
+  K8S_IMAGE_TAR: null
+  K8S_TEST_IMAGE: "busybox:latest"
+  K8S_TEST_IMAGE_TAR: null
+  K8S_WAIT_TIMEOUT: "300"
+  K8S_INIT_TIMEOUT: "900"
+  K8S_IGNORE_PREFLIGHT: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Kubernetes_Control_Plane_Error_Validation
+    - ./run.sh ${K8S_POD_CIDR:+--pod-cidr "${K8S_POD_CIDR}"} ${K8S_CRI_SOCKET:+--cri-socket "${K8S_CRI_SOCKET}"} ${KUBE_IMAGE_REPOSITORY:+--image-repository "${KUBE_IMAGE_REPOSITORY}"} ${K8S_IMAGE_TAR:+--image-tar "${K8S_IMAGE_TAR}"} ${K8S_TEST_IMAGE:+--test-image "${K8S_TEST_IMAGE}"} ${K8S_TEST_IMAGE_TAR:+--test-image-tar "${K8S_TEST_IMAGE_TAR}"} ${K8S_WAIT_TIMEOUT:+--wait-timeout "${K8S_WAIT_TIMEOUT}"} ${K8S_INIT_TIMEOUT:+--init-timeout "${K8S_INIT_TIMEOUT}"} ${K8S_IGNORE_PREFLIGHT:+--ignore-preflight "${K8S_IGNORE_PREFLIGHT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Kubernetes_Control_Plane_Error_Validation.res || true
