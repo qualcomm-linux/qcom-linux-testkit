@@ -14,7 +14,7 @@ The test decides SKIP before running any check:
 | PID 1 is not systemd | SKIP |
 | `systemctl is-enabled cfs-snapshotter` does not report `enabled` | SKIP: the service is disabled on this image, as on SELinux builds |
 | enabled, but `ocicfs`, `mkcomposefs` or `ctr` is missing | FAIL: broken install |
-| enabled, but no network interface has an IPv4 address | SKIP: the image registry is an external fixture |
+| enabled, but no network interface has an IPv4 address within 60 seconds | SKIP: the image registry is an external fixture; the log shows the state of each interface |
 
 ## What this test checks
 
@@ -48,8 +48,9 @@ covered.
 - `containerd-cfs-grpc`, `ocicfs`, `mkcomposefs`, `ctr`, `chroot`, `awk`,
   `sed`, `grep` and `tail` on the DUT, with systemd as init.
 - Network access to the image registry, with a correct system clock for TLS.
-  The suite waits up to 60 seconds for time synchronization and continues
-  with a warning if the clock is still unsynchronized.
+  The suite waits up to 60 seconds for an IPv4 uplink, then up to 60 seconds
+  for time synchronization, and continues with a warning if the clock is
+  still unsynchronized.
 - The testkit `Runner` directory, including `init_env` and shared utilities,
   must be kept together.
 - The working directory must be writable for the result file, logs and the

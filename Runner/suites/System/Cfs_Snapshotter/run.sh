@@ -195,6 +195,30 @@ is_mounted() {
     awk -v dir="$1" '$5 == dir { found = 1 } END { exit !found }' /proc/self/mountinfo
 }
 
+# wait_for_uplink <seconds>
+# Wait until an interface has a usable IPv4 address, without changing the
+# network configuration. Returns 1 if none has one by the deadline.
+wait_for_uplink() {
+    wu_waited=0
+    while :; do
+        check_network_status_rc
+        if [ "$?" -ne 1 ]; then
+            if [ "$wu_waited" -gt 0 ]; then
+                log_info "Network uplink appeared after ${wu_waited}s"
+            fi
+            return 0
+        fi
+        if [ "$wu_waited" -ge "$1" ]; then
+            return 1
+        fi
+        if [ "$wu_waited" -eq 0 ]; then
+            log_info "Waiting up to ${1}s for a network uplink with IPv4"
+        fi
+        sleep 1
+        wu_waited=$((wu_waited + 1))
+    done
+}
+
 # replay_log <label> <file>
 # Log the last 60 lines of a file, which keeps ctr's pull progress short.
 # < and > are replaced, so that the output cannot form a LAVA signal.
@@ -359,8 +383,11 @@ for tool in ocicfs mkcomposefs ctr; do
     fi
 done
 
-check_network_status_rc
-if [ "$?" -eq 1 ]; then
+# The test can start before an interface gets its address.
+if ! wait_for_uplink 60; then
+    for net_iface in $(get_ethernet_interfaces) $(get_wifi_interface); do
+        net_log_iface_snapshot "$net_iface"
+    done
     test_result_finish SKIP "No network uplink with IPv4; the test pulls $IMAGE from its registry"
 fi
 
