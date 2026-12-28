@@ -1,0 +1,24 @@
+metadata:
+  name: TMC_Crash_Trace_Retention_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of the retained TMC trace device under repeated open/read/close: identical content every iteration, steady kernel SUnreclaim slab and MemAvailable, clean kernel log. Run in the boot that follows TMC_Crash_Trace_Retention; SKIP when no /dev/crash_tmc_* exists."
+  os:
+    - linux
+  scope:
+    - stability
+  build_requirement: debug
+  level: stability
+  area: Kernel/DEBUG
+  requirements:
+    - PR40252
+
+params:
+  ITERATIONS: 200 # reads of each retained device
+  MEM_SLACK_KB: 65536 # tolerated MemAvailable fall and SUnreclaim growth (kB)
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TMC_Crash_Trace_Retention_Stability
+    - ./run.sh --iterations "${ITERATIONS}" --mem-slack-kb "${MEM_SLACK_KB}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TMC_Crash_Trace_Retention_Stability.res || true
