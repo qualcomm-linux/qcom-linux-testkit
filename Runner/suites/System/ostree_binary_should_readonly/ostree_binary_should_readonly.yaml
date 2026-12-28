@@ -3,6 +3,8 @@
 
 metadata:
   name: ostree_binary_should_readonly
+  level: functional
+  area: System
   format: "Lava-Test Test Definition 1.0"
   description: "Verify the OSTree binary resides on a read-only filesystem"
   maintainer:

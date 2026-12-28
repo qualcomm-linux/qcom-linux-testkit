@@ -3,6 +3,8 @@
 
 metadata:
   name: check_ostree_admin_status
+  level: functional
+  area: System
   format: "Lava-Test Test Definition 1.0"
   description: "Verify active OSTree deployment directory"
   maintainer:

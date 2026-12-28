@@ -3,6 +3,8 @@
 
 metadata:
   name: check_ostree_config_file_artifacts
+  level: functional
+  area: System
   format: "Lava-Test Test Definition 1.0"
   description: "Verify OSTree boot-entry artifacts"
   maintainer:

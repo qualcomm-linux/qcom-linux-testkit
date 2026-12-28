@@ -3,6 +3,8 @@
 
 metadata:
   name: check_ostree_admin_status_display_current_distro_version
+  level: functional
+  area: System
   format: "Lava-Test Test Definition 1.0"
   description: "Verify active OSTree distro version"
   maintainer:

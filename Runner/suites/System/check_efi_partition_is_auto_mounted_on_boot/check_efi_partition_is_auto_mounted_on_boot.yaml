@@ -3,6 +3,8 @@
 
 metadata:
   name: check_efi_partition_is_auto_mounted_on_boot
+  level: functional
+  area: System
   format: "Lava-Test Test Definition 1.0"
   description: "Verify /boot mount and EFI/OSTree boot entries"
   maintainer:

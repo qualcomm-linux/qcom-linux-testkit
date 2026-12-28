@@ -3,6 +3,8 @@
 
 metadata:
   name: check_efivars_runtime_variables
+  level: functional
+  area: System
   format: "Lava-Test Test Definition 1.0"
   description: "Verify required EFI runtime variables"
   maintainer:
