@@ -1,0 +1,21 @@
+metadata:
+  name: OSTree_Readonly_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "/usr and /sysroot are read-only mounts, creating a file in /usr/bin fails with EROFS, /etc and /var stay writable and the ostree binary is not writable. OSTree/sota distro image required (qcom-distro-sota, qcom-distro-sota-cfs); other images SKIP because /run/ostree-booted or ostree is absent."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR78569
+
+params: {}
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/OSTree_Readonly_Validation
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh OSTree_Readonly_Validation.res || true
