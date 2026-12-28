@@ -1,0 +1,33 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+metadata:
+  name: Strace_Error_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Negative and boundary validation of strace: invalid syscall filter, unwritable output path, missing program, invalid option, missing command, non-numeric and nonexistent pid for -p, and an invalid -s value must each end with a non-zero status, a diagnostic and no side effect on the target program. Base build (strace ships in packagegroup-qcom-utilities-debug-utils, part of qcom-console-image)."
+  maintainer:
+    - "Qualcomm Linux Testkit"
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR77283
+
+params:
+  REQUIRE_STRACE: "true"  # fail instead of skip when strace is absent
+  CASE_TIMEOUT: "30"  # bound in seconds for each strace command
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/Strace_Error_Validation"
+    - rm -f Strace_Error_Validation.res
+    - chmod +x ./run.sh
+    - ./run.sh --require-strace "${REQUIRE_STRACE}" --timeout "${CASE_TIMEOUT}" || true
+    - grep -Eq '^Strace_Error_Validation (PASS|FAIL|SKIP)$' Strace_Error_Validation.res
+    - cat Strace_Error_Validation.res
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" Strace_Error_Validation.res --strict --expected-testcase-id Strace_Error_Validation'
+    - if grep -Eq '^Strace_Error_Validation FAIL$' Strace_Error_Validation.res; then lava-test-raise 'Strace_Error_Validation failed'; fi
