@@ -47,7 +47,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p _site
-          python scripts/generate_test_inventory_html.py > _site/index.html
+          python scripts/generate_test_inventory_html.py --requirements-json _site/requirements.json > _site/index.html
 
       - name: Add .nojekyll
         run: touch _site/.nojekyll
