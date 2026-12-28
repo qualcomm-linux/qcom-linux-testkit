@@ -1,0 +1,22 @@
+metadata:
+  name: TMC_Crash_Region_Config_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of the TMC crash trace regions: every enabled arm,coresight-tmc node with memory-region-names names tracedata and metadata, the phandles resolve to reserved-memory nodes with a size (metadata at least struct tmc_crash_metadata), the TMC driver is bound, an ETR offers the resrv buffer mode and every /dev/crash_<sink> belongs to such a TMC. Non-destructive. SKIP while the DT declares no crash regions (qualcomm-linux/kernel#1779)."
+  os:
+    - linux
+  scope:
+    - functional
+  build_requirement: debug
+  level: functional
+  area: Kernel/DEBUG
+  requirements:
+    - PR40252
+
+params: {}
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TMC_Crash_Region_Config_Validation
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TMC_Crash_Region_Config_Validation.res || true
