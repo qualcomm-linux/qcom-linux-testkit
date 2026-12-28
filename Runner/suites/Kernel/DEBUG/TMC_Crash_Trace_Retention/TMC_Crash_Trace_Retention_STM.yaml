@@ -1,0 +1,42 @@
+metadata:
+  name: TMC_Crash_Trace_Retention_STM
+  format: "Lava-Test Test Definition 1.0"
+  description: |
+    Debug build validation of CoreSight trace retention across a panic reset
+    for the STM into the ETF/ETR that declares the tracedata and metadata regions (crash data retention, ETR in reserved mode).
+    DESTRUCTIVE: panics the target with sysrq-c. Phased: the first run arms
+    (finds the TMC with crash regions and a routed source), the last step of
+    that definition enables the trace and schedules the panic CRASH_DELAY
+    seconds later; after the reboot the same definition verifies that
+    /dev/crash_<sink> exists, is non-empty and stable, and carries data of the
+    armed source's trace ID. SKIP while the DT declares no tracedata/metadata
+    regions (qualcomm-linux/kernel#1779) or the driver lacks the reserved
+    buffer mode. Dispatch on lemans-evk with fresh_boot, a login boot action
+    after the trigger step, hard_reset as fallback, and repeat this definition
+    twice in the job (arm, then verify).
+  os:
+    - linux
+  scope:
+    - functional
+  build_requirement: debug
+  level: functional
+  area: Kernel/DEBUG
+  requirements:
+    - PR40252
+
+params:
+  PHASE: auto # arm, trigger, verify or auto
+  SOURCE_KIND: stm # etm or stm
+  STATE_DIR: /var/tmp/TMC_Crash_Trace_Retention-stm # persistent across the reset
+  CRASH_DELAY: 20 # s between the trigger step returning and the panic
+  WINDOW: 262144 # bytes decoded at each end of the retained buffer, 0 = all
+  SINK: "" # TMC to use, default the first with crash regions
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TMC_Crash_Trace_Retention
+    - ./run.sh --phase "${PHASE}" --source-kind "${SOURCE_KIND}" --state-dir "${STATE_DIR}" --crash-delay "${CRASH_DELAY}" --window "${WINDOW}" ${SINK:+--sink "${SINK}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TMC_Crash_Trace_Retention.res || true
+    # Last step: enable the trace and schedule the panic when the run armed
+    - ./run.sh --phase trigger --source-kind "${SOURCE_KIND}" --state-dir "${STATE_DIR}" --crash-delay "${CRASH_DELAY}" || true
