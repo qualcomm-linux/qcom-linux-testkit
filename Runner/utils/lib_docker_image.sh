@@ -1,0 +1,488 @@
+#!/bin/sh
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+# Shared helpers of the Docker_Image_Lifecycle_* suites.
+#
+# Every suite works on scratch images it creates itself: a container is created
+# from a local source image and committed as dil-test/img:<run>-<name> with the
+# label dil.run=<run>. The scratch image has an image ID of its own and one tag,
+# so save, rmi and load never touch an image the board needs, and rmi of a
+# single-tag image used by a container is refused by the daemon as documented.
+# Everything labelled with the run id is removed on exit.
+#
+# Requires functestlib.sh to be sourced first.
+# shellcheck disable=SC2034 # globals are read by the suites that source this file
+
+# Poll commands every 20 ms so that the timings of the KPI suite are not
+# rounded to whole seconds; the deadline counts polls and stays in seconds.
+BOUNDED_TIMEOUT_POLL_INTERVAL=${BOUNDED_TIMEOUT_POLL_INTERVAL:-0.02}
+DIMG_PREFIX="dil-test"
+DIMG_LABEL_KEY="dil.run"
+DIMG_TIMEOUT=120
+DIMG_OPT_IMAGE=""
+DIMG_OPT_TAR=""
+DIMG_RUN_ID=""
+DIMG_WORK=""
+DIMG_SRC=""
+DIMG_SRC_ID=""
+DIMG_RUN_ARGS=""
+DIMG_LOADED_SRC=""
+DIMG_CMD_N=0
+DIMG_OUT_TAG=""
+DIMG_OUT=""
+DIMG_RC=0
+DIMG_MS=0
+DIMG_TIMED_OUT=0
+DIMG_NEW_TAG=""
+DIMG_NEW_ID=""
+DIMG_BG_PIDS=""
+DIMG_LAYERS_FILE=""
+DIMG_LAYER_COUNT=0
+DIMG_DMESG_LINES=0
+DIMG_FAULT_MODULES='overlay|ext4|f2fs|erofs|squashfs|dockerd|containerd|runc|veth'
+
+# dimg_set_option <image|tar|timeout> <value>
+# Set a common option of the suites.
+dimg_set_option() {
+    case "$1" in
+        image) DIMG_OPT_IMAGE=$2 ;;
+        tar) DIMG_OPT_TAR=$2 ;;
+        timeout) DIMG_TIMEOUT=$2 ;;
+    esac
+}
+
+# dimg_set_out_tag <tag>
+# Give a worker subshell its own command-output file names.
+dimg_set_out_tag() {
+    DIMG_OUT_TAG=$1
+}
+
+# dimg_tail_out [lines]
+# Print the last lines of the last command output, prefixed, bounded.
+dimg_tail_out() {
+    [ -s "$DIMG_OUT" ] || return 0
+    dto_n=$(wc -l <"$DIMG_OUT" 2>/dev/null | tr -d ' ')
+    [ -n "$dto_n" ] || dto_n=0
+    if [ "$dto_n" -gt "${1:-12}" ]; then
+        log_info "  | ... output truncated, $dto_n lines, last ${1:-12} shown"
+    fi
+    tail -n "${1:-12}" "$DIMG_OUT" | tr -d '\r' | cut -c1-200 | while IFS= read -r dto_line; do
+        log_info "  | $dto_line"
+    done
+}
+
+# dimg_run <command> [args...]
+# Run a command with the per-command deadline, capture stdout and stderr into
+# $DIMG_OUT and print the command, status, duration and output tail. Sets
+# DIMG_RC, DIMG_MS and DIMG_TIMED_OUT. Always returns 0, callers test DIMG_RC.
+dimg_run() {
+    DIMG_CMD_N=$((DIMG_CMD_N + 1))
+    DIMG_OUT="$DIMG_WORK/cmd.${DIMG_OUT_TAG}${DIMG_CMD_N}.out"
+    dr_t0=$(get_monotonic_ms)
+    run_with_bounded_timeout "$DIMG_TIMEOUT" "$@" >"$DIMG_OUT" 2>&1
+    DIMG_RC=$?
+    DIMG_TIMED_OUT=${BOUNDED_TIMEOUT_EXPIRED:-0}
+    DIMG_MS=$(($(get_monotonic_ms) - dr_t0))
+    dr_note=""
+    if [ "$DIMG_TIMED_OUT" -eq 1 ]; then
+        dr_note=" TIMED OUT after ${DIMG_TIMEOUT}s"
+    fi
+    log_info "CMD: $* -> rc=$DIMG_RC in ${DIMG_MS} ms${dr_note}"
+    dimg_tail_out 12
+    return 0
+}
+
+# dimg_out_has <ere>
+# Succeed when the last command output matches the case-insensitive pattern.
+dimg_out_has() {
+    grep -Eiq "$1" "$DIMG_OUT" 2>/dev/null
+}
+
+# dimg_verdict <rc> <pass message> <fail message>
+# Record PASS for rc 0, FAIL otherwise. Returns rc.
+dimg_verdict() {
+    if [ "$1" -eq 0 ]; then
+        test_result_record PASS "$2"
+        return 0
+    fi
+    test_result_record FAIL "$3"
+    return 1
+}
+
+# dimg_abort <message>
+# Record a FAIL that makes later steps meaningless and finish the suite.
+dimg_abort() {
+    test_result_record FAIL "$1"
+    dimg_end
+    test_result_finish
+}
+
+# dimg_id_of <ref>
+# Print the full image ID (sha256:...) of a local image, return 1 when absent.
+dimg_id_of() {
+    dio_f=$(mktemp "$DIMG_WORK/id.XXXXXX") || return 1
+    if ! run_with_bounded_timeout 30 docker image inspect --format '{{.Id}}' "$1" >"$dio_f" 2>/dev/null; then
+        rm -f "$dio_f"
+        return 1
+    fi
+    dio_id=$(grep -E '^(sha256:)?[0-9a-f]{64}$' "$dio_f" | head -n 1 | tr -d '\r')
+    rm -f "$dio_f"
+    [ -n "$dio_id" ] || return 1
+    printf '%s\n' "$dio_id"
+}
+
+# dimg_short_id <full id>
+# Print the 12 hex digits `docker images` shows.
+dimg_short_id() {
+    dsi_hex=${1#sha256:}
+    printf '%s\n' "$dsi_hex" | cut -c1-12
+}
+
+# dimg_refs_file <out-file> [docker images args...]
+# Write "repo:tag id12" per line of `docker images --format`. Returns 1 when
+# the command fails.
+dimg_refs_file() {
+    drf_out=$1
+    shift
+    run_with_bounded_timeout 60 docker images --format '{{.Repository}}:{{.Tag}} {{.ID}}' "$@" >"$drf_out" 2>/dev/null || return 1
+    tr -d '\r' <"$drf_out" >"$drf_out.tmp" && mv "$drf_out.tmp" "$drf_out"
+}
+
+# dimg_listed <ref>
+# Succeed when `docker images` lists the repo:tag.
+dimg_listed() {
+    dl_f=$(mktemp "$DIMG_WORK/list.XXXXXX") || return 1
+    if ! dimg_refs_file "$dl_f"; then
+        rm -f "$dl_f"
+        return 1
+    fi
+    awk -v r="$1" '$1 == r { found = 1 } END { exit !found }' "$dl_f"
+    dl_rc=$?
+    rm -f "$dl_f"
+    return "$dl_rc"
+}
+
+# dimg_all_ids <out-file>
+# Write the sorted unique full image IDs the daemon holds.
+dimg_all_ids() {
+    run_with_bounded_timeout 60 docker images -q --no-trunc >"$1.raw" 2>/dev/null || return 1
+    tr -d '\r' <"$1.raw" | sort -u >"$1"
+    rm -f "$1.raw"
+}
+
+# dimg_manifest_check <tar> <repo:tag>
+# Check a docker save archive: manifest.json present, the tag in RepoTags, a
+# config file and at least one layer that the archive really contains. Writes
+# the layer list to $DIMG_LAYERS_FILE and the count to DIMG_LAYER_COUNT.
+dimg_manifest_check() {
+    dmc_tar=$1
+    dmc_tag=$2
+    DIMG_LAYERS_FILE="$DIMG_WORK/layers.$$.${DIMG_OUT_TAG}$(basename "$dmc_tar").txt"
+    DIMG_LAYER_COUNT=0
+    dmc_list="$DIMG_WORK/tar.${DIMG_OUT_TAG}$(basename "$dmc_tar").list"
+    if ! tar -tf "$dmc_tar" >"$dmc_list" 2>"$dmc_list.err"; then
+        log_fail "tar cannot list $dmc_tar: $(head -n 2 "$dmc_list.err" | tr '\n' ' ')"
+        return 1
+    fi
+    if ! grep -Eq '^(\./)?manifest\.json$' "$dmc_list"; then
+        log_fail "$dmc_tar has no manifest.json, $(wc -l <"$dmc_list" | tr -d ' ') entries, first: $(head -n 5 "$dmc_list" | tr '\n' ' ')"
+        return 1
+    fi
+    dmc_mf="$dmc_list.manifest"
+    if ! tar -xOf "$dmc_tar" manifest.json >"$dmc_mf" 2>/dev/null || [ ! -s "$dmc_mf" ]; then
+        log_fail "manifest.json of $dmc_tar cannot be extracted"
+        return 1
+    fi
+    dmc_flat=$(tr -d '\n\r\t ' <"$dmc_mf")
+    log_info "manifest.json: $(printf '%s' "$dmc_flat" | cut -c1-300)"
+    if [ -n "$dmc_tag" ]; then
+        case "$dmc_flat" in
+            *"\"$dmc_tag\""*) ;;
+            *)
+                log_fail "RepoTags of $dmc_tar does not list $dmc_tag"
+                return 1
+                ;;
+        esac
+    fi
+    dmc_cfg=$(printf '%s' "$dmc_flat" | sed -n 's/.*"Config":"\([^"]*\)".*/\1/p')
+    if [ -z "$dmc_cfg" ] || ! grep -Fxq "$dmc_cfg" "$dmc_list"; then
+        log_fail "config '$dmc_cfg' named by manifest.json is not in $dmc_tar"
+        return 1
+    fi
+    printf '%s' "$dmc_flat" | sed -n 's/.*"Layers":\[\([^]]*\)\].*/\1/p' | tr ',' '\n' | tr -d '"' >"$DIMG_LAYERS_FILE"
+    DIMG_LAYER_COUNT=$(grep -c . "$DIMG_LAYERS_FILE" 2>/dev/null)
+    if [ -z "$DIMG_LAYER_COUNT" ] || [ "$DIMG_LAYER_COUNT" -lt 1 ]; then
+        log_fail "manifest.json of $dmc_tar lists no layer"
+        return 1
+    fi
+    while IFS= read -r dmc_layer; do
+        if ! grep -Fxq "$dmc_layer" "$dmc_list"; then
+            log_fail "layer $dmc_layer named by manifest.json is not in $dmc_tar"
+            return 1
+        fi
+    done <"$DIMG_LAYERS_FILE"
+    log_info "archive $dmc_tar: config=$dmc_cfg layers=$DIMG_LAYER_COUNT"
+    return 0
+}
+
+# dimg_probe_run <ref>
+# Find how to start a container of <ref> that exits 0 and set DIMG_RUN_ARGS.
+dimg_probe_run() {
+    for dpr_cand in "" "true" "/bin/true" "sh -c true"; do
+        # shellcheck disable=SC2086
+        dimg_run docker run --rm --label "$DIMG_LABEL_KEY=$DIMG_RUN_ID" "$1" $dpr_cand
+        if [ "$DIMG_RC" -eq 0 ]; then
+            DIMG_RUN_ARGS=$dpr_cand
+            log_info "Container command for $1: '${DIMG_RUN_ARGS:-<image default>}'"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# dimg_have_cmd <ref> <command...>
+# Succeed when `docker run --rm <ref> <command...>` exits 0.
+dimg_have_cmd() {
+    dhc_ref=$1
+    shift
+    dimg_run docker run --rm --label "$DIMG_LABEL_KEY=$DIMG_RUN_ID" "$dhc_ref" "$@"
+    [ "$DIMG_RC" -eq 0 ]
+}
+
+# dimg_init_run
+# Create the run id and the work directory.
+dimg_init_run() {
+    DIMG_RUN_ID="$$-$(get_monotonic_ms)"
+    dir_base=${DIMG_TMPDIR:-/var/tmp}
+    [ -d "$dir_base" ] && [ -w "$dir_base" ] || dir_base=${TMPDIR:-/tmp}
+    DIMG_WORK=$(mktemp -d "$dir_base/dil.XXXXXX") || return 1
+    log_info "Run id $DIMG_RUN_ID, work directory $DIMG_WORK, per-command deadline ${DIMG_TIMEOUT}s"
+}
+
+# dimg_require_docker
+# SKIP when the CLI or the daemon is missing, print versions and storage setup.
+dimg_require_docker() {
+    for drd_tool in tar awk grep sed sort tr cut head tail wc mktemp; do
+        if ! command -v "$drd_tool" >/dev/null 2>&1; then
+            test_result_finish FAIL "required utility '$drd_tool' is missing on the DUT"
+        fi
+    done
+    if ! command -v docker >/dev/null 2>&1; then
+        test_result_finish SKIP "docker CLI not found on the DUT, the image lifecycle cannot be exercised"
+    fi
+    dimg_run docker version --format 'client={{.Client.Version}} server={{.Server.Version}} os/arch={{.Server.Os}}/{{.Server.Arch}}'
+    if [ "$DIMG_RC" -ne 0 ]; then
+        test_result_finish SKIP "docker daemon is not reachable (docker version rc=$DIMG_RC), see the output above"
+    fi
+    dimg_run docker info --format 'storage={{.Driver}} root={{.DockerRootDir}} images={{.Images}} containers={{.Containers}}'
+}
+
+# dimg_select_source
+# Choose the local image the scratch images are committed from: --image,
+# the images of --image-tar (loaded when absent) or the first runnable local
+# image. SKIP when there is none. Sets DIMG_SRC, DIMG_SRC_ID, DIMG_RUN_ARGS.
+dimg_select_source() {
+    dss_before="$DIMG_WORK/ids.before"
+    dimg_all_ids "$dss_before" || : >"$dss_before"
+    if [ -n "$DIMG_OPT_TAR" ]; then
+        if [ ! -s "$DIMG_OPT_TAR" ]; then
+            test_result_finish SKIP "image source --image-tar $DIMG_OPT_TAR is missing or empty"
+        fi
+        dimg_run docker load -i "$DIMG_OPT_TAR"
+        if [ "$DIMG_RC" -ne 0 ]; then
+            test_result_finish FAIL "docker load -i $DIMG_OPT_TAR failed with rc=$DIMG_RC"
+        fi
+        dss_ref=$(sed -n 's/^Loaded image: //p' "$DIMG_OUT" | head -n 1 | tr -d '\r ')
+        if [ -z "$dss_ref" ]; then
+            dss_ref=$(sed -n 's/^Loaded image ID: //p' "$DIMG_OUT" | head -n 1 | tr -d '\r ')
+        fi
+        if [ -z "$dss_ref" ]; then
+            test_result_finish FAIL "docker load -i $DIMG_OPT_TAR printed no 'Loaded image' line"
+        fi
+        dss_id=$(dimg_id_of "$dss_ref") || dss_id=""
+        if [ -n "$dss_id" ] && ! grep -Fxq "$dss_id" "$dss_before"; then
+            DIMG_LOADED_SRC=$dss_ref
+        fi
+        DIMG_OPT_IMAGE=$dss_ref
+    fi
+    if [ -n "$DIMG_OPT_IMAGE" ]; then
+        dss_id=$(dimg_id_of "$DIMG_OPT_IMAGE") || dss_id=""
+        if [ -z "$dss_id" ]; then
+            test_result_finish SKIP "image source $DIMG_OPT_IMAGE is not present locally and the board has no network to pull it"
+        fi
+        if ! dimg_probe_run "$DIMG_OPT_IMAGE"; then
+            test_result_finish SKIP "no container command of $DIMG_OPT_IMAGE exits 0 (tried the default, true, /bin/true, sh -c true)"
+        fi
+        DIMG_SRC=$DIMG_OPT_IMAGE
+    else
+        dss_cands="$DIMG_WORK/cands"
+        dimg_refs_file "$dss_cands" || : >"$dss_cands"
+        log_info "Local images considered as the source:"
+        head -n 20 "$dss_cands" | while IFS= read -r dss_l; do
+            log_info "  $dss_l"
+        done
+        dss_tried=0
+        awk -v p="$DIMG_PREFIX/" '$1 !~ /<none>/ && index($1, p) != 1 { print $1 }' "$dss_cands" >"$dss_cands.refs"
+        while IFS= read -r dss_c; do
+            [ "$dss_tried" -lt 5 ] || break
+            dss_tried=$((dss_tried + 1))
+            if dimg_probe_run "$dss_c"; then
+                DIMG_SRC=$dss_c
+                break
+            fi
+        done <"$dss_cands.refs"
+        if [ -z "$DIMG_SRC" ]; then
+            test_result_finish SKIP "no image source: no runnable local image ($dss_tried tried) and no --image or --image-tar given"
+        fi
+    fi
+    DIMG_SRC_ID=$(dimg_id_of "$DIMG_SRC") || DIMG_SRC_ID=""
+    dss_size=$(docker image inspect --format '{{.Size}}' "$DIMG_SRC" 2>/dev/null | head -n 1)
+    dss_avail=$(df -Pk "$DIMG_WORK" 2>/dev/null | awk 'NR == 2 { print $4 }')
+    log_info "Image source: $DIMG_SRC id=$DIMG_SRC_ID size=${dss_size:-?} bytes, loaded for this run: ${DIMG_LOADED_SRC:-no}, free in work dir: ${dss_avail:-?} kB"
+    case "$dss_size:$dss_avail" in
+        *[!0-9:]*|:*|*:) ;;
+        *)
+            if [ $((dss_size * 3 / 1024)) -gt "$dss_avail" ]; then
+                test_result_finish SKIP "work directory $DIMG_WORK has $dss_avail kB free, less than three archives of the $dss_size byte source image"
+            fi
+            ;;
+    esac
+}
+
+# dimg_make_scratch <name>
+# Commit a scratch image dil-test/img:<run>-<name> with its own image ID from
+# a container of the source. Sets DIMG_NEW_TAG and DIMG_NEW_ID. Returns 1 on error.
+dimg_make_scratch() {
+    dms_tag="$DIMG_PREFIX/img:$DIMG_RUN_ID-$1"
+    # shellcheck disable=SC2086
+    dimg_run docker create --label "$DIMG_LABEL_KEY=$DIMG_RUN_ID" "$DIMG_SRC" $DIMG_RUN_ARGS
+    [ "$DIMG_RC" -eq 0 ] || return 1
+    dms_cid=$(grep -E '^[0-9a-f]{64}$' "$DIMG_OUT" | tail -n 1)
+    [ -n "$dms_cid" ] || return 1
+    dimg_run docker commit -c "LABEL $DIMG_LABEL_KEY=$DIMG_RUN_ID" -c "LABEL dil.n=$1" "$dms_cid" "$dms_tag"
+    dms_rc=$DIMG_RC
+    dimg_run docker rm -f "$dms_cid"
+    [ "$dms_rc" -eq 0 ] || return 1
+    DIMG_NEW_TAG=$dms_tag
+    DIMG_NEW_ID=$(dimg_id_of "$dms_tag") || return 1
+    log_info "Scratch image $DIMG_NEW_TAG id=$DIMG_NEW_ID"
+}
+
+# dimg_begin
+# Common start of every suite: work directory, docker prerequisites, source.
+dimg_begin() {
+    dimg_init_run || test_result_finish FAIL "cannot create a work directory"
+    dimg_require_docker
+    dimg_select_source
+    dimg_kernel_begin
+}
+
+# dimg_kernel_begin / dimg_kernel_end
+# Bracket the run: faults in the kernel log written meanwhile, attributed to
+# the storage and container paths, FAIL the suite.
+dimg_kernel_begin() {
+    DIMG_DMESG_LINES=-1
+    if dmesg >"$DIMG_WORK/dmesg.before" 2>/dev/null; then
+        DIMG_DMESG_LINES=$(wc -l <"$DIMG_WORK/dmesg.before" | tr -d ' ')
+    fi
+}
+
+dimg_kernel_end() {
+    [ "${DIMG_KERNEL_CHECKED:-0}" -eq 0 ] || return 0
+    DIMG_KERNEL_CHECKED=1
+    if [ "$DIMG_DMESG_LINES" -lt 0 ] || ! dmesg >"$DIMG_WORK/dmesg.after" 2>/dev/null; then
+        log_warn "kernel log unreadable, the kernel fault check is not part of this verdict"
+        return 0
+    fi
+    dke_n=$(wc -l <"$DIMG_WORK/dmesg.after" | tr -d ' ')
+    if [ "$dke_n" -lt "$DIMG_DMESG_LINES" ]; then
+        log_warn "kernel log wrapped during the run, the kernel fault check is not part of this verdict"
+        return 0
+    fi
+    tail -n "+$((DIMG_DMESG_LINES + 1))" "$DIMG_WORK/dmesg.after" >"$DIMG_WORK/kernel-during.log"
+    mkdir -p "$OUT_DIR"
+    kernel_fault_report "$DIMG_WORK/kernel-during.log" "$DIMG_FAULT_MODULES" "$OUT_DIR" "the docker image path"
+    dke_rc=$?
+    if [ "$dke_rc" -eq 0 ]; then
+        test_result_record FAIL "kernel fault attributed to overlay, filesystem, docker or container code during the run, see the KERNEL-FAULT lines above"
+    elif [ "$dke_rc" -eq 1 ]; then
+        test_result_record PASS "no kernel fault attributed to the image storage path ($dke_n kernel log lines, $((dke_n - DIMG_DMESG_LINES)) new)"
+    fi
+}
+
+dimg_end() {
+    dimg_kernel_end
+}
+
+# dimg_bg_add <pid> / dimg_bg_stop
+# Track background workers so that the exit trap stops them.
+dimg_bg_add() {
+    DIMG_BG_PIDS="$DIMG_BG_PIDS $1"
+}
+
+dimg_bg_stop() {
+    for dbs_p in $DIMG_BG_PIDS; do
+        kill "$dbs_p" 2>/dev/null || true
+        wait "$dbs_p" 2>/dev/null || true
+    done
+    DIMG_BG_PIDS=""
+}
+
+# dimg_cleanup
+# Exit trap: stop workers, remove labelled containers and images and the
+# source image when this run loaded it, delete the work directory. Keeps the
+# exit status. Missing objects count as already clean.
+dimg_cleanup() {
+    dc_status=$?
+    trap - EXIT
+    trap '' HUP INT TERM
+    dimg_bg_stop
+    if ! bounded_timeout_cancel; then
+        dc_status=1
+    elif command -v docker >/dev/null 2>&1 && [ -n "$DIMG_RUN_ID" ]; then
+        dc_f="${DIMG_WORK:-/tmp}/cleanup.list"
+        if run_with_bounded_timeout 60 docker ps -aq --filter "label=$DIMG_LABEL_KEY=$DIMG_RUN_ID" >"$dc_f" 2>/dev/null; then
+            while IFS= read -r dc_c; do
+                [ -n "$dc_c" ] || continue
+                run_with_bounded_timeout 60 docker rm -f "$dc_c" >/dev/null 2>&1 || true
+            done <"$dc_f"
+        fi
+        if run_with_bounded_timeout 60 docker images -q --no-trunc --filter "label=$DIMG_LABEL_KEY=$DIMG_RUN_ID" >"$dc_f" 2>/dev/null; then
+            sort -u "$dc_f" >"$dc_f.ids"
+            while IFS= read -r dc_i; do
+                [ -n "$dc_i" ] || continue
+                run_with_bounded_timeout 60 docker rmi -f "$dc_i" >/dev/null 2>&1 || true
+            done <"$dc_f.ids"
+        fi
+        if [ -n "$DIMG_LOADED_SRC" ]; then
+            run_with_bounded_timeout 60 docker rmi -f "$DIMG_LOADED_SRC" >/dev/null 2>&1 || true
+        fi
+    fi
+    if [ -n "$DIMG_WORK" ]; then
+        rm -rf "$DIMG_WORK"
+    fi
+    if [ "${__RUN_STDOUT_ACTIVE:-0}" -eq 1 ]; then
+        _runner_stdout_cleanup "$dc_status"
+    fi
+    exit "$dc_status"
+}
+
+# dimg_interrupted <signal number>
+# Signal trap: publish a FAIL for an interrupted run.
+dimg_interrupted() {
+    trap '' HUP INT TERM
+    test_result_finish FAIL "interrupted by signal $1"
+}
+
+# dimg_cmd_exists <name>
+# Succeed when the container named <name> exists.
+dimg_container_exists() {
+    run_with_bounded_timeout 30 docker inspect --format '{{.Id}}' "$1" >/dev/null 2>&1
+}
+
+# dimg_median <file>
+# Print the median of the numbers of <file>, empty when none.
+dimg_median() {
+    numeric_min_median_max "$1" | awk '{ print $3 }'
+}
