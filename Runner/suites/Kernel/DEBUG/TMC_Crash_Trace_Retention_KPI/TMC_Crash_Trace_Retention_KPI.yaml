@@ -1,0 +1,25 @@
+metadata:
+  name: TMC_Crash_Trace_Retention_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build KPI of the retained TMC trace device: retained bytes and full-read throughput (KB/s median/min/max over SAMPLES reads after WARMUP). Run in the boot that follows TMC_Crash_Trace_Retention; SKIP when no /dev/crash_tmc_* exists."
+  os:
+    - linux
+  scope:
+    - kpi
+  build_requirement: debug
+  level: kpi
+  area: Kernel/DEBUG
+  requirements:
+    - PR40252
+
+params:
+  SAMPLES: 7 # measured full reads
+  WARMUP: 2 # discarded reads
+  MIN_KBPS: 0 # optional goal for the median read rate, 0 = report only
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TMC_Crash_Trace_Retention_KPI
+    - ./run.sh --samples "${SAMPLES}" --warmup "${WARMUP}" --min-kbps "${MIN_KBPS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TMC_Crash_Trace_Retention_KPI.res || true
