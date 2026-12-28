@@ -36,10 +36,38 @@ fi
 . "$INIT_ENV"
 # shellcheck disable=SC1091
 . "$TOOLS/functestlib.sh"
+# shellcheck disable=SC1091
+. "$TOOLS/lib_dt_identity.sh"
 TESTNAME="DeviceTree_HW_Capability_Validation"
 RES_FILE="$SCRIPT_DIR/$TESTNAME.res"
 
 RESULT_DIR="$SCRIPT_DIR/results/$TESTNAME"
+
+if ! dt_identity_parse_args "$@"; then
+    echo "[ERROR] --expected-compatible and --expected-model need a value, --require-dt-msm-id needs 0 or 1" >&2
+    test_result_init "$TESTNAME" "$RES_FILE" || exit 2
+    echo "[ERROR] Usage: ./run.sh [--area all|identity,boot,cpu-memory,interrupts,fabric,storage,usb,pcie,network,multimedia,remoteproc,security,health] [--expected-compatible STR] [--expected-model STR] [--require-dt-msm-id 0|1] [--list-areas]" >&2
+    test_result_finish "FAIL" "$TESTNAME FAIL: invalid identity option"
+fi
+# Drop the identity options, the area parser knows only --area/--list-areas.
+arg_count=$#
+while [ "$arg_count" -gt 0 ]; do
+    case "$1" in
+        --expected-compatible|--expected-model|--require-dt-msm-id)
+            shift
+            arg_count=$((arg_count - 1))
+            if [ "$arg_count" -gt 0 ]; then
+                shift
+                arg_count=$((arg_count - 1))
+            fi
+            ;;
+        *)
+            set -- "$@" "$1"
+            shift
+            arg_count=$((arg_count - 1))
+            ;;
+    esac
+done
 
 dt_hw_capability_parse_args "$@"
 parse_status=$?
@@ -47,8 +75,9 @@ if [ "$parse_status" -ne 0 ]; then
     if [ "$parse_status" -eq 2 ]; then
         exit 0
     fi
-    echo "[ERROR] Usage: ./run.sh [--area all|identity,boot,cpu-memory,interrupts,fabric,storage,usb,pcie,network,multimedia,remoteproc,security,health] [--list-areas]" >&2
-    exit 2
+    echo "[ERROR] Usage: ./run.sh [--area all|identity,boot,cpu-memory,interrupts,fabric,storage,usb,pcie,network,multimedia,remoteproc,security,health] [--expected-compatible STR] [--expected-model STR] [--require-dt-msm-id 0|1] [--list-areas]" >&2
+    test_result_init "$TESTNAME" "$RES_FILE" || exit 2
+    test_result_finish "FAIL" "$TESTNAME FAIL: invalid option or area"
 fi
 
 test_result_init "$TESTNAME" "$RES_FILE" || exit 1
@@ -76,6 +105,15 @@ log_info "Validation areas: $DTRHC_AREAS"
 
 if ! dt_validate_runtime_hardware_capabilities "$DT_ROOT" "$RESULT_DIR"; then
     test_result_finish "FAIL" "$TESTNAME FAIL: DT capability validation could not complete"
+fi
+
+if dt_hw_capability_area_enabled "identity"; then
+    log_info "Identity expectations: compatible='${DTRHC_EXPECTED_COMPATIBLE:-}' model='${DTRHC_EXPECTED_MODEL:-}' require_dt_msm_id=${DTRHC_REQUIRE_DT_MSM_ID:-0}"
+    # Own summary row, then the summary again so it covers these records.
+    dt_summary_begin_area "$RESULT_DIR" "Identity expectations"
+    dt_identity_validate "$DT_ROOT"
+    dt_summary_end_area
+    dt_summary_print "$RESULT_DIR" || true
 fi
 
 test_result_finish
