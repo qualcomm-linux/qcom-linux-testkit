@@ -1,0 +1,26 @@
+metadata:
+    name: Docker_Image_Lifecycle_Concurrency
+    format: Lava-Test Test Definition 1.0
+    description: "Base image (docker through packagegroup-container when the virtualization distro feature is set); SKIP when docker is absent. Overlapping docker clients on the image store: parallel save of different images, parallel rmi, parallel load, parallel load of one shared archive, container runs together with spare image removal under background file writes, and concurrent rmi of an image held by a container."
+    os:
+        - linux
+    scope:
+        - concurrency
+    level: concurrency
+    area: System
+    requirements:
+        - PR78561
+
+params:
+    IMAGE: ""  # local source image, default the first runnable local image
+    IMAGE_TAR: ""  # docker save archive providing the source image (loaded when absent, removed at the end)
+    CMD_TIMEOUT: "120"  # deadline of every docker command in seconds
+    CLIENTS: "4"  # overlapping clients per phase, 2-8, limited to nproc
+    BG_LOAD: "1"  # background file writer in the mixed phase
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/System/Docker_Image_Lifecycle_Concurrency
+        - ./run.sh ${IMAGE:+--image "${IMAGE}"} ${IMAGE_TAR:+--image-tar "${IMAGE_TAR}"} ${CMD_TIMEOUT:+--cmd-timeout "${CMD_TIMEOUT}"} ${CLIENTS:+--clients "${CLIENTS}"} ${BG_LOAD:+--bg-load "${BG_LOAD}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Docker_Image_Lifecycle_Concurrency.res
