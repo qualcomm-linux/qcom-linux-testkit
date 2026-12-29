@@ -1300,8 +1300,10 @@ def collect_results(api, job, entry):
     lava_cases = [case for suite in observed if suite["suite"] == "lava" for case in suite["cases"]]
     # Reboot suites (lava_pr_prepare.REBOOT_MODES) run an arm phase whose test
     # action may legitimately end in a skipped timeout when the board resets.
+    # A verify phase that arms the next reset of a multi-cycle suite ends the
+    # same way.
     arm_names = {definition["name"] for definition in entry["definitions"]
-                 if definition.get("reboot", {}).get("phase") == "arm"}
+                 if definition.get("reboot", {}).get("phase") == "arm" or definition.get("reboot", {}).get("rearm")}
     arm_positions = reboot_arm_positions(job, arm_names) if arm_names else {}
     job_error = next((str(case_metadata(case).get("error_msg", "")) for case in lava_cases
                       if case["name"] == "job" and case["result"].lower() == "fail"), "")
