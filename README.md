@@ -182,6 +182,23 @@ lists the arm phase as `<test>_Arm`. `STATE_DIR` is a persistent directory
 beside the LAVA test workspace, and selections cannot override `PHASE`,
 `STATE_DIR` or the isolated job.
 
+A suite that installs a published OSTree commit declares
+`testkit: {ostree_commit: {variants: [base, proprietary]}}` (one or both) and
+passes one `OSTREE_COMMIT_BASE` / `OSTREE_COMMIT_PROPRIETARY` param per variant
+in `run.steps`. For each job that runs it, the controller pins the
+`<image>-<machine>.rootfs.ostreecommit.tar.zst` bundle that the flashed image's
+producer run published for the same distro and machine
+(`qcom-multimedia-image` for `base`, `qcom-multimedia-proprietary-image` for
+`proprietary`), checks that it is an archive-mode OSTree repository whose one ref
+names a commit it contains, and stages it unchanged as a rootfs file overlay
+below `/home/testkit-media/ostree`, which the OSTree boot binds from
+`/sysroot`. LAVA fetches it with the same artifact token header as the image,
+and the param receives the staged path. Only `qcom-distro-catchall` profiles
+boot OSTree: on any other distro the suite is excluded with "OSTree suites
+need an OSTree (qcom-distro-catchall) image" in the manifest, and a board
+whose producer job published no bundle is not submitted, with the producer job
+named in the PR comment.
+
 The `distro` selector also accepts performance, debug, catchall, RT,
 next-kernel, 7.3 ES and U-Boot/FIT Yocto profiles. The debug profiles build
 the kernel with `debug.config` and `qcom_debug.config` (for example DCC). meta-qcom
