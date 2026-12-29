@@ -152,23 +152,38 @@ for adsp_node in /dev/fastrpc-adsp-secure /dev/fastrpc-adsp; do
     fi
 done
 [ -n "$adsp_endpoint" ] || test_result_finish SKIP "Image exposes no ADSP FastRPC character endpoint"
-adsp_owner=$(readlink -f "/sys/class/misc/${adsp_endpoint##*/}/device") || adsp_owner=""
+adsp_dt_root=$(dt_runtime_root || true)
 allocator_ready=0
+allocator_error=""
+# adsp_allocator_try <dt-node> <label>
+# Sets allocator_ready for a usable FastRPC allocator and records the first
+# broken one in allocator_error. Returns 0 only for a usable allocator.
+adsp_allocator_try() {
+    aat_result=$(fastrpc_dt_allocator_check "$adsp_dt_root" "$1")
+    aat_rc=$?
+    case "$aat_rc" in
+        0)
+            allocator_ready=1
+            log_info "$2 endpoint=$adsp_endpoint allocator|pool|device=$aat_result"
+            return 0
+            ;;
+        2)
+            [ -n "$allocator_error" ] || allocator_error="$aat_result"
+            log_warn "$aat_result"
+            ;;
+    esac
+    return 1
+}
+# Kernels that parent the misc device show the owning rpmsg device here.
+adsp_owner=$(readlink -f "/sys/class/misc/${adsp_endpoint##*/}/device" 2>/dev/null) || adsp_owner=""
 while [ -n "$adsp_owner" ] && [ "$adsp_owner" != / ]; do
     allocator_node=$(readlink -f "$adsp_owner/of_node" 2>/dev/null || true)
-    if [ -d "$allocator_node" ] && dt_node_enabled "$allocator_node"; then
-        allocator_compat=$(dt_property_text "$allocator_node" compatible 2>/dev/null || true)
-        if printf '%s\n' "$allocator_compat" | grep -Fxq qcom,fastrpc; then
-            if [ -s "$allocator_node/memory-region" ] && [ -s "$allocator_node/qcom,vmids" ]; then
-                allocator_ready=1
-                log_info "ADSP endpoint=$adsp_endpoint enabled allocator=$allocator_node"
-                break
-            fi
-            test_result_finish FAIL "ADSP endpoint allocator lacks memory-region or qcom,vmids"
-        fi
+    if [ -d "$allocator_node" ] && adsp_allocator_try "$allocator_node" "ADSP"; then
+        break
     fi
     adsp_owner=${adsp_owner%/*}
 done
+# Otherwise look for the allocator below the registered ADSP DT nodes.
 if [ "$allocator_ready" -eq 0 ]; then
     allocator_candidates="$OUT_DIR/adsp-allocator-nodes.log"
     : >"$allocator_candidates"
@@ -182,39 +197,32 @@ if [ "$allocator_ready" -eq 0 ]; then
 $adsp_entries
 ADSP_ALLOCATOR_INSTANCES
     while IFS= read -r allocator_node; do
-        dt_node_enabled "$allocator_node" || continue
-        allocator_compat=$(dt_property_text "$allocator_node" compatible 2>/dev/null || true)
-        if printf '%s\n' "$allocator_compat" | grep -Fxq qcom,fastrpc; then
-            if [ -s "$allocator_node/memory-region" ] && [ -s "$allocator_node/qcom,vmids" ]; then
-                allocator_ready=1
-                log_info "Registered ADSP owns enabled allocator=$allocator_node"
-                break
-            fi
-            test_result_finish FAIL "ADSP allocator DT is exposed but lacks memory-region or qcom,vmids"
-        fi
+        adsp_allocator_try "$allocator_node" "Registered ADSP" && break
     done <"$allocator_candidates"
 fi
+# A FastRPC allocator node exists but is broken: report the driver problem.
+[ "$allocator_ready" -eq 1 ] || [ -z "$allocator_error" ] || test_result_finish FAIL "$allocator_error"
 # Older ADSP stacks can expose only their reserved remote heap. Keep that
-# documented fallback only when no owned FastRPC parent was found.
-if [ "$allocator_ready" -eq 0 ]; then
-    adsp_dt_root=$(dt_runtime_root || true)
-    if [ -d "$adsp_dt_root/reserved-memory" ]; then
-        find "$adsp_dt_root/reserved-memory" -type d >"$OUT_DIR/adsp-reserved-nodes.log" || test_result_finish FAIL "Reserved-memory traversal failed"
-        while IFS= read -r adsp_heap; do
-            dt_node_enabled "$adsp_heap" || continue
-            case "${adsp_heap##*/}" in
-                *adsp*rpc*remote*heap*)
-                    if [ -s "$adsp_heap/reg" ]; then
-                        allocator_ready=1
-                        log_info "Legacy ADSP endpoint=$adsp_endpoint reserved heap=$adsp_heap"
-                        break
-                    fi
-                    ;;
-            esac
-        done <"$OUT_DIR/adsp-reserved-nodes.log"
-    fi
+# documented fallback only when no FastRPC allocator node was found. The heap
+# can be a static region (reg) or a dynamically allocated pool (size).
+if [ "$allocator_ready" -eq 0 ] && [ -d "$adsp_dt_root/reserved-memory" ]; then
+    adsp_heaps=$(dt_list_enabled_reserved_memory_nodes "$adsp_dt_root" || true)
+    printf '%s\n' "$adsp_heaps" >"$OUT_DIR/adsp-reserved-nodes.log"
+    while IFS= read -r adsp_heap; do
+        case "${adsp_heap##*/}" in
+            *adsp*rpc*remote*heap*)
+                if dt_reserved_memory_has_allocation "$adsp_heap"; then
+                    allocator_ready=1
+                    log_info "Legacy ADSP endpoint=$adsp_endpoint reserved heap=$adsp_heap"
+                    break
+                fi
+                ;;
+        esac
+    done <<ADSP_HEAPS
+$adsp_heaps
+ADSP_HEAPS
 fi
-[ "$allocator_ready" -eq 1 ] || test_result_finish SKIP "ADSP endpoint has no exposed enabled allocator DT with memory-region and qcom,vmids"
+[ "$allocator_ready" -eq 1 ] || test_result_finish SKIP "ADSP endpoint has no enabled FastRPC allocator DT or reserved remote heap"
 # Attribute kernel error messages to the ADSP only. The generic remoteproc
 # and PAS prefixes also match other DSPs, so a WPSS or CDSP crash failed this
 # test.
