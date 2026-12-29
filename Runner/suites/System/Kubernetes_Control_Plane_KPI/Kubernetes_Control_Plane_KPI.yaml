@@ -21,6 +21,8 @@ params:
   K8S_WAIT_TIMEOUT: "300"
   K8S_INIT_TIMEOUT: "900"
   K8S_IGNORE_PREFLIGHT: null
+  K8S_KUBERNETES_VERSION: null  # default: the upstream release of kubeadm version, distro suffix stripped
+  K8S_PULL_TIMEOUT: "900"
   KPI_SAMPLES: "3"
   KPI_WARMUP: "1"
   KPI_GOAL_INIT_MS: "0"
@@ -33,5 +35,5 @@ run:
   steps:
     - REPO_PATH=$PWD
     - cd Runner/suites/System/Kubernetes_Control_Plane_KPI
-    - ./run.sh ${K8S_POD_CIDR:+--pod-cidr "${K8S_POD_CIDR}"} ${K8S_CRI_SOCKET:+--cri-socket "${K8S_CRI_SOCKET}"} ${KUBE_IMAGE_REPOSITORY:+--image-repository "${KUBE_IMAGE_REPOSITORY}"} ${K8S_IMAGE_TAR:+--image-tar "${K8S_IMAGE_TAR}"} ${K8S_TEST_IMAGE:+--test-image "${K8S_TEST_IMAGE}"} ${K8S_TEST_IMAGE_TAR:+--test-image-tar "${K8S_TEST_IMAGE_TAR}"} ${K8S_WAIT_TIMEOUT:+--wait-timeout "${K8S_WAIT_TIMEOUT}"} ${K8S_INIT_TIMEOUT:+--init-timeout "${K8S_INIT_TIMEOUT}"} ${K8S_IGNORE_PREFLIGHT:+--ignore-preflight "${K8S_IGNORE_PREFLIGHT}"} ${KPI_SAMPLES:+--samples "${KPI_SAMPLES}"} ${KPI_WARMUP:+--warmup "${KPI_WARMUP}"} ${KPI_GOAL_INIT_MS:+--goal-init-ms "${KPI_GOAL_INIT_MS}"} ${KPI_GOAL_COMPONENTS_MS:+--goal-components-ms "${KPI_GOAL_COMPONENTS_MS}"} ${KPI_GOAL_NODE_READY_MS:+--goal-node-ready-ms "${KPI_GOAL_NODE_READY_MS}"} ${KPI_GOAL_POD_MS:+--goal-pod-ms "${KPI_GOAL_POD_MS}"} ${KPI_GOAL_RESET_MS:+--goal-reset-ms "${KPI_GOAL_RESET_MS}"} || true
+    - ./run.sh ${K8S_POD_CIDR:+--pod-cidr "${K8S_POD_CIDR}"} ${K8S_CRI_SOCKET:+--cri-socket "${K8S_CRI_SOCKET}"} ${KUBE_IMAGE_REPOSITORY:+--image-repository "${KUBE_IMAGE_REPOSITORY}"} ${K8S_IMAGE_TAR:+--image-tar "${K8S_IMAGE_TAR}"} ${K8S_TEST_IMAGE:+--test-image "${K8S_TEST_IMAGE}"} ${K8S_TEST_IMAGE_TAR:+--test-image-tar "${K8S_TEST_IMAGE_TAR}"} ${K8S_WAIT_TIMEOUT:+--wait-timeout "${K8S_WAIT_TIMEOUT}"} ${K8S_INIT_TIMEOUT:+--init-timeout "${K8S_INIT_TIMEOUT}"} ${K8S_IGNORE_PREFLIGHT:+--ignore-preflight "${K8S_IGNORE_PREFLIGHT}"} ${K8S_KUBERNETES_VERSION:+--kubernetes-version "${K8S_KUBERNETES_VERSION}"} ${K8S_PULL_TIMEOUT:+--pull-timeout "${K8S_PULL_TIMEOUT}"} ${KPI_SAMPLES:+--samples "${KPI_SAMPLES}"} ${KPI_WARMUP:+--warmup "${KPI_WARMUP}"} ${KPI_GOAL_INIT_MS:+--goal-init-ms "${KPI_GOAL_INIT_MS}"} ${KPI_GOAL_COMPONENTS_MS:+--goal-components-ms "${KPI_GOAL_COMPONENTS_MS}"} ${KPI_GOAL_NODE_READY_MS:+--goal-node-ready-ms "${KPI_GOAL_NODE_READY_MS}"} ${KPI_GOAL_POD_MS:+--goal-pod-ms "${KPI_GOAL_POD_MS}"} ${KPI_GOAL_RESET_MS:+--goal-reset-ms "${KPI_GOAL_RESET_MS}"} || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh Kubernetes_Control_Plane_KPI.res || true

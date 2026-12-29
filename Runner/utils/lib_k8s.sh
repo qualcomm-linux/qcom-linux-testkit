@@ -32,6 +32,13 @@ K8S_CNI_BIN=""
 K8S_NODE_READY_MS=0
 K8S_COMPONENTS_MS=0
 export K8S_NODE_READY_MS K8S_COMPONENTS_MS
+K8S_VERSION=""
+K8S_NET_RC=""
+K8S_LOCAL_IMAGES=""
+K8S_BUILD_SKIP=0
+# Pull errors that mean the registry could not be reached at all.
+# Lines about the local runtime socket (dial unix) never count.
+K8S_UNREACHABLE_RE='dial tcp|no such host|i/o timeout|network is unreachable|TLS handshake timeout|server misbehaving|Temporary failure in name resolution|no route to host'
 
 # k8s_defaults
 # Set the shared option defaults. YAML params map to the same options.
@@ -45,6 +52,8 @@ k8s_defaults() {
     : "${K8S_WAIT_TIMEOUT:=300}"
     : "${K8S_INIT_TIMEOUT:=900}"
     : "${K8S_IGNORE_PREFLIGHT:=}"
+    : "${K8S_KUBERNETES_VERSION:=}"
+    : "${K8S_PULL_TIMEOUT:=900}"
     : "${K8S_OUT_DIR:=${PWD}/results}"
 }
 
@@ -62,6 +71,10 @@ Common options:
   --wait-timeout S         bound for each readiness wait (default 300)
   --init-timeout S         bound for kubeadm init (default 900)
   --ignore-preflight LIST  value for kubeadm --ignore-preflight-errors (default none)
+  --kubernetes-version V   control plane release, used as given (default: the
+                           upstream release of kubeadm version, a distro suffix
+                           such as -15+abc or -15.0 stripped)
+  --pull-timeout S         bound for pulling the control plane images (default 900)
 USAGE
 }
 
@@ -78,6 +91,8 @@ k8s_common_opt() {
         --wait-timeout) K8S_WAIT_TIMEOUT="$2" ;;
         --init-timeout) K8S_INIT_TIMEOUT="$2" ;;
         --ignore-preflight) K8S_IGNORE_PREFLIGHT="$2" ;;
+        --kubernetes-version) K8S_KUBERNETES_VERSION="$2" ;;
+        --pull-timeout) K8S_PULL_TIMEOUT="$2" ;;
         *) return 1 ;;
     esac
     return 0
@@ -86,12 +101,12 @@ k8s_common_opt() {
 # k8s_validate_common
 # Print the first invalid common value and return 1.
 k8s_validate_common() {
-    for kvc_pair in "wait-timeout:$K8S_WAIT_TIMEOUT" "init-timeout:$K8S_INIT_TIMEOUT"; do
+    for kvc_pair in "wait-timeout:$K8S_WAIT_TIMEOUT" "init-timeout:$K8S_INIT_TIMEOUT" "pull-timeout:$K8S_PULL_TIMEOUT"; do
         kvc_name=${kvc_pair%%:*}
         kvc_val=${kvc_pair#*:}
         case "$kvc_val" in
-            ''|*[!0-9]*|0)
-                echo "--$kvc_name must be a positive integer, got '$kvc_val'"
+            ''|*[!0-9]*|0*|??????????*)
+                echo "--$kvc_name must be a positive integer below 10^9 without leading zeros, got '$kvc_val'"
                 return 1
                 ;;
         esac
@@ -103,6 +118,57 @@ k8s_validate_common() {
             return 1
             ;;
     esac
+    if [ -n "$K8S_KUBERNETES_VERSION" ] &&
+       ! printf '%s\n' "$K8S_KUBERNETES_VERSION" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?(\+[0-9A-Za-z.-]+)?'; then
+        echo "--kubernetes-version must look like v1.N.M[-suffix], got '$K8S_KUBERNETES_VERSION'"
+        return 1
+    fi
+    return 0
+}
+
+# k8s_upstream_version <version>
+# Print the upstream release a kubeadm version string maps to: vMAJOR.MINOR.PATCH
+# with an upstream pre-release (-alpha.N, -beta.N, -rc.N) kept and any distro
+# or git suffix (-15+9fe0cc3bae7f7b-dirty, -15.0, .123+sha after a
+# pre-release) dropped. A Yocto build from a
+# git checkout reports such a suffix, which has no tag on the registry.
+k8s_upstream_version() {
+    printf '%s\n' "$1" | sed -n -E 's/^v?([0-9]+\.[0-9]+\.[0-9]+)(-(alpha|beta|rc)\.[0-9]+)?([.+-].*)?$/v\1\2/p' | sed -n '1p' | grep .
+}
+
+# k8s_resolve_version
+# Set K8S_VERSION: --kubernetes-version as given, else the upstream release of
+# the installed kubeadm. Returns 1 with K8S_FAIL_REASON when neither gives a
+# version the registry can have.
+k8s_resolve_version() {
+    if [ -n "$K8S_KUBERNETES_VERSION" ]; then
+        K8S_VERSION=$K8S_KUBERNETES_VERSION
+        log_info "control plane version: $K8S_VERSION (--kubernetes-version, used as given)"
+        return 0
+    fi
+    krv_raw=$(run_with_timeout 30 kubeadm version -o short 2>/dev/null) || krv_raw=""
+    if ! K8S_VERSION=$(k8s_upstream_version "$krv_raw"); then
+        K8S_VERSION=""
+        K8S_FAIL_REASON="cannot derive the control plane version: kubeadm version -o short gave '$krv_raw', no vMAJOR.MINOR.PATCH, and no --kubernetes-version was given"
+        return 1
+    fi
+    # An -alpha.0/-beta.0/-rc.0 tag marks a branch point, never a published
+    # release: a build past vX.Y.Z-rc.0 with Z > 0 is ahead of vX.Y.(Z-1).
+    case "$K8S_VERSION" in
+        *-alpha.0|*-beta.0|*-rc.0)
+            krv_base=${K8S_VERSION%%-*}
+            krv_patch=${krv_base##*.}
+            if [ "$krv_patch" -gt 0 ]; then
+                K8S_VERSION="${krv_base%.*}.$((krv_patch - 1))"
+                log_info "kubeadm '$krv_raw' is past an unpublished ${krv_base}-*.0 tag, using the previous release $K8S_VERSION"
+            else
+                K8S_FAIL_REASON="kubeadm reports a development version '$krv_raw' ($K8S_VERSION): the registry publishes no images for it and no earlier release can be derived, pass --kubernetes-version"
+                K8S_VERSION=""
+                return 1
+            fi
+            ;;
+    esac
+    log_info "control plane version: $K8S_VERSION (kubeadm version -o short '$krv_raw', distro suffix stripped)"
     return 0
 }
 
@@ -193,6 +259,7 @@ k8s_import_tar() {
 # Decide whether the suite can run. Returns 0 to run, 1 with K8S_SKIP_REASON.
 k8s_preflight() {
     K8S_SKIP_REASON=""
+    K8S_FAIL_REASON=""
     if [ "$(id -u 2>/dev/null)" != 0 ]; then
         K8S_SKIP_REASON="not root (uid $(id -u 2>/dev/null)), kubeadm needs root"
         return 1
@@ -233,32 +300,320 @@ k8s_preflight() {
             return 1
         fi
     fi
-    if ! k8s_images_ready; then
-        return 1
-    fi
-    if ! k8s_image_present "$K8S_TEST_IMAGE"; then
-        K8S_SKIP_REASON="test image $K8S_TEST_IMAGE is not in the runtime and no --test-image-tar provided it"
-        return 1
-    fi
     if ! k8s_cni_available; then
         return 1
+    fi
+    k8s_images_ready
+    kpf_rc=$?
+    if [ "$kpf_rc" -ne 0 ]; then
+        return "$kpf_rc"
+    fi
+    if ! k8s_image_present "$K8S_TEST_IMAGE"; then
+        log_info "test image $K8S_TEST_IMAGE is not in the runtime, building one from the DUT busybox"
+        if ! k8s_build_test_image; then
+            if [ "$K8S_BUILD_SKIP" = 1 ]; then
+                K8S_SKIP_REASON="test image $K8S_TEST_IMAGE is not in the runtime, no --test-image-tar provided it, and it cannot be built locally: $K8S_BUILD_WHY"
+                return 1
+            fi
+            K8S_FAIL_REASON="test image $K8S_TEST_IMAGE is not in the runtime and the local busybox image build failed: $K8S_BUILD_WHY"
+            return 2
+        fi
     fi
     return 0
 }
 
-# k8s_images_ready
-# Every image of kubeadm config images list is present, pulled from
-# --image-repository when given, else K8S_SKIP_REASON names what is missing.
-k8s_images_ready() {
-    kir_args=""
-    if [ -n "$K8S_IMAGE_REPOSITORY" ]; then
-        kir_args="--image-repository $K8S_IMAGE_REPOSITORY"
+# k8s_preflight_finish
+# k8s_preflight, finishing the suite with SKIP (K8S_SKIP_REASON) or FAIL
+# (K8S_FAIL_REASON) when it cannot run.
+k8s_preflight_finish() {
+    k8s_preflight
+    kpff_rc=$?
+    case "$kpff_rc" in
+        0) return 0 ;;
+        2) test_result_finish FAIL "$K8S_FAIL_REASON" ;;
+        *) test_result_finish SKIP "$K8S_SKIP_REASON" ;;
+    esac
+}
+
+# k8s_stage_file <root> <path>
+# Copy one DUT file to the same path under <root>; a symlink path becomes a
+# symlink to its real file, which is copied once.
+k8s_stage_file() {
+    ksf_real=$(readlink -f "$2" 2>/dev/null) || ksf_real=$2
+    if [ ! -e "$1$ksf_real" ]; then
+        mkdir -p "$1$(dirname "$ksf_real")" && cp -L "$ksf_real" "$1$ksf_real" || return 1
     fi
-    # shellcheck disable=SC2086
-    kir_list=$(run_with_timeout 60 kubeadm config images list $kir_args 2>/dev/null) || kir_list=""
-    if [ -z "$kir_list" ]; then
-        K8S_SKIP_REASON="kubeadm config images list printed nothing, control plane images unknown"
+    if [ "$ksf_real" != "$2" ] && [ ! -e "$1$2" ] && [ ! -L "$1$2" ]; then
+        mkdir -p "$1$(dirname "$2")" && ln -s "$ksf_real" "$1$2" || return 1
+    fi
+    return 0
+}
+
+# k8s_busybox_rootfs <dir>
+# Stage the DUT busybox with the shared objects the loader resolves for it,
+# under the names it looks up (ldd, else the dynamic loader's --list, else
+# the files a running busybox maps), plus its applet links. The rootfs is
+# checked by running its /bin/sh under chroot. Returns 1 with K8S_BUILD_WHY.
+k8s_busybox_rootfs() {
+    kbr_bb=""
+    for kbr_c in busybox busybox.nosuid; do
+        kbr_bb=$(command -v "$kbr_c" 2>/dev/null) && break
+        kbr_bb=""
+    done
+    if [ -z "$kbr_bb" ]; then
+        K8S_BUILD_WHY="no busybox on the DUT"
+        K8S_BUILD_SKIP=1
         return 1
+    fi
+    kbr_bb=$(readlink -f "$kbr_bb" 2>/dev/null || printf '%s\n' "$kbr_bb")
+    if ! mkdir -p "$1/bin" "$1/tmp" "$1/etc" || ! cp -L "$kbr_bb" "$1/bin/busybox"; then
+        K8S_BUILD_WHY="cannot stage $kbr_bb in $1"
+        return 1
+    fi
+    chmod 1777 "$1/tmp"
+    # The files a running busybox maps: real paths, and the loader to ask.
+    # A busybox shell that stops itself stays mapped until it is killed.
+    "$kbr_bb" sh -c 'kill -STOP $$' </dev/null >/dev/null 2>&1 &
+    kbr_pid=$!
+    kbr_maps=""
+    kbr_try=0
+    while [ -z "$kbr_maps" ] && [ "$kbr_try" -lt 20 ]; do
+        # Before the exec the child still maps the calling shell.
+        kbr_raw=$(awk 'substr($6, 1, 1) == "/" { print $6 }' "/proc/$kbr_pid/maps" 2>/dev/null | sort -u)
+        if printf '%s\n' "$kbr_raw" | grep -q -x -F "$kbr_bb"; then
+            kbr_maps=$(printf '%s\n' "$kbr_raw" | grep -v -x -F "$kbr_bb")
+            [ -n "$kbr_maps" ] || kbr_maps=" "
+        fi
+        kbr_try=$((kbr_try + 1))
+        [ -n "$kbr_maps" ] || sleep 0.1
+    done
+    kill -KILL "$kbr_pid" 2>/dev/null
+    wait "$kbr_pid" 2>/dev/null
+    kbr_how="mapped files"
+    kbr_list=""
+    if command -v ldd >/dev/null 2>&1; then
+        kbr_list=$(ldd "$kbr_bb" 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if (substr($i, 1, 1) == "/") print $i }')
+        [ -n "$kbr_list" ] && kbr_how="ldd"
+    fi
+    if [ -z "$kbr_list" ]; then
+        for kbr_l in $kbr_maps; do
+            case "${kbr_l##*/}" in
+                ld-*.so*)
+                    kbr_list=$("$kbr_l" --list "$kbr_bb" 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if (substr($i, 1, 1) == "/") print $i }')
+                    [ -n "$kbr_list" ] && kbr_how="$kbr_l --list"
+                    ;;
+            esac
+        done
+    fi
+    kbr_staged=""
+    for kbr_l in $(printf '%s\n%s\n' "$kbr_list" "$kbr_maps" | sort -u); do
+        [ -f "$kbr_l" ] || continue
+        case "$kbr_l" in
+            */locale/locale-archive) continue ;;
+        esac
+        if ! k8s_stage_file "$1" "$kbr_l"; then
+            K8S_BUILD_WHY="cannot copy $kbr_l into the image rootfs"
+            return 1
+        fi
+        kbr_staged="$kbr_staged $kbr_l"
+    done
+    for kbr_a in $("$kbr_bb" --list 2>/dev/null); do
+        [ "$kbr_a" = busybox ] || ln -sf busybox "$1/bin/$kbr_a"
+    done
+    [ -e "$1/bin/sh" ] || ln -sf busybox "$1/bin/sh"
+    log_info "local image rootfs: $kbr_bb, libraries from $kbr_how:${kbr_staged:- none (static busybox)}"
+    if command -v chroot >/dev/null 2>&1; then
+        kbr_out=$(run_with_timeout 20 chroot "$1" /bin/sh -c 'echo rootfs-ok' 2>&1 </dev/null)
+        if [ "$kbr_out" != rootfs-ok ]; then
+            K8S_BUILD_WHY="the staged busybox does not run in its rootfs (chroot $1 /bin/sh: $(printf '%s' "$kbr_out" | sed -n '1p'))"
+            return 1
+        fi
+        log_info "local image rootfs verified: chroot /bin/sh runs"
+    fi
+    return 0
+}
+
+# k8s_build_test_image
+# Import a docker-archive image holding the DUT busybox into the k8s.io
+# namespace under K8S_TEST_IMAGE (pods use imagePullPolicy Never), no registry
+# needed. The image is removed again by k8s_local_images_remove; the staged
+# files are removed on every return, import.log stays. Returns 1 with
+# K8S_BUILD_WHY, and K8S_BUILD_SKIP=1 when a capability is missing (no
+# containerd socket, busybox, ctr, tar or sha256sum, a digest reference)
+# rather than a step failing.
+k8s_build_test_image() {
+    K8S_BUILD_WHY=""
+    K8S_BUILD_SKIP=0
+    kbt_dir="$K8S_OUT_DIR/test-image"
+    k8s_build_test_image_steps
+    kbt_rc=$?
+    rm -rf "${kbt_dir:?}/rootfs" "${kbt_dir:?}/archive" "${kbt_dir:?}/image.tar"
+    return "$kbt_rc"
+}
+
+k8s_build_test_image_steps() {
+    case "$K8S_SOCK" in
+        *containerd*) ;;
+        *)
+            K8S_BUILD_WHY="the runtime socket $K8S_SOCK is not containerd, a local image cannot be imported with ctr"
+            K8S_BUILD_SKIP=1
+            return 1
+            ;;
+    esac
+    case "$K8S_TEST_IMAGE" in
+        *@*)
+            K8S_BUILD_WHY="$K8S_TEST_IMAGE is a digest reference, a local build cannot produce it (preload it with --test-image-tar)"
+            K8S_BUILD_SKIP=1
+            return 1
+            ;;
+    esac
+    if ! command -v ctr >/dev/null 2>&1; then
+        K8S_BUILD_WHY="ctr (containerd client) not found"
+        K8S_BUILD_SKIP=1
+        return 1
+    fi
+    for kbt_t in tar sha256sum; do
+        if ! command -v "$kbt_t" >/dev/null 2>&1; then
+            K8S_BUILD_WHY="$kbt_t not found"
+            K8S_BUILD_SKIP=1
+            return 1
+        fi
+    done
+    rm -rf "$kbt_dir"
+    mkdir -p "$kbt_dir/archive" || { K8S_BUILD_WHY="cannot create $kbt_dir"; return 1; }
+    k8s_busybox_rootfs "$kbt_dir/rootfs" || return 1
+    tar -C "$kbt_dir/rootfs" -cf "$kbt_dir/archive/layer.tar" . || { K8S_BUILD_WHY="tar of the rootfs failed"; return 1; }
+    kbt_ld=$(sha256sum "$kbt_dir/archive/layer.tar" | awk '{print $1}')
+    case "$(uname -m)" in
+        aarch64|arm64) kbt_arch=arm64 ;;
+        x86_64) kbt_arch=amd64 ;;
+        armv7*|armv6*|arm) kbt_arch=arm ;;
+        *) kbt_arch=$(uname -m) ;;
+    esac
+    printf '{"architecture":"%s","os":"linux","config":{"Env":["PATH=/bin:/usr/bin:/sbin:/usr/sbin"],"Cmd":["/bin/sh"]},"rootfs":{"type":"layers","diff_ids":["sha256:%s"]}}' \
+        "$kbt_arch" "$kbt_ld" >"$kbt_dir/archive/config.json"
+    kbt_cd=$(sha256sum "$kbt_dir/archive/config.json" | awk '{print $1}')
+    mv "$kbt_dir/archive/config.json" "$kbt_dir/archive/$kbt_cd.json"
+    # Normalise like the CRI does: a first component with a dot, a port or
+    # localhost is a registry, else docker.io (library/ for one component).
+    kbt_ref=$K8S_TEST_IMAGE
+    case "$kbt_ref" in
+        */*)
+            case "${kbt_ref%%/*}" in
+                *.*|*:*|localhost) ;;
+                *) kbt_ref="docker.io/$kbt_ref" ;;
+            esac
+            ;;
+        *) kbt_ref="docker.io/library/$kbt_ref" ;;
+    esac
+    case "${kbt_ref##*/}" in
+        *:*) ;;
+        *) kbt_ref="$kbt_ref:latest" ;;
+    esac
+    printf '[{"Config":"%s.json","RepoTags":["%s"],"Layers":["layer.tar"]}]' "$kbt_cd" "$kbt_ref" >"$kbt_dir/archive/manifest.json"
+    tar -C "$kbt_dir/archive" -cf "$kbt_dir/image.tar" manifest.json "$kbt_cd.json" layer.tar || { K8S_BUILD_WHY="tar of the image archive failed"; return 1; }
+    log_info "cmd: ctr --address $K8S_SOCK -n k8s.io images import $kbt_dir/image.tar ($kbt_ref, layer sha256:$kbt_ld)"
+    K8S_IMG_CACHE_OK=0
+    # Recorded first, so an interrupted import is removed on exit too.
+    K8S_LOCAL_IMAGES="$K8S_LOCAL_IMAGES $kbt_ref"
+    if ! run_with_timeout 300 ctr --address "$K8S_SOCK" -n k8s.io images import "$kbt_dir/image.tar" >"$kbt_dir/import.log" 2>&1; then
+        sed -n '1,10p' "$kbt_dir/import.log"
+        K8S_BUILD_WHY="ctr images import failed: $(sed -n '1p' "$kbt_dir/import.log")"
+        return 1
+    fi
+    if ! k8s_image_present "$K8S_TEST_IMAGE"; then
+        K8S_BUILD_WHY="ctr import returned 0 but $K8S_TEST_IMAGE is still not listed by the runtime"
+        return 1
+    fi
+    log_info "test image $kbt_ref built from the DUT busybox and imported"
+    return 0
+}
+
+# k8s_local_images_remove
+# Remove the images k8s_build_test_image imported. Call once on exit.
+k8s_local_images_remove() {
+    if [ -n "${K8S_OUT_DIR:-}" ]; then
+        rm -rf "$K8S_OUT_DIR/test-image/rootfs" "$K8S_OUT_DIR/test-image/archive" "$K8S_OUT_DIR/test-image/image.tar"
+    fi
+    for klr_r in $K8S_LOCAL_IMAGES; do
+        if run_with_timeout 60 ctr --address "$K8S_SOCK" -n k8s.io images rm "$klr_r" >/dev/null 2>&1; then
+            log_info "removed local image $klr_r"
+        else
+            log_warn "could not remove local image $klr_r"
+        fi
+    done
+    K8S_LOCAL_IMAGES=""
+}
+
+# k8s_network_probe
+# Print the uplink and reachability (functestlib check_network_status) once
+# and keep its status in K8S_NET_RC: 0 reachable, 2 IPv4 uplink but the probe
+# host did not answer, 1 no usable uplink.
+k8s_network_probe() {
+    if [ -n "$K8S_NET_RC" ]; then
+        return "$K8S_NET_RC"
+    fi
+    check_network_status
+    K8S_NET_RC=$?
+    return "$K8S_NET_RC"
+}
+
+# k8s_shipped_binaries
+# One line naming which control plane binaries the image ships (kubernetes-misc
+# installs the kubernetes build output; etcd is not part of it).
+k8s_shipped_binaries() {
+    ksb_have=""
+    ksb_miss=""
+    for ksb_b in kube-apiserver kube-controller-manager kube-scheduler kube-proxy etcd; do
+        if command -v "$ksb_b" >/dev/null 2>&1; then
+            ksb_have="$ksb_have $ksb_b"
+        else
+            ksb_miss="$ksb_miss $ksb_b"
+        fi
+    done
+    printf 'binaries on the image:%s; absent:%s\n' "${ksb_have:- none}" "${ksb_miss:- none}"
+}
+
+# k8s_default_preload_present
+# A preload tagged with the version kubeadm lists by default (its own build
+# version) is used as it is: returns 0 with K8S_VERSION cleared (no
+# --kubernetes-version) when every image of the unpinned list is present.
+k8s_default_preload_present() {
+    kdp_list=$(run_with_timeout 60 kubeadm config images list ${K8S_IMAGE_REPOSITORY:+--image-repository "$K8S_IMAGE_REPOSITORY"} 2>/dev/null) || kdp_list=""
+    [ -n "$kdp_list" ] || return 1
+    for kdp_i in $kdp_list; do
+        k8s_image_present "$kdp_i" || return 1
+    done
+    log_info "every image of the unpinned kubeadm list is present ($(printf '%s' "$kdp_list" | tr '\n' ' ')), using kubeadm's default version"
+    K8S_VERSION=""
+    return 0
+}
+
+# k8s_images_ready
+# Every image of kubeadm config images list (for K8S_VERSION) is present in
+# the runtime, else pulled: from --image-repository when given, else from the
+# default registry when the network probe finds an uplink. Returns 0 ready;
+# 1 with K8S_SKIP_REASON only when there is no network and no preload; 2 with
+# K8S_FAIL_REASON when a pull or the image list fails.
+k8s_images_ready() {
+    if ! k8s_resolve_version; then
+        if [ -z "$K8S_KUBERNETES_VERSION" ] && k8s_default_preload_present; then
+            return 0
+        fi
+        return 2
+    fi
+    kir_args="--kubernetes-version $K8S_VERSION"
+    if [ -n "$K8S_IMAGE_REPOSITORY" ]; then
+        kir_args="$kir_args --image-repository $K8S_IMAGE_REPOSITORY"
+    fi
+    mkdir -p "$K8S_OUT_DIR"
+    log_info "cmd: kubeadm config images list $kir_args"
+    # shellcheck disable=SC2086
+    kir_list=$(run_with_timeout 60 kubeadm config images list $kir_args 2>"$K8S_OUT_DIR/images-list.err") || kir_list=""
+    if [ -z "$kir_list" ]; then
+        sed -n '1,10p' "$K8S_OUT_DIR/images-list.err"
+        K8S_FAIL_REASON="kubeadm config images list $kir_args printed nothing: $(sed -n '1p' "$K8S_OUT_DIR/images-list.err")"
+        return 2
     fi
     kir_missing=""
     for kir_i in $kir_list; do
@@ -271,20 +626,42 @@ k8s_images_ready() {
     if [ -z "$kir_missing" ]; then
         return 0
     fi
-    if [ -z "$K8S_IMAGE_REPOSITORY" ]; then
-        K8S_SKIP_REASON="control plane images missing and no preload tar or repository given:$kir_missing"
+    if [ -z "$K8S_KUBERNETES_VERSION" ] && k8s_default_preload_present; then
+        return 0
+    fi
+    log_info "control plane images missing from the runtime:$kir_missing"
+    if [ -n "$K8S_IMAGE_TAR" ]; then
+        kir_pre="the preload $K8S_IMAGE_TAR does not hold them"
+    else
+        kir_pre="no preload (--image-tar)"
+    fi
+    k8s_network_probe
+    kir_net=$?
+    if [ -z "$K8S_IMAGE_REPOSITORY" ] && [ "$kir_net" -eq 1 ]; then
+        K8S_SKIP_REASON="no network uplink (check_network_status: no connected interface with a usable IPv4 address), $kir_pre and no --image-repository: the image ships no control plane container images ($(k8s_shipped_binaries)), kubeadm must pull$kir_missing"
         return 1
     fi
-    mkdir -p "$K8S_OUT_DIR"
+    kir_src=${K8S_IMAGE_REPOSITORY:-the default registry}
     K8S_IMG_CACHE_OK=0
-    log_info "cmd: kubeadm config images pull $kir_args --cri-socket unix://$K8S_SOCK"
+    log_info "cmd: kubeadm config images pull $kir_args --cri-socket unix://$K8S_SOCK (from $kir_src, timeout ${K8S_PULL_TIMEOUT}s, network probe status $kir_net)"
+    kir_t0=$(get_monotonic_ms)
     # shellcheck disable=SC2086
-    if ! run_with_timeout 600 kubeadm config images pull $kir_args --cri-socket "unix://$K8S_SOCK" >"$K8S_OUT_DIR/images-pull.log" 2>&1; then
-        tail -n 20 "$K8S_OUT_DIR/images-pull.log"
-        K8S_SKIP_REASON="control plane images unreachable at $K8S_IMAGE_REPOSITORY and no preload tar, missing:$kir_missing"
+    run_with_timeout "$K8S_PULL_TIMEOUT" kubeadm config images pull $kir_args --cri-socket "unix://$K8S_SOCK" >"$K8S_OUT_DIR/images-pull.log" 2>&1
+    kir_rc=$?
+    kir_ms=$(($(get_monotonic_ms) - kir_t0))
+    if [ "$kir_rc" -eq 0 ]; then
+        log_info "control plane images pulled from $kir_src in ${kir_ms}ms:"
+        sed -n '1,20p' "$K8S_OUT_DIR/images-pull.log"
+        return 0
+    fi
+    log_info "kubeadm config images pull exited $kir_rc after ${kir_ms}ms, log tail:"
+    tail -n 20 "$K8S_OUT_DIR/images-pull.log"
+    if [ "$kir_net" -ne 0 ] && grep -v 'dial unix' "$K8S_OUT_DIR/images-pull.log" | grep -Eq "$K8S_UNREACHABLE_RE"; then
+        K8S_SKIP_REASON="no network: the reachability probe failed (status $kir_net) and $kir_src did not answer either ($(grep -v 'dial unix' "$K8S_OUT_DIR/images-pull.log" | grep -Eo "$K8S_UNREACHABLE_RE" | sed -n '1p')), and $kir_pre: the image ships no control plane container images ($(k8s_shipped_binaries))"
         return 1
     fi
-    return 0
+    K8S_FAIL_REASON="kubeadm config images pull from $kir_src failed (exit $kir_rc after ${kir_ms}ms, network probe status $kir_net): $(grep -v '^[[:space:]]*$' "$K8S_OUT_DIR/images-pull.log" | tail -n 1 | cut -c1-240)"
+    return 2
 }
 
 # k8s_cni_available
@@ -476,6 +853,9 @@ k8s_bringup() {
         return 1
     fi
     kbu_args="--pod-network-cidr=$K8S_POD_CIDR --cri-socket=unix://$K8S_SOCK"
+    if [ -n "$K8S_VERSION" ]; then
+        kbu_args="$kbu_args --kubernetes-version=$K8S_VERSION"
+    fi
     if [ -n "$K8S_IMAGE_REPOSITORY" ]; then
         kbu_args="$kbu_args --image-repository=$K8S_IMAGE_REPOSITORY"
     fi

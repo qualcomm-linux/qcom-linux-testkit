@@ -6,8 +6,9 @@ Durations are measured on the monotonic clock. Thresholds are optional parameter
 
 ## Standalone usage
 
-Run as root on the container orchestration image, without LAVA or a network
-(the control plane images and the test image must be preloaded or supplied as tars):
+Run as root on the container orchestration image, without LAVA. The control
+plane images come from the runtime, `--image-tar`, `--image-repository` or the
+default registry (network needed); the test image is built from the DUT busybox:
 
 ```sh
 cd Runner/suites/System/Kubernetes_Control_Plane_KPI
@@ -42,14 +43,48 @@ configuration it extends.
 The suite is meaningful only on the container orchestration image
 (`build_requirement` container-orchestration). LAVA dispatches it there.
 
+## Control plane images
+
+The image ships the Kubernetes binaries but no control plane container images.
+`meta-virtualization` `recipes-containers/kubernetes/kubernetes_git.bb` builds
+`make cross` (release-1.38 branch, `PV = "1.37.0+git"`) and packages `kubeadm`,
+`kubelet`, `kubectl` and, in `kubernetes-misc` (`FILES:${PN}-misc = "${bindir}"`),
+the remaining server binaries; it installs no image tarball, and no etcd recipe
+exists in the layer. `kubeadm init` therefore pulls `kube-apiserver`,
+`kube-controller-manager`, `kube-scheduler`, `kube-proxy`, `coredns`, `pause`
+and `etcd` from `registry.k8s.io` into containerd (`packagegroup-containerd`,
+the CRI on this image).
+
+A Yocto build from git reports `kubeadm version` `v1.37.0-15+<sha>-dirty`, which
+kubeadm turns into image tags such as `v1.37.0-15.0` that the registry does not
+have. The suite passes `--kubernetes-version` with the upstream release
+(`v1.37.0`, the `-N+sha`/`-N.N` suffix stripped; `--kubernetes-version`
+overrides it) to `kubeadm config images list/pull` and `kubeadm init`. The
+suffix counts commits after the `v1.37.0` tag, so the kubelet and the control
+plane share the 1.37 minor. A build past an unpublished `-rc.0`/`-beta.0`/
+`-alpha.0` tag maps to the previous patch release; a preload tagged with
+kubeadm's own default version is used as it is.
+
+Images present in the runtime (or imported from `--image-tar`) are used as
+they are. Missing images are pulled from `--image-repository` when given, else
+from the default registry when `check_network_status` finds an uplink. The test
+pod image is built on the DUT from its busybox (docker-archive imported with
+`ctr -n k8s.io images import`, removed on exit) when the runtime does not have
+it, so no registry is needed for it.
+
 ## SKIP conditions
 
 Every SKIP prints its exact reason: not root, `kubeadm`, `kubelet` or `kubectl`
 missing, no containerd or CRI-O socket, a control plane already present on the
-DUT (never torn down), control plane images neither preloaded (`--image-tar`,
-runtime cache) nor reachable at `--image-repository` / `KUBE_IMAGE_REPOSITORY`,
-the test image absent (`--test-image-tar`), no CNI config and no `bridge` and
-`host-local` plugins.
+DUT (never torn down), no CNI config and no `bridge` and `host-local` plugins,
+or control plane images missing with no network and no preload: no uplink with
+an IPv4 address (or an uplink where neither the reachability probe nor the
+registry answers), no `--image-tar` and no `--image-repository`. That SKIP
+prints the network probe, the missing images and the binaries the image ships.
+
+FAIL instead: a pull that fails with the network up (the pull log tail is
+printed), an unparsable `kubeadm version` without `--kubernetes-version`, or a
+test image that cannot be built and imported.
 
 ## Host changes and restore
 
@@ -65,4 +100,6 @@ it was stopped before. The DUT keeps no control plane afterwards.
 
 `--pod-cidr`, `--cri-socket`, `--image-repository` (env `KUBE_IMAGE_REPOSITORY`),
 `--image-tar`, `--test-image`, `--test-image-tar`, `--wait-timeout`,
-`--init-timeout`, `--ignore-preflight`. A bad option publishes FAIL in the `.res`.
+`--init-timeout`, `--ignore-preflight`, `--kubernetes-version`
+(`K8S_KUBERNETES_VERSION`, used as given), `--pull-timeout`
+(`K8S_PULL_TIMEOUT`, default 900). A bad option publishes FAIL in the `.res`.

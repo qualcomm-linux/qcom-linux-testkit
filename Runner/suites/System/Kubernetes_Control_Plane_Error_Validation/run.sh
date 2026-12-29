@@ -68,6 +68,7 @@ on_exit() {
     if [ "$K8S_TOUCHED" = 1 ]; then
         k8s_teardown || log_warn "exit teardown: $K8S_FAIL_REASON"
     fi
+    k8s_local_images_remove
     if [ "${TEST_RESULT_FINALIZED:-0}" != 1 ]; then
         test_result_finalize FAIL "run ended before a verdict (exit status $on_exit_status, interrupted or aborted)" || true
     fi
@@ -112,18 +113,16 @@ mkdir -p "$K8S_OUT_DIR" || bad_option "cannot create $K8S_OUT_DIR"
 
 log_info "Starting Kubernetes_Control_Plane_Error_Validation on $(uname -n) kernel $(uname -r)"
 log_info "kubeadm: $(kubeadm version -o short 2>/dev/null || echo unavailable), kubectl: $(kubectl version --client 2>/dev/null | head -n 1 || echo unavailable)"
-log_info "selection: pod_cidr=$K8S_POD_CIDR cri_socket=${K8S_CRI_SOCKET:-auto} image_repository=${K8S_IMAGE_REPOSITORY:-none} image_tar=${K8S_IMAGE_TAR:-none} test_image=$K8S_TEST_IMAGE wait_timeout=${K8S_WAIT_TIMEOUT}s init_timeout=${K8S_INIT_TIMEOUT}s"
+log_info "selection: pod_cidr=$K8S_POD_CIDR cri_socket=${K8S_CRI_SOCKET:-auto} image_repository=${K8S_IMAGE_REPOSITORY:-none} image_tar=${K8S_IMAGE_TAR:-none} test_image=$K8S_TEST_IMAGE wait_timeout=${K8S_WAIT_TIMEOUT}s init_timeout=${K8S_INIT_TIMEOUT}s pull_timeout=${K8S_PULL_TIMEOUT}s kubernetes_version=${K8S_KUBERNETES_VERSION:-from kubeadm}"
 
 
-if ! k8s_preflight; then
-    test_result_finish SKIP "$K8S_SKIP_REASON"
-fi
+k8s_preflight_finish
 k8s_clock_prepare
 k8s_fault_begin
 
 bad_out="$K8S_OUT_DIR/dryrun-badcidr.log"
-log_info "cmd: kubeadm init --dry-run --pod-network-cidr=not-a-cidr --cri-socket=unix://$K8S_SOCK"
-run_with_timeout 120 kubeadm init --dry-run --pod-network-cidr=not-a-cidr --cri-socket="unix://$K8S_SOCK" >"$bad_out" 2>&1
+log_info "cmd: kubeadm init --dry-run ${K8S_VERSION:+--kubernetes-version=$K8S_VERSION} --pod-network-cidr=not-a-cidr --cri-socket=unix://$K8S_SOCK"
+run_with_timeout 120 kubeadm init --dry-run ${K8S_VERSION:+--kubernetes-version="$K8S_VERSION"} --pod-network-cidr=not-a-cidr --cri-socket="unix://$K8S_SOCK" >"$bad_out" 2>&1
 rc=$?
 tail -n 6 "$bad_out"
 if [ "$rc" -ne 0 ] && grep -q -i -E 'podSubnet|pod-network|CIDR|invalid' "$bad_out"; then
@@ -138,8 +137,8 @@ else
 fi
 
 bad_out="$K8S_OUT_DIR/dryrun-badsocket.log"
-log_info "cmd: kubeadm init --dry-run --cri-socket=unix:///run/testkit-none.sock"
-run_with_timeout 120 kubeadm init --dry-run --cri-socket=unix:///run/testkit-none.sock >"$bad_out" 2>&1
+log_info "cmd: kubeadm init --dry-run ${K8S_VERSION:+--kubernetes-version=$K8S_VERSION} --cri-socket=unix:///run/testkit-none.sock"
+run_with_timeout 120 kubeadm init --dry-run ${K8S_VERSION:+--kubernetes-version="$K8S_VERSION"} --cri-socket=unix:///run/testkit-none.sock >"$bad_out" 2>&1
 rc=$?
 tail -n 6 "$bad_out"
 if [ "$rc" -ne 0 ]; then
