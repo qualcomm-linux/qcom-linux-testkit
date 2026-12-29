@@ -173,10 +173,10 @@ class RevisionTests(OfflineTest):
                 if mode == "merged":
                     previous.update(pins)
                 gh = Mock()
-                gh.get.side_effect = [pull_request(), {"workflow_runs": []}, {"status": "identical"},
+                gh.get.side_effect = [pull_request(), {"status": "identical"},
                                       {"object": {"sha": BASE}}, {"parents": [{"sha": BASE}, {"sha": HEAD}]}]
-                if previous:
-                    gh.get.side_effect = [item for item in gh.get.side_effect if "workflow_runs" not in item]
+                # No other run waits on or holds a queue.
+                gh.pages.return_value = []
                 with patch.object(controller, "github", return_value=gh), \
                         patch.object(controller, "previous_request", return_value=previous), \
                         patch.object(controller, "update_validation_status"):
@@ -191,12 +191,54 @@ class RevisionTests(OfflineTest):
                     self.assertEqual({key: saved[key] for key in pins}, pins)
 
 
+class FakeRunsGitHub:
+    """Serve workflow runs filtered by status in pages of per_page, and jobs per run."""
+
+    def __init__(self, runs, jobs, error=None):
+        self.runs, self.jobs, self.error = runs, jobs, error
+        self.calls, self.events = [], []
+
+    def get(self, path, **params):
+        raise AssertionError("Queue lookup must page through runs")
+
+    def pages(self, path, key=None, **params):
+        self.calls.append((path, params))
+        if self.error:
+            raise self.error
+        if path.endswith("/jobs"):
+            self.events.append(("jobs", path.split("/")[-2]))
+            yield from self.jobs.get(path.split("/")[-2], [])
+            return
+        self.assert_runs_query(path, key, params)
+        matching = [run for run in self.runs if run["status"] == params["status"]]
+        for start in range(0, len(matching), params["per_page"]):
+            self.events.append(("runs", params["status"], start))
+            yield from matching[start:start + params["per_page"]]
+
+    @staticmethod
+    def assert_runs_query(path, key, params):
+        if not path.endswith("/workflows/lava-pr-validation.yml/runs") or key != "workflow_runs":
+            raise AssertionError(f"Unexpected request {path}")
+        if params.get("status") not in controller.ACTIVE_RUN_STATUSES:
+            raise AssertionError(f"Unexpected run status filter {params}")
+
+
 class ValidationSlotTests(OfflineTest):
     def api(self, runs, jobs):
-        gh = Mock()
-        gh.get.return_value = {"workflow_runs": runs}
-        gh.pages.side_effect = lambda path, **params: jobs.get(path.split("/")[-2], [])
-        return gh
+        for number, run in enumerate(runs, 1):
+            run.setdefault("run_number", 1000 + number)
+        return FakeRunsGitHub(runs, jobs)
+
+    def queued(self, first_id, counts):
+        """Runs with one validate job each: counts maps queue -> (active, pending)."""
+        runs, jobs, run_id = [], {}, first_id
+        for slot, (active, pending) in counts.items():
+            for state in ["in_progress"] * active + ["pending"] * pending:
+                runs.append({"id": run_id, "status": "in_progress" if state == "in_progress" else "queued"})
+                jobs[str(run_id)] = [{"name": "request", "status": "completed"},
+                                     {"name": f"validate (slot {slot})", "status": state}]
+                run_id += 1
+        return runs, jobs
 
     def test_lowest_idle_queue_is_selected(self):
         runs = [{"id": 1, "status": "in_progress"}, {"id": 2, "status": "queued"},
@@ -205,6 +247,10 @@ class ValidationSlotTests(OfflineTest):
                 "2": [{"name": "validate (slot 3)", "status": "queued"}],
                 "3": [{"name": "validate (slot 2)", "status": "completed"}],
                 "123": [{"name": "validate (slot 2)", "status": "queued"}]}
+        self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "381"), 2)
+
+    def test_free_queue_beats_shorter_busy_queues(self):
+        runs, jobs = self.queued(1, {1: (1, 5), 3: (1, 0)})
         self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "381"), 2)
 
     def test_finished_jobs_do_not_hold_a_queue(self):
@@ -221,15 +267,91 @@ class ValidationSlotTests(OfflineTest):
                 "2": [{"name": "validate (slot 1)", "status": "in_progress"}]}
         self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "384"), 3)
 
-    def test_busy_or_unreadable_queues_fall_back_to_the_run_number(self):
-        runs = [{"id": slot, "status": "in_progress"} for slot in (1, 2, 3)]
-        jobs = {str(slot): [{"name": f"validate (slot {slot})", "status": "in_progress"}] for slot in (1, 2, 3)}
-        self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "380"), 2)
-        gh = Mock()
-        gh.get.side_effect = controller.APIError("GET runs: HTTP 502", 502)
-        with redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(controller.free_validation_slot(gh, "123", "381"), 3)
-        self.assertIn("using queue 3", output.getvalue())
+    def test_all_busy_takes_the_shortest_queue(self):
+        # The lab backlog: queue 2 is long and queue 3 short, whatever the run number says.
+        runs, jobs = self.queued(1, {1: (1, 11), 2: (1, 25), 3: (1, 3)})
+        for run_number in ("380", "381", "382"):
+            with self.subTest(run_number=run_number):
+                self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", run_number), 3)
+
+    def test_legacy_jobs_count_toward_their_queue_length(self):
+        runs, jobs = self.queued(1, {1: (1, 0), 2: (1, 0), 3: (1, 0)})
+        # Legacy run 382 waits on queue 1, so queue 2 is now the shortest.
+        runs.append({"id": 50, "status": "queued", "run_number": 382})
+        jobs["50"] = [{"name": "validate", "status": "pending"}]
+        self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "390"), 2)
+
+    def test_equal_queues_take_the_lowest(self):
+        for counts, expected in (({1: (1, 2), 2: (1, 2), 3: (1, 2)}, 1),
+                                 ({1: (1, 4), 2: (1, 2), 3: (1, 2)}, 2)):
+            with self.subTest(counts=counts):
+                runs, jobs = self.queued(1, counts)
+                self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "381"), expected)
+
+    def test_old_pending_run_beyond_the_newest_page_is_counted(self):
+        # 120 newer completed runs push the old pending run out of the newest 50.
+        runs = [{"id": 1000 + index, "status": "completed"} for index in range(120)]
+        busy, jobs = self.queued(1, {1: (1, 0), 3: (1, 0)})
+        busy[1]["status"] = "waiting"
+        old_runs, old_jobs = [], {}
+        for index in range(150):
+            # Old runs, oldest last as GitHub lists them, all pending on queue 2.
+            old_runs.append({"id": 500 + index, "status": "queued"})
+            old_jobs[str(500 + index)] = [{"name": "validate (slot 2)", "status": "pending"}]
+        jobs.update(old_jobs)
+        for run in runs:
+            jobs[str(run["id"])] = [{"name": "validate (slot 2)", "status": "completed"}]
+        gh = self.api(runs + busy + old_runs, jobs)
+        self.assertEqual(controller.free_validation_slot(gh, "123", "381"), 1)
+        statuses = [params["status"] for path, params in gh.calls if path.endswith("/runs")]
+        self.assertEqual(sorted(statuses), sorted(controller.ACTIVE_RUN_STATUSES))
+        counted = {path.split("/")[-2] for path, _ in gh.calls if path.endswith("/jobs")}
+        self.assertIn("649", counted)
+        self.assertFalse(counted & {str(run["id"]) for run in runs})
+        # Every listing page is read before any jobs, so a run changing status or shifting
+        # page offsets meanwhile is still listed.
+        kinds = [event[0] for event in gh.events]
+        self.assertIn(("runs", "queued", 100), gh.events)
+        self.assertEqual(kinds, sorted(kinds, key=lambda kind: kind != "runs"))
+
+    def test_run_listed_under_two_statuses_counts_once(self):
+        # Queue lengths 2, 1, 2: counting the queue 2 run twice would make every queue equal.
+        runs, jobs = self.queued(1, {1: (1, 1), 2: (1, 0), 3: (1, 1)})
+        gh = self.api(runs, jobs)
+        real_pages = gh.pages
+
+        def pages(path, key=None, **params):
+            if path.endswith("/runs") and params["status"] == "pending":
+                # The run changed status between the two queries.
+                yield dict(runs[2], status="pending")
+                return
+            yield from real_pages(path, key, **params)
+
+        gh.pages = pages
+        self.assertEqual(controller.free_validation_slot(gh, "123", "381"), 2)
+
+    def test_unreadable_queues_fall_back_to_the_run_number(self):
+        for error in (controller.APIError("GET runs: HTTP 502", 502),
+                      RuntimeError("GET runs: connection failed or timed out"), KeyError("workflow_runs")):
+            with self.subTest(error=error):
+                gh = FakeRunsGitHub([], {}, error=error)
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(controller.free_validation_slot(gh, "123", "381"), 3)
+                self.assertIn("using queue 3", output.getvalue())
+
+    def test_error_after_partial_counts_still_falls_back(self):
+        runs, jobs = self.queued(1, {1: (1, 0), 2: (1, 0)})
+        gh = self.api(runs, jobs)
+        real_pages = gh.pages
+
+        def pages(path, key=None, **params):
+            if path.endswith("/runs") and params["status"] == "waiting":
+                raise controller.APIError("GET runs: HTTP 503", 503)
+            yield from real_pages(path, key, **params)
+
+        gh.pages = pages
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(controller.free_validation_slot(gh, "123", "380"), 2)
 
     def test_rerun_keeps_its_saved_queue(self):
         for saved_slot, expected in ((3, 3), (None, 1)):
@@ -983,6 +1105,39 @@ class RebootPreparationTests(unittest.TestCase):
                 self.assertEqual(manifest[0]["definitions"], [armed["name"], checked["name"]])
                 self.assertEqual(manifest[0]["disposition"], f"added with {mode} reboot")
 
+    def test_cycles_repeat_the_login_boot_and_verify_phase(self):
+        documents = suite_documents("warm", params=("PHASE", "STATE_DIR", "CYCLES"))
+        documents[REBOOT_YAML]["params"]["CYCLES"] = "3"
+        documents[REBOOT_YAML]["testkit"]["reboot"]["cycles"] = "CYCLES"
+        for override, cycles in ((None, 3), ("2", 2), ("1", 1)):
+            with self.subTest(override=override):
+                selection = {"path": REBOOT_YAML, "group": "pre-merge-basic"}
+                if override:
+                    selection["params"] = {"CYCLES": override}
+                jobs, manifest = self.append(documents, {REBOOT_SUITE: selection})
+                job = next(iter(jobs.values()))
+                kinds = [next(iter(action)) for action in job["actions"]]
+                self.assertEqual(kinds, ["deploy", "boot", "boot", "test"] + ["boot", "test"] * cycles)
+                tests = [action["test"] for action in job["actions"][3:] if "test" in action]
+                names = [test["definitions"][0]["name"] for test in tests]
+                stem = names[0][:-4]
+                self.assertEqual(names, [stem + "-arm"] + [f"{stem}-verify-{k}" for k in range(1, cycles)] +
+                                 [stem + "-verify"])
+                # Every verify but the last arms the next reset.
+                self.assertEqual([test["timeout"] for test in tests],
+                                 [{"minutes": 20, "skip": True}] + [{"minutes": 7, "skip": True}] * (cycles - 1) +
+                                 [{"minutes": 7}])
+                self.assertEqual({test["definitions"][0]["params"]["STATE_DIR"] for test in tests},
+                                 {f"{preparation.OSTREE_WORKSPACE}/testkit-state/{stem}"})
+                self.assertEqual([test["definitions"][0]["params"]["PHASE"] for test in tests],
+                                 ["arm"] + ["verify"] * cycles)
+                self.assertEqual(job["timeouts"]["job"]["minutes"], 60 + 20 + (15 + 7) * cycles)
+                self.assertEqual(manifest[0]["definitions"], names)
+        for value in ("0", "21", "x"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "CYCLES must be 1..20"):
+                self.append(documents, {REBOOT_SUITE: {"path": REBOOT_YAML, "group": "pre-merge-basic",
+                                                       "params": {"CYCLES": value}}})
+
     def test_crashdump_layout_ends_with_the_arm_phase(self):
         jobs, manifest = self.append(suite_documents("crashdump"),
                                      {REBOOT_SUITE: {"path": REBOOT_YAML, "group": "pre-merge-basic",
@@ -1010,6 +1165,12 @@ class RebootPreparationTests(unittest.TestCase):
                 (suite_documents("warm", params=("PHASE",)), "PHASE and STATE_DIR"),
         ):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                self.append(document)
+        for mode, cycles in (("warm", "MISSING"), ("warm", 3), ("warm", "PHASE"), ("crashdump", "CYCLES")):
+            document = suite_documents(mode, params=("PHASE", "STATE_DIR", "CYCLES"))
+            document[REBOOT_YAML]["testkit"]["reboot"]["cycles"] = cycles
+            with self.subTest(mode=mode, cycles=cycles), \
+                    self.assertRaisesRegex(ValueError, "cycles must name a declared param"):
                 self.append(document)
         for choice in ({"params": {"PHASE": "verify"}}, {"fresh_boot": False}):
             with self.subTest(choice=choice), self.assertRaisesRegex(ValueError, "always runs it in an isolated job"):
@@ -1117,6 +1278,36 @@ class RebootResultTests(unittest.TestCase):
         self.assertIn("did not return to a login shell after the warm reset", verify["errors"][0])
         self.assertIn("auto-login-action timed out", verify["errors"][0])
         self.assertIn("Deploy/boot/execution", rows)
+
+    def test_rearming_verify_reset_is_not_an_infrastructure_failure(self):
+        definitions = [dict(name="pr-Reboot-abc-arm", path=REBOOT_YAML, coverage="PR addition", expected=[],
+                            reboot=dict(mode="warm", phase="arm")),
+                       dict(name="pr-Reboot-abc-verify-1", path=REBOOT_YAML, coverage="PR addition", expected=[],
+                            reboot=dict(mode="warm", phase="verify", rearm=True)),
+                       dict(name="pr-Reboot-abc-verify", path=REBOOT_YAML, coverage="PR addition", expected=[],
+                            reboot=dict(mode="warm", phase="verify"))]
+        actions = [{"deploy": {}}, {"boot": {}}, {"boot": {}},
+                   {"test": {"definitions": [{"name": "pr-Reboot-abc-arm"}]}}, {"boot": {}},
+                   {"test": {"definitions": [{"name": "pr-Reboot-abc-verify-1"}]}}, {"boot": {}},
+                   {"test": {"definitions": [{"name": "pr-Reboot-abc-verify"}]}}]
+        suites = {"lava": [lava_case("lava-test-shell", "fail", level="6.1"),
+                           lava_case("5_pr-Reboot-abc-verify-1", "fail")],
+                  "3_pr-Reboot-abc-arm": [lava_case("Reboot", "pass")],
+                  "5_pr-Reboot-abc-verify-1": [lava_case("Reboot", "pass")],
+                  "7_pr-Reboot-abc-verify": [lava_case("Reboot", "pass")]}
+        listing = [{"id": index, "name": name} for index, name in enumerate(suites)]
+        api = Mock()
+        api.pages.side_effect = lambda path, **kwargs: (
+            listing if path.endswith("/suites/") else
+            suites[listing[int(path.rstrip("/").split("/")[-2])]["name"]])
+        job = dict(id=9, state="Finished", health="Complete", definition=yaml.safe_dump({"actions": actions}))
+        entry = dict(target="fixture-board", group="pre-merge-basic-pr-Reboot-abc", definitions=definitions)
+        rows = {row["name"]: row for row in controller.collect_results(api, job, entry)[0]}
+        self.assertNotIn("Deploy/boot/execution", rows)
+        # The re-arming verify keeps its own verdict name, only the arm phase gets _Arm.
+        self.assertEqual([case["name"] for case in rows["pr-Reboot-abc-verify-1"]["tests"]], ["Reboot"])
+        self.assertEqual(rows["pr-Reboot-abc-verify-1"]["counts"], {"pass": 1})
+        self.assertEqual(rows["pr-Reboot-abc-verify"]["counts"], {"pass": 1})
 
     def test_crashdump_verdict(self):
         ramdump_pass, ramdump_fail = [lava_case("ramdump", "pass")], [lava_case("ramdump", "fail")]
@@ -1973,6 +2164,26 @@ class StandaloneToolTests(unittest.TestCase):
         legacy = {key: value for key, value in config["media_urls"].items() if key != "stressapptest"}
         self.assertEqual(preparation.standalone_tool_names(legacy), ())
         self.assertEqual(preparation.standalone_tool_names({}), ())
+
+
+class TestkitDeclaration(unittest.TestCase):
+    def test_declarations(self):
+        self.assertEqual(preparation.testkit_declaration({}, "x.yaml"), {})
+        reboot = {"mode": "warm"}
+        self.assertEqual(preparation.testkit_declaration({"testkit": {"reboot": reboot}}, "x.yaml"), {"reboot": reboot})
+        for bad in ({}, {"unknown": {}}, {"reboot": "warm"}, ["reboot"]):
+            with self.assertRaisesRegex(ValueError, "testkit may contain only reboot mappings"):
+                preparation.testkit_declaration({"testkit": bad}, "x.yaml")
+
+    def test_registered_key(self):
+        preparation.TESTKIT_KEYS.add("example")
+        try:
+            document = {"testkit": {"example": {"a": 1}}}
+            self.assertEqual(preparation.testkit_declaration(document, "x.yaml"), {"example": {"a": 1}})
+            self.assertIsNone(preparation.reboot_declaration(document, "x.yaml"))
+        finally:
+            preparation.TESTKIT_KEYS.discard("example")
+
 
 if __name__ == "__main__":
     unittest.main()

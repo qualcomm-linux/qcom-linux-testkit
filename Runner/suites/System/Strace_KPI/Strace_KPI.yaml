@@ -1,0 +1,36 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+metadata:
+  name: Strace_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "KPI measurement of strace tracing cost: wall time of a fork-heavy shell workload untraced and under strace -f with a syscall filter, overhead ratio and records per second, with warm-up and several samples (median/min/max). Base build (strace ships in packagegroup-qcom-utilities-debug-utils, part of qcom-console-image)."
+  maintainer:
+    - "Qualcomm Linux Testkit"
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: System
+  requirements:
+    - PR77283
+
+params:
+  REQUIRE_STRACE: "true"  # fail instead of skip when strace is absent
+  SAMPLES: "7"  # measured samples per mode
+  WARMUP: "2"  # warm-up runs per mode, not measured
+  FORKS: "60"  # child processes started by the workload
+  MAX_OVERHEAD_PCT: ""  # optional goal: fail when median traced time exceeds this percent of the untraced median (empty = report only)
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/Strace_KPI"
+    - rm -f Strace_KPI.res
+    - chmod +x ./run.sh
+    - ./run.sh --require-strace "${REQUIRE_STRACE}" --samples "${SAMPLES}" --warmup "${WARMUP}" --forks "${FORKS}" --max-overhead-pct "${MAX_OVERHEAD_PCT}" || true
+    - grep -Eq '^Strace_KPI (PASS|FAIL|SKIP)$' Strace_KPI.res
+    - cat Strace_KPI.res
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" Strace_KPI.res --strict --expected-testcase-id Strace_KPI'
+    - if grep -Eq '^Strace_KPI FAIL$' Strace_KPI.res; then lava-test-raise 'Strace_KPI failed'; fi

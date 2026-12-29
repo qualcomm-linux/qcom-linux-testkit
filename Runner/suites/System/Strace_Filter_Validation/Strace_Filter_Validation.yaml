@@ -1,0 +1,33 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+metadata:
+  name: Strace_Filter_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional validation of strace filtering and output options: -e trace= lists, negation, the file class, status=failed, -s string limit, -T and -tt formats, -ff per-process files and fault injection, each checked against the exact set of syscalls in the log. Base build (strace ships in packagegroup-qcom-utilities-debug-utils, part of qcom-console-image)."
+  maintainer:
+    - "Qualcomm Linux Testkit"
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR77283
+
+params:
+  REQUIRE_STRACE: "true"  # fail instead of skip when strace is absent
+  CASE_TIMEOUT: "30"  # bound in seconds for each traced command
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/Strace_Filter_Validation"
+    - rm -f Strace_Filter_Validation.res
+    - chmod +x ./run.sh
+    - ./run.sh --require-strace "${REQUIRE_STRACE}" --timeout "${CASE_TIMEOUT}" || true
+    - grep -Eq '^Strace_Filter_Validation (PASS|FAIL|SKIP)$' Strace_Filter_Validation.res
+    - cat Strace_Filter_Validation.res
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" Strace_Filter_Validation.res --strict --expected-testcase-id Strace_Filter_Validation'
+    - if grep -Eq '^Strace_Filter_Validation FAIL$' Strace_Filter_Validation.res; then lava-test-raise 'Strace_Filter_Validation failed'; fi
