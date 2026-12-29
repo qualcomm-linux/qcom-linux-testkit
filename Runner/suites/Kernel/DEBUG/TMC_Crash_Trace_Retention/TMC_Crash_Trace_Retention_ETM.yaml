@@ -11,9 +11,13 @@ metadata:
     /dev/crash_<sink> exists, is non-empty and stable, and carries data of the
     armed source's trace ID. SKIP while the DT declares no tracedata/metadata
     regions (qualcomm-linux/kernel#1779) or the driver lacks the reserved
-    buffer mode. Dispatch on lemans-evk with fresh_boot, a login boot action
-    after the trigger step, hard_reset as fallback, and repeat this definition
-    twice in the job (arm, then verify).
+    buffer mode. The trigger turns the qcom_scm download mode off and asks for
+    a warm reset, so the panic reboots into Linux with DDR kept. A warm reboot
+    suite (testkit.reboot): the controller runs PHASE=arm (arm, then trigger),
+    waits for the login and runs PHASE=verify. With PHASE=arm a target that
+    was not armed reboots without a panic, so the verify phase reports why.
+    Other workflows: PHASE=auto, a login boot after this definition, then the
+    same definition again. Dispatch on lemans-evk with fresh_boot.
   os:
     - linux
   scope:
@@ -23,6 +27,11 @@ metadata:
   area: Kernel/DEBUG
   requirements:
     - PR40252
+
+testkit:
+  reboot:
+    mode: warm
+    minutes: 20
 
 params:
   PHASE: auto # arm, trigger, verify or auto
@@ -39,4 +48,4 @@ run:
     - ./run.sh --phase "${PHASE}" --source-kind "${SOURCE_KIND}" --state-dir "${STATE_DIR}" --crash-delay "${CRASH_DELAY}" --window "${WINDOW}" ${SINK:+--sink "${SINK}"} || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh TMC_Crash_Trace_Retention.res || true
     # Last step: enable the trace and schedule the panic when the run armed
-    - ./run.sh --phase trigger --source-kind "${SOURCE_KIND}" --state-dir "${STATE_DIR}" --crash-delay "${CRASH_DELAY}" || true
+    - case "${PHASE}" in arm) ./run.sh --phase trigger --source-kind "${SOURCE_KIND}" --state-dir "${STATE_DIR}" --crash-delay "${CRASH_DELAY}" --reboot-on-abort ;; verify) ;; *) ./run.sh --phase trigger --source-kind "${SOURCE_KIND}" --state-dir "${STATE_DIR}" --crash-delay "${CRASH_DELAY}" ;; esac || true

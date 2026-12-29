@@ -57,6 +57,9 @@ SYSRQ_FILE="/proc/sysrq-trigger"
 SYSRQ_CTL="/proc/sys/kernel/sysrq"
 PANIC_FILE="/proc/sys/kernel/panic"
 BOOT_ID_FILE="/proc/sys/kernel/random/boot_id"
+DL_MODE_FILE="/sys/module/qcom_scm/parameters/download_mode"
+REBOOT_MODE_FILE="/sys/kernel/reboot/mode"
+REBOOT_ON_ABORT=0
 CRASH_DELAY=20
 WINDOW=262144
 SINK=""
@@ -65,7 +68,7 @@ usage() {
     cat <<EOF2
 Usage: $0 [--phase arm|trigger|verify|auto] [--source-kind etm|stm]
           [--state-dir DIR] [--sink NAME] [--crash-delay SEC] [--window BYTES]
-          [--root DIR] [--dev-dir DIR] [--help]
+          [--reboot-on-abort] [--root DIR] [--dev-dir DIR] [--help]
 
 DESTRUCTIVE: --phase trigger panics the target with sysrq-c. Debug build.
   --phase        arm, trigger, verify, or auto (verify after a trigger, else arm)
@@ -74,14 +77,19 @@ DESTRUCTIVE: --phase trigger panics the target with sysrq-c. Debug build.
   --sink NAME    use this TMC (for example tmc_etf0), default the first with regions
   --crash-delay  seconds between the trigger step returning and the panic (default $CRASH_DELAY)
   --window       bytes decoded at each end of the retained buffer (default $WINDOW, 0 = all)
+  --reboot-on-abort  trigger: reboot the target after --crash-delay when the arm
+                 phase did not arm or the trigger fails, so a job that waits for
+                 the login and runs --phase verify reports the reason
   --root, --dev-dir  CoreSight sysfs root and /dev directory (host tests)
+The trigger turns the qcom_scm download mode off and asks for a warm reset, so
+the panic reboots into Linux with DDR kept; verify restores both modes.
 Standalone: run --phase arm, --phase trigger, and after the boot --phase verify.
 EOF2
 }
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --phase|--source-kind|--state-dir|--sink|--crash-delay|--window|--root|--dev-dir|--sysrq-file|--sysrq-ctl-file|--panic-file|--boot-id-file)
+        --phase|--source-kind|--state-dir|--sink|--crash-delay|--window|--root|--dev-dir|--sysrq-file|--sysrq-ctl-file|--panic-file|--boot-id-file|--download-mode-file|--reboot-mode-file)
             if [ "$#" -lt 2 ]; then
                 BAD_OPT="$1 needs a value"
                 break
@@ -99,8 +107,14 @@ while [ "$#" -gt 0 ]; do
                 --sysrq-ctl-file) SYSRQ_CTL=$2 ;;
                 --panic-file) PANIC_FILE=$2 ;;
                 --boot-id-file) BOOT_ID_FILE=$2 ;;
+                --download-mode-file) DL_MODE_FILE=$2 ;;
+                --reboot-mode-file) REBOOT_MODE_FILE=$2 ;;
             esac
             shift 2
+            ;;
+        --reboot-on-abort)
+            REBOOT_ON_ABORT=1
+            shift
             ;;
         --help|-h)
             usage
@@ -118,14 +132,27 @@ if [ "$PHASE" != "trigger" ]; then
 fi
 
 # finish <PASS|FAIL|SKIP> <reason>: the trigger phase writes no result (the
-# arm result was already published), the others publish the .res file.
+# arm result was already published), the others publish the .res file. The
+# arm phase also records its verdict, so a verify phase after the reset (and
+# the KPI and stability suites) can report why nothing was armed.
 finish() {
     if [ "$PHASE" = "trigger" ]; then
         log_info "trigger phase $1: $2"
         [ "$1" = "FAIL" ] && exit 1
         exit 0
     fi
+    if [ "$PHASE" = "arm" ] && [ -n "${STATE:-}" ] && [ -d "$STATE_DIR" ]; then
+        tcr_state_put "$STATE" arm_result "$1"
+        tcr_state_put "$STATE" arm_reason "$2"
+    fi
     test_result_finish "$1" "$2"
+}
+
+# abort_reboot <why>: with --reboot-on-abort, reboot instead of panicking.
+abort_reboot() {
+    [ "$REBOOT_ON_ABORT" -eq 1 ] || return 0
+    log_info "--reboot-on-abort: rebooting in ${CRASH_DELAY}s without a panic ($1), log $STATE_DIR/trigger.log"
+    tcr_reboot_later "$CRASH_DELAY" "$STATE_DIR/trigger.log"
 }
 
 [ -z "${BAD_OPT:-}" ] || finish FAIL "$BAD_OPT"
@@ -171,6 +198,7 @@ fi
 
 # ---------------------------------------------------------------- arm
 phase_arm() {
+    rm -f "$STATE"
     if [ "$(id -u 2>/dev/null)" != "0" ]; then
         finish SKIP "Root is required for sysfs, /dev and sysrq access"
     fi
@@ -180,6 +208,7 @@ phase_arm() {
         fi
         finish FAIL "No CoreSight bus at $CS_ROOT: $reason"
     fi
+    tcr_log_tmc_inventory "$CS_ROOT"
     nodes=$(tcr_nodes)
     if [ -z "$nodes" ]; then
         finish SKIP "No enabled arm,coresight-tmc node has memory-region-names: the tracedata and metadata reserved regions are not declared in this DT (qualcomm-linux/kernel#1779)"
@@ -250,7 +279,6 @@ phase_arm() {
     read -r c_sink c_node c_src c_cpu <<EOF2
 $chosen
 EOF2
-    rm -f "$STATE"
     if ! tcr_arm_state "$STATE" "$KIND" "$c_sink" "$c_node" "$c_src" "$c_cpu" "$(cat "$BOOT_ID_FILE" 2>/dev/null)"; then
         finish FAIL "Cannot write the arm state to $STATE"
     fi
@@ -266,12 +294,15 @@ trigger_fail() {
     coresight_activity_stop
     [ -z "${T_SRC:-}" ] || printf '0\n' >"$CS_ROOT/$T_SRC/enable_source" 2>/dev/null
     [ -z "${T_SINK:-}" ] || printf '0\n' >"$CS_ROOT/$T_SINK/enable_sink" 2>/dev/null
+    tcr_warm_panic_restore "$STATE" "$DL_MODE_FILE" "$REBOOT_MODE_FILE"
     log_error "trigger failed: $1"
+    abort_reboot "trigger failed"
     finish FAIL "$1"
 }
 
 phase_trigger() {
     if [ "$(tcr_state_get "$STATE" status)" != "armed" ]; then
+        abort_reboot "not armed: $(tcr_state_get "$STATE" arm_reason)"
         finish SKIP "Not armed in $STATE_DIR (status '$(tcr_state_get "$STATE" status)'), nothing to crash"
     fi
     T_SINK=$(tcr_state_get "$STATE" sink)
@@ -324,6 +355,7 @@ EOF2
     tcr_state_put "$STATE" traceid "$tid"
     tcr_state_put "$STATE" crash_delay "$CRASH_DELAY"
     log_info "Tracing: $T_SRC (cpu ${T_CPU}) id $tid -> $T_SINK, sink state $(coresight_tmc_state "$CS_ROOT/$T_SINK" 2>/dev/null)"
+    tcr_warm_panic_prepare "$STATE" "$DL_MODE_FILE" "$REBOOT_MODE_FILE" || trigger_fail "$TCR_WARM_REASON"
     pt=$(cat "$PANIC_FILE" 2>/dev/null)
     if [ "$pt" = "0" ]; then
         if printf '10\n' >"$PANIC_FILE" 2>/dev/null; then
@@ -346,8 +378,14 @@ EOF2
 
 # ---------------------------------------------------------------- verify
 phase_verify() {
-    if [ "$(tcr_state_get "$STATE" status)" != "triggered" ]; then
-        finish SKIP "No triggered crash in $STATE_DIR (status '$(tcr_state_get "$STATE" status)'), run --phase arm and --phase trigger first"
+    tcr_warm_panic_restore "$STATE" "$DL_MODE_FILE" "$REBOOT_MODE_FILE"
+    st=$(tcr_state_get "$STATE" status)
+    if [ "$st" != "triggered" ] && [ "$st" != "done" ]; then
+        [ -s "$STATE_DIR/trigger.log" ] && log_file_with_label_escaped TRIGGER-LOG "$STATE_DIR/trigger.log" 20
+        why=$(tcr_crash_outcome "$STATE" "$BOOT_ID_FILE")
+        rc=$?
+        [ "$rc" -eq 1 ] && finish SKIP "$why"
+        finish FAIL "$why"
     fi
     sink=$(tcr_state_get "$STATE" sink)
     src=$(tcr_state_get "$STATE" source)

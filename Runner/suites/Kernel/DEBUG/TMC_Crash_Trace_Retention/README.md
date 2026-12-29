@@ -13,16 +13,24 @@ address and both CRCs at probe, and `register_crash_dev_interface` creates
 
 ## Phases
 
-1. `arm`: finds an enabled TMC with both regions (DT) whose driver device exists,
+1. `arm`: prints every enabled `arm,coresight-tmc` node with its properties and
+   each ETR's `buf_modes_available` (`TMC-NODE`, `TMC-MODES` lines), then finds an enabled TMC with both regions (DT) whose driver device exists,
    an ETR offering `resrv` in `buf_modes_available`, and an idle source (the first
    etm/ete on a schedulable CPU, or the STM with `--source-kind stm`) routed to it
-   (`coresight_active_sink_for`). Records them in `--state-dir`.
+   (`coresight_active_sink_for`). Records them and its own verdict in `--state-dir`.
 2. `trigger`: sets `buf_mode_preferred` to `resrv` (ETR), enables sink and source,
    keeps the source producing trace (busy loop / STM stream), records the trace ID,
+   turns the qcom_scm `download_mode` off (otherwise the panic enters the
+   crash-dump mode and never logs in again) and sets `/sys/kernel/reboot/mode`
+   to `warm` so DDR is kept, printing both before and after,
    sets `kernel.panic=10` when it is 0 and schedules `echo c > /proc/sysrq-trigger`
    after `--crash-delay` seconds in the background. Writes no result; a failure is
-   stored and reported by verify.
-3. `verify` (after the reboot): the boot_id changed, `/dev/crash_<sink>` exists, a
+   stored and reported by verify. With `--reboot-on-abort`, a target that was not
+   armed, or whose trigger failed, reboots after `--crash-delay` seconds without a
+   panic, so a job that waits for the login still runs verify.
+3. `verify` (after the reboot): restores the recorded download and reboot modes;
+   SKIP with the arm reason when nothing was armed, FAIL when the arm or trigger
+   failed; then the boot_id changed, `/dev/crash_<sink>` exists, a
    "CRC mismatch in tmc crash" kernel line is a FAIL, the content is non-empty,
    not all zero, identical on two reads and consistent for a 16 byte read, and
    it holds data of the armed trace ID (ETM: with a synchronization packet in the
@@ -47,8 +55,13 @@ Result `TMC_Crash_Trace_Retention.res`, evidence under `results/` (verify) and
 ## LAVA
 
 `TMC_Crash_Trace_Retention_ETM.yaml` and `..._STM.yaml`: debug build only,
-`fresh_boot` on lemans-evk, repeated twice in the job (arm, then verify) with a
-login boot action after the trigger step and hard_reset as fallback.
+`fresh_boot` on lemans-evk. Both declare `testkit: {reboot: {mode: warm,
+minutes: 20}}` with the `PHASE` and `STATE_DIR` params, so the testkit LAVA
+controller builds the arm action (`PHASE=arm`: arm, then trigger with
+`--reboot-on-abort`), a login boot without reset, and the verify action
+(`PHASE=verify`, the trigger step does nothing). Other workflows run the
+definition with `PHASE=auto`, add a login boot action after it and run the
+same definition again (verify).
 
 ## Image matrix
 
