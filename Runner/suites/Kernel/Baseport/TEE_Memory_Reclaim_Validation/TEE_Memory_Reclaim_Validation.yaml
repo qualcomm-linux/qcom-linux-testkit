@@ -1,0 +1,24 @@
+metadata:
+  name: TEE_Memory_Reclaim_Validation
+  format: Lava-Test Test Definition 1.0
+  description: Validate repeated TEE user-memory registration (TEE_IOC_SHM_REGISTER), release and re-registration on a TEE advertising TEE_GEN_CAP_REG_MEM. Only OP-TEE advertises it, which meta-qcom ships on the open-fw machines (MACHINE_FEATURES optee on iq-9075-evk-open-fw, nord-rrd-open-fw, rb3gen2-core-kit-open-fw, shikra-evk-open-fw). QTEE (qcomtee) advertises TEE_GEN_CAP_OBJREF only and SKIPs here, its shared-memory lifecycle is TEE_Shm_Alloc_Reclaim_Validation.
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+params:
+  BINARY: null
+  TEE_DEVICE: null
+  ROUNDS: "20"
+  PAGES: "1 64 1024"
+  MIN_RANGES: "0"
+  TRANSPORT: "any"
+  TIMEOUT: "120"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/TEE_Memory_Reclaim_Validation
+    - ./run.sh ${BINARY:+--binary "${BINARY}"} ${TEE_DEVICE:+--device "${TEE_DEVICE}"} ${ROUNDS:+--rounds "${ROUNDS}"} ${PAGES:+--pages "${PAGES}"} ${MIN_RANGES:+--min-ranges "${MIN_RANGES}"} ${TRANSPORT:+--transport "${TRANSPORT}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TEE_Memory_Reclaim_Validation.res
