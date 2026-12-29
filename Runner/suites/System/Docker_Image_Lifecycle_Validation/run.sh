@@ -44,7 +44,8 @@ SUITE_OPT_SHIFT=0
 usage() {
     printf '%s\n' \
         "Usage: ./run.sh [options]" \
-        "  --image REF          local source image (default: first runnable local image)" \
+        "  --image REF          local source image (default: first runnable local image, else" \
+        "                       one built offline from the board's sh, true, cat, sleep)" \
         "  --image-tar FILE     docker save archive providing the source image (loaded when absent)" \
         "  --cmd-timeout SEC    deadline of every docker command (default: $DIMG_TIMEOUT)"
     suite_usage

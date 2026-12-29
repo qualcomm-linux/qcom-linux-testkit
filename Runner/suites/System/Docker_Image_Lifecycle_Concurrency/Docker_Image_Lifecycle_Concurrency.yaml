@@ -12,7 +12,7 @@ metadata:
         - PR78561
 
 params:
-    IMAGE: ""  # local source image, default the first runnable local image
+    IMAGE: ""  # local source image, default the first runnable local image, else one built offline from the board binaries
     IMAGE_TAR: ""  # docker save archive providing the source image (loaded when absent, removed at the end)
     CMD_TIMEOUT: "120"  # deadline of every docker command in seconds
     CLIENTS: "4"  # overlapping clients per phase, 2-8, limited to nproc

@@ -278,10 +278,132 @@ dimg_require_docker() {
     dimg_run docker info --format 'storage={{.Driver}} root={{.DockerRootDir}} images={{.Images}} containers={{.Containers}}'
 }
 
+# dimg_dmesg_tail [lines]
+# Print the last kernel log lines, prefixed, bounded.
+dimg_dmesg_tail() {
+    dmesg 2>/dev/null | tail -n "${1:-20}" | cut -c1-200 | while IFS= read -r ddt_line; do
+        log_info "  dmesg| $ddt_line"
+    done
+}
+
+# dimg_find_tool <name>
+# Print the first regular executable <name> in the system binary directories
+# (command -v may name a shell builtin instead of a file).
+dimg_find_tool() {
+    for dft_d in /bin /usr/bin /sbin /usr/sbin; do
+        if [ -f "$dft_d/$1" ] && [ -x "$dft_d/$1" ]; then
+            printf '%s\n' "$dft_d/$1"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# dimg_lib_deps <binary>
+# Print the absolute paths of the shared objects <binary> loads, the program
+# interpreter included, with ldd or else the dynamic loader's --list. Prints
+# nothing for a static binary or a system without a dynamic loader.
+dimg_lib_deps() {
+    if command -v ldd >/dev/null 2>&1; then
+        ldd "$1" 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^\//) print $i }'
+        return 0
+    fi
+    for dld_ld in /lib/ld-linux*.so.* /lib64/ld-linux*.so.* /usr/lib/ld-linux*.so.* /usr/lib64/ld-linux*.so.* /lib/ld-musl-*.so.*; do
+        [ -x "$dld_ld" ] || continue
+        "$dld_ld" --list "$1" 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^\//) print $i }'
+        return 0
+    done
+    return 0
+}
+
+# dimg_root_add <root> <path>
+# Copy the file <path> resolves to into <root> at the same path.
+dimg_root_add() {
+    dra_dst="$1$2"
+    [ -e "$dra_dst" ] && return 0
+    mkdir -p "$(dirname "$dra_dst")" && cp -L "$2" "$dra_dst"
+}
+
+# dimg_build_offline_source
+# The image ships no container image and boards have no uplink, so build a
+# source image offline: the board's own sh, true, cat and sleep with their
+# shared libraries in a root tree, imported with docker import as
+# dil-src/rootfs:<run> (CMD /bin/true). Sets DIMG_OPT_IMAGE and
+# DIMG_LOADED_SRC so that dimg_cleanup removes it. FAIL when the tree cannot
+# be built or docker import fails, SKIP only when the board has no sh.
+dimg_build_offline_source() {
+    dbo_root="$DIMG_WORK/srcroot"
+    dbo_tar="$DIMG_WORK/src.tar"
+    dbo_ref="dil-src/rootfs:$DIMG_RUN_ID"
+    dbo_libs="$DIMG_WORK/src.libs"
+    if ! dimg_find_tool sh >/dev/null; then
+        test_result_finish SKIP "no image source: no runnable local image, no --image or --image-tar given and no sh in /bin /usr/bin /sbin /usr/sbin to build one offline"
+    fi
+    mkdir -p "$dbo_root/bin" "$dbo_root/tmp" || test_result_finish FAIL "cannot create the offline source tree $dbo_root"
+    chmod 1777 "$dbo_root/tmp"
+    : >"$dbo_libs"
+    dbo_from=""
+    for dbo_t in sh true cat sleep; do
+        if ! dbo_p=$(dimg_find_tool "$dbo_t"); then
+            log_info "offline source: no $dbo_t binary in /bin /usr/bin /sbin /usr/sbin"
+            continue
+        fi
+        dbo_real=$(readlink -f "$dbo_p" 2>/dev/null) || dbo_real=""
+        if [ -z "$dbo_real" ] || [ ! -f "$dbo_real" ]; then
+            dbo_real=$dbo_p
+        fi
+        dimg_root_add "$dbo_root" "$dbo_real" || test_result_finish FAIL "cannot copy $dbo_real into the offline source tree"
+        if [ "$dbo_real" != "/bin/$dbo_t" ]; then
+            ln -sf "$dbo_real" "$dbo_root/bin/$dbo_t" || test_result_finish FAIL "cannot link /bin/$dbo_t to $dbo_real in the offline source tree"
+        fi
+        dbo_from="$dbo_from $dbo_t=$dbo_real"
+        dimg_lib_deps "$dbo_real" >>"$dbo_libs"
+    done
+    if [ ! -e "$dbo_root/bin/true" ]; then
+        printf '#!/bin/sh\nexit 0\n' >"$dbo_root/bin/true" && chmod 0755 "$dbo_root/bin/true"
+        dbo_from="$dbo_from true=<sh script>"
+    fi
+    sort -u "$dbo_libs" >"$dbo_libs.u"
+    dbo_nlib=0
+    dbo_dirs=""
+    while IFS= read -r dbo_l; do
+        [ -n "$dbo_l" ] || continue
+        dimg_root_add "$dbo_root" "$dbo_l" || test_result_finish FAIL "cannot copy the library $dbo_l into the offline source tree"
+        dbo_nlib=$((dbo_nlib + 1))
+        dbo_d=$(dirname "$dbo_l")
+        case ":$dbo_dirs:" in
+            *":$dbo_d:"*) ;;
+            *) dbo_dirs="${dbo_dirs:+$dbo_dirs:}$dbo_d" ;;
+        esac
+    done <"$dbo_libs.u"
+    if ! tar -C "$dbo_root" -cf "$dbo_tar" . 2>"$dbo_tar.err"; then
+        log_fail "tar: $(head -n 2 "$dbo_tar.err" | tr '\n' ' ')"
+        test_result_finish FAIL "cannot pack the offline source tree $dbo_root"
+    fi
+    dbo_bytes=$(wc -c <"$dbo_tar" | tr -d ' ')
+    log_info "Offline source tree from$dbo_from, $dbo_nlib libraries, library path ${dbo_dirs:-none}, tar $dbo_bytes bytes:"
+    tar -tf "$dbo_tar" 2>/dev/null | head -n 60 | while IFS= read -r dbo_e; do
+        log_info "  $dbo_e"
+    done
+    if [ -n "$dbo_dirs" ]; then
+        dimg_run docker import -c 'CMD ["/bin/true"]' -c "ENV LD_LIBRARY_PATH=$dbo_dirs" "$dbo_tar" "$dbo_ref"
+    else
+        dimg_run docker import -c 'CMD ["/bin/true"]' "$dbo_tar" "$dbo_ref"
+    fi
+    if [ "$DIMG_RC" -ne 0 ]; then
+        dimg_dmesg_tail 20
+        test_result_finish FAIL "docker import of the offline source tree ($dbo_bytes bytes) failed with rc=$DIMG_RC, see the output above"
+    fi
+    DIMG_LOADED_SRC=$dbo_ref
+    DIMG_OPT_IMAGE=$dbo_ref
+    log_info "Image source: $dbo_ref built offline from the board's own binaries ($dbo_nlib libraries, $dbo_bytes bytes)"
+}
+
 # dimg_select_source
 # Choose the local image the scratch images are committed from: --image,
-# the images of --image-tar (loaded when absent) or the first runnable local
-# image. SKIP when there is none. Sets DIMG_SRC, DIMG_SRC_ID, DIMG_RUN_ARGS.
+# the images of --image-tar (loaded when absent), the first runnable local
+# image, else an image built offline from the board's own binaries (see
+# dimg_build_offline_source). Sets DIMG_SRC, DIMG_SRC_ID, DIMG_RUN_ARGS.
 dimg_select_source() {
     dss_before="$DIMG_WORK/ids.before"
     dimg_all_ids "$dss_before" || : >"$dss_before"
@@ -333,7 +455,13 @@ dimg_select_source() {
             fi
         done <"$dss_cands.refs"
         if [ -z "$DIMG_SRC" ]; then
-            test_result_finish SKIP "no image source: no runnable local image ($dss_tried tried) and no --image or --image-tar given"
+            log_info "No runnable local image ($dss_tried tried) and no --image or --image-tar given, building the source offline"
+            dimg_build_offline_source
+            if ! dimg_probe_run "$DIMG_OPT_IMAGE"; then
+                dimg_dmesg_tail 20
+                test_result_finish FAIL "image $DIMG_OPT_IMAGE imported from the board's own binaries does not run: no container command (default, true, /bin/true, sh -c true) exits 0, see the docker run output above"
+            fi
+            DIMG_SRC=$DIMG_OPT_IMAGE
         fi
     fi
     DIMG_SRC_ID=$(dimg_id_of "$DIMG_SRC") || DIMG_SRC_ID=""

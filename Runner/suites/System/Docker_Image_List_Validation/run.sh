@@ -44,7 +44,8 @@ SUITE_OPT_SHIFT=0
 usage() {
     printf '%s\n' \
         "Usage: ./run.sh [options]" \
-        "  --image REF          local source image (default: first runnable local image)" \
+        "  --image REF          local source image (default: first runnable local image, else" \
+        "                       one built offline from the board's sh, true, cat, sleep)" \
         "  --image-tar FILE     docker save archive providing the source image (loaded when absent)" \
         "  --cmd-timeout SEC    deadline of every docker command (default: $DIMG_TIMEOUT)"
     suite_usage
@@ -161,11 +162,15 @@ suite_main() {
 
     dimg_run docker image ls
     if [ "$DIMG_RC" -eq 0 ]; then
-        run_with_bounded_timeout 60 docker image ls --format '{{.Repository}}:{{.Tag}} {{.ID}}' >"$DIMG_WORK/refs.ls" 2>/dev/null
-        if cmp -s "$DIMG_WORK/refs" "$DIMG_WORK/refs.ls"; then
-            test_result_record PASS "docker image ls lists exactly what docker images lists"
+        run_with_bounded_timeout 60 docker image ls --format '{{.Repository}}:{{.Tag}} {{.ID}}' >"$DIMG_WORK/refs.ls.raw" 2>/dev/null
+        # Images created in the same second have no defined order, so the
+        # two listings are compared as sets.
+        tr -d '\r' <"$DIMG_WORK/refs.ls.raw" | sort >"$DIMG_WORK/refs.ls"
+        sort "$DIMG_WORK/refs" >"$DIMG_WORK/refs.sorted"
+        if cmp -s "$DIMG_WORK/refs.sorted" "$DIMG_WORK/refs.ls"; then
+            test_result_record PASS "docker image ls lists exactly what docker images lists ($(wc -l <"$DIMG_WORK/refs.ls" | tr -d ' ') repo:tag lines)"
         else
-            test_result_record FAIL "docker image ls and docker images differ: $(diff "$DIMG_WORK/refs" "$DIMG_WORK/refs.ls" | head -n 4 | tr '\n' ';')"
+            test_result_record FAIL "docker image ls and docker images differ: only in docker images: $(grep -Fxv -f "$DIMG_WORK/refs.ls" "$DIMG_WORK/refs.sorted" | head -n 4 | tr '\n' ';') only in docker image ls: $(grep -Fxv -f "$DIMG_WORK/refs.sorted" "$DIMG_WORK/refs.ls" | head -n 4 | tr '\n' ';')"
         fi
     else
         test_result_record FAIL "docker image ls failed with rc=$DIMG_RC"

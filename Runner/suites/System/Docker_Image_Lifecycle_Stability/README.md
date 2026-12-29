@@ -12,7 +12,7 @@ Level: stability. Image: base build, also on overlay and container-orchestration
 
 ## Image source and scratch images
 
-The suite never saves or removes an image the board needs. It commits a scratch image `dil-test/img:<run>-<name>` (label `dil.run=<run>`) from a container of a local source image, so the scratch image has its own image ID and one tag. The source is `--image`, the images of `--image-tar` (loaded when absent and removed at the end) or the first local image that runs `true`. Boards have no network uplink by default, so nothing is pulled. Everything labelled with the run id is removed on exit, including after an interrupt.
+The suite never saves or removes an image the board needs. It commits a scratch image `dil-test/img:<run>-<name>` (label `dil.run=<run>`) from a container of a local source image, so the scratch image has its own image ID and one tag. The source is `--image`, the images of `--image-tar` (loaded when absent and removed at the end) or the first local image that runs `true`. The images ship no container image and boards have no network uplink by default, so nothing is pulled: when the store holds no runnable image the suite builds the source offline. It copies the board's own `sh`, `true`, `cat` and `sleep` (busybox or coreutils, whatever `/bin` and `/usr/bin` hold) and their shared libraries (`ldd`, or the dynamic loader's `--list`) into a root tree, imports it with `docker import` as `dil-src/rootfs:<run>` (`CMD ["/bin/true"]`) and removes it at the end. The console lists the tree, the library path and the archive size. A failed `docker import`, or an imported image whose container does not exit 0, is a FAIL. Everything labelled with the run id is removed on exit, including after an interrupt.
 
 ## Image matrix
 
@@ -28,7 +28,7 @@ Packaging evidence: meta-qcom-distro `recipes-products/images/qcom-multimedia-im
 
 | LAVA param | Option | Default | Meaning |
 |---|---|---|---|
-| IMAGE | `--image` | unset | local source image, default the first runnable local image |
+| IMAGE | `--image` | unset | local source image, default the first runnable local image, else one built offline from the board's binaries |
 | IMAGE_TAR | `--image-tar` | unset | docker save archive providing the source image (loaded when absent, removed at the end) |
 | CMD_TIMEOUT | `--cmd-timeout` | 120 | deadline of every docker command in seconds |
 | ITERATIONS | `--iterations` | 10 | cycles |
@@ -40,7 +40,8 @@ Packaging evidence: meta-qcom-distro `recipes-products/images/qcom-multimedia-im
 ## SKIP conditions
 
 - `docker` CLI not found, or the daemon does not answer `docker version`.
-- `--image` or the images of `--image-tar` are not present or no container command (default, `true`, `/bin/true`, `sh -c true`) exits 0, or no runnable local image exists and no source was given.
+- `--image` or the images of `--image-tar` are not present, or no container command (default, `true`, `/bin/true`, `sh -c true`) of the given image exits 0.
+- No runnable local image, no source given and no `sh` binary on the board to build one offline (not seen on any supported image).
 - Free space in the work directory (`DIMG_TMPDIR`, default `/var/tmp`) is below three archives of the source image.
 
 Case-level SKIPs are printed with their reason (no `sh`/`cat`, no `sleep`, archive too small to truncate).
