@@ -11435,6 +11435,25 @@ remoteproc_parent_device() {
     printf '%s\n' "${rpd_target##*/}"
 }
 
+# remoteproc_kernel_log_regex <remoteproc-sysfs-path>
+# Print an extended regex for the MODULE_REGEX of scan_dmesg_errors that
+# matches the kernel log prefixes of one remote processor and of no other:
+# its class device ("remoteproc remoteprocN"), which logs crash and recovery,
+# and its platform device (remoteproc_parent_device), which prefixes the PAS
+# and q6v5 driver messages and those of its glink, APR and FastRPC child
+# devices, e.g. "qcom,fastrpc-cb 3700000.remoteproc:glink-edge:...". The
+# device name has its ERE metacharacters escaped. Without a platform device
+# only the class device is printed. Returns 1 for a missing path.
+remoteproc_kernel_log_regex() {
+    [ -n "${1:-}" ] && [ -e "$1" ] || return 1
+    rklr_regex="remoteproc ${1##*/}"
+    if rklr_device=$(remoteproc_parent_device "$1"); then
+        rklr_device=$(printf '%s\n' "$rklr_device" | sed 's/[][\\.*^$+?(){}|]/\\&/g')
+        rklr_regex="$rklr_regex|[^ :]+ $rklr_device"
+    fi
+    printf '%s\n' "$rklr_regex"
+}
+
 # remoteproc_smp2p_device <remoteproc-sysfs-path>
 # Print the name of the qcom_smp2p device that carries the remote processor's
 # q6v5 interrupts, found through the device link that fw_devlink creates from
