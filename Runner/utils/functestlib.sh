@@ -12815,6 +12815,204 @@ storage_path_is_ufs() (
     [ -n "$storage_dev" ] && storage_is_ufs "/sys/dev/block/$storage_dev"
 )
 
+# storage_dd_write_flag <directory>
+# Print the dd flag that makes a write reach the device: oflag=direct when dd
+# and the file system under <directory> accept direct I/O, otherwise
+# conv=fsync, which flushes the data at the end of the write.
+storage_dd_write_flag() {
+    sdwf_probe="$1/.dd-flag-probe.$$"
+    if dd if=/dev/zero of="$sdwf_probe" bs=4096 count=1 oflag=direct >/dev/null 2>&1; then
+        printf 'oflag=direct\n'
+    else
+        printf 'conv=fsync\n'
+    fi
+    rm -f "$sdwf_probe"
+}
+
+# storage_ufs_list_hosts
+# Print the sysfs directory of every distinct bound UFS host, one per line, in
+# the order of their first block device.
+storage_ufs_list_hosts() {
+    for sulh_blk in /sys/class/block/*; do
+        [ -e "$sulh_blk" ] || continue
+        storage_is_ufs "$sulh_blk" || continue
+        storage_ufs_host_node "$sulh_blk" || continue
+    done | awk '!seen[$0]++'
+}
+
+# storage_ufs_log_hosts <tested-host> <block-device>
+# Log how many UFS hosts exist and which one a test uses. Only one host is
+# tested, so a second host is named as not tested and never ignored silently.
+storage_ufs_log_hosts() {
+    sulg_hosts=$(storage_ufs_list_hosts)
+    sulg_count=$(printf '%s\n' "$sulg_hosts" | awk 'NF { n++ } END { print n + 0 }')
+    if [ "$sulg_count" -gt 1 ]; then
+        log_warn "Found $sulg_count UFS hosts: $(printf '%s' "$sulg_hosts" | tr '\n' ' '). Only $1 is tested, it owns $2, the first UFS block device in sysfs order. The other hosts are not tested"
+    else
+        log_info "One UFS host found, $1 is the one tested"
+    fi
+}
+
+# storage_ufs_workdir_check <directory> <size-mb>
+# Check that <directory> can take a write load of <size-mb> MiB that reaches
+# UFS: it must exist, be writable, sit on a UFS-backed file system (as
+# storage_target_describe reports, which also sets the STORAGE_* variables)
+# and have the size plus 64 MiB free. The reason is left in
+# STORAGE_WORKDIR_REASON.
+# Returns: 0 usable, 2 missing or not writable, 3 not on UFS, 4 free space
+# unknown, 5 too little free space.
+# shellcheck disable=SC2034 # STORAGE_WORKDIR_REASON is read by callers.
+storage_ufs_workdir_check() {
+    STORAGE_WORKDIR_REASON=""
+    if [ ! -d "$1" ] || [ ! -w "$1" ]; then
+        STORAGE_WORKDIR_REASON="Work directory $1 is missing or not writable"
+        return 2
+    fi
+    if ! storage_target_describe "$1"; then
+        STORAGE_WORKDIR_REASON="$STORAGE_TARGET_REASON, so a write load there would not reach UFS"
+        return 3
+    fi
+    if [ "$STORAGE_BLOCK_KIND" != ufs ]; then
+        STORAGE_WORKDIR_REASON="Work directory $1 is on $STORAGE_BLOCK_KIND storage, not on UFS"
+        return 3
+    fi
+    if ! suwc_free=$(dir_free_kb "$1"); then
+        STORAGE_WORKDIR_REASON="Cannot determine the free space under $1"
+        return 4
+    fi
+    if [ "$suwc_free" -lt $(($2 * 1024 + 65536)) ]; then
+        STORAGE_WORKDIR_REASON="Under $(($2 + 64)) MiB free in $1"
+        return 5
+    fi
+    return 0
+}
+
+# storage_ufs_no_device_errors <output-dir>
+# Capture the kernel log when no UFS block device exists, because a host that
+# failed to probe leaves none and must not be reported as "not a UFS system".
+# The retained files are below <output-dir>/dmesg-no-ufs.
+# Returns: 0 when UFS errors were captured, 1 when there are none.
+storage_ufs_no_device_errors() {
+    scan_dmesg_errors "$1/dmesg-no-ufs" 'ufs[a-z0-9_-]*' 'deferred probe|EPROBE_DEFER' || true
+    [ -s "$1/dmesg-no-ufs/dmesg_errors.log" ]
+}
+
+# storage_ufs_dmesg_before <output-dir>
+# Capture the UFS kernel log errors present before a test generates load.
+storage_ufs_dmesg_before() {
+    scan_dmesg_errors "$1/dmesg-before" 'ufs[a-z0-9_-]*' 'deferred probe|EPROBE_DEFER' || true
+}
+
+# storage_ufs_dmesg_after <output-dir>
+# Capture the UFS kernel log errors again and keep those that were not there
+# before the test in <output-dir>/dmesg_new_errors.log, so messages from earlier
+# boot activity do not fail the test.
+# Returns: 0 when there are no new errors, 1 when there are, 2 when the kernel
+# log is unavailable.
+storage_ufs_dmesg_after() {
+    scan_dmesg_errors "$1/dmesg-after" 'ufs[a-z0-9_-]*' 'deferred probe|EPROBE_DEFER' || true
+    [ "$DMESG_ACCESS_STATUS" = available ] || return 2
+    grep -v -x -F -f "$1/dmesg-before/dmesg_errors.log" \
+        "$1/dmesg-after/dmesg_errors.log" >"$1/dmesg_new_errors.log" || true
+    [ ! -s "$1/dmesg_new_errors.log" ]
+}
+
+# storage_load_idle_attempt <tag> <file> <size-mb> <dd-flag> <io-timeout> <idle-timeout> <sampler> <load-ok> <idle-ok>
+# One attempt of a load and idle check. dd writes <size-mb> MiB of zeros to
+# <file> in the background, with <dd-flag> from storage_dd_write_flag, and
+# <sampler> runs in a loop while it writes. The load phase passes when
+# <load-ok> accepts at least one sampled value. Then sync runs, <file> is
+# removed and <sampler> is polled once a second for up to <idle-timeout>
+# seconds until <idle-ok> accepts a value. <sampler>, <load-ok> and <idle-ok>
+# are shell function names: the sampler prints one value and returns 0, the
+# other two take that value as $1 and return 0 to accept it. Every problem is
+# logged with <tag> in front. The dd output goes to STORAGE_LOAD_LOG when set.
+# Output variables: STORAGE_LOAD_PID holds the writer while it runs, so an exit
+# trap can stop it. STORAGE_LOAD_HIT_VALUE is the first accepted load value,
+# STORAGE_LOAD_LAST and STORAGE_IDLE_LAST are the last values sampled in each phase.
+# Returns: 0 when the write, the load phase and the idle phase all passed.
+# shellcheck disable=SC2034 # STORAGE_LOAD_* and STORAGE_IDLE_LAST are read by callers.
+storage_load_idle_attempt() {
+    slia_tag="$1"
+    slia_file="$2"
+    slia_mb="$3"
+    slia_flag="$4"
+    slia_io="$5"
+    slia_idle="$6"
+    slia_sampler="$7"
+    slia_load_ok="$8"
+    slia_idle_ok="$9"
+    slia_ok=1
+    slia_hit=0
+    slia_timed_out=0
+    STORAGE_LOAD_HIT_VALUE=""
+    STORAGE_LOAD_LAST=""
+    STORAGE_IDLE_LAST=""
+
+    rm -f "$slia_file"
+    dd if=/dev/zero of="$slia_file" bs=1048576 count="$slia_mb" "$slia_flag" \
+        >"${STORAGE_LOAD_LOG:-/dev/null}" 2>&1 &
+    STORAGE_LOAD_PID=$!
+    slia_start=$(date +%s)
+    while bounded_timeout_pid_running "$STORAGE_LOAD_PID"; do
+        slia_val=$("$slia_sampler") || slia_val=""
+        STORAGE_LOAD_LAST="$slia_val"
+        if [ "$slia_hit" -eq 0 ] && [ -n "$slia_val" ] && "$slia_load_ok" "$slia_val"; then
+            slia_hit=1
+            STORAGE_LOAD_HIT_VALUE="$slia_val"
+        fi
+        slia_elapsed=$(($(date +%s) - slia_start))
+        if [ "$slia_elapsed" -ge "$slia_io" ]; then
+            slia_timed_out=1
+            kill "$STORAGE_LOAD_PID" 2>/dev/null
+            break
+        fi
+    done
+    wait "$STORAGE_LOAD_PID" 2>/dev/null
+    slia_rc=$?
+    STORAGE_LOAD_PID=""
+
+    slia_size=$(wc -c 2>/dev/null <"$slia_file") || slia_size=0
+    if [ "$slia_timed_out" -eq 1 ]; then
+        log_fail "$slia_tag: the load write exceeded ${slia_io}s"
+        slia_ok=0
+    elif [ "$slia_rc" -ne 0 ] || [ "$slia_size" -ne $((slia_mb * 1048576)) ]; then
+        log_fail "$slia_tag: the load write failed (rc=$slia_rc, $slia_size bytes written), see ${STORAGE_LOAD_LOG:-the dd output}"
+        slia_ok=0
+    fi
+
+    if [ "$slia_hit" -eq 1 ]; then
+        log_info "$slia_tag: value '$STORAGE_LOAD_HIT_VALUE' seen under load"
+    else
+        log_fail "$slia_tag: no accepted value under load, the last value was '$STORAGE_LOAD_LAST'"
+        slia_ok=0
+    fi
+
+    if ! run_with_timeout 60 sync; then
+        log_fail "$slia_tag: sync failed or timed out"
+        slia_ok=0
+    fi
+    rm -f "$slia_file"
+
+    slia_waited=0
+    while :; do
+        STORAGE_IDLE_LAST=$("$slia_sampler") || STORAGE_IDLE_LAST=""
+        if [ -n "$STORAGE_IDLE_LAST" ] && "$slia_idle_ok" "$STORAGE_IDLE_LAST"; then
+            log_info "$slia_tag: value '$STORAGE_IDLE_LAST' after ${slia_waited}s idle"
+            break
+        fi
+        if [ "$slia_waited" -ge "$slia_idle" ]; then
+            log_fail "$slia_tag: value is '$STORAGE_IDLE_LAST' after ${slia_idle}s idle, expected the idle value"
+            slia_ok=0
+            break
+        fi
+        sleep 1
+        slia_waited=$((slia_waited + 1))
+    done
+
+    [ "$slia_ok" -eq 1 ]
+}
+
 # file_sha256 <path> [offset] [length]
 # Print the SHA-256 digest of <path>, or of [length] bytes from byte [offset],
 # through sha256sum, or python3 hashlib on an image without sha256sum. A
