@@ -7499,6 +7499,139 @@ dt_property_text() {
 }
 
 ###############################################################################
+# dt_node_has_compatible <node-dir> <pattern>...
+# Returns 0 when one entry of the node's compatible list matches one of the
+# shell patterns. Each list entry is compared on its own, so a generic
+# fallback after a SoC-specific entry still matches. Returns 1 when nothing
+# matches or the property is absent, and 3 when an argument is omitted.
+###############################################################################
+dt_node_has_compatible() {
+    dtnhc_node="$1"
+    [ -n "$dtnhc_node" ] && [ "$#" -ge 2 ] || return 3
+    shift
+    [ -r "$dtnhc_node/compatible" ] || return 1
+    dtnhc_list=$(tr '\000' '\n' <"$dtnhc_node/compatible" 2>/dev/null) || return 1
+    while IFS= read -r dtnhc_entry; do
+        [ -n "$dtnhc_entry" ] || continue
+        for dtnhc_pattern in "$@"; do
+            # shellcheck disable=SC2254
+            case "$dtnhc_entry" in
+                $dtnhc_pattern)
+                    return 0
+                    ;;
+            esac
+        done
+    done <<DTNHC_LIST
+$dtnhc_list
+DTNHC_LIST
+    return 1
+}
+
+###############################################################################
+# dt_reserved_memory_node_by_phandle <dt-root> <node-dir> <property>
+# Prints the enabled reserved-memory node that the first phandle of the given
+# property refers to, for example a memory-region. Returns 1 when the property
+# has no phandle or no enabled reserved-memory node carries it, and 3 when an
+# argument is omitted.
+###############################################################################
+dt_reserved_memory_node_by_phandle() {
+    dtrmp_root="$1"
+    dtrmp_node="$2"
+    dtrmp_property="$3"
+    [ -n "$dtrmp_root" ] && [ -n "$dtrmp_node" ] && [ -n "$dtrmp_property" ] || return 3
+    [ -r "$dtrmp_node/$dtrmp_property" ] || return 1
+    dtrmp_phandle=$(od -An -v -tx1 -N4 "$dtrmp_node/$dtrmp_property" 2>/dev/null | tr -d ' \n')
+    [ "${#dtrmp_phandle}" -eq 8 ] || return 1
+    dtrmp_candidates=$(dt_list_enabled_reserved_memory_nodes "$dtrmp_root") || return 1
+    while IFS= read -r dtrmp_candidate; do
+        for dtrmp_name in phandle linux,phandle; do
+            if [ "$(dt_property_hex "$dtrmp_candidate" "$dtrmp_name" 2>/dev/null)" = "$dtrmp_phandle" ]; then
+                printf '%s\n' "$dtrmp_candidate"
+                return 0
+            fi
+        done
+    done <<DTRMP_CANDIDATES
+$dtrmp_candidates
+DTRMP_CANDIDATES
+    return 1
+}
+
+###############################################################################
+# dt_reserved_memory_has_allocation <node-dir>
+# Returns 0 when a reserved-memory node describes memory: a static region in
+# reg, or a dynamically allocated pool in size. Returns 1 otherwise and 3 when
+# the argument is omitted.
+###############################################################################
+dt_reserved_memory_has_allocation() {
+    dtrmha_node="$1"
+    [ -n "$dtrmha_node" ] || return 3
+    [ -s "$dtrmha_node/reg" ] || [ -s "$dtrmha_node/size" ]
+}
+
+###############################################################################
+# dt_node_bound_device <bus-devices-dir> <node-dir> <driver-name>
+# Prints the device under the bus devices directory (for example
+# /sys/bus/rpmsg/devices) whose of_node is the given DT node and whose driver
+# is the named one. Returns 1 when no such bound device exists and 3 when an
+# argument is omitted.
+###############################################################################
+dt_node_bound_device() {
+    dtnbd_bus="$1"
+    dtnbd_node="$2"
+    dtnbd_driver="$3"
+    [ -n "$dtnbd_bus" ] && [ -n "$dtnbd_node" ] && [ -n "$dtnbd_driver" ] || return 3
+    [ -d "$dtnbd_bus" ] || return 1
+    dtnbd_node=$(readlink -f "$dtnbd_node" 2>/dev/null) || return 1
+    for dtnbd_device in "$dtnbd_bus"/*; do
+        [ -e "$dtnbd_device/of_node" ] || continue
+        [ "$(readlink -f "$dtnbd_device/of_node" 2>/dev/null)" = "$dtnbd_node" ] || continue
+        dtnbd_bound=$(readlink -f "$dtnbd_device/driver" 2>/dev/null) || continue
+        [ "${dtnbd_bound##*/}" = "$dtnbd_driver" ] || continue
+        printf '%s\n' "$dtnbd_device"
+        return 0
+    done
+    return 1
+}
+
+###############################################################################
+# fastrpc_dt_allocator_check <dt-root> <node-dir> [rpmsg-devices-dir]
+# Checks whether a DT node is a usable FastRPC allocator: an enabled node
+# whose compatible list holds qcom,fastrpc or a SoC-specific qcom,*-fastrpc
+# entry, with qcom,vmids and a memory-region that resolves to an enabled
+# reserved-memory pool (static reg or dynamic size), bound to the qcom,fastrpc
+# rpmsg driver. The rpmsg devices directory defaults to /sys/bus/rpmsg/devices.
+# Returns 0 for a usable allocator, printing "<node>|<pool>|<device>".
+# Returns 1 when the node is not a FastRPC allocator. Returns 2 when it is one
+# but is broken, printing the reason.
+###############################################################################
+fastrpc_dt_allocator_check() {
+    fdac_root="$1"
+    fdac_node="$2"
+    fdac_bus="${3:-/sys/bus/rpmsg/devices}"
+    [ -d "$fdac_node" ] || return 1
+    dt_node_enabled "$fdac_node" || return 1
+    dt_node_has_compatible "$fdac_node" 'qcom,fastrpc' 'qcom,*-fastrpc' || return 1
+    if [ ! -s "$fdac_node/memory-region" ] || [ ! -s "$fdac_node/qcom,vmids" ]; then
+        printf '%s\n' "FastRPC allocator $fdac_node lacks memory-region or qcom,vmids"
+        return 2
+    fi
+    fdac_pool=$(dt_reserved_memory_node_by_phandle "$fdac_root" "$fdac_node" memory-region) || {
+        printf '%s\n' "FastRPC allocator $fdac_node memory-region does not resolve to an enabled reserved-memory node"
+        return 2
+    }
+    dt_reserved_memory_has_allocation "$fdac_pool" || {
+        printf '%s\n' "FastRPC allocator pool $fdac_pool has neither reg nor size"
+        return 2
+    }
+    fdac_device=$(dt_node_bound_device "$fdac_bus" "$fdac_node" qcom,fastrpc) || {
+        printf '%s\n' "FastRPC allocator $fdac_node is not bound to the qcom,fastrpc driver"
+        return 2
+    }
+    printf '%s|%s|%s\n' "$fdac_node" "$fdac_pool" "$fdac_device"
+    return 0
+}
+
+###############################################################################
 # dt_property_string_at <node-dir> <property> <index>
 # Prints entry <index> (from 0) of a NUL-separated device-tree string list,
 # such as power-domain-names. Returns 0 when printed, 1 when the property is
