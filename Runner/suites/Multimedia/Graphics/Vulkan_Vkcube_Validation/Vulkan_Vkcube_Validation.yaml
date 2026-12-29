@@ -1,0 +1,27 @@
+metadata:
+  name: Vulkan_Vkcube_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Renders the vkcube Vulkan cube on the Adreno GPU, one frame headless to a PNG and a fixed number of frames to a Weston window, and checks the device, the frame count, the vkcube result line and kernel GPU/display faults."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/Graphics
+
+params:
+  # Empty: APP_FALLBACK_DIR/vkcube, then vkcube from PATH.
+  VKCUBE_BIN_PATH: ""
+  # Directory of a staged vkcube, for example the LAVA test-binaries overlay.
+  APP_FALLBACK_DIR: ""
+  FRAMES: "3000"
+  RUN_TIMEOUT: "120"
+  WAIT_SECS: "10"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/Vulkan_Vkcube_Validation
+    - rm -f "Vulkan_Vkcube_Validation.res"
+    - ./run.sh ${VKCUBE_BIN_PATH:+--bin-path "${VKCUBE_BIN_PATH}"} ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} --frames "${FRAMES}" --timeout "${RUN_TIMEOUT}" --wait-secs "${WAIT_SECS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Vulkan_Vkcube_Validation.res --strict --expected-testcase-id Vulkan_Vkcube_Validation
