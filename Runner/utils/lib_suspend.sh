@@ -2,8 +2,9 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# Helpers for validating one suspend/resume cycle. Users: Pre_Suspend_Check
-# and Resume_Check. Requires functestlib.sh and lib_system.sh.
+# Helpers for validating suspend/resume cycles. Users: Pre_Suspend_Check,
+# Resume_Check and Watchdog_Suspend_Resume_Concurrency. Requires
+# functestlib.sh and lib_system.sh.
 
 # suspend_mode_is_valid MODE
 # Returns 0 for a suspend-to-RAM variant the tests know: default, s2idle,
@@ -92,6 +93,44 @@ suspend_read_counter() {
         fi
     fi
     suspend_uint "$src_raw"
+}
+
+# suspend_wakeup_evidence_log LABEL
+# Logs, prefixed with LABEL, what ended the last system suspend, for a cycle
+# that resumed early or not at all: /sys/power/pm_wakeup_irq with its
+# /proc/interrupts action, every suspend_stats counter (suspend_read_counter;
+# a counter that cannot be read is logged as unavailable, never as 0), the
+# last failed device, errno and step, the PM test level and the last PM,
+# wakeup and suspend kernel log lines (without LAVA protocol lines, which
+# the lava-signal kmsg transport writes there). Always returns 0.
+suspend_wakeup_evidence_log() {
+    swel_irq=$(head -n 1 /sys/power/pm_wakeup_irq 2>/dev/null) || swel_irq=""
+    swel_action=""
+    if [ -n "$swel_irq" ] && system_is_uint "$swel_irq"; then
+        swel_action=$(awk -v irq="$swel_irq:" '$1 == irq { print $NF; exit }' /proc/interrupts 2>/dev/null)
+    fi
+    swel_counters=""
+    for swel_name in success fail failed_freeze failed_prepare failed_suspend failed_suspend_late \
+        failed_suspend_noirq failed_resume failed_resume_early failed_resume_noirq; do
+        swel_value=$(suspend_read_counter "$swel_name" 2>/dev/null) || swel_value=unavailable
+        swel_counters="$swel_counters $swel_name=$swel_value"
+    done
+    swel_last=""
+    for swel_name in last_failed_dev last_failed_errno last_failed_step; do
+        swel_value=$(head -n 1 "/sys/power/suspend_stats/$swel_name" 2>/dev/null) || swel_value=unavailable
+        swel_last="$swel_last $swel_name=${swel_value:-none}"
+    done
+    swel_pm_test=$(suspend_pm_test_active)
+    case "$?" in
+        0) ;;
+        1) swel_pm_test=none ;;
+        *) swel_pm_test=unreadable ;;
+    esac
+    log_info "$1: pm_wakeup_irq=${swel_irq:-none}${swel_action:+ ($swel_action)} pm_test=$swel_pm_test"
+    log_info "$1: suspend_stats:$swel_counters"
+    log_info "$1: suspend_stats:$swel_last"
+    log_info "$1: kernel log: $(dmesg 2>/dev/null | grep -i -E 'PM: |wakeup|suspend|resume' | grep -v -F '<LAVA_' | tail -n 8 | tr '\n' '|')"
+    return 0
 }
 
 # suspend_regex_is_valid REGEX
