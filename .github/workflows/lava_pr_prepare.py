@@ -79,6 +79,17 @@ REBOOT_MODES = ("warm", "power-cycle", "crashdump")
 # hand-off binds /home/testkit-media) and sets the param to that path.
 OSTREE_COMMIT_IMAGES = {"base": "qcom-multimedia-image", "proprietary": "qcom-multimedia-proprietary-image"}
 OSTREE_COMMIT_DIR = "/home/testkit-media/ostree"
+# Upgrade suites (see upgrade_declaration) receive the TO build's commit bundle
+# and UEFI capsule as files below UPGRADE_DIR, apart from the flashed build's
+# bundle. UPGRADE_CAPSULE_ARTIFACT, relative to the producer run prefix, is
+# overridden by the capsule_artifact config key. An unpublished capsule leaves
+# UPGRADE_CAPSULE at its default, the capsule the flashed image ships.
+UPGRADE_DIR = "/home/testkit-media/upgrade"
+UPGRADE_CAPSULE_ARTIFACT = "{distro}/{target}/firmware-qcom-capsule.cap"
+UPGRADE_NO_TO = ("no producer run newer than the flashed run {from_ref}. Flash an older run with "
+                 "nightly_run FROM, or pin both with FROM..TO")
+# EFI_FIRMWARE_MANAGEMENT_CAPSULE_ID_GUID 6dcbd5ed-e82d-4c44-bda1-7194199ad92a, as stored.
+EFI_FMP_CAPSULE_GUID = bytes.fromhex("edd5cb6d2de8444cbda17194199ad92a")
 # Only this image profile boots OSTree (qcom-base + selinux + sota).
 OSTREE_DISTRO = "qcom-distro-catchall"
 OSTREE_IMAGE_REQUIRED = "OSTree suites need an OSTree (qcom-distro-catchall) image"
@@ -394,6 +405,9 @@ def media_asset(name, urls, saved, cache, access, dispatcher_access):
             if name.startswith("ostree_commit:"):
                 cache[name] = ostree_commit_asset(name, url, pinned, access, dispatcher_access)
                 return cache[name]
+            if name.startswith("upgrade_capsule:"):
+                cache[name] = capsule_asset(name, url, pinned, access, dispatcher_access)
+                return cache[name]
             if dispatcher_access is not access and dispatcher_access.get("qli_token") != access.get("qli_token"):
                 check_download(url, dispatcher_access)
             with tempfile.TemporaryDirectory(prefix="testkit-media-") as temporary:
@@ -522,6 +536,29 @@ def ostree_commit_asset(name, url, pinned, access, dispatcher_access):
         raise ValueError(f"{name} bundle changed since the original attempt, start a new workflow run")
     print(f"Media verified: {name}, {metadata['bytes']} bytes, SHA256 {metadata['sha256sum']}, "
           f"ref {metadata['ref']} -> {metadata['checksum']}")
+    return metadata
+
+
+def capsule_asset(name, url, pinned, access, dispatcher_access):
+    """Pin one UEFI capsule: download it once, check its FMP capsule header, retain only metadata."""
+    if dispatcher_access is not access and dispatcher_access.get("qli_token") != access.get("qli_token"):
+        check_download(url, dispatcher_access)
+    with tempfile.TemporaryDirectory(prefix="testkit-capsule-") as temporary:
+        path = Path(temporary) / "capsule.cap"
+        metadata = check_download(url, access, download_path=path)
+        with path.open("rb") as capsule:
+            header = capsule.read(28)
+        size = path.stat().st_size
+    # EFI_CAPSULE_HEADER: CapsuleGuid, HeaderSize, Flags, CapsuleImageSize.
+    if len(header) < 28 or header[:16] != EFI_FMP_CAPSULE_GUID:
+        raise ValueError(f"{name} is not a UEFI firmware management capsule")
+    header_size, _, image_size = (int.from_bytes(header[offset:offset + 4], "little") for offset in (16, 20, 24))
+    if image_size != size or not 28 <= header_size < size:
+        raise ValueError(f"{name} capsule header gives {image_size} bytes, header {header_size}, file has {size}")
+    metadata.update(url=url)
+    if pinned and any(metadata.get(key) != value for key, value in pinned.items()):
+        raise ValueError(f"{name} capsule changed since the original attempt, start a new workflow run")
+    print(f"Media verified: {name}, {metadata['bytes']} bytes, SHA256 {metadata['sha256sum']}")
     return metadata
 
 
@@ -791,35 +828,118 @@ def stage_ostree_commits(job, documents, resolve, token_name):
     if not required:
         return
     # Commit bundles only exist for QDL-flashed OSTree images.
+    qdl_rootfs_image(job, "OSTree commit staging")
+    bundles = {variant: resolve(variant) for variant in sorted({variant for _, variant, _ in required})}
+    # A file overlay keeps the compressed bundle, the suite extracts it on
+    # the grown sysroot. Its name keeps the published file name.
+    paths = add_file_overlays(job, {f"testkit-ostree-commit-{variant}": (bundle, OSTREE_COMMIT_DIR)
+                                    for variant, bundle in bundles.items()}, token_name)
+    paths = {variant: paths[f"testkit-ostree-commit-{variant}"] for variant in bundles}
+    for definition, variant, parameter in required:
+        definition.setdefault("params", {})[parameter] = paths[variant]
+        print(f"OSTree commit staged: {definition['name']} uses {parameter}={paths[variant]} "
+              f"(ref {bundles[variant]['ref']}, commit {bundles[variant]['checksum']})")
+
+
+def qdl_rootfs_image(job, purpose):
+    """Return the qcomflash image of the job's one QDL rootfs deployment."""
     images = [action["deploy"]["qcomflash"] for action in job["actions"]
               if action.get("deploy", {}).get("to") == "qdl" and action["deploy"].get("rootfs_image") and
               "qcomflash" in action["deploy"]]
     if len(images) != 1:
-        raise ValueError("OSTree commit staging requires one QDL rootfs deployment")
-    bundles = {variant: resolve(variant) for variant in sorted({variant for _, variant, _ in required})}
-    image = deepcopy(images[0])
+        raise ValueError(f"{purpose} requires one QDL rootfs deployment")
+    return images[0]
+
+
+def add_file_overlays(job, files, token_name):
+    """Add pinned files to the flashed rootfs as LAVA file overlays.
+
+    files maps an overlay key to (metadata with url and sha256sum, directory).
+    Each file keeps its published name below its directory. Returns the paths."""
+    target = qdl_rootfs_image(job, "File staging")
+    image = deepcopy(target)
     image.setdefault("format", "ext4")
     overlays = image.setdefault("overlays", {})
     if image.pop("apply-overlay", False):
         overlays["lava"] = True
     paths = {}
-    for variant, bundle in bundles.items():
-        key = f"testkit-ostree-commit-{variant}"
+    for key, (asset, directory) in files.items():
         if key in overlays:
             raise ValueError(f"Template already declares the {key} overlay")
-        # A file overlay keeps the compressed bundle, the suite extracts it on
-        # the grown sysroot. Its name keeps the published file name.
-        paths[variant] = f"{OSTREE_COMMIT_DIR}/{PurePosixPath(urlsplit(bundle['url']).path).name}"
-        overlay = dict(url=bundle["url"], sha256sum=bundle["sha256sum"], format="file", path=paths[variant])
-        if urlsplit(bundle["url"]).hostname == "qli-prod-artifacts.qualcomm.com":
+        paths[key] = f"{directory}/{PurePosixPath(urlsplit(asset['url']).path).name}"
+        overlay = dict(url=asset["url"], sha256sum=asset["sha256sum"], format="file", path=paths[key])
+        if urlsplit(asset["url"]).hostname == "qli-prod-artifacts.qualcomm.com":
             overlay["headers"] = {"QLIAuthorization": token_name}
         overlays[key] = overlay
-    images[0].clear()
-    images[0].update(image)
-    for definition, variant, parameter in required:
-        definition.setdefault("params", {})[parameter] = paths[variant]
-        print(f"OSTree commit staged: {definition['name']} uses {parameter}={paths[variant]} "
-              f"(ref {bundles[variant]['ref']}, commit {bundles[variant]['checksum']})")
+    target.clear()
+    target.update(image)
+    return paths
+
+
+def stage_upgrade(job, documents, pair, resolve, token_name, flashed_image):
+    """Stage the TO build's files that the job's upgrade suites declare, as rootfs file overlays.
+
+    pair() returns this board's (FROM run, TO run, reason there is no TO run),
+    resolve(kind, variant) the pinned metadata of a TO ostree bundle or capsule.
+    The OSTree bundle is the TO build of flashed_image. Every phase of a suite
+    receives the same paths and run references."""
+    files, updates, reported = {}, [], set()
+
+    def report(message):
+        if message not in reported:
+            reported.add(message)
+            print(message)
+
+    for definition in entries(job):
+        declaration = upgrade_declaration(documents[definition["path"]], definition["path"])
+        if not declaration:
+            continue
+        params = effective_params(definition, documents)
+        from_ref, to_ref, reason = pair()
+        values, staged = {}, False
+        variant = upgrade_variant(declaration, flashed_image)
+        if declaration["ostree"] and not variant:
+            # append_tests excludes these, never a different image's bundle.
+            raise ValueError(f"{definition['path']}: {upgrade_image_reason(declaration, flashed_image)}")
+        for variant in [variant] if variant else []:
+            parameter = upgrade_parameter(variant)
+            if params.get(parameter):
+                report(f"Media not staged: {definition['name']} sets {parameter}={params[parameter]}")
+                continue
+            if reason:
+                # append_tests excludes these, a TO bundle is never guessed.
+                raise ValueError(f"{definition['path']}: {reason}")
+            key = f"testkit-upgrade-ostree-{variant}"
+            files[key] = (resolve("ostree", variant), UPGRADE_DIR)
+            values[parameter], staged = (key,), True
+        if declaration["capsule"]:
+            if params.get("UPGRADE_CAPSULE", "image") != "image":
+                report(f"Media not staged: {definition['name']} sets UPGRADE_CAPSULE={params['UPGRADE_CAPSULE']}")
+            elif reason:
+                report(f"Capsule not staged: {definition['name']} uses the flashed image's capsule, {reason}")
+            else:
+                try:
+                    files["testkit-upgrade-capsule"] = (resolve("capsule", ""), UPGRADE_DIR)
+                    values["UPGRADE_CAPSULE"], staged = ("testkit-upgrade-capsule",), True
+                except ArtifactUnavailable as error:
+                    report(f"Capsule not staged: {definition['name']} uses the flashed image's capsule, {error}")
+        if not params.get("UPGRADE_FROM"):
+            values["UPGRADE_FROM"] = from_ref
+        if staged and not params.get("UPGRADE_TO"):
+            values["UPGRADE_TO"] = to_ref
+        updates.append((definition, values))
+    paths = add_file_overlays(job, files, token_name) if files else {}
+    for definition, values in updates:
+        values = {key: paths[value[0]] if isinstance(value, tuple) else value for key, value in values.items()}
+        definition.setdefault("params", {}).update(values)
+        print(f"Upgrade staged: {definition['name']} " +
+              ", ".join(f"{key}={value}" for key, value in sorted(values.items())))
+
+
+def upgrade_image_reason(declaration, flashed_image):
+    images = ", ".join(OSTREE_COMMIT_IMAGES[variant] for variant in declaration["ostree"])
+    return (f"OSTree upgrade suites update the flashed image to its TO build, they cover {images}, "
+            f"not {flashed_image}. Select the matching image_type")
 
 
 def prepare_ostree_handoff(job):
@@ -1264,7 +1384,7 @@ def resolve_plans(folder):
         producer = API(GITHUB, os.environ.get("META_QCOM_READ_TOKEN") or os.environ.get("GH_TOKEN", ""))
         if distro_choice in config.get("native_images", {}):
             target_matrix = native_target_matrix(producer, config, distro_choice, os.environ.get("TARGETS", "meta-qcom"),
-                                                 os.environ.get("NIGHTLY_RUN_ID", ""))
+                                                 image_runs(os.environ.get("NIGHTLY_RUN_ID", ""))[0])
         elif distro_choice in IMAGE_DISTROS:
             target_matrix = select_targets(producer, config, IMAGE_DISTROS[distro_choice], os.environ.get("TARGETS", "meta-qcom"))
         else:
@@ -1348,8 +1468,11 @@ def board_images(gh, endpoint, config, run, targets, distro, image_name):
     return prefix, urls, unavailable, image_jobs
 
 
-def select_build(gh, config, targets, distro, override, image_name):
-    """Pin the newest completed producer, falling back per board to the last good images."""
+def select_build(gh, config, targets, distro, override, image_name, before=None, label="images"):
+    """Pin the newest completed producer, falling back per board to the last good images.
+
+    An explicit run may come from any branch of the producer repository, for
+    example a release build. before=(created_at, id) keeps only older runs."""
     repository = config["artifact_repository"]
     endpoint = f"/repos/{repository}/actions"
     branch = config["target_ref"]
@@ -1366,20 +1489,25 @@ def select_build(gh, config, targets, distro, override, image_name):
             runs.extend(gh.get(f"{endpoint}/workflows/{workflow}/runs",
                                branch=branch, status="completed", per_page=30)["workflow_runs"])
     eligible = [run for run in runs if run.get("status") == "completed" and
-                run.get("head_branch") == branch and run.get("path") in workflows and
+                (override or run.get("head_branch") == branch) and run.get("path") in workflows and
                 run.get("event") in {"schedule", "workflow_dispatch"} and
-                (run.get("head_repository") or {}).get("full_name") == repository]
+                (run.get("head_repository") or {}).get("full_name") == repository and
+                (before is None or (run["created_at"], run["id"]) < before)]
     if not eligible:
         if override:
-            raise ValueError(f"Selected image run {override.strip()} is not a completed nightly/extended build on "
-                             f"{repository}:{branch}. Select a completed image-producing run on that branch, "
+            raise ValueError(f"Selected image run {override.strip()} is not a completed nightly/extended build of "
+                             f"{repository}. Select a completed image-producing run, "
                              "or leave nightly_run empty to use the newest published board images.")
+        if before is not None:
+            raise ValueError(f"No recent completed nightly/extended build on {repository}:{branch} "
+                             f"created before {before[0]}.")
         raise ValueError(f"No recent completed nightly/extended build on {repository}:{branch}.")
     eligible.sort(key=lambda item: (item["created_at"], item["id"]), reverse=True)
     run = eligible[0]
     attempt = run["run_attempt"]
     reference = f"{run['id']}-{attempt}"
-    print(f"Selected images: {repository}:{branch}, {Path(run['path']).name}, "
+    branch = run.get("head_branch") or branch
+    print(f"Selected {label}: {repository}:{branch}, {Path(run['path']).name}, "
           f"run {reference}, created {run['created_at']}, workflow {run['conclusion']}", flush=True)
     prefix, urls, unavailable, image_jobs = board_images(gh, endpoint, config, run, targets, distro, image_name)
     prefixes = {target: prefix for target in urls}
@@ -1801,6 +1929,63 @@ def ostree_commit_variants(document, path):
     return tuple(variants)
 
 
+# Suite YAMLs that upgrade the flashed (FROM) build to a later (TO) build declare
+#   testkit: {upgrade: {ostree: [base, proprietary], capsule: true}}
+# with either key or both. ostree lists the images the suite can upgrade: the
+# controller stages the TO bundle of the image the job flashed, as an update
+# of the same image, and excludes the suite on other images. Each listed
+# variant needs an UPGRADE_OSTREE_<VARIANT> param, capsule needs
+# UPGRADE_CAPSULE, and every upgrade suite UPGRADE_FROM and UPGRADE_TO, all
+# passed on by run.steps. See stage_upgrade for what is staged.
+TESTKIT_KEYS.add("upgrade")
+
+
+def upgrade_parameter(variant):
+    return "UPGRADE_OSTREE_" + variant.upper()
+
+
+def upgrade_variant(declaration, flashed_image):
+    """The declared OSTree variant of the flashed image, empty when the suite cannot upgrade that image."""
+    return next((variant for variant in declaration.get("ostree", ())
+                 if OSTREE_COMMIT_IMAGES[variant] == flashed_image), "")
+
+
+def upgrade_declaration(document, path):
+    """Return the validated upgrade declaration, {} when none, else {ostree: (...), capsule: bool}."""
+    upgrade = testkit_declaration(document, path).get("upgrade")
+    if upgrade is None:
+        return {}
+    variants = upgrade.get("ostree", [])
+    capsule = upgrade.get("capsule", False)
+    if (not upgrade or set(upgrade) - {"ostree", "capsule"} or not isinstance(variants, list) or
+            not all(isinstance(variant, str) and variant in OSTREE_COMMIT_IMAGES for variant in variants) or
+            len(set(variants)) != len(variants) or ("ostree" in upgrade and not variants) or
+            ("capsule" in upgrade and capsule is not True)):
+        raise ValueError(f"{path}: testkit.upgrade takes ostree, a nonempty list of distinct "
+                         f"{', '.join(OSTREE_COMMIT_IMAGES)}, and/or capsule: true")
+    parameters = [upgrade_parameter(variant) for variant in variants] + ["UPGRADE_FROM", "UPGRADE_TO"]
+    if capsule:
+        parameters.append("UPGRADE_CAPSULE")
+    for parameter in parameters:
+        if not all(yaml_parameter_use(document, parameter)):
+            raise ValueError(f"{path}: an upgrade suite must declare the {parameter} param and pass it in run.steps")
+    return dict(ostree=tuple(variants), capsule=capsule)
+
+
+def image_runs(value):
+    """Split nightly_run into the flashed (FROM) and the upgrade (TO) producer run.
+
+    RUN flashes RUN and upgrade suites take the newest later run, FROM..TO pins
+    both, ..TO flashes the newest eligible run created before TO."""
+    flashed, separator, upgrade = (value or "").partition("..")
+    flashed, upgrade = flashed.strip(), upgrade.strip()
+    if separator and not upgrade:
+        raise ValueError("nightly_run FROM..TO needs the TO run. Give FROM alone to upgrade to the newest later run.")
+    if separator and flashed == upgrade:
+        raise ValueError("nightly_run FROM..TO names the same run twice")
+    return flashed, upgrade
+
+
 def reboot_cycles(params, reboot, path):
     """Return the number of resets of a reboot suite from its effective params."""
     if not reboot.get("cycles"):
@@ -1888,7 +2073,11 @@ def group_for(suite):
 
 
 def append_tests(jobs, affected, documents, by_suite, selections, config, source_url, source=None,
-                 include_meta_qcom=True, excluded_definitions=(), ostree_image=False):
+                 include_meta_qcom=True, excluded_definitions=(), ostree_image=False, upgrade_unavailable=None):
+    """Append the affected suites to the board's jobs.
+
+    upgrade_unavailable(path, params) names why an upgrade suite has no TO
+    build on this board, empty when it has one."""
     manifest = []
     selected = set()
     baseline = [(group, definition) for group, job in jobs.items() for definition in entries(job)]
@@ -1974,11 +2163,17 @@ def append_tests(jobs, affected, documents, by_suite, selections, config, source
                 manifest.append(dict(suite=suite, path=path, group=group, reasons=sorted(reasons),
                                      disposition="excluded by target template"))
                 continue
-            if ostree_commit_variants(documents[path], path) and not ostree_image:
+            upgrade = upgrade_declaration(documents[path], path)
+            exclusion = ""
+            if (ostree_commit_variants(documents[path], path) or upgrade.get("ostree")) and not ostree_image:
+                exclusion = OSTREE_IMAGE_REQUIRED
+            elif upgrade and upgrade_unavailable:
+                exclusion = upgrade_unavailable(path, effective_params(dict(path=path, params=params), documents))
+            if exclusion:
                 # Never a silent skip: the manifest and the log name the reason.
-                print(f"Excluded {path}: {OSTREE_IMAGE_REQUIRED}", flush=True)
+                print(f"Excluded {path}: {exclusion}", flush=True)
                 manifest.append(dict(suite=suite, path=path, group=group, params=params, reasons=sorted(reasons),
-                                     disposition=f"excluded: {OSTREE_IMAGE_REQUIRED}"))
+                                     disposition=f"excluded: {exclusion}"))
                 continue
             required_group = group_for(suite)
             required_tags = set(jobs.get(required_group, {}).get("tags", []))
@@ -2193,7 +2388,13 @@ def prepare(folder):
     elif native:
         build = dict(target_matrix["native_build"], images={})
     else:
-        build = select_build(producer, config, targets, distro, os.environ.get("NIGHTLY_RUN_ID", ""), image_name)
+        flashed_run, upgrade_run = image_runs(os.environ.get("NIGHTLY_RUN_ID", ""))
+        before = None
+        if upgrade_run and not flashed_run:
+            # ..TO: flash the newest eligible run created before TO.
+            upgrade = producer_run(producer, f"/repos/{config['artifact_repository']}/actions", upgrade_run)
+            before = (upgrade["created_at"], upgrade["id"])
+        build = select_build(producer, config, targets, distro, flashed_run, image_name, before=before)
         if image_type == "both":
             # Both images must come from the same verified board-build attempt.
             build["overlay_images"] = {target: build.get("prefixes", {}).get(target, build["prefix"]) +
@@ -2246,6 +2447,65 @@ def prepare(folder):
         return media_asset(name, {name: ostree_commit_url(build, distro, target, variant)},
                            saved=previous.get("media_assets") if previous else None,
                            cache=media_cache, access=access, dispatcher_access=dispatcher_access)
+
+    upgrade_cache = {}
+    upgrade_image = image_name
+
+    def upgrade_build():
+        """The TO producer run of upgrade suites, resolved once and only when one is selected."""
+        if "build" not in upgrade_cache:
+            if previous or native:
+                # Reruns keep their pair, native images have no producer runs.
+                upgrade_cache["build"] = (previous or {}).get("upgrade_build")
+            else:
+                _, upgrade_run = image_runs(os.environ.get("NIGHTLY_RUN_ID", ""))
+                upgrade_cache["build"] = select_build(producer, config, targets, distro, upgrade_run, upgrade_image,
+                                                      label="upgrade images")
+                upgrade_cache["build"]["explicit"] = bool(upgrade_run)
+            manifest["upgrade_build"] = upgrade_cache["build"]
+        return upgrade_cache["build"]
+
+    def upgrade_pair(target):
+        """This board's FROM and TO producer runs, and why no TO run applies."""
+        flashed = build.get("fallbacks", {}).get(target) or build
+        from_ref = f"{flashed['id']}-{flashed['attempt']}"
+        upgrade = upgrade_build()
+        if not upgrade:
+            return from_ref, "", "the earlier request pinned no upgrade build, start a new workflow run"
+        if upgrade.get("unavailable_images", {}).get(target):
+            return from_ref, "", f"upgrade build: {upgrade['unavailable_images'][target]}"
+        to = upgrade.get("fallbacks", {}).get(target) or upgrade
+        to_ref = f"{to['id']}-{to['attempt']}"
+        # An explicit pair may also downgrade, the suite refuses that unless allowed.
+        if to_ref == from_ref or (not upgrade.get("explicit") and to["created_at"] <= flashed["created_at"]):
+            return from_ref, "", UPGRADE_NO_TO.format(from_ref=from_ref)
+        return from_ref, to_ref, ""
+
+    def upgrade_unavailable(target, flashed_image, path, params):
+        declaration = upgrade_declaration(documents[path], path)
+        if not declaration["ostree"]:
+            # A capsule-only suite falls back to the flashed image's capsule.
+            return ""
+        variant = upgrade_variant(declaration, flashed_image)
+        if not variant:
+            return upgrade_image_reason(declaration, flashed_image)
+        if params.get(upgrade_parameter(variant)):
+            return ""
+        return upgrade_pair(target)[2]
+
+    def upgrade_asset(target, kind, variant):
+        upgrade = upgrade_build()
+        prefix = upgrade.get("prefixes", {}).get(target, upgrade["prefix"])
+        if kind == "ostree":
+            name, url = f"ostree_commit:{target}:{variant}:upgrade", ostree_commit_url(upgrade, distro, target, variant)
+        else:
+            name = f"upgrade_capsule:{target}"
+            url = prefix + config.get("capsule_artifact", UPGRADE_CAPSULE_ARTIFACT).format(distro=distro, target=target)
+        try:
+            return media_asset(name, {name: url}, saved=previous.get("media_assets") if previous else None,
+                               cache=media_cache, access=access, dispatcher_access=dispatcher_access)
+        except ArtifactUnavailable as error:
+            raise ArtifactUnavailable(f"{error}, not published by upgrade {producer_job_reference(upgrade, target)}")
 
     (folder / "jobs").mkdir()
     baseline_job_count = 0
@@ -2330,12 +2590,15 @@ def prepare(folder):
         selection = append_tests(jobs, affected, documents, by_suite, selections, config, source_url, source,
                                  include_meta_qcom=include_meta_qcom,
                                  excluded_definitions=context["excluded_definitions"],
-                                 ostree_image=ostree_image)
+                                 ostree_image=ostree_image,
+                                 upgrade_unavailable=partial(upgrade_unavailable, target, image_name))
         # One line per board, image variant and suite, prefixed like the template exclusions.
         for row in selection:
-            line = f"{target}: {row['path']}: {OSTREE_IMAGE_REQUIRED}"
+            if not row["disposition"].startswith("excluded: "):
+                continue
+            line = f"{target}: {row['path']}: {row['disposition'][len('excluded: '):]}"
             line = f"{variant}: {line}" if image_type == "both" else line
-            if row["disposition"] == f"excluded: {OSTREE_IMAGE_REQUIRED}" and line not in manifest["exclusions"]:
+            if line not in manifest["exclusions"]:
                 manifest["exclusions"].append(line)
         pr_definitions = {(row["execution_group"], name) for row in selection
                           for name in row.get("definitions", [])}
@@ -2379,6 +2642,19 @@ def prepare(folder):
                     continue
                 except ValueError as error:
                     preparation_error = f"OSTree commit setup for {target}/{variant}/{group}: {error}"
+                    print(preparation_error)
+            if not native and not preparation_error:
+                try:
+                    stage_upgrade(job, documents, partial(upgrade_pair, target), partial(upgrade_asset, target),
+                                  token_name, image_name)
+                except ArtifactUnavailable as error:
+                    # The TO producer job of this board published no commit bundle.
+                    reason = f"{target} ({variant}/{group}): {error}"
+                    print(f"SKIP {reason}", flush=True)
+                    manifest["unavailable_targets"].append(reason)
+                    continue
+                except ValueError as error:
+                    preparation_error = f"Upgrade setup for {target}/{variant}/{group}: {error}"
                     print(preparation_error)
             if not native:
                 prepare_ostree_handoff(job)

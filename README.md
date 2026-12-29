@@ -199,6 +199,22 @@ need an OSTree (qcom-distro-catchall) image" in the manifest, and a board
 whose producer job published no bundle is not submitted, with the producer job
 named in the PR comment.
 
+A suite that upgrades the flashed build declares
+`testkit: {upgrade: {ostree: [base, proprietary], capsule: true}}` (either key
+or both) with the `UPGRADE_OSTREE_<VARIANT>`, `UPGRADE_CAPSULE`, `UPGRADE_FROM`
+and `UPGRADE_TO` params. `ostree` lists the images the suite can update; the
+controller stages the TO bundle of the image the job flashed and excludes the
+suite, with the reason, on an image it does not list. The flashed image is the FROM build. `nightly_run`
+also selects the TO build: `FROM` upgrades to the newest later run, `FROM..TO`
+pins both runs (any branch of the producer repository, for example release
+builds), and `..TO` flashes the newest nightly created before `TO`. The
+controller stages the TO run's commit bundle and UEFI capsule
+(`capsule_artifact`, default `{distro}/{target}/firmware-qcom-capsule.cap`)
+below `/home/testkit-media/upgrade` with the artifact token header. A suite
+that needs a TO bundle is excluded with the reason when no newer run exists,
+and a board whose TO job published none is not submitted. An unpublished
+capsule leaves `UPGRADE_CAPSULE=image`, the capsule the flashed image ships.
+
 The `distro` selector also accepts performance, debug, catchall, RT,
 next-kernel, 7.3 ES and U-Boot/FIT Yocto profiles. The debug profiles build
 the kernel with `debug.config` and `qcom_debug.config` (for example DCC). meta-qcom
