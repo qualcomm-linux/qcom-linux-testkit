@@ -131,7 +131,13 @@ minkipc_pkcs11_prepare_packages() {
                         export PKG_PACKAGE_SET_UPGRADE
                         ;;
                 esac
-                MINKIPC_PKCS11_PREP_MESSAGE="failed to prepare the QTEE PKCS#11 package set"
+                if command -v pkg_network_status >/dev/null 2>&1 &&
+                    ! pkg_network_status >/dev/null 2>&1; then
+                    MINKIPC_PKCS11_PREP_RESULT="SKIP"
+                    MINKIPC_PKCS11_PREP_MESSAGE="the image does not ship the QTEE PKCS#11 package set ($(pkg_lookup_package_set minkipc-pkcs11 2>/dev/null)) and it cannot be installed: the target has no network uplink"
+                else
+                    MINKIPC_PKCS11_PREP_MESSAGE="failed to prepare the QTEE PKCS#11 package set"
+                fi
                 return 1
             fi
 
