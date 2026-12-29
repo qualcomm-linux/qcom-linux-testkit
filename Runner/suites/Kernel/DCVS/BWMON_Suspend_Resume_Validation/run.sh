@@ -193,7 +193,7 @@ else
     log_warn "Suspend completion evidence: the kernel log of each cycle, no suspend_stats counter is readable (/sys/power/suspend_stats or /sys/kernel/debug/suspend_stats)"
 fi
 ORIG_MEM_SLEEP=$(suspend_selected_mem_sleep 2>/dev/null || true)
-MODES=$(suspend_mem_sleep_variants "$MODES") ||
+MODES=$(suspend_modes_offered "$MODES") ||
     test_result_finish SKIP "$TESTNAME SKIP: --modes asks for $MODES, /sys/power/mem_sleep offers [$(cat /sys/power/mem_sleep 2>/dev/null)]"
 rtc_capture_inventory "$OUT_DIR/rtc-inventory.txt" >/dev/null 2>&1 || :
 rtc_rc=0

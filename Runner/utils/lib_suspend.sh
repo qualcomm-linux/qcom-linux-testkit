@@ -2,8 +2,9 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# Helpers for validating one suspend/resume cycle. Users: Pre_Suspend_Check
-# and Resume_Check. Requires functestlib.sh and lib_system.sh.
+# Helpers for validating one suspend/resume cycle. Users: Pre_Suspend_Check,
+# Resume_Check, DCVS_Suspend_Resume_Restore_Validation and
+# BWMON_Suspend_Resume_Validation. Requires functestlib.sh and lib_system.sh.
 
 # suspend_mode_is_valid MODE
 # Returns 0 for a suspend-to-RAM variant the tests know: default, s2idle,
@@ -429,31 +430,92 @@ suspend_rtc_wake_cycle() {
     }
 }
 
-# suspend_mem_sleep_variants MODES
+# suspend_ram_preflight [STATE]
+# Checks that a suspend to RAM through /sys/power/state STATE (default mem)
+# can run: suspend_ram_states_offered must list STATE, and
+# suspend_pm_test_active must not select a PM test level, which would back
+# out of every cycle while logging it as a success. Returns 0 when both hold.
+# Otherwise prints the reason a suite reports as its SKIP and returns 1.
+suspend_ram_preflight() {
+    srp_state=${1:-mem}
+    srp_states=$(suspend_ram_states_offered 2>/dev/null)
+    case " $srp_states " in
+        *" $srp_state "*) ;;
+        *)
+            printf '%s\n' "/sys/power/state offers no $srp_state state ([$srp_states]), the image cannot suspend to RAM"
+            return 1
+            ;;
+    esac
+    if srp_level=$(suspend_pm_test_active); then
+        printf '%s\n' "/sys/power/pm_test selects '$srp_level', a write to /sys/power/state would back out before suspending"
+        return 1
+    fi
+    return 0
+}
+
+# suspend_modes_offered MODES [STATE]
 # Print, space separated, the mem_sleep variants a suspend test cycles
 # through: for MODES "auto" each of s2idle and deep that /sys/power/mem_sleep
 # offers (the selected one, or "default", when it lists neither); otherwise
-# MODES itself. Returns 1, printing the first variant of MODES that is not
-# offered, when one is not.
-suspend_mem_sleep_variants() {
+# MODES itself. Each variant of an explicit MODES must be one
+# suspend_mode_is_valid knows, must not conflict with /sys/power/state STATE
+# (default mem, suspend_state_mode_conflict) and must be offered by
+# /sys/power/mem_sleep. Returns 1, printing the first variant of MODES that
+# fails one of these, when one does.
+suspend_modes_offered() {
+    smo_state=${2:-mem}
     if [ "$1" != auto ]; then
-        for smsv_m in $1; do
-            if ! suspend_mem_sleep_offers "$smsv_m"; then
-                printf '%s\n' "$smsv_m"
+        for smo_m in $1; do
+            if ! suspend_mode_is_valid "$smo_m" ||
+                suspend_state_mode_conflict "$smo_state" "$smo_m" >/dev/null ||
+                ! suspend_mem_sleep_offers "$smo_m"; then
+                printf '%s\n' "$smo_m"
                 return 1
             fi
         done
         printf '%s\n' "$1"
         return 0
     fi
-    smsv_out=""
-    for smsv_m in s2idle deep; do
-        if suspend_mem_sleep_offers "$smsv_m"; then
-            smsv_out="${smsv_out:+$smsv_out }$smsv_m"
+    smo_out=""
+    for smo_m in s2idle deep; do
+        if suspend_mem_sleep_offers "$smo_m"; then
+            smo_out="${smo_out:+$smo_out }$smo_m"
         fi
     done
-    [ -n "$smsv_out" ] || smsv_out=$(suspend_selected_mem_sleep 2>/dev/null || printf 'default\n')
-    printf '%s\n' "$smsv_out"
+    [ -n "$smo_out" ] || smo_out=$(suspend_selected_mem_sleep 2>/dev/null || printf 'default\n')
+    printf '%s\n' "$smo_out"
+}
+
+# suspend_mem_sleep_save
+# Prints the mem_sleep variant selected now (suspend_selected_mem_sleep),
+# for suspend_mem_sleep_restore at the end of a run. Prints nothing when
+# /sys/power/mem_sleep cannot be read, so nothing is restored later.
+# Always returns 0.
+suspend_mem_sleep_save() {
+    suspend_selected_mem_sleep 2>/dev/null || :
+}
+
+# suspend_mem_sleep_select MODE [ERROR-FILE]
+# Selects the mem_sleep variant MODE. "default", or a variant already
+# selected, writes nothing. Returns 1 when the write fails; ERROR-FILE
+# (default /dev/null) then holds the kernel's errno string, such as
+# "Invalid argument" (sysfs_attr_write), and is empty otherwise.
+suspend_mem_sleep_select() {
+    smss_err=${2:-/dev/null}
+    if [ "$1" = default ] || [ "$(suspend_selected_mem_sleep 2>/dev/null)" = "$1" ]; then
+        [ "$smss_err" = /dev/null ] || : >"$smss_err"
+        return 0
+    fi
+    sysfs_attr_write /sys/power/mem_sleep "$1" "$smss_err"
+}
+
+# suspend_mem_sleep_restore SAVED
+# Puts back the variant suspend_mem_sleep_save printed. An empty SAVED (the
+# selection could not be read at the start) restores nothing. Returns 1 when
+# the write is refused (suspend_mem_sleep_select).
+suspend_mem_sleep_restore() {
+    [ -n "$1" ] || return 0
+    suspend_mem_sleep_select "$1"
 }
 
 # suspend_rtc_alarm_select DEV
