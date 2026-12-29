@@ -3174,6 +3174,136 @@ weston_restart_systemd_runtime() {
     return 0
 }
 
+# Check that the Weston compositor processes recorded before a client run
+# still exist, and log why they went away when they did not. A compositor that
+# systemd restarts during the run can answer a later Wayland probe, so the PID
+# comparison is the evidence, not the probe. For each exited PID the
+# systemd-coredump record and the crashing thread's stack go to stdout.
+# Arguments:
+# $1, label for log lines and artifact names
+# $2, weston PIDs recorded before the client started (weston_pids output)
+# $3, directory for the journal, kernel log and coredump excerpts, CWD when empty
+# $4, optional kernel_log_mark output taken before the client started; the
+#     kernel excerpt then covers only the client run, else the whole boot
+# Exports:
+# WESTON_EXIT_REASON, one-line summary for the result line
+# Return:
+# 0 when every recorded PID still runs or none was recorded, 1 when one exited
+weston_check_compositor_survived() {
+    wcs_label="$1"
+    wcs_before=$(printf '%s\n' "$2" | tr -s ' \n' '  ' | sed 's/^ //; s/ $//')
+    wcs_dir="${3:-$PWD}"
+    wcs_mark="${4:-}"
+    wcs_now=""
+    wcs_gone=""
+    wcs_pid=""
+    wcs_tag=""
+    wcs_journal=""
+    wcs_kernel=""
+    wcs_pattern=""
+    wcs_window=""
+    wcs_wait=""
+    WESTON_EXIT_REASON=""
+
+    if [ -z "$wcs_before" ]; then
+        WESTON_EXIT_REASON="no weston PID was recorded before the client run, compositor survival not checked"
+        log_info "$WESTON_EXIT_REASON"
+        return 0
+    fi
+
+    wcs_now=$(weston_pids | tr -s ' \n' '  ' | sed 's/^ //; s/ $//')
+    for wcs_pid in $wcs_before; do
+        case " $wcs_now " in
+            *" $wcs_pid "*) ;;
+            *) wcs_gone="${wcs_gone:+$wcs_gone }$wcs_pid" ;;
+        esac
+    done
+
+    if [ -z "$wcs_gone" ]; then
+        WESTON_EXIT_REASON="compositor pid(s) $wcs_before still running"
+        log_info "$WESTON_EXIT_REASON"
+        return 0
+    fi
+
+    WESTON_EXIT_REASON="compositor pid(s) $wcs_gone exited during the client run (weston now: ${wcs_now:-none})"
+    log_warn "$WESTON_EXIT_REASON"
+
+    wcs_tag=$(printf '%s' "$wcs_label" | tr -c 'A-Za-z0-9_.-' '_')
+    [ -n "$wcs_tag" ] || wcs_tag="weston"
+    wcs_journal="$wcs_dir/${wcs_tag}_weston_journal.log"
+    wcs_kernel="$wcs_dir/${wcs_tag}_weston_exit_dmesg.log"
+
+    if command -v systemctl >/dev/null 2>&1 && command -v systemd_service_exists >/dev/null 2>&1 &&
+        systemd_service_exists weston.service; then
+        systemctl show weston.service --no-pager \
+            -p ActiveState -p SubState -p Result -p NRestarts -p ExecMainCode -p ExecMainStatus 2>/dev/null |
+            while IFS= read -r line; do
+                log_info "[weston.service] $line"
+            done
+    fi
+
+    if command -v journalctl >/dev/null 2>&1; then
+        if command -v systemd_service_exists >/dev/null 2>&1 && systemd_service_exists weston.service; then
+            journalctl -b -u weston.service --no-pager -o short-monotonic -n 200 >"$wcs_journal" 2>&1
+        else
+            journalctl -b _COMM=weston --no-pager -o short-monotonic -n 200 >"$wcs_journal" 2>&1
+        fi
+        log_info "----- Last 40 weston journal lines, full excerpt in $wcs_journal -----"
+        tail -n 40 "$wcs_journal" 2>/dev/null | while IFS= read -r line; do
+            log_info "[journal] $line"
+        done
+        log_info "----- End weston journal -----"
+    else
+        log_warn "journalctl is unavailable, the weston exit status was not captured"
+    fi
+
+    # Debian, Ubuntu and CentOS relaunch weston with its own log file, not the journal.
+    if [ -n "${DISPLAY_DESKTOP_WESTON_LOG:-}" ] && [ -r "$DISPLAY_DESKTOP_WESTON_LOG" ]; then
+        log_info "----- Last 40 lines of $DISPLAY_DESKTOP_WESTON_LOG -----"
+        tail -n 40 "$DISPLAY_DESKTOP_WESTON_LOG" 2>/dev/null | while IFS= read -r line; do
+            log_info "[weston-log] $line"
+        done
+        log_info "----- End weston log -----"
+    fi
+
+    # The crashing thread's stack names the faulting call. Wait for
+    # systemd-coredump once: a PID with no record after that wait, such as a
+    # child stopped with its parent, did not dump core.
+    wcs_wait=10
+    for wcs_pid in $wcs_gone; do
+        if command -v coredump_log_backtrace >/dev/null 2>&1; then
+            coredump_log_backtrace "$wcs_pid" "${wcs_tag}_weston" "$wcs_dir" "$wcs_wait" || true
+        fi
+        wcs_wait=0
+    done
+
+    wcs_pattern='msm_dpu|msm_dp|msm_drm|\[drm|drm:|dpu|displayport|weston|segfault'
+    wcs_window="the whole boot"
+    if [ -n "$wcs_mark" ] && kernel_log_since "$wcs_mark" "$wcs_kernel.all" 2>/dev/null; then
+        wcs_window="the client run (${KERNEL_LOG_SINCE_STATUS:-unknown} window)"
+    elif ! dmesg >"$wcs_kernel.all" 2>/dev/null; then
+        rm -f "$wcs_kernel.all"
+        wcs_window=""
+    fi
+    if [ -n "$wcs_window" ]; then
+        kernel_log_select_lines "$wcs_kernel.all" "$wcs_pattern" | tail -n 60 >"$wcs_kernel"
+        rm -f "$wcs_kernel.all"
+        log_info "----- Display and weston kernel messages from $wcs_window, last 20 of $wcs_kernel -----"
+        tail -n 20 "$wcs_kernel" 2>/dev/null | while IFS= read -r line; do
+            log_info "[dmesg] $line"
+        done
+        log_info "----- End kernel messages -----"
+    else
+        log_warn "dmesg is not readable, kernel messages for the weston exit were not captured"
+    fi
+
+    if command -v display_debug_snapshot >/dev/null 2>&1; then
+        display_debug_snapshot "$wcs_label: after compositor exit"
+    fi
+
+    return 1
+}
+
 # Log the runtime context derived from weston.service user configuration.
 weston_log_service_runtime_context() {
     wls_user=""
