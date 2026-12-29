@@ -88,6 +88,7 @@ if [ ! -d "$CS_ROOT" ]; then
     fi
     test_result_finish FAIL "No CoreSight bus at $CS_ROOT: $reason"
 fi
+tcr_log_tmc_inventory "$CS_ROOT"
 nodes=$(tcr_nodes)
 if [ -z "$nodes" ]; then
     test_result_finish SKIP "No enabled arm,coresight-tmc node has memory-region-names: the tracedata and metadata regions are not declared in this DT (qualcomm-linux/kernel#1779)"

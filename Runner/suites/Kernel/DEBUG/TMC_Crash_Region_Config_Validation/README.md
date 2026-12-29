@@ -12,7 +12,10 @@ Debug build validation (PR40252), non-destructive. For every enabled
   and returns one byte for a 1 byte read.
 
 SKIP when no TMC node declares crash regions (qualcomm-linux/kernel#1779). All
-values are printed to the console.
+values are printed to the console; before any verdict the suite prints every
+enabled `arm,coresight-tmc` node with its properties and CoreSight device
+(`TMC-NODE` lines) and each ETR's `buf_modes_available` (`TMC-MODES` lines), so the
+console shows how the DT and the driver were read.
 
 ## Standalone usage
 
