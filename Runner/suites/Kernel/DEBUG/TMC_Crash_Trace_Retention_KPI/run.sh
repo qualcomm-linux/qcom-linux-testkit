@@ -3,9 +3,11 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # TMC_Crash_Trace_Retention_KPI: debug build measurement of the retained TMC
 # trace device (/dev/crash_<sink>): retained size and read throughput over
-# SAMPLES full reads after WARMUP reads, median/min/max in KB/s. Run it in
-# the boot that follows TMC_Crash_Trace_Retention; SKIP when no retained
-# device exists. MIN_KBPS (0 = report only) is an optional goal.
+# SAMPLES full reads after WARMUP reads, median/min/max in KB/s. DESTRUCTIVE
+# phased suite: arm runs TMC_Crash_Trace_Retention --phase arm, the YAML's
+# trigger step panics the target, verify measures in the next boot (FAIL when
+# the triggered crash left no retained device, SKIP with the arm reason when
+# nothing was armed). MIN_KBPS (0 = report only) is an optional goal.
 
 SCRIPT_DIR="$(
     cd "$(dirname "$0")" || exit 1
@@ -42,13 +44,23 @@ test_result_init "$TESTNAME" "$RES_FILE" || exit 1
 # shellcheck disable=SC2034 # Consumed by check_dependencies.
 CHECK_DEPS_RECOVER=0
 DEV_DIR="/dev"
+PHASE="auto"
+KIND="etm"
+STATE_DIR=""
+CRASH_DELAY=20
+RETENTION_RUN="$SCRIPT_DIR/../TMC_Crash_Trace_Retention/run.sh"
 SAMPLES=7
 WARMUP=2
 MIN_KBPS=0
 
 usage() {
     cat <<EOF2
-Usage: $0 [--samples N] [--warmup N] [--min-kbps KBPS] [--dev-dir DIR] [--help]
+Usage: $0 [--phase arm|verify|auto] [--source-kind etm|stm] [--state-dir DIR]
+          [--crash-delay SEC] [--samples N] [--warmup N] [--min-kbps KBPS]
+          [--dev-dir DIR] [--help]
+DESTRUCTIVE phased suite: arm runs TMC_Crash_Trace_Retention --phase arm into
+--state-dir, the YAML's next step runs its --phase trigger (panic), verify runs
+after the reset. auto: verify after a triggered crash, else arm.
 Full reads of every /dev/crash_tmc_*; reports retained bytes and KB/s median/min/max.
 --min-kbps 0 (default) only reports.
 EOF2
@@ -56,13 +68,17 @@ EOF2
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --samples|--warmup|--min-kbps|--dev-dir)
+        --samples|--warmup|--min-kbps|--dev-dir|--phase|--source-kind|--state-dir|--crash-delay)
             [ "$#" -ge 2 ] || test_result_finish FAIL "$1 needs a value"
             case "$1" in
                 --samples) SAMPLES=$2 ;;
                 --warmup) WARMUP=$2 ;;
                 --min-kbps) MIN_KBPS=$2 ;;
                 --dev-dir) DEV_DIR=$2 ;;
+                --phase) PHASE=$2 ;;
+                --source-kind) KIND=$2 ;;
+                --state-dir) STATE_DIR=$2 ;;
+                --crash-delay) CRASH_DELAY=$2 ;;
             esac
             shift 2
             ;;
@@ -70,7 +86,7 @@ while [ "$#" -gt 0 ]; do
         *) test_result_finish FAIL "Unsupported option: $1, see --help" ;;
     esac
 done
-for v in "$SAMPLES" "$WARMUP" "$MIN_KBPS"; do
+for v in "$SAMPLES" "$WARMUP" "$MIN_KBPS" "$CRASH_DELAY"; do
     case "$v" in
         ''|*[!0-9]*) test_result_finish FAIL "numeric options must be decimal numbers, got '$v'" ;;
     esac
@@ -79,11 +95,21 @@ done
 if ! CHECK_DEPS_NO_EXIT=1 check_dependencies awk cat sort wc; then
     test_result_finish SKIP "Image-provided utilities are unavailable (awk cat sort wc)"
 fi
+case "$PHASE" in
+    arm|verify|auto) ;;
+    *) test_result_finish FAIL "--phase must be arm, verify or auto, got '$PHASE'" ;;
+esac
+case "$KIND" in
+    etm|stm) ;;
+    *) test_result_finish FAIL "--source-kind must be etm or stm, got '$KIND'" ;;
+esac
+[ -n "$STATE_DIR" ] || STATE_DIR="/var/tmp/$TESTNAME-$KIND"
+[ -x "$RETENTION_RUN" ] || test_result_finish FAIL "$RETENTION_RUN is missing or not executable"
 trap 'test_result_finish FAIL "interrupted"' HUP INT TERM
-devs=$(tcr_crash_devices "$DEV_DIR")
-if [ -z "$devs" ]; then
-    test_result_finish SKIP "No $DEV_DIR/crash_tmc_* device: the previous boot did not retain TMC trace (run TMC_Crash_Trace_Retention first)"
-fi
+log_info "Test: $TESTNAME phase=$PHASE kind=$KIND state=$STATE_DIR kernel $(uname -r 2>/dev/null)"
+tcr_retained_phase "$PHASE" "$KIND" "$STATE_DIR" "$CRASH_DELAY" "$RETENTION_RUN"
+tcr_require_retained "$DEV_DIR"
+devs=$TCR_RETAINED
 OUT_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") ||
     test_result_finish FAIL "Cannot create evidence under CWD=$PWD"
 log_info "Test: $TESTNAME samples=$SAMPLES warmup=$WARMUP min_kbps=$MIN_KBPS workload: full sequential read of the retained buffer, debug build"
