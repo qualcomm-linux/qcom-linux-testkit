@@ -274,6 +274,11 @@ log_info "Using client binary, $BIN"
 log_info "Wayland socket, ${DISPLAY_WAYLAND_SOCKET:-<unknown>}"
 log_info "Launching $TESTNAME for $DURATION"
 
+# The compositor must survive the client: a restarted weston would pass the
+# post-run probe, so record the PIDs that serve this run.
+WESTON_PIDS_BEFORE="$(weston_pids)"
+WESTON_KLOG_MARK="$(kernel_log_mark 2>/dev/null || true)"
+
 start_ts="$(date +%s)"
 if command -v run_with_timeout >/dev/null 2>&1; then
     if command -v stdbuf >/dev/null 2>&1; then
@@ -315,8 +320,11 @@ if [ "$elapsed" -le 1 ]; then
     final="FAIL"
 fi
 
-if command -v wayland_connection_ok >/dev/null 2>&1 && ! wayland_connection_ok; then
-    log_fail "$TESTNAME runtime became unusable after client execution"
+if ! weston_check_compositor_survived "$TESTNAME" "$WESTON_PIDS_BEFORE" "$test_path" "$WESTON_KLOG_MARK"; then
+    log_fail "$TESTNAME FAIL - $WESTON_EXIT_REASON"
+    final="FAIL"
+elif command -v wayland_connection_ok >/dev/null 2>&1 && ! wayland_connection_ok; then
+    log_fail "$TESTNAME runtime became unusable after client execution, the compositor is still running"
     final="FAIL"
 fi
 
