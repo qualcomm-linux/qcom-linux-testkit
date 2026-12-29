@@ -917,7 +917,7 @@ class ImageSelectionTests(OfflineTest):
         return preparation.select_build(gh, config, ["board"], distro, override, "qcom-multimedia-image")
 
     def test_debug_profiles_select_the_extended_build(self):
-        for distro in ("debug", "debug_linux-qcom-6.18"):
+        for distro in ("debug", "debug_linux-qcom-6.18", "kernel-debug", "kernel-debug_linux-qcom-6.18"):
             build = self.select(distro)
             self.assertEqual(build["id"], 1)
             self.assertEqual(build["images"]["board"],
@@ -1015,8 +1015,11 @@ class ImageSelectionTests(OfflineTest):
         self.assertEqual(preparation.PREMERGE_PROFILES["debug_linux-qcom-6.18"], "qcom-distro_linux-qcom-6.18")
         workflow = yaml.safe_load((ROOT / ".github/workflows/lava-pr-validation.yml").read_text(encoding="utf-8"))
         options = workflow[True]["workflow_dispatch"]["inputs"]["distro"]["options"]
+        self.assertEqual(preparation.IMAGE_DISTROS["kernel-debug"], "kernel-debug")
+        self.assertEqual(preparation.PREMERGE_PROFILES["kernel-debug"], "qcom-distro")
+        self.assertEqual(preparation.PREMERGE_PROFILES["kernel-debug_linux-qcom-7.3-es"], "qcom-distro_linux-qcom-7.3-es")
         for profile in preparation.PREMERGE_PROFILES:
-            if profile.startswith("debug"):
+            if profile.startswith(("debug", "kernel-debug")):
                 self.assertIn(profile, options)
 
 

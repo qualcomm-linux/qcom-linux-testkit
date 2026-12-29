@@ -38,6 +38,9 @@ on:
           - debug
           - debug_linux-qcom-6.18
           - debug_linux-qcom-7.3-es
+          - kernel-debug
+          - kernel-debug_linux-qcom-6.18
+          - kernel-debug_linux-qcom-7.3-es
           - qcom-distro-catchall
           - qcom-distro-catchall_linux-qcom-rt-6.18
           - qcom-distro-catchall_linux-qcom-6.18_u-boot-qcom
