@@ -1,0 +1,24 @@
+metadata:
+  name: ufs-runtime-suspend-resume-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Verify that the UFS host runtime suspends when idle, resumes to serve I/O load, and runtime suspends again when the load ends."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport/Storage
+
+params:
+  ATTEMPTS: 5 # maximum tries, the test passes on the first good one
+  SIZE_MB: 1024 # data written per attempt (MiB)
+  IDLE_TIMEOUT: 30 # time allowed for the host to runtime suspend, before and after the load (s)
+  IO_TIMEOUT: 300 # time allowed for each load write (s)
+  WORK_DIR: "" # UFS-backed directory for the scratch file, empty uses the current directory
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Storage/ufs_runtime_suspend_resume_validation
+    - ./run.sh --attempts "$ATTEMPTS" --size-mb "$SIZE_MB" --idle-timeout "$IDLE_TIMEOUT" --io-timeout "$IO_TIMEOUT" ${WORK_DIR:+--work-dir "$WORK_DIR"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ufs_runtime_suspend_resume_validation.res
