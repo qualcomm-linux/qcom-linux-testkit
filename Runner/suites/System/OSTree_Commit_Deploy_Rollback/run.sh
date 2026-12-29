@@ -126,59 +126,14 @@ NO_REBOOT=0
 st() { ostree_state_get "$STATE" "$1"; }
 
 status_now() {
-    ostree_run_status "$RESULTS_DIR/status_$1.txt" 60
-    ostree_parse_status "$RESULTS_DIR/status_$1.txt"
-    ostree_list_deployments "$RESULTS_DIR/status_$1.txt" >"$RESULTS_DIR/deployments_$1.txt"
-    log_file_with_label "DEPLOYMENTS-$1" "$RESULTS_DIR/deployments_$1.txt"
-}
-
-# undeploy_new <label>: remove the deployment this test added when it is
-# present and not booted. Returns 0 when it is gone afterwards.
-undeploy_new() {
-    un_id=$(st new_id)
-    rm -f "$RESULTS_DIR/deployments_$1-after.txt"
-    if [ -z "$un_id" ] && [ -n "$(st deploy_started)" ]; then
-        # Interrupted between the deploy and recording its id: the new
-        # deployment is the one of the staged commit the arm step did not list.
-        status_now "$1-find"
-        un_orig=" $(st orig_ids) "
-        un_csum=$(st staged_csum)
-        un_id=$(cut -d'|' -f3 "$RESULTS_DIR/deployments_$1-find.txt" | while read -r un_d; do
-            case "$un_orig" in
-                *" $un_d "*) continue ;;
-            esac
-            if [ "${un_d%.*}" = "$un_csum" ]; then
-                printf '%s\n' "$un_d"
-                break
-            fi
-        done)
-    fi
-    [ -n "$un_id" ] || return 0
-    status_now "$1-before"
-    un_idx=$(ostree_deployment_index "$RESULTS_DIR/status_$1-before.txt" "$un_id")
-    if [ -z "$un_idx" ]; then
-        log_info "deployment $un_id is not present, nothing to undeploy"
-        return 0
-    fi
-    if [ "$OSTREE_BOOTED_ID" = "$un_id" ]; then
-        log_warn "deployment $un_id is booted and cannot be undeployed in this boot"
-        return 1
-    fi
-    ostree_run "$RESULTS_DIR/undeploy_$1.txt" "$TIMEOUT_S" admin undeploy "$un_idx"
-    status_now "$1-after"
-    if [ -n "$(ostree_deployment_index "$RESULTS_DIR/status_$1-after.txt" "$un_id")" ]; then
-        log_fail "deployment $un_id is still listed after ostree admin undeploy $un_idx (exit $OSTREE_RC)"
-        return 1
-    fi
-    log_info "undeployed $un_id (index $un_idx)"
-    return 0
+    ostree_snapshot "$RESULTS_DIR" "$1"
 }
 
 restore() {
     rr=0
     if [ "$UNDEPLOY_NEW" -eq 1 ]; then
         UNDEPLOY_NEW=0
-        if ! undeploy_new "restore-$STEP"; then
+        if ! ostree_undeploy_recorded "$STATE" "$RESULTS_DIR" "restore-$STEP" staged_csum "$TIMEOUT_S"; then
             rr=1
         fi
     fi
@@ -194,24 +149,17 @@ TEST_RESULT_CLEANUP=restore
 phase_end() {
     pe_status=$1
     pe_msg=$2
-    if [ -z "$pe_status" ]; then
-        pe_status=PASS
-        [ "${TEST_RESULT_FAIL_COUNT:-0}" -gt 0 ] && pe_status=FAIL
-    fi
     if ! restore; then
         test_result_record FAIL "restoring the original deployment failed"
         pe_status=FAIL
     fi
-    ostree_state_set "$STATE" "${STEP}_result" "$pe_status" 2>/dev/null
-    ostree_state_set "$STATE" "${STEP}_reason" "$pe_msg" 2>/dev/null
+    pe_reboot=0
     if [ "$NO_REBOOT" -eq 1 ]; then
         log_warn "not rebooting: a pending or staged deployment of another component would boot"
     elif [ "$STEP" != verify ] && { [ "$REBOOT_PENDING" -eq 1 ] || [ "$FALLBACK_REBOOT" -eq 1 ]; }; then
-        if ! ostree_schedule_reboot "$DELAY" "$RESULTS_DIR/reboot_$STEP.log"; then
-            test_result_finish FAIL "$pe_msg; and the reboot could not be scheduled (setsid and nohup are unavailable)"
-        fi
+        pe_reboot=1
     fi
-    test_result_finish "$pe_status" "$pe_msg"
+    ostree_phase_finish "$STATE" "$STEP" "$pe_status" "$pe_msg" "$pe_reboot" "$DELAY" "$RESULTS_DIR/reboot_$STEP.log"
 }
 
 log_info "Starting $TEST_NAME phase $PHASE"
@@ -249,7 +197,7 @@ fi
 BOOT_ID=$(ostree_boot_id)
 
 if [ "$PHASE" = arm ]; then
-    if awk -F'|' '$4 ~ /pending|staged/ { found = 1 } END { exit !found }' "$RESULTS_DIR/deployments_arm.txt"; then
+    if ostree_deployments_flagged "$RESULTS_DIR/deployments_arm.txt" 'pending|staged'; then
         NO_REBOOT=1
         ostree_state_set "$STATE" no_reboot 1
         phase_end SKIP "another component owns the deployment state: a pending or staged deployment exists, see DEPLOYMENTS-arm; not rebooting, so a LAVA job ends at its next login wait"
@@ -257,7 +205,7 @@ if [ "$PHASE" = arm ]; then
     ORIG_ID="$OSTREE_BOOTED_ID"
     ORIG_OS="$OSTREE_BOOTED_OS"
     ORIG_VER="$OSTREE_BOOTED_VERSION"
-    ORIG_IDS=$(cut -d'|' -f3 "$RESULTS_DIR/deployments_arm.txt" | tr '\n' ' ')
+    ORIG_IDS=$(ostree_deployment_ids "$RESULTS_DIR/deployments_arm.txt")
     ostree_state_set "$STATE" orig_id "$ORIG_ID"
     ostree_state_set "$STATE" orig_os "$ORIG_OS"
     ostree_state_set "$STATE" orig_version "$ORIG_VER"
@@ -294,32 +242,16 @@ if [ "$PHASE" = arm ]; then
     rm -rf "$WORK"
     UNDEPLOY_NEW=1
     ostree_state_set "$STATE" deploy_started 1
-    ostree_run "$RESULTS_DIR/deploy.txt" "$TIMEOUT_S" admin deploy --os="$ORIG_OS" --retain "$B_CSUM"
-    DEPLOY_RC=$OSTREE_RC
-    status_now arm-deployed
-    NEW_LINE=$(head -n 1 "$RESULTS_DIR/deployments_arm-deployed.txt")
-    NEW_ID=$(printf '%s\n' "$NEW_LINE" | cut -d'|' -f3)
-    case " $ORIG_IDS " in
-        *" $NEW_ID "*) NEW_ID="" ;;
-    esac
+    ostree_deploy_retain "$RESULTS_DIR" arm-deployed "$ORIG_OS" "$B_CSUM" "$TIMEOUT_S" "$ORIG_IDS"
+    DEPLOY_RC=$?
+    NEW_ID="$OSTREE_NEW_ID"
     if [ -n "$NEW_ID" ]; then
         ostree_state_set "$STATE" new_id "$NEW_ID"
     fi
     if [ "$DEPLOY_RC" -ne 0 ]; then
-        df -Pk /sysroot /boot 2>&1
-        phase_end FAIL "ostree admin deploy --retain $B_CSUM exited $DEPLOY_RC"
+        [ "$DEPLOY_RC" -eq 1 ] && df -Pk /sysroot /boot 2>&1
+        phase_end FAIL "$OSTREE_DEPLOY_REASON"
     fi
-    if [ -z "$NEW_ID" ] || [ "${NEW_ID%.*}" != "$B_CSUM" ]; then
-        phase_end FAIL "after ostree admin deploy the default deployment is '$NEW_LINE', expected a new deployment of $B_CSUM"
-    fi
-    if [ "$OSTREE_BOOTED_ID" != "$ORIG_ID" ]; then
-        phase_end FAIL "the booted deployment changed to $OSTREE_BOOTED_ID without a reboot"
-    fi
-    for id in $ORIG_IDS; do
-        if [ -z "$(ostree_deployment_index "$RESULTS_DIR/status_arm-deployed.txt" "$id")" ]; then
-            phase_end FAIL "ostree admin deploy --retain removed deployment $id"
-        fi
-    done
     test_result_record PASS "new default deployment $NEW_ID of $B_CSUM, original $ORIG_ID retained"
     ls -l /boot/loader/entries 2>/dev/null
     UNDEPLOY_NEW=0
@@ -404,13 +336,13 @@ else
     fi
 fi
 if [ "$OSTREE_BOOTED_ID" != "$NEW_ID" ]; then
-    if undeploy_new verify; then
+    if ostree_undeploy_recorded "$STATE" "$RESULTS_DIR" verify staged_csum "$TIMEOUT_S"; then
         test_result_record PASS "the extra deployment ${NEW_ID:-<none>} is removed"
     else
         test_result_record FAIL "the extra deployment $NEW_ID could not be removed"
     fi
-    LEFT=$(cut -d'|' -f3 "$RESULTS_DIR/deployments_verify-after.txt" 2>/dev/null | tr '\n' ' ')
-    [ -n "$LEFT" ] || LEFT=$(cut -d'|' -f3 "$RESULTS_DIR/deployments_verify.txt" | tr '\n' ' ')
+    LEFT=$(ostree_deployment_ids "$RESULTS_DIR/deployments_verify-after.txt")
+    [ -n "$LEFT" ] || LEFT=$(ostree_deployment_ids "$RESULTS_DIR/deployments_verify.txt")
     if [ "$LEFT" = "$(st orig_ids)" ]; then
         test_result_record PASS "the deployment list is the original one: $LEFT"
     else
