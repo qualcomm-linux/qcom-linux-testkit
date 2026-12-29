@@ -1,0 +1,22 @@
+metadata:
+  name: TEE_Shm_Alloc_Reclaim_Validation
+  format: Lava-Test Test Definition 1.0
+  description: Validate repeated TEE driver shared-memory allocation (TEE_IOC_SHM_ALLOC), mapping, content and release on every public TEE device, QTEE (qcomtee, TZ SHM bridge per buffer) and OP-TEE alike.
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+params:
+  TEE_DEVICE: null
+  ROUNDS: "20"
+  PAGES: "1 16 256"
+  CHURN: "2000"
+  TIMEOUT: "300"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/TEE_Shm_Alloc_Reclaim_Validation
+    - ./run.sh ${TEE_DEVICE:+--device "${TEE_DEVICE}"} ${ROUNDS:+--rounds "${ROUNDS}"} ${PAGES:+--pages "${PAGES}"} ${CHURN:+--churn "${CHURN}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TEE_Shm_Alloc_Reclaim_Validation.res
