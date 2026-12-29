@@ -52,6 +52,12 @@ fail_test() {
 log_info "Starting $TEST_NAME"
 log_info "Checking that /boot is mounted and contains the expected EFI boot files"
 
+# This test validates the EFI/OSTree boot layout. A separately mounted /boot
+# without an OSTree deployment is valid on other distro images.
+if [ ! -d /ostree ]; then
+    test_result_finish SKIP "/ostree is missing; this is not an OSTree image"
+fi
+
 # Confirm /boot is an active mount point, not just a directory in the root filesystem.
 if [ ! -r /proc/mounts ]; then
     fail_test "/proc/mounts is not readable"
