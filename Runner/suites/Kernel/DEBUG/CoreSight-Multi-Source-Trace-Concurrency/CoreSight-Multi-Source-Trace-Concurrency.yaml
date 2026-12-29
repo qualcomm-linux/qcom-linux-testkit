@@ -1,0 +1,25 @@
+metadata:
+  name: CoreSight-Multi-Source-Trace-Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of concurrent CoreSight tracing: CPU trace sources (ETE or ETMv4) on CPU_SOURCES CPUs spread across clusters, two by default, and the STM trace at the same time into one sink, an ETR behind the SMMU when reachable, with pinned CPU workloads and STM writes overlapping; each source's trace ID must carry its own data with an alignment synchronization packet (STM at least the bytes written), and where the topology routes sources to different sinks two sinks capture in parallel without cross-leakage; the CoreSight kernel log is checked"
+  os:
+    - linux
+  scope:
+    - functional
+    - stress
+
+params:
+  CPU_SOURCES: "2"
+  STM_SOURCE: "1"
+  SINK: null
+  WORKLOAD: "2000"
+  STM_MESSAGES: "200"
+  BUFFER_SIZE: "0x1000000"
+  TWO_SINKS: "1"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/CoreSight-Multi-Source-Trace-Concurrency
+    - ./run.sh --cpu-sources "${CPU_SOURCES}" --stm "${STM_SOURCE}" ${SINK:+--sink "${SINK}"} --workload "${WORKLOAD}" --stm-messages "${STM_MESSAGES}" --buffer-size "${BUFFER_SIZE}" --two-sinks "${TWO_SINKS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CoreSight-Multi-Source-Trace-Concurrency.res || true

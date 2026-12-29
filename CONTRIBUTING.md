@@ -186,6 +186,10 @@ metadata:
     - linux
   scope:
     - functional
+  level: functional
+  area: Kernel/Baseport
+  requirements:
+    - PR12345
 run:
   steps:
     - REPO_PATH=$PWD
@@ -193,6 +197,20 @@ run:
     - ./run.sh
     - $REPO_PATH/Runner/utils/send-to-lava.sh Foo_Validation.res
 ```
+
+A new definition declares its `level` and `area`:
+
+- `level` is one of `smoke`, `functional`, `concurrency`, `stress`,
+  `stability` or `kpi`.
+- `area` is the suite path under `Runner/suites` without the suite
+  directory.
+
+When the suite validates product requirements, list their public PR or FR ids
+under `requirements`. Suites at different levels for one requirement all list
+its id, so the requirement maps to its functional, concurrency, stability and
+KPI coverage. The [suite metadata workflow](.github/workflows/suite-metadata.yml)
+checks added definitions and any definition that declares these keys. Existing
+definitions without them are not required to add them.
 
 Keep repository-path assignment, directory change, invocation, and result
 publication as separate steps. Add `params` only for options the script

@@ -18,8 +18,15 @@ cat Shadow_Call_Stack_Validation.res
   images therefore FAIL with a message naming the option and fragment.
 - `/proc/meminfo` must report `ShadowCallStack:` with a non-zero size, proving
   the shadow stacks are allocated. 0 kB passes only with
-  `CONFIG_DYNAMIC_SCS=y` on CPUs whose boot log shows address authentication,
-  because dynamic SCS is then patched out in favour of PAC.
+  `CONFIG_DYNAMIC_SCS=y` on CPUs with address authentication or BTI, the
+  cases in which `arch/arm64/kernel/pi/map_kernel.c` leaves dynamic SCS off:
+  PAC protects return addresses instead, and BTI (with
+  `CONFIG_ARM64_BTI_KERNEL=y`) needs the `PACIASP` landing pads that dynamic
+  SCS would patch. Each feature is taken from its boot capability line, or
+  from the `paca` or `bti` hwcap in `/proc/cpuinfo` once the boot messages
+  have left the kernel log; when neither can tell, a warning is logged
+  instead of a FAIL. 0 kB after the boot log reports "Enabling dynamic
+  shadow call stack" fails.
 - A missing meminfo entry with SCS enabled, or a malformed value, fails.
 
 With `--exercise 1` the suite triggers LKDTM `CFI_BACKWARD`. `ok: control flow

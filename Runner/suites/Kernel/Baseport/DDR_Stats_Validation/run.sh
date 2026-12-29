@@ -96,7 +96,7 @@ log_info "Evidence: $OUT_DIR"
 # Stop load workers, then remove a debugfs mount or qcom_stats module the
 # test added.
 cleanup() {
-    ddr_stats_load_stop
+    memory_load_workers_stop >/dev/null 2>&1 || true
     if ! ddr_stats_release; then
         log_fail "Could not undo the debugfs mount or qcom_stats module load done by this test"
         printf '%s FAIL\n' "$TESTNAME" >"$RES_FILE"
@@ -138,7 +138,10 @@ if [ -r "$DDR_STATS_DIR/ddr" ]; then
 fi
 log_info "Sample 1 $(awk '{ n[$1]++ } END { printf "lpm=%d freq=%d", n["lpm"], n["freq"] }' "$OUT_DIR/sample-1.txt")"
 
-sleep "$INTERVAL"
+# The interconnect DDR vote is sampled over the interval, so a note on a
+# missing publication compares medians, not single snapshots.
+: >"$OUT_DIR/icc-ddr-idle-samples.txt"
+ddr_stats_icc_ddr_votes_sample_until "$OUT_DIR/icc-ddr-idle-samples.txt" "$((start_s + INTERVAL))"
 
 if ! ddr_stats_parse "$DDR_STATS_FILE" "$OUT_DIR/sample-2.txt" "$OUT_DIR/malformed-2.txt"; then
     test_result_finish FAIL "$DDR_STATS_REASON"
@@ -163,29 +166,44 @@ elif [ "$DDR_STATS_FREQ_TICKS" -le 0 ] && [ "$DDR_STATS_FREQSYNC" -ne 1 ]; then
     # Without freqsync, residency is published when DDR changes frequency, so
     # change it with a short memory load and wait for the publication.
     burst_workers=$(online_cpu_count)
-    log_info "No residency published over ${elapsed}s, running a 5s memory load with $burst_workers workers"
-    ddr_stats_icc_ddr_votes "$OUT_DIR/icc-ddr-idle.txt" || true
-    ddr_stats_load_start 5 "$burst_workers" "$OUT_DIR"
-    sleep 1
-    ddr_stats_icc_ddr_votes "$OUT_DIR/icc-ddr-load.txt" || true
-    ddr_stats_wait_advance "$DDR_STATS_FILE" "$OUT_DIR/sample-2.txt" "$OUT_DIR/sample-3.txt" 14 \
-        "$OUT_DIR/malformed-3.txt"
+    burst_size=$(memory_load_size_mib "$burst_workers" 64) || burst_size=16
+    ddr_stats_icc_ddr_votes_median "$OUT_DIR/icc-ddr-idle-samples.txt" "$OUT_DIR/icc-ddr-idle.txt" || true
+    idle_snapshots=$DDR_STATS_ICC_SNAPSHOTS
+    : >"$OUT_DIR/icc-ddr-load-samples.txt"
+    memory_load_workers_start bandwidth 5 "$burst_workers" "$burst_size" "$OUT_DIR" ||
+        test_result_finish FAIL "Could not start the memory load workers (bw_mem or dd) to make DDR publish residency"
+    log_info "No residency published over ${elapsed}s, running a 5s memory load: $burst_workers worker(s) of $MEMORY_LOAD_TOOL on ${burst_size} MiB buffers"
+    # Wait up to 15 s for a publication, sampling the DDR vote in seconds 1-4
+    # of the 5 s load.
+    ddr_stats_wait_advance "$DDR_STATS_FILE" "$OUT_DIR/sample-2.txt" "$OUT_DIR/sample-3.txt" 15 \
+        "$OUT_DIR/malformed-3.txt" "$OUT_DIR/icc-ddr-load-samples.txt" 4
     burst_rc=$?
-    ddr_stats_load_stop
+    # A worker that failed at once leaves no load, so judge it before the
+    # publication: a missing publication would otherwise blame the DT.
+    if ! memory_load_workers_stop; then
+        test_result_record FAIL "$MEMORY_LOAD_FAILED of $burst_workers memory load worker(s) of $MEMORY_LOAD_TOOL failed, so DDR residency publication under load was not tested: $(tail -q -n 1 "$OUT_DIR"/memory-load-*.log 2>/dev/null | sort -u | head -n 2 | tr '\n' ' ')"
+        burst_rc=load-failed
+    fi
     case "$burst_rc" in
+        load-failed)
+            ;;
         0)
             if ddr_stats_compare "$OUT_DIR/sample-2.txt" "$OUT_DIR/sample-3.txt" "$OUT_DIR/delta-burst.txt"; then
                 table=$(ddr_stats_residency_table "$OUT_DIR/delta-burst.txt")
-                test_result_record PASS "DDR frequency residency was published ${DDR_STATS_WAITED}s into a memory load that changed the DDR frequency, advancing by $DDR_STATS_FREQ_TICKS ticks: $table"
+                freqs=$(ddr_stats_freq_count "$OUT_DIR/delta-burst.txt")
+                test_result_record PASS "DDR frequency residency was published ${DDR_STATS_WAITED}s into the memory load, advancing by $DDR_STATS_FREQ_TICKS ticks over $freqs DDR frequency(ies): $table"
+                test_result_record SKIP "Residency was not compared with the elapsed time: without qcom,qmp freqsync the sample before the load may be stale, so the published delta can include time before the test"
             else
                 test_result_record FAIL "DDR stats went backwards across the memory load: $DDR_STATS_REASON"
             fi
             ;;
         1)
-            note=$(ddr_stats_vote_note "$OUT_DIR/icc-ddr-idle.txt" "$OUT_DIR/icc-ddr-load.txt")
+            ddr_stats_icc_ddr_votes_median "$OUT_DIR/icc-ddr-load-samples.txt" "$OUT_DIR/icc-ddr-load.txt" || true
+            note=$(ddr_stats_vote_note "$OUT_DIR/icc-ddr-idle.txt" "$OUT_DIR/icc-ddr-load.txt" \
+                "medians of $idle_snapshots idle and $DDR_STATS_ICC_SNAPSHOTS load snapshots")
             verdict=SKIP
             [ "$DDR_STATS_QMP_MISSING" -eq 1 ] && verdict=FAIL
-            test_result_record "$verdict" "DDR frequency residency was not published over ${elapsed}s or within $((DDR_STATS_WAITED + 1))s of a memory load, so the durations cannot be asserted${note:+; $note}; $DDR_STATS_QMP_HINT"
+            test_result_record "$verdict" "DDR frequency residency was not published over ${elapsed}s or within ${DDR_STATS_WAITED}s of a memory load, so the durations cannot be asserted${note:+; $note}; $DDR_STATS_QMP_HINT"
             ;;
         *)
             test_result_record FAIL "$DDR_STATS_REASON"
@@ -232,14 +250,9 @@ if [ -n "$sleep_before_count" ] && [ -n "$sleep_before_dur" ] && [ -r "$DDR_STAT
 fi
 
 if kernel_log_since "$LOG_MARK" "$OUT_DIR/kernel-during-test.log"; then
-    # Driver messages ("qcom_aoss c300000.power-management: ...") and fault
-    # blocks through these drivers, not module lists of unrelated warnings.
-    {
-        grep -Ei '(^|\][[:space:]]*)(qcom_stats|qcom_aoss)[[:space:]]+[^[:space:]]+: ' \
-            "$OUT_DIR/kernel-during-test.log" || true
-        kernel_log_filter_faults "$OUT_DIR/kernel-during-test.log" 'qcom_stats|qcom_ddr_stats|qcom_aoss|qmp_send' || true
-    } >"$OUT_DIR/kernel-faults.log" 2>/dev/null
-    if [ -s "$OUT_DIR/kernel-faults.log" ]; then
+    # qcom_stats and qcom_aoss_qmp errors, such as a freqsync the always-on
+    # processor did not ack, and fault blocks through these drivers.
+    if ddr_stats_kernel_errors "$OUT_DIR/kernel-during-test.log" "$OUT_DIR/kernel-faults.log"; then
         test_result_record FAIL "Kernel logged qcom_stats or QMP errors while reading ddr_stats: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
     fi
 else

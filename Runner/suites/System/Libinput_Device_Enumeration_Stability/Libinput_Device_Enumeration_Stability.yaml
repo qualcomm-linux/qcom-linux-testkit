@@ -1,0 +1,25 @@
+metadata:
+  name: libinput_device_enumeration_stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Repeat libinput path-context create, add of every tagged node and unref (ITERATIONS, or until DURATION seconds): every iteration must add the same nodes, the file descriptor count must not grow and no new input kernel errors may appear. Base build."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: System
+  requirements:
+    - PR77283
+
+params:
+  REQUIRE_LIBINPUT: "false"  # FAIL instead of SKIP when libinput.so.10 is absent
+  ITERATIONS: "50"  # context create/destroy iterations
+  DURATION: "0"  # seconds to run instead of ITERATIONS, 0 uses ITERATIONS
+  LIBINPUT_TIMEOUT: "60"  # bound in seconds of each client round
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Libinput_Device_Enumeration_Stability
+    - ./run.sh ${REQUIRE_LIBINPUT:+--require-libinput "${REQUIRE_LIBINPUT}"} ${ITERATIONS:+--iterations "${ITERATIONS}"} ${DURATION:+--duration "${DURATION}"} ${LIBINPUT_TIMEOUT:+--timeout "${LIBINPUT_TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Libinput_Device_Enumeration_Stability.res || true

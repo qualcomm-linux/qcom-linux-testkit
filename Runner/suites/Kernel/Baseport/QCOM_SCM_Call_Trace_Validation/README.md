@@ -29,7 +29,10 @@ Two userspace-visible paths are exercised:
 FAIL is reported when an expected call is missing, a kernel or firmware status
 is non-zero, a request never completes, a waitqueue sleep is never resumed,
 the trace instance overruns, the EFI variable read fails, or the kernel logs
-an SCM error or fault during the calls.
+an SCM error during the calls, or a fault whose header or call trace is in
+the SCM, QSEECOM or uefisecapp drivers. Other kernel faults in the window are
+printed as a warning and saved in `kernel-other-faults.log`, but do not fail
+the test.
 
 Download mode semantics, such as mode values, the kernel command line and
 `minidump_dest`, belong to the download mode suites. This suite uses the

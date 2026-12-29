@@ -1,7 +1,7 @@
 metadata:
   name: bwmon
   format: "Lava-Test Test Definition 1.0"
-  description: "Test memory bandwidth"
+  description: "BWMON: every qcom-bwmon monitor must raise its median interconnect vote under a memory bandwidth load above its idle range (SKIP when already at its top OPP while idle)"
   os:
     - linux
   scope:

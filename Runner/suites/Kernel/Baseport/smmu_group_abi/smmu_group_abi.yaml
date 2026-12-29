@@ -1,0 +1,15 @@
+metadata:
+  name: smmu_group_abi
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional validation of the IOMMU group sysfs ABI against the kernel contract and the enabled DT IOMMU providers, once the group state settles (unchanged over 3 s, no remoteproc crashed or deleted, at most 60 s): group members and iommu_group backlinks in both directions, one group per device, the type attribute, the reserved_regions format with the arm-smmu software MSI window, the iommu unit link pair to a bound IOMMU driver, and SMMU faults since boot. Read-only. Any build."
+  os:
+    - linux
+  scope:
+    - functional
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/smmu_group_abi
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh smmu_group_abi.res || true

@@ -40,7 +40,7 @@ test_result_init "$TESTNAME" "$RES_FILE" || exit 1
 CHECK_DEPS_RECOVER=0
 
 WORKERS_PER_CPU=2
-LAUNCHES=32
+LAUNCHES=256
 RNG_LOAD=1
 FALLBACK_MIN_BITS=8
 ASLR_LOG_REGEX='binfmt_elf|vdso'
@@ -236,24 +236,23 @@ else
     test_result_record FAIL "$bad_count of $WORKERS workers produced incomplete samples:$bad"
 fi
 
-overlap=$(cat "$OUT_DIR"/samples/w*.time 2>/dev/null | awk '
-    NR == 1 || $1 > s { s = $1 }
-    NR == 1 || $2 < e { e = $2 }
-    END { if (NR == 0) print "none"; else printf "%.2f %.2f\n", s, e }')
-case "$overlap" in
-    none)
-        test_result_record FAIL "No worker recorded its start and end time"
-        ;;
-    *)
-        last_start=${overlap% *}
-        first_end=${overlap#* }
-        if awk -v s="$last_start" -v e="$first_end" 'BEGIN { exit !(s < e) }'; then
-            test_result_record PASS "All $WORKERS workers executed at the same time: the last started at ${last_start}s, before the first finished at ${first_end}s (uptime)"
-        else
-            test_result_record FAIL "Workers did not overlap: the last started at ${last_start}s, after the first finished at ${first_end}s, raise --launches"
-        fi
-        ;;
-esac
+# Every worker must run alongside all the others for most of its work, not
+# only for the moment between the last start and the first finish: the
+# common window must cover at least half of the shortest worker runtime.
+window=$(worker_time_window "$OUT_DIR"/samples/w*.time) || window=""
+if [ -n "$window" ] && [ "${window%% *}" -eq "$WORKERS" ]; then
+    # shellcheck disable=SC2086 # Fixed-format numeric fields.
+    set -- $window
+    last_start=$2 first_end=$3 common=$4 min_run=$5 max_run=$6 spread=$7
+    log_info "Worker timing (uptime s): last start $last_start, first end $first_end, common window ${common}s, runtime ${min_run}s to ${max_run}s, start spread ${spread}s"
+    if awk -v c="$common" -v m="$min_run" 'BEGIN { exit !(c > 0 && c * 2 >= m) }'; then
+        test_result_record PASS "All $WORKERS workers executed together for ${common}s, at least half of the shortest worker runtime of ${min_run}s (last start ${last_start}s, first end ${first_end}s uptime)"
+    else
+        test_result_record FAIL "Workers ran together for only ${common}s, less than half of the shortest worker runtime of ${min_run}s (last start ${last_start}s, first end ${first_end}s, start spread ${spread}s), the executions were mostly not concurrent, raise --launches"
+    fi
+else
+    test_result_record FAIL "Not every worker recorded its start and end time in $OUT_DIR/samples/w*.time"
+fi
 
 if [ "$PIN" -eq 1 ]; then
     seen=$(awk '{ print $3 }' "$TABLE" | sort -un | tr '\n' ' ')

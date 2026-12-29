@@ -33,13 +33,15 @@ fi
 # of its own path. The driver votes the opp-peak-kBps of the OPP its measured
 # traffic selects, so the vote is read from the request rows of that BWMON
 # device in interconnect_summary, over an idle window and over the load
-# window. A monitor already at its top OPP cannot rise, which is reported as
-# a skipped check, not a failure.
+# window. The load median must exceed the idle range (keyed_samples_rise), or
+# sit at the top OPP while the idle median is below it. A monitor whose idle
+# median is already at its top OPP cannot rise, which is reported as a
+# skipped check, not a failure.
 
 TESTNAME="BWMON"
 RES_FILE="$SCRIPT_DIR/$TESTNAME.res"
 LOAD_SECONDS=10
-BASELINE_SAMPLES=3
+BASELINE_SAMPLES=15
 BWMON_COMPATIBLE='(^|[[:space:]])qcom,([[:alnum:]_-]+-(cpu|llcc)-bwmon|msm8998-bwmon|sdm845-bwmon)([[:space:]]|$)'
 
 usage() {
@@ -191,28 +193,31 @@ if ! memory_load_workers_stop; then
     test_result_record FAIL "$MEMORY_LOAD_FAILED of $workers memory load worker(s) failed, so the load did not run as intended: $(tail -q -n 1 "$OUT_DIR"/memory-load-*.log 2>/dev/null | sort -u | head -n 2 | tr '\n' ' ')"
 fi
 
-baseline_ranges=$(keyed_samples_range "$samples_file" baseline || true)
-load_ranges=$(keyed_samples_range "$samples_file" load || true)
 while read -r device top; do
-    base=$(printf '%s\n' "$baseline_ranges" | awk -v d="$device" '$1 == d { print $2, $3 }')
-    load=$(printf '%s\n' "$load_ranges" | awk -v d="$device" '$1 == d { print $3 }')
-    if [ -z "$base" ] && [ -z "$load" ]; then
-        test_result_record FAIL "$device has no request row in interconnect_summary, its interconnect path is not attached, check its interconnects and operating-points-v2 DT properties and dmesg"
+    if ! rise=$(keyed_samples_rise "$samples_file" baseline load "$device" "$top"); then
+        if grep -Fq " $device " "$samples_file"; then
+            test_result_record FAIL "$device votes were not sampled in both windows, see $samples_file and $summary_log"
+        else
+            test_result_record FAIL "$device has no request row in interconnect_summary, its interconnect path is not attached, check its interconnects and operating-points-v2 DT properties and dmesg"
+        fi
         continue
     fi
-    if [ -z "$base" ] || [ -z "$load" ]; then
-        test_result_record FAIL "$device votes were not sampled in both windows (idle '${base:-none}', load '${load:-none}'), see $summary_log"
-        continue
-    fi
-    base_min=${base% *}
-    detail="idle ${base_min}-${base#* } kBps, load max ${load} kBps, top OPP ${top} kBps, $workers worker(s) of $MEMORY_LOAD_TOOL"
-    if [ "$load" -gt "$base_min" ]; then
-        test_result_record PASS "$device raised its interconnect vote under load: $detail"
-    elif [ "$top" != "-" ] && [ "$base_min" -ge "$top" ]; then
-        test_result_record SKIP "$device was already at its top OPP, so its vote could not rise: $detail"
-    else
-        test_result_record FAIL "$device did not raise its interconnect vote under load: $detail; check that its interrupt count grows in /proc/interrupts and dmesg for qcom-bwmon errors"
-    fi
+    log_info "[BWMON] $device idle votes kBps: $(keyed_samples_series "$samples_file" baseline "$device")"
+    log_info "[BWMON] $device load votes kBps: $(keyed_samples_series "$samples_file" load "$device")"
+    # shellcheck disable=SC2086 # One word per field of the verdict line.
+    set -- $rise
+    detail="idle median/p90/max $3/$4/$5 kBps over $2 samples, load median/max $7/$8 kBps over $6 samples, top OPP $top kBps, $workers worker(s) of $MEMORY_LOAD_TOOL"
+    case "$1" in
+        raised)
+            test_result_record PASS "$device raised its interconnect vote under load: $detail"
+            ;;
+        at-top)
+            test_result_record SKIP "$device was already at its top OPP while idle, so its vote could not rise: $detail"
+            ;;
+        *)
+            test_result_record FAIL "$device did not raise its median vote under load above its idle range: $detail; check that its interrupt count grows in /proc/interrupts and dmesg for qcom-bwmon errors"
+            ;;
+    esac
 done <"$devices_file"
 
 if [ -n "$log_mark" ] && kernel_log_since "$log_mark" "$OUT_DIR/kernel_log.txt" 2>/dev/null; then

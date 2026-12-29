@@ -1,7 +1,7 @@
 metadata:
   name: GPIO_Line_Concurrent_Request_Validation
   format: "Lava-Test Test Definition 1.0"
-  description: "Validate concurrent GPIO character-device clients on safe real lines: distinct lines reconfigured by overlapping processes, one line contended (one winner, EBUSY for the others), concurrent edge watchers with no spurious event, a mixed load of all three, unchanged pin state and a clean kernel log"
+  description: "Validate concurrent GPIO character-device clients on safe real lines that the board does not use: distinct lines of one pin controller and of several controllers reconfigured by processes overlapping for at least half of the quickest run, one line contended (one winner, EBUSY for the others), concurrent edge watchers with no spurious event, a mixed load of all three on one controller, unchanged pin state and a clean kernel log; output drive is opt-in (DRIVE_OUTPUT)"
   os:
     - linux
   scope:
@@ -14,8 +14,9 @@ params:
   RACERS: "4"
   RACE_ROUNDS: "3"
   WATCH_SECONDS: "3"
-  DRIVE_OUTPUT: "1"
+  DRIVE_OUTPUT: "0"
   GPIO_LINE_LIST: null
+  ALLOW_BOARD_LINES: "0"
   BIAS_STIMULUS: "0"
   TIMEOUT: "300"
 
@@ -23,5 +24,5 @@ run:
   steps:
     - REPO_PATH=$PWD
     - cd Runner/suites/Kernel/Baseport/GPIO_Line_Concurrent_Request_Validation
-    - ./run.sh --workers "${WORKERS}" --cycles "${CYCLES}" --racers "${RACERS}" --race-rounds "${RACE_ROUNDS}" --watch-seconds "${WATCH_SECONDS}" --drive-output "${DRIVE_OUTPUT}" ${GPIO_LINE_LIST:+--lines "${GPIO_LINE_LIST}"} --bias-stimulus "${BIAS_STIMULUS}" --timeout "${TIMEOUT}" || true
+    - ./run.sh --workers "${WORKERS}" --cycles "${CYCLES}" --racers "${RACERS}" --race-rounds "${RACE_ROUNDS}" --watch-seconds "${WATCH_SECONDS}" --drive-output "${DRIVE_OUTPUT}" ${GPIO_LINE_LIST:+--lines "${GPIO_LINE_LIST}"} --allow-board-lines "${ALLOW_BOARD_LINES}" --bias-stimulus "${BIAS_STIMULUS}" --timeout "${TIMEOUT}" || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh GPIO_Line_Concurrent_Request_Validation.res || true

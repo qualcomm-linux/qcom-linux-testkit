@@ -1,0 +1,26 @@
+metadata:
+  name: libinput_device_enumeration_concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Run several libinput path-context clients in separate processes at the same time, idle and beside CPU load workers, each enumerating every tagged event node repeatedly: every pass must add all nodes with matching sysnames and the kernel log must show no new input errors. Base build."
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: System
+  requirements:
+    - PR77283
+
+params:
+  REQUIRE_LIBINPUT: "false"  # FAIL instead of SKIP when libinput.so.10 is absent
+  WORKERS: "4"  # overlapping clients, limited to 2 x CPUs
+  PASSES: "5"  # create/add/unref passes per client
+  LOAD_WORKERS: "1"  # CPU load workers for the loaded phase, 0 disables it
+  LIBINPUT_TIMEOUT: "60"  # bound in seconds of each client
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Libinput_Device_Enumeration_Concurrency
+    - ./run.sh ${REQUIRE_LIBINPUT:+--require-libinput "${REQUIRE_LIBINPUT}"} ${WORKERS:+--workers "${WORKERS}"} ${PASSES:+--passes "${PASSES}"} ${LOAD_WORKERS:+--load-workers "${LOAD_WORKERS}"} ${LIBINPUT_TIMEOUT:+--timeout "${LIBINPUT_TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Libinput_Device_Enumeration_Concurrency.res || true

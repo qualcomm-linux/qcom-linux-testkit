@@ -1,0 +1,3 @@
+# EXPECT verdict=SKIP errors=0 ignored=0
+[    0.000000] Booting Linux on physical device (fixture filler)
+[    5.000000] usb 1-1: new high-speed USB device (fixture filler)

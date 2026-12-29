@@ -27,11 +27,20 @@ workflow selects it with a `*_linux-qcom-rt-6.18` distro.
   1 when present; it exists only with the out-of-tree RT patch set. A kernel
   with none of these SKIPs.
 - Forced interrupt threading: every online CPU has a `ktimers/<cpu>` thread,
-  and device interrupt handlers run in `irq/<n>-<name>` threads.
+  which the kernel creates only with forced threading. `irq/<n>-<name>`
+  handler threads also exist without it, so they are only mapped to the
+  numbered `/proc/interrupts` rows and logged (`irq-threads.txt`); a kernel
+  with none FAILs.
 - RT tuning arguments on `/proc/cmdline`, each checked only when present:
   - `isolcpus` (domain isolation): the CPUs appear in
     `/sys/devices/system/cpu/isolated`
   - `nohz_full`: the CPUs appear in `/sys/devices/system/cpu/nohz_full`
+
+    For `isolcpus` and `nohz_full`, boot CPU 0 is not expected even when
+    listed: the kernel parses these arguments before the secondary CPUs are
+    present, keeps the boot CPU for housekeeping and logs "using boot CPU"
+    (and, for `nohz_full`, "Clearing 0 from nohz_full range"). A list that
+    holds only CPU 0 is a SKIP, since nothing is left to verify.
   - `rcu_nocbs`: each CPU has an `rcuop/<cpu>` or `rcuos/<cpu>` offload thread
   - `irqaffinity`: `/proc/irq/default_smp_affinity` matches, plus the boot CPU
   - `rcupdate.rcu_expedited`: `/sys/kernel/rcu_expedited` matches

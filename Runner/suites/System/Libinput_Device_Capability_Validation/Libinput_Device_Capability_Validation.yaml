@@ -1,0 +1,23 @@
+metadata:
+  name: libinput_device_capability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Check that the capabilities libinput reports through libinput_device_has_capability for each enumerated event node cover the classes udev assigned (keyboard, pointer, touch, tablet) and that no device reports none. Needs python3 and libinput.so.10. Base build."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR77283
+
+params:
+  REQUIRE_LIBINPUT: "false"  # FAIL instead of SKIP when libinput.so.10 is absent
+  LIBINPUT_TIMEOUT: "20"  # bound in seconds of every libinput command
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Libinput_Device_Capability_Validation
+    - ./run.sh ${REQUIRE_LIBINPUT:+--require-libinput "${REQUIRE_LIBINPUT}"} ${LIBINPUT_TIMEOUT:+--timeout "${LIBINPUT_TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Libinput_Device_Capability_Validation.res || true

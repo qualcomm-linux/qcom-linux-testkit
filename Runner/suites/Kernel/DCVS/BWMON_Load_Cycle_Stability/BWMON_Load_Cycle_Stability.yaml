@@ -1,0 +1,23 @@
+metadata:
+  name: BWMON_Load_Cycle_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Repeat memory load on and off cycles and check every qcom-bwmon monitor raises its median vote and returns to its settled idle vote each iteration, keeps interrupting and bound, without resource growth or kernel faults"
+  os:
+    - linux
+  scope:
+    - functional
+    - stress
+
+params:
+  ITERATIONS: "0"
+  DURATION: "180"
+  LOAD_SECONDS: "3"
+  IDLE_SECONDS: "3"
+  HEALTH_EVERY: "10"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/BWMON_Load_Cycle_Stability
+    - ./run.sh --iterations "${ITERATIONS}" --duration "${DURATION}" --load-seconds "${LOAD_SECONDS}" --idle-seconds "${IDLE_SECONDS}" --health-every "${HEALTH_EVERY}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh BWMON_Load_Cycle_Stability.res || true

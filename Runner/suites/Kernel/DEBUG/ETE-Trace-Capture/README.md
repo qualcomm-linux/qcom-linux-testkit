@@ -27,8 +27,11 @@ The test:
 3. Reads the trace ID from `mgmt/trctraceid` while the source is enabled,
    then decodes the formatter frames. The stream for that ID must contain an
    alignment synchronization packet.
-4. Restores the controls it changed. Fails on trace errors, oopses or `BUG:`
-   lines in the kernel log.
+4. Restores the controls it changed. Fails on warnings, oopses or `BUG:`
+   blocks attributed to a CoreSight driver, or on CoreSight device errors,
+   in the kernel log. The `timeout while waiting for TMC to be Ready`
+   message of an ETF is qualcomm-linux/kernel#1726 and is reported as a
+   warning.
 
 A TRBE is only logged, because TRBE is used through perf, not sysfs.
 
@@ -53,6 +56,8 @@ cd Runner
   is empty or has no alignment packet.
 - `SKIP`: no `ete` source is registered and every CPU trace source reports
   ETMv4 in `TRCDEVARCH` (ETMv4 CPU trace is covered by `etm_trace`), the SoC
-  has no CoreSight, or no idle ETE route reaches a readable sink.
+  has no CoreSight, or no idle ETE route reaches a readable sink, for example
+  when another trace session is active. The architecture checks alone never
+  give `PASS`.
 
 Evidence is kept under `results/ETE-Trace-Capture/`.

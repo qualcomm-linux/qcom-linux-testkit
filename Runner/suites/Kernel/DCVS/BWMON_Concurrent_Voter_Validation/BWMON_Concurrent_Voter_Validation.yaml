@@ -1,0 +1,22 @@
+metadata:
+  name: BWMON_Concurrent_Voter_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate qcom-bwmon and interconnect vote aggregation with memory load on every CPU cluster, CPUFreq limit churn and parallel interconnect_summary readers at once"
+  os:
+    - linux
+  scope:
+    - functional
+    - stress
+
+params:
+  DURATION: "20"
+  READERS: "4"
+  CPUFREQ_CHURN: "1"
+  CHURN_PERIOD_MS: "200"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/BWMON_Concurrent_Voter_Validation
+    - ./run.sh --duration "${DURATION}" --readers "${READERS}" --cpufreq-churn "${CPUFREQ_CHURN}" --churn-period-ms "${CHURN_PERIOD_MS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh BWMON_Concurrent_Voter_Validation.res || true

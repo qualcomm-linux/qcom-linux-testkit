@@ -1,0 +1,24 @@
+metadata:
+  name: ION_Legacy_Interface_Absence_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Repeated absence checks with fd, process and memory health (base image)"
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: System
+  requirements:
+    - PR77290
+
+params:
+  ITERATIONS: "20"  # Passes
+  DURATION: "0"  # Seconds, overrides ITERATIONS when above 0
+  FULL_FIND: "0"  # 1 adds root find per pass
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/ION_Legacy_Interface_Absence_Stability
+    - ./run.sh --iterations "${ITERATIONS}" --duration "${DURATION}" --full-find "${FULL_FIND}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ION_Legacy_Interface_Absence_Stability.res || true

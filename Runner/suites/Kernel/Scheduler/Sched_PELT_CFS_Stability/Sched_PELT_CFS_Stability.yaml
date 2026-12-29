@@ -1,0 +1,23 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: sched-pelt-cfs-stability
+    description: "Stability validation of CFS fairness, sleep accounting and stable-load placement over repeated iterations with resource and kernel log health checks. Default (base) build."
+    os:
+        - linux
+    scope:
+        - stability
+
+params:
+    ITERATIONS: "10"
+    DURATION: "0"
+    FAIRNESS_SECONDS: "3"
+    MIN_RATIO: "0.80"
+    MAX_MIGRATIONS: "5"
+    MEM_GROWTH_KB: "20480"
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Scheduler/Sched_PELT_CFS_Stability
+        - ./run.sh --iterations "${ITERATIONS}" --duration "${DURATION}" --fairness-seconds "${FAIRNESS_SECONDS}" --min-ratio "${MIN_RATIO}" --max-migrations "${MAX_MIGRATIONS}" --mem-growth-kb "${MEM_GROWTH_KB}" || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Sched_PELT_CFS_Stability.res || true

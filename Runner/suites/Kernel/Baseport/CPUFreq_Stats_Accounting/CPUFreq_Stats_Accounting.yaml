@@ -1,0 +1,27 @@
+metadata:
+  name: CPUFreq_Stats_Accounting
+  format: "Lava-Test Test Definition 1.0"
+  description: "Check per policy that cpufreq_stats counts exactly the frequency transitions made: every ordered pair of table frequencies is requested (userspace scaling_setspeed, else limit pinning under the performance governor) with nothing reading cpuinfo_cur_freq, and total_trans, every trans_table cell and time_in_state must match the requests and the elapsed time, with no tolerance for extra transitions; a run whose limits move during it is repeated once, then SKIP. Base build."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+  requirements:
+    - PR43018
+
+params:
+  CPUFREQ_POLICIES: null  # space separated policy names to check, default every policy
+  STATS_ITERATIONS: "2"  # passes over every ordered pair of table frequencies
+  STATS_METHOD: "auto"  # auto, setspeed (userspace governor) or minmax (performance governor, limit pinning)
+  STATS_TIMEOUT_MS: "500"  # fail a request whose target scaling_cur_freq does not report within this
+  STATS_DWELL_MS: "10"  # time held at each target
+  STATS_MAX_RUNTIME_S: "300"  # bound for all requests
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/CPUFreq_Stats_Accounting
+    - ./run.sh ${CPUFREQ_POLICIES:+--policies "${CPUFREQ_POLICIES}"} ${STATS_ITERATIONS:+--iterations "${STATS_ITERATIONS}"} ${STATS_METHOD:+--method "${STATS_METHOD}"} ${STATS_TIMEOUT_MS:+--timeout-ms "${STATS_TIMEOUT_MS}"} ${STATS_DWELL_MS:+--dwell-ms "${STATS_DWELL_MS}"} ${STATS_MAX_RUNTIME_S:+--max-runtime "${STATS_MAX_RUNTIME_S}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CPUFreq_Stats_Accounting.res || true

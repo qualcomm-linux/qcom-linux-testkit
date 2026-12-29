@@ -12,10 +12,11 @@ params:
   EXPECT_MACHINE: null
   EXPECT_REVISION: null
   REQUIRE_DT_MSM_ID: null
+  REQUIRE_SOCINFO_NAME: null  # 1 fails when machine is the device-tree model fallback
 
 run:
   steps:
     - REPO_PATH=$PWD
     - cd Runner/suites/Kernel/Baseport/SoCinfo_ABI_Validation
-    - ./run.sh ${EXPECT_SOC_ID:+--expect-soc-id "${EXPECT_SOC_ID}"} ${EXPECT_MACHINE:+--expect-machine "${EXPECT_MACHINE}"} ${EXPECT_REVISION:+--expect-revision "${EXPECT_REVISION}"} ${REQUIRE_DT_MSM_ID:+--require-dt-msm-id "${REQUIRE_DT_MSM_ID}"} || true
+    - ./run.sh ${EXPECT_SOC_ID:+--expect-soc-id "${EXPECT_SOC_ID}"} ${EXPECT_MACHINE:+--expect-machine "${EXPECT_MACHINE}"} ${EXPECT_REVISION:+--expect-revision "${EXPECT_REVISION}"} ${REQUIRE_DT_MSM_ID:+--require-dt-msm-id "${REQUIRE_DT_MSM_ID}"} ${REQUIRE_SOCINFO_NAME:+--require-socinfo-name "${REQUIRE_SOCINFO_NAME}"} || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh SoCinfo_ABI_Validation.res || true

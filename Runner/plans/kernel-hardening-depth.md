@@ -20,8 +20,8 @@ is built in and enabled.
 The stability suites run for 180 seconds each and take one secondary CPU
 offline and back online every 5 iterations. The KPI suites record
 measurements and only fail on a goal when one is passed explicitly. Without
-the hardware feature (`atomics`, `paca` or `bti` hwcap) the PAuth and BTI
-suites are skipped, and the LSE suites run the LL/SC and futex paths only.
+the hardware feature (`atomics`, `paca` or `bti` hwcap) the suites are
+skipped.
 
 No suite provokes a kernel fault: every trap is a user-space signal in a
 child process. PAN, stack protector, shadow call stack and kCFI enforcement

@@ -1,0 +1,15 @@
+metadata:
+  name: Watchdog_Sysfs_ABI_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validation of the /sys/class/watchdog attribute ABI (identity, options, fw_version, timeout bounds, pretimeout, timeleft, status, nowayout, state, bootstatus, /dev/watchdogN) and EINVAL rejection of nowayout=2; the device is never opened or armed"
+  os:
+    - linux
+  scope:
+    - functional
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Watchdog_Sysfs_ABI_Validation
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Watchdog_Sysfs_ABI_Validation.res || true

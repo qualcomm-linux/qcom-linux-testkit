@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # Validate the kernel shadow call stack: the kernel is built with
 # CONFIG_SHADOW_CALL_STACK and allocates shadow stacks for running tasks, or
-# with dynamic SCS protects return addresses with PAC instead. --exercise 1
+# with dynamic SCS defers to PAC or BTI as the kernel decides. --exercise 1
 # provokes a return address overwrite through LKDTM CFI_BACKWARD.
 
 SCRIPT_DIR="$(
@@ -116,15 +116,31 @@ case "$scs_kb" in
         fi
         ;;
     0)
-        pac_hw=0
-        if kernel_boot_log_capture "$BOOT_LOG" &&
-           hardening_cpu_feature_detected "$BOOT_LOG" 'Address authentication'; then
-            pac_hw=1
-        fi
-        if [ "$dyn_cfg" = "y" ] && [ "$pac_hw" -eq 1 ]; then
-            test_result_record PASS "Dynamic SCS left shadow stacks unused because the CPUs implement pointer authentication, which protects kernel return addresses instead"
+        # Dynamic SCS stays off when the kernel protects return addresses
+        # with PAC (CONFIG_ARM64_PTR_AUTH_KERNEL on PAC CPUs) or needs the
+        # PACIASP landing pads for BTI (CONFIG_ARM64_BTI_KERNEL on BTI CPUs),
+        # see arch/arm64/kernel/pi/map_kernel.c. The boot capability lines are
+        # lost once the kernel log wraps, the hwcaps in /proc/cpuinfo are not.
+        boot_log=""
+        kernel_boot_log_capture "$BOOT_LOG" && boot_log=$BOOT_LOG
+        hardening_cpu_feature_state "$boot_log" 'Address authentication' paca
+        pac_hw=$HARDENING_FEATURE_STATE
+        pac_src=$HARDENING_FEATURE_SOURCE
+        hardening_cpu_feature_state "$boot_log" 'Branch Target Identification' bti
+        bti_hw=$HARDENING_FEATURE_STATE
+        bti_src=$HARDENING_FEATURE_SOURCE
+        bti_cfg=$(hardening_config_state CONFIG_ARM64_BTI_KERNEL)
+        log_info "Pointer authentication: $pac_hw ($pac_src). BTI: $bti_hw ($bti_src), CONFIG_ARM64_BTI_KERNEL=$bti_cfg"
+        if [ -n "$boot_log" ] && grep -q 'Enabling dynamic shadow call stack' "$boot_log"; then
+            test_result_record FAIL "The kernel enabled dynamic shadow call stack at boot, yet no shadow stacks are allocated (ShadowCallStack: 0 kB)"
+        elif [ "$dyn_cfg" = "y" ] && [ "$pac_hw" = 1 ]; then
+            test_result_record PASS "Dynamic SCS left shadow stacks unused because the CPUs implement pointer authentication ($pac_src), which protects kernel return addresses instead"
+        elif [ "$dyn_cfg" = "y" ] && [ "$bti_hw" = 1 ] && [ "$bti_cfg" = "y" ]; then
+            test_result_record PASS "Dynamic SCS left shadow stacks unused because the kernel is built with CONFIG_ARM64_BTI_KERNEL and the CPUs implement BTI ($bti_src), whose PACIASP landing pads dynamic SCS must not patch"
+        elif [ "$dyn_cfg" = "y" ] && { [ "$pac_hw" = unknown ] || { [ "$bti_hw" = unknown ] && [ "$bti_cfg" = "y" ]; }; }; then
+            log_warn "Dynamic SCS allocated no shadow stacks, and neither the boot log nor /proc/cpuinfo shows whether the CPUs implement pointer authentication or BTI, which would explain it"
         else
-            test_result_record FAIL "Shadow call stack is built in but no shadow stacks are allocated (ShadowCallStack: 0 kB, CONFIG_DYNAMIC_SCS=$dyn_cfg, PAC detected=$pac_hw)"
+            test_result_record FAIL "Shadow call stack is built in but no shadow stacks are allocated (ShadowCallStack: 0 kB, CONFIG_DYNAMIC_SCS=$dyn_cfg, PAC detected=$pac_hw from $pac_src, BTI detected=$bti_hw from $bti_src with CONFIG_ARM64_BTI_KERNEL=$bti_cfg)"
         fi
         ;;
     *[!0-9]*)

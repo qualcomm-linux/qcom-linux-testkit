@@ -51,6 +51,9 @@ cd Runner
   is free. The accepted-instruction checks are skipped when no safe address
   is known (no `qcom,*-gcc` node and no `--address`)
   or a rejection check failed, and the enable checks are skipped
-  when the enabled default lists leave no SRAM room for the test list.
+  when the enabled default lists leave no SRAM room for the test list. When
+  the accepted-instruction or enable checks did not run for a missing
+  address or a full SRAM, the result is `SKIP`, or `FAIL` when another check
+  failed, never `PASS`.
 
 Evidence is written under `results/DCC-Config-Interface/`.

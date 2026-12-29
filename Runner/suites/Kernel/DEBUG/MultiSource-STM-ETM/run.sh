@@ -249,10 +249,7 @@ for dev in "$CS_ROOT"/*; do
     if [ ! -r "$dev/enable_sink" ] || [ ! -c "/dev/${dev##*/}" ]; then
         continue
     fi
-    if [ -z "$SINK_SEL" ]; then
-        # tmc_etf1 was never tested by this suite, keep it out by default.
-        [ "${dev##*/}" = tmc_etf1 ] && continue
-    elif [ "${dev##*/}" != "$SINK_SEL" ]; then
+    if [ -n "$SINK_SEL" ] && [ "${dev##*/}" != "$SINK_SEL" ]; then
         continue
     fi
     sinks="$sinks ${dev##*/}"
@@ -262,6 +259,7 @@ if [ -z "$sinks" ]; then
         test_result_finish FAIL "--sink $SINK_SEL is not a CoreSight sink with a readable character device"
     test_result_finish SKIP "No CoreSight TMC sink with a sysfs-readable character device under $CS_ROOT"
 fi
+log_info "Candidate sinks with a readable character device:$sinks"
 
 tested=0
 for sink in $sinks; do
@@ -490,6 +488,9 @@ for sink in $sinks; do
     fi
     silent=""
     overwritten=""
+    # The tail messages follow the stopped CPU sources, so even a wrapped
+    # sink keeps them.
+    stm_tail=$((STM_TAIL_MESSAGES * 32))
     while read -r name id cpu; do
         if [ "$id" = - ]; then
             test_result_record FAIL "$sink: $name reported no trace ID (mgmt/trctraceid or traceid) while enabled with the other sources"
@@ -510,8 +511,10 @@ for sink in $sinks; do
             fi
         elif [ "$partial" -eq 0 ] && [ "$bytes" -ge "$stm_written" ]; then
             test_result_record PASS "$sink: $name (trace ID $id) carried $bytes bytes for the $stm_written bytes written to /dev/$name during the CPU traces"
-        elif [ "$partial" -eq 1 ] && [ "$bytes" -gt 0 ]; then
-            test_result_record PASS "$sink: $name (trace ID $id) carried $bytes bytes during the CPU traces; the sink wrapped or only its newest 4 MiB were decoded, so only part of the $stm_written bytes written to /dev/$name can remain"
+        elif [ "$partial" -eq 1 ] && [ "$bytes" -ge "$stm_tail" ]; then
+            test_result_record PASS "$sink: $name (trace ID $id) carried $bytes bytes, at least the $stm_tail bytes written to /dev/$name after the CPU sources stopped; the sink wrapped or only its newest 4 MiB were decoded, so only part of the $stm_written bytes written can remain"
+        elif [ "$partial" -eq 1 ]; then
+            test_result_record FAIL "$sink: $name (trace ID $id) has $bytes bytes in the newest part of the wrapped capture, fewer than the $stm_tail bytes written to /dev/$name after the CPU sources stopped, so the newest STM data was lost, see $CAP"
         else
             test_result_record FAIL "$sink: $name (trace ID $id) has $bytes bytes for the $stm_written bytes written to /dev/$name (sink wrapped=$wrapped, newest part only=$partial), the STM data was lost while tracing together with the CPU sources"
         fi
@@ -546,7 +549,7 @@ done
     test_result_finish SKIP "No TMC sink is reached by both $STM and a CPU trace source${SINK_SEL:+ (--sink $SINK_SEL)}${ETM_LIST:+ (--etms $ETM_LIST)}, sinks:$sinks"
 
 if kernel_log_since "$LOG_MARK" "$OUT_DIR/kernel-during-test.log"; then
-    if coresight_kernel_faults "$OUT_DIR/kernel-during-test.log" "$OUT_DIR/kernel-faults.log"; then
+    if coresight_kernel_faults "$OUT_DIR/kernel-during-test.log" "$OUT_DIR/kernel-faults.log" "$OUT_DIR/kernel-known-issues.log"; then
         test_result_record FAIL "Kernel logged CoreSight errors during the captures, see $OUT_DIR/kernel-faults.log: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
         log_file_with_label "kernel-fault" "$OUT_DIR/kernel-faults.log" 40
     fi

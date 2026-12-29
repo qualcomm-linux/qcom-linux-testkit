@@ -4,6 +4,8 @@
 """Offline controller regression tests, no credentials, targets or PR execution."""
 
 from contextlib import redirect_stdout
+from copy import deepcopy
+import hashlib
 import io
 from pathlib import Path, PurePosixPath
 import json
@@ -171,10 +173,10 @@ class RevisionTests(OfflineTest):
                 if mode == "merged":
                     previous.update(pins)
                 gh = Mock()
-                gh.get.side_effect = [pull_request(), {"workflow_runs": []}, {"status": "identical"},
+                gh.get.side_effect = [pull_request(), {"status": "identical"},
                                       {"object": {"sha": BASE}}, {"parents": [{"sha": BASE}, {"sha": HEAD}]}]
-                if previous:
-                    gh.get.side_effect = [item for item in gh.get.side_effect if "workflow_runs" not in item]
+                # No other run waits on or holds a queue.
+                gh.pages.return_value = []
                 with patch.object(controller, "github", return_value=gh), \
                         patch.object(controller, "previous_request", return_value=previous), \
                         patch.object(controller, "update_validation_status"):
@@ -189,12 +191,54 @@ class RevisionTests(OfflineTest):
                     self.assertEqual({key: saved[key] for key in pins}, pins)
 
 
+class FakeRunsGitHub:
+    """Serve workflow runs filtered by status in pages of per_page, and jobs per run."""
+
+    def __init__(self, runs, jobs, error=None):
+        self.runs, self.jobs, self.error = runs, jobs, error
+        self.calls, self.events = [], []
+
+    def get(self, path, **params):
+        raise AssertionError("Queue lookup must page through runs")
+
+    def pages(self, path, key=None, **params):
+        self.calls.append((path, params))
+        if self.error:
+            raise self.error
+        if path.endswith("/jobs"):
+            self.events.append(("jobs", path.split("/")[-2]))
+            yield from self.jobs.get(path.split("/")[-2], [])
+            return
+        self.assert_runs_query(path, key, params)
+        matching = [run for run in self.runs if run["status"] == params["status"]]
+        for start in range(0, len(matching), params["per_page"]):
+            self.events.append(("runs", params["status"], start))
+            yield from matching[start:start + params["per_page"]]
+
+    @staticmethod
+    def assert_runs_query(path, key, params):
+        if not path.endswith("/workflows/lava-pr-validation.yml/runs") or key != "workflow_runs":
+            raise AssertionError(f"Unexpected request {path}")
+        if params.get("status") not in controller.ACTIVE_RUN_STATUSES:
+            raise AssertionError(f"Unexpected run status filter {params}")
+
+
 class ValidationSlotTests(OfflineTest):
     def api(self, runs, jobs):
-        gh = Mock()
-        gh.get.return_value = {"workflow_runs": runs}
-        gh.pages.side_effect = lambda path, **params: jobs.get(path.split("/")[-2], [])
-        return gh
+        for number, run in enumerate(runs, 1):
+            run.setdefault("run_number", 1000 + number)
+        return FakeRunsGitHub(runs, jobs)
+
+    def queued(self, first_id, counts):
+        """Runs with one validate job each: counts maps queue -> (active, pending)."""
+        runs, jobs, run_id = [], {}, first_id
+        for slot, (active, pending) in counts.items():
+            for state in ["in_progress"] * active + ["pending"] * pending:
+                runs.append({"id": run_id, "status": "in_progress" if state == "in_progress" else "queued"})
+                jobs[str(run_id)] = [{"name": "request", "status": "completed"},
+                                     {"name": f"validate (slot {slot})", "status": state}]
+                run_id += 1
+        return runs, jobs
 
     def test_lowest_idle_queue_is_selected(self):
         runs = [{"id": 1, "status": "in_progress"}, {"id": 2, "status": "queued"},
@@ -203,6 +247,10 @@ class ValidationSlotTests(OfflineTest):
                 "2": [{"name": "validate (slot 3)", "status": "queued"}],
                 "3": [{"name": "validate (slot 2)", "status": "completed"}],
                 "123": [{"name": "validate (slot 2)", "status": "queued"}]}
+        self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "381"), 2)
+
+    def test_free_queue_beats_shorter_busy_queues(self):
+        runs, jobs = self.queued(1, {1: (1, 5), 3: (1, 0)})
         self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "381"), 2)
 
     def test_finished_jobs_do_not_hold_a_queue(self):
@@ -219,15 +267,91 @@ class ValidationSlotTests(OfflineTest):
                 "2": [{"name": "validate (slot 1)", "status": "in_progress"}]}
         self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "384"), 3)
 
-    def test_busy_or_unreadable_queues_fall_back_to_the_run_number(self):
-        runs = [{"id": slot, "status": "in_progress"} for slot in (1, 2, 3)]
-        jobs = {str(slot): [{"name": f"validate (slot {slot})", "status": "in_progress"}] for slot in (1, 2, 3)}
-        self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "380"), 2)
-        gh = Mock()
-        gh.get.side_effect = controller.APIError("GET runs: HTTP 502", 502)
-        with redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(controller.free_validation_slot(gh, "123", "381"), 3)
-        self.assertIn("using queue 3", output.getvalue())
+    def test_all_busy_takes_the_shortest_queue(self):
+        # The lab backlog: queue 2 is long and queue 3 short, whatever the run number says.
+        runs, jobs = self.queued(1, {1: (1, 11), 2: (1, 25), 3: (1, 3)})
+        for run_number in ("380", "381", "382"):
+            with self.subTest(run_number=run_number):
+                self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", run_number), 3)
+
+    def test_legacy_jobs_count_toward_their_queue_length(self):
+        runs, jobs = self.queued(1, {1: (1, 0), 2: (1, 0), 3: (1, 0)})
+        # Legacy run 382 waits on queue 1, so queue 2 is now the shortest.
+        runs.append({"id": 50, "status": "queued", "run_number": 382})
+        jobs["50"] = [{"name": "validate", "status": "pending"}]
+        self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "390"), 2)
+
+    def test_equal_queues_take_the_lowest(self):
+        for counts, expected in (({1: (1, 2), 2: (1, 2), 3: (1, 2)}, 1),
+                                 ({1: (1, 4), 2: (1, 2), 3: (1, 2)}, 2)):
+            with self.subTest(counts=counts):
+                runs, jobs = self.queued(1, counts)
+                self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "381"), expected)
+
+    def test_old_pending_run_beyond_the_newest_page_is_counted(self):
+        # 120 newer completed runs push the old pending run out of the newest 50.
+        runs = [{"id": 1000 + index, "status": "completed"} for index in range(120)]
+        busy, jobs = self.queued(1, {1: (1, 0), 3: (1, 0)})
+        busy[1]["status"] = "waiting"
+        old_runs, old_jobs = [], {}
+        for index in range(150):
+            # Old runs, oldest last as GitHub lists them, all pending on queue 2.
+            old_runs.append({"id": 500 + index, "status": "queued"})
+            old_jobs[str(500 + index)] = [{"name": "validate (slot 2)", "status": "pending"}]
+        jobs.update(old_jobs)
+        for run in runs:
+            jobs[str(run["id"])] = [{"name": "validate (slot 2)", "status": "completed"}]
+        gh = self.api(runs + busy + old_runs, jobs)
+        self.assertEqual(controller.free_validation_slot(gh, "123", "381"), 1)
+        statuses = [params["status"] for path, params in gh.calls if path.endswith("/runs")]
+        self.assertEqual(sorted(statuses), sorted(controller.ACTIVE_RUN_STATUSES))
+        counted = {path.split("/")[-2] for path, _ in gh.calls if path.endswith("/jobs")}
+        self.assertIn("649", counted)
+        self.assertFalse(counted & {str(run["id"]) for run in runs})
+        # Every listing page is read before any jobs, so a run changing status or shifting
+        # page offsets meanwhile is still listed.
+        kinds = [event[0] for event in gh.events]
+        self.assertIn(("runs", "queued", 100), gh.events)
+        self.assertEqual(kinds, sorted(kinds, key=lambda kind: kind != "runs"))
+
+    def test_run_listed_under_two_statuses_counts_once(self):
+        # Queue lengths 2, 1, 2: counting the queue 2 run twice would make every queue equal.
+        runs, jobs = self.queued(1, {1: (1, 1), 2: (1, 0), 3: (1, 1)})
+        gh = self.api(runs, jobs)
+        real_pages = gh.pages
+
+        def pages(path, key=None, **params):
+            if path.endswith("/runs") and params["status"] == "pending":
+                # The run changed status between the two queries.
+                yield dict(runs[2], status="pending")
+                return
+            yield from real_pages(path, key, **params)
+
+        gh.pages = pages
+        self.assertEqual(controller.free_validation_slot(gh, "123", "381"), 2)
+
+    def test_unreadable_queues_fall_back_to_the_run_number(self):
+        for error in (controller.APIError("GET runs: HTTP 502", 502),
+                      RuntimeError("GET runs: connection failed or timed out"), KeyError("workflow_runs")):
+            with self.subTest(error=error):
+                gh = FakeRunsGitHub([], {}, error=error)
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(controller.free_validation_slot(gh, "123", "381"), 3)
+                self.assertIn("using queue 3", output.getvalue())
+
+    def test_error_after_partial_counts_still_falls_back(self):
+        runs, jobs = self.queued(1, {1: (1, 0), 2: (1, 0)})
+        gh = self.api(runs, jobs)
+        real_pages = gh.pages
+
+        def pages(path, key=None, **params):
+            if path.endswith("/runs") and params["status"] == "waiting":
+                raise controller.APIError("GET runs: HTTP 503", 503)
+            yield from real_pages(path, key, **params)
+
+        gh.pages = pages
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(controller.free_validation_slot(gh, "123", "380"), 2)
 
     def test_rerun_keeps_its_saved_queue(self):
         for saved_slot, expected in ((3, 3), (None, 1)):
@@ -502,6 +626,78 @@ class PreparationTests(OfflineTest):
                 redirect_stdout(stdout):
             preparation.prepare(output)
         return json.loads((output / "manifest.json").read_text()), stdout.getvalue()
+
+    def test_requests_pin_the_standalone_tool_and_reruns_keep_their_source(self):
+        config = json.loads((ROOT / ".github/ci/lava-pr-validation.json").read_text(encoding="utf-8"))
+        legacy_urls = {key: value for key, value in config["media_urls"].items() if key != "stressapptest"}
+        url = f"https://github.com/{controller.REPOSITORY}/archive/{self.merge}.tar.gz"
+        payload = elf_header() + b"code"
+        build = dict(id=456, prefix="https://example.invalid/images/", url="https://example.invalid/run",
+                     images={"fixture-board": "https://example.invalid/image.tar.gz"})
+
+        def render(plans, target, context, config, **kwargs):
+            context.update(expected_device_type=target, excluded_definitions=[])
+            return {"pre-merge-basic": {"device_type": target, "actions": [{"test": {"definitions": [
+                {"name": "Example", "path": DEFINITION, "from": "url", "repository": url,
+                 "strip-components": 1}]}}], "timeouts": {"job": {"minutes": 10}}}}, []
+
+        def download(artifact, access=None, download_path=None):
+            if download_path is not None:
+                Path(download_path).write_bytes(payload)
+                return dict(sha256sum=hashlib.sha256(payload).hexdigest(), bytes=len(payload))
+
+        def stage(job, documents, resolve, token_name, standalone_tools=()):
+            # Stand in for a selected stress suite, resolving its tool source.
+            staged.append(standalone_tools)
+            for tool in standalone_tools:
+                resolve(tool)
+
+        for name, previous_urls, expected in (("new", None, ("stressapptest",)),
+                                              ("rerun", config["media_urls"], ("stressapptest",)),
+                                              ("older-rerun", legacy_urls, ())):
+            with self.subTest(name=name):
+                output = self.folder / f"standalone-{name}"
+                output.mkdir()
+                controller.save_json(output / "context.json", self.pins)
+                controller.save_json(output / "target-matrix.json", {
+                    "selected": ["fixture-board"], "plans_revision": PLAN,
+                })
+                previous = None
+                if previous_urls is not None:
+                    previous = dict(pr=42, sha=self.head, lava_url=controller.LAVA, selection_policy="direct-suites",
+                                    distro="qcom-distro", image_type="multimedia", plans_revision=PLAN,
+                                    repository="example/testkit", merge_base=self.base, changes=[],
+                                    test_names="", media_urls=previous_urls, audio_url="", build=build,
+                                    media_assets={} if name == "older-rerun" else {"stressapptest": dict(
+                                        url=STANDALONE_URL, sha256sum=hashlib.sha256(payload).hexdigest(),
+                                        bytes=len(payload))},
+                                    **{key: self.pins[key] for key in ("tested_sha", "tested_repository",
+                                                                        "base_sha", "source_mode",
+                                                                        "controller_sha")})
+                staged = []
+                gh = Mock()
+                gh.get.return_value = self.pr | {"base": {"sha": self.merge, "ref": "main"}}
+                with patch.dict(os.environ, {"PR_REVISION": self.head, "LAVA_PLANS_PATH": "/fixture-plans"}), \
+                        patch.object(preparation, "github", return_value=gh), \
+                        patch.object(preparation, "previous_request", return_value=previous), \
+                        patch.object(preparation, "artifact_token_name", return_value="fixture-token-name"), \
+                        patch.object(preparation, "validate_target_templates"), \
+                        patch.object(preparation, "select_build", return_value=build), \
+                        patch.object(preparation, "check_download", side_effect=download), \
+                        patch.object(preparation, "resolve_flash_variants", return_value={}), \
+                        patch.object(preparation, "render_baseline", side_effect=render), \
+                        patch.object(preparation, "stage_media", side_effect=stage), \
+                        redirect_stdout(io.StringIO()):
+                    preparation.prepare(output)
+                manifest = json.loads((output / "manifest.json").read_text())
+                self.assertEqual(staged, [expected])
+                self.assertEqual(manifest["media_urls"], previous_urls or config["media_urls"])
+                if expected:
+                    self.assertEqual(manifest["media_assets"]["stressapptest"], dict(
+                        sha256sum=hashlib.sha256(payload).hexdigest(), bytes=len(payload),
+                        url=config["media_urls"]["stressapptest"], tools={"stressapptest": STANDALONE_DIR}))
+                else:
+                    self.assertNotIn("stressapptest", manifest["media_assets"])
 
     def test_board_without_a_template_is_skipped_and_the_others_run(self):
         manifest, stdout = self.prepare_two_boards(["new-board"])
@@ -909,6 +1105,39 @@ class RebootPreparationTests(unittest.TestCase):
                 self.assertEqual(manifest[0]["definitions"], [armed["name"], checked["name"]])
                 self.assertEqual(manifest[0]["disposition"], f"added with {mode} reboot")
 
+    def test_cycles_repeat_the_login_boot_and_verify_phase(self):
+        documents = suite_documents("warm", params=("PHASE", "STATE_DIR", "CYCLES"))
+        documents[REBOOT_YAML]["params"]["CYCLES"] = "3"
+        documents[REBOOT_YAML]["testkit"]["reboot"]["cycles"] = "CYCLES"
+        for override, cycles in ((None, 3), ("2", 2), ("1", 1)):
+            with self.subTest(override=override):
+                selection = {"path": REBOOT_YAML, "group": "pre-merge-basic"}
+                if override:
+                    selection["params"] = {"CYCLES": override}
+                jobs, manifest = self.append(documents, {REBOOT_SUITE: selection})
+                job = next(iter(jobs.values()))
+                kinds = [next(iter(action)) for action in job["actions"]]
+                self.assertEqual(kinds, ["deploy", "boot", "boot", "test"] + ["boot", "test"] * cycles)
+                tests = [action["test"] for action in job["actions"][3:] if "test" in action]
+                names = [test["definitions"][0]["name"] for test in tests]
+                stem = names[0][:-4]
+                self.assertEqual(names, [stem + "-arm"] + [f"{stem}-verify-{k}" for k in range(1, cycles)] +
+                                 [stem + "-verify"])
+                # Every verify but the last arms the next reset.
+                self.assertEqual([test["timeout"] for test in tests],
+                                 [{"minutes": 20, "skip": True}] + [{"minutes": 7, "skip": True}] * (cycles - 1) +
+                                 [{"minutes": 7}])
+                self.assertEqual({test["definitions"][0]["params"]["STATE_DIR"] for test in tests},
+                                 {f"{preparation.OSTREE_WORKSPACE}/testkit-state/{stem}"})
+                self.assertEqual([test["definitions"][0]["params"]["PHASE"] for test in tests],
+                                 ["arm"] + ["verify"] * cycles)
+                self.assertEqual(job["timeouts"]["job"]["minutes"], 60 + 20 + (15 + 7) * cycles)
+                self.assertEqual(manifest[0]["definitions"], names)
+        for value in ("0", "21", "x"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "CYCLES must be 1..20"):
+                self.append(documents, {REBOOT_SUITE: {"path": REBOOT_YAML, "group": "pre-merge-basic",
+                                                       "params": {"CYCLES": value}}})
+
     def test_crashdump_layout_ends_with_the_arm_phase(self):
         jobs, manifest = self.append(suite_documents("crashdump"),
                                      {REBOOT_SUITE: {"path": REBOOT_YAML, "group": "pre-merge-basic",
@@ -936,6 +1165,12 @@ class RebootPreparationTests(unittest.TestCase):
                 (suite_documents("warm", params=("PHASE",)), "PHASE and STATE_DIR"),
         ):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                self.append(document)
+        for mode, cycles in (("warm", "MISSING"), ("warm", 3), ("warm", "PHASE"), ("crashdump", "CYCLES")):
+            document = suite_documents(mode, params=("PHASE", "STATE_DIR", "CYCLES"))
+            document[REBOOT_YAML]["testkit"]["reboot"]["cycles"] = cycles
+            with self.subTest(mode=mode, cycles=cycles), \
+                    self.assertRaisesRegex(ValueError, "cycles must name a declared param"):
                 self.append(document)
         for choice in ({"params": {"PHASE": "verify"}}, {"fresh_boot": False}):
             with self.subTest(choice=choice), self.assertRaisesRegex(ValueError, "always runs it in an isolated job"):
@@ -1044,6 +1279,36 @@ class RebootResultTests(unittest.TestCase):
         self.assertIn("auto-login-action timed out", verify["errors"][0])
         self.assertIn("Deploy/boot/execution", rows)
 
+    def test_rearming_verify_reset_is_not_an_infrastructure_failure(self):
+        definitions = [dict(name="pr-Reboot-abc-arm", path=REBOOT_YAML, coverage="PR addition", expected=[],
+                            reboot=dict(mode="warm", phase="arm")),
+                       dict(name="pr-Reboot-abc-verify-1", path=REBOOT_YAML, coverage="PR addition", expected=[],
+                            reboot=dict(mode="warm", phase="verify", rearm=True)),
+                       dict(name="pr-Reboot-abc-verify", path=REBOOT_YAML, coverage="PR addition", expected=[],
+                            reboot=dict(mode="warm", phase="verify"))]
+        actions = [{"deploy": {}}, {"boot": {}}, {"boot": {}},
+                   {"test": {"definitions": [{"name": "pr-Reboot-abc-arm"}]}}, {"boot": {}},
+                   {"test": {"definitions": [{"name": "pr-Reboot-abc-verify-1"}]}}, {"boot": {}},
+                   {"test": {"definitions": [{"name": "pr-Reboot-abc-verify"}]}}]
+        suites = {"lava": [lava_case("lava-test-shell", "fail", level="6.1"),
+                           lava_case("5_pr-Reboot-abc-verify-1", "fail")],
+                  "3_pr-Reboot-abc-arm": [lava_case("Reboot", "pass")],
+                  "5_pr-Reboot-abc-verify-1": [lava_case("Reboot", "pass")],
+                  "7_pr-Reboot-abc-verify": [lava_case("Reboot", "pass")]}
+        listing = [{"id": index, "name": name} for index, name in enumerate(suites)]
+        api = Mock()
+        api.pages.side_effect = lambda path, **kwargs: (
+            listing if path.endswith("/suites/") else
+            suites[listing[int(path.rstrip("/").split("/")[-2])]["name"]])
+        job = dict(id=9, state="Finished", health="Complete", definition=yaml.safe_dump({"actions": actions}))
+        entry = dict(target="fixture-board", group="pre-merge-basic-pr-Reboot-abc", definitions=definitions)
+        rows = {row["name"]: row for row in controller.collect_results(api, job, entry)[0]}
+        self.assertNotIn("Deploy/boot/execution", rows)
+        # The re-arming verify keeps its own verdict name, only the arm phase gets _Arm.
+        self.assertEqual([case["name"] for case in rows["pr-Reboot-abc-verify-1"]["tests"]], ["Reboot"])
+        self.assertEqual(rows["pr-Reboot-abc-verify-1"]["counts"], {"pass": 1})
+        self.assertEqual(rows["pr-Reboot-abc-verify"]["counts"], {"pass": 1})
+
     def test_crashdump_verdict(self):
         ramdump_pass, ramdump_fail = [lava_case("ramdump", "pass")], [lava_case("ramdump", "fail")]
         for arm, lava, result, reason in (
@@ -1109,10 +1374,13 @@ class MediaStagingTests(unittest.TestCase):
                                 "from": "url", "params": dict(params or {})})
         bundles = {"video": dict(url=QLI_MEDIA + "test-media-assets/video_clips_iris.tar.gz", sha256sum="1" * 64),
                    "test_binaries": dict(url=QLI_MEDIA + "Test_binaries.tar.gz", sha256sum="2" * 64,
-                                         directory="/home/testkit-media/tools/bin")}
+                                         directory="/home/testkit-media/tools/bin",
+                                         tools={"iris_v4l2_test": "/home/testkit-media/tools/bin"})}
         resolve = Mock(side_effect=bundles.__getitem__)
-        with redirect_stdout(io.StringIO()):
+        output = io.StringIO()
+        with redirect_stdout(output):
             preparation.stage_media(job, documents, resolve, "fixture-token-name")
+        self.output = output.getvalue()
         return job, {item["name"]: item.get("params", {}) for item in definitions}, resolve
 
     def test_lifecycle_defaults_stage_clips_and_tool_fallback(self):
@@ -1127,6 +1395,31 @@ class MediaStagingTests(unittest.TestCase):
             self.assertEqual(params[PurePosixPath(suite).name],
                              {"STREAMS": VIDEO_CLIPS, "APP_FALLBACK_DIR": "/home/testkit-media/tools/bin"})
         self.assertEqual(params["Baseline"], {})
+
+    def test_v4l2_runner_defaults_stage_its_tool_and_clips(self):
+        path = "Runner/suites/Multimedia/Video/Video_V4L2_Runner/Video_V4L2_Runner.yaml"
+        documents = {path: {"metadata": {"name": "Video_V4L2_Runner"},
+                            "params": {"APP_PATH": "/usr/bin/iris_v4l2_test", "APP_FALLBACK_DIR": None, "CLIPS_TAR": None},
+                            "run": {"steps": ['export PATH="${PATH}:${APP_FALLBACK_DIR}"',
+                                              './run.sh --app "${APP_PATH}" ${CLIPS_TAR:+--clips-tar "${CLIPS_TAR}"}']}},
+                     DEFINITION: {"metadata": {"name": "Example"}, "run": {"steps": ["./run.sh"]}}}
+        job, params, resolve = self.stage(documents)
+        self.assertEqual(sorted(call.args[0] for call in resolve.call_args_list), ["test_binaries", "video"])
+        self.assertEqual(params["Video_V4L2_Runner"], {"APP_FALLBACK_DIR": "/home/testkit-media/tools/bin",
+                                                       "CLIPS_TAR": VIDEO_CLIPS})
+
+    def test_bundle_without_the_video_tool_fails_video_preparation(self):
+        job = template_jobs()["pre-merge-basic"]
+        job["actions"][0]["deploy"]["rootfs_image"] = "image/rootfs.img"
+        path = f"{VIDEO_SUITES[0]}/{PurePosixPath(VIDEO_SUITES[0]).name}.yaml"
+        job["actions"][-1]["test"]["definitions"].append(
+            {"name": PurePosixPath(path).stem, "path": path, "repository": SOURCE_URL, "from": "url",
+             "params": {"STREAMS": "/data/clips"}})
+        bundle = dict(url=QLI_MEDIA + "Test_binaries.tar.gz", sha256sum="2" * 64,
+                      tools={"stressapptest": "/home/testkit-media/tools/bin"})
+        with self.assertRaisesRegex(ValueError, "must contain one ARM64 iris_v4l2_test at an unambiguous path, "
+                                                f"required by {path}"), redirect_stdout(io.StringIO()):
+            preparation.stage_media(job, lifecycle_documents(), Mock(return_value=bundle), "fixture-token-name")
 
     def test_lifecycle_overrides_are_kept(self):
         for override, staged in (({"STREAMS": "/data/clips"}, ["test_binaries"]),
@@ -1151,6 +1444,169 @@ class MediaStagingTests(unittest.TestCase):
         resolve.assert_not_called()
         self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
         self.assertEqual(params, {"Baseline": {}})
+
+    def test_listed_suites_keep_their_table_rules(self):
+        # Listed suites do not depend on what their YAML declares.
+        for suite, use in preparation.STAGED_TOOL_SUITES.items():
+            with self.subTest(suite=suite):
+                self.assertIs(preparation.staged_tool_use(suite, {"run": {"steps": []}}), use)
+                self.assertEqual(preparation.video_opt_ins(suite, video_suite_documents(suite)[
+                    f"{suite}/{PurePosixPath(suite).name}.yaml"]), {})
+        self.assertEqual(preparation.staged_tool_use(VIDEO_SUITES[0], {})["override"], "APP")
+        self.assertEqual(preparation.staged_tool_use(
+            "Runner/suites/Multimedia/Video/Video_V4L2_Runner", {})["override"], "APP_PATH")
+        self.assertEqual(preparation.STAGED_TOOLS, ("iris_v4l2_test", "stressapptest"))
+
+    def test_declared_video_suite_stages_the_tool_bundle(self):
+        job, params, resolve = self.stage(video_suite_documents())
+        resolve.assert_called_once_with("test_binaries")
+        overlays = job["actions"][0]["deploy"]["qcomflash"]["overlays"]
+        self.assertEqual(overlays["testkit-test_binaries"], dict(
+            url=QLI_MEDIA + "Test_binaries.tar.gz", sha256sum="2" * 64,
+            headers={"QLIAuthorization": "fixture-token-name"},
+            format="tar", compression="gz", path="/home/testkit-media/tools"))
+        self.assertNotIn("testkit-video", overlays)
+        self.assertEqual(params[VIDEO_ENCODE_NAME], {"APP_FALLBACK_DIR": "/home/testkit-media/tools/bin"})
+        self.assertEqual(params["Baseline"], {})
+
+    def test_video_suite_without_the_tool_opt_in_is_not_staged(self):
+        # Both APP and an APP_FALLBACK_DIR default naming Lava_binaries opt in.
+        for change in ({"remove": "APP_FALLBACK_DIR"}, {"remove": "APP"}, {"APP_FALLBACK_DIR": None},
+                       {"APP_FALLBACK_DIR": ""}, {"APP_FALLBACK_DIR": "/home/testkit-media/tools/Kernel"}):
+            with self.subTest(change=change):
+                documents = video_suite_documents()
+                declared = documents[VIDEO_ENCODE_DEFINITION]["params"]
+                if "remove" in change:
+                    del declared[change["remove"]]
+                else:
+                    declared.update(change)
+                job, params, resolve = self.stage(documents)
+                resolve.assert_not_called()
+                self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+                self.assertEqual(params[VIDEO_ENCODE_NAME], {})
+
+    def test_tool_opt_in_accepts_a_trailing_slash(self):
+        documents = video_suite_documents()
+        documents[VIDEO_ENCODE_DEFINITION]["params"]["APP_FALLBACK_DIR"] = "/home/testkit-media/tools/Lava_binaries/"
+        job, params, resolve = self.stage(documents)
+        self.assertEqual(params[VIDEO_ENCODE_NAME], {"APP_FALLBACK_DIR": "/home/testkit-media/tools/bin"})
+
+    def test_declared_fallback_outside_video_suites_is_not_staged(self):
+        # APP_FALLBACK_DIR alone does not name the tool such a suite needs.
+        for suite in ("Runner/suites/Multimedia/GSTreamer/Video/Video_Encode_RateControl",
+                      "Runner/suites/Kernel/Baseport/Example_Tool"):
+            with self.subTest(suite=suite):
+                job, params, resolve = self.stage(video_suite_documents(suite))
+                resolve.assert_not_called()
+                self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+
+    def test_declared_video_suite_keeps_an_explicit_app_or_directory(self):
+        for override in ({"APP": "/usr/bin/iris_v4l2_test"}, {"APP": "/opt/iris_v4l2_test"},
+                         {"APP_FALLBACK_DIR": "/opt/tools"}):
+            with self.subTest(override=override):
+                job, params, resolve = self.stage(video_suite_documents(), override)
+                resolve.assert_not_called()
+                self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+                self.assertEqual(params[VIDEO_ENCODE_NAME], override)
+
+    def test_declared_video_suite_needs_the_tool_in_the_bundle(self):
+        job = template_jobs()["pre-merge-basic"]
+        job["actions"][0]["deploy"]["rootfs_image"] = "image/rootfs.img"
+        job["actions"][-1]["test"]["definitions"].append(
+            {"name": VIDEO_ENCODE_NAME, "path": VIDEO_ENCODE_DEFINITION, "repository": SOURCE_URL, "from": "url"})
+        before = deepcopy(job)
+        bundle = dict(url=QLI_MEDIA + "Test_binaries.tar.gz", sha256sum="2" * 64,
+                      tools={"stressapptest": "/home/testkit-media/tools/bin"})
+        with self.assertRaisesRegex(ValueError, "must contain one ARM64 iris_v4l2_test at an unambiguous path, "
+                                                f"required by {VIDEO_ENCODE_DEFINITION}"), \
+                redirect_stdout(io.StringIO()):
+            preparation.stage_media(job, video_suite_documents(), Mock(return_value=bundle), "fixture-token-name")
+        self.assertEqual(job, before)
+
+    def test_unconsumed_video_opt_ins_are_reported_and_not_staged(self):
+        # LAVA does not export params to run.sh, so the declaration is inert.
+        for clips, key in (({}, "APP_FALLBACK_DIR"), ({"STREAMS": VIDEO_CLIPS}, "STREAMS")):
+            with self.subTest(key=key):
+                documents = video_suite_documents(clips=clips, tool=not clips, steps=["./run.sh"])
+                job, params, resolve = self.stage(documents)
+                resolve.assert_not_called()
+                self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+                self.assertIn(f"Media not staged: {VIDEO_ENCODE_NAME} declares {key} with the staged default "
+                              f"but run.steps never passes it, pass ${{{key}}} or drop the declaration", self.output)
+
+    def test_clip_parameters_defaulting_to_the_staged_clips_receive_them(self):
+        for clips, expected in (({"STREAMS": VIDEO_CLIPS}, "STREAMS"), ({"CLIPS_TAR": VIDEO_CLIPS}, "CLIPS_TAR"),
+                                ({"STREAMS": VIDEO_CLIPS, "CLIPS_TAR": None}, "STREAMS"),
+                                ({"STREAMS": None, "CLIPS_TAR": VIDEO_CLIPS}, "CLIPS_TAR")):
+            with self.subTest(clips=clips):
+                job, params, resolve = self.stage(video_suite_documents(clips=clips, tool=False))
+                resolve.assert_called_once_with("video")
+                overlays = job["actions"][0]["deploy"]["qcomflash"]["overlays"]
+                self.assertEqual(overlays["testkit-video"], dict(
+                    url=QLI_MEDIA + "test-media-assets/video_clips_iris.tar.gz", sha256sum="1" * 64,
+                    headers={"QLIAuthorization": "fixture-token-name"}, format="file", path=VIDEO_CLIPS))
+                self.assertEqual(params[VIDEO_ENCODE_NAME], {expected: VIDEO_CLIPS})
+        # A selection that clears the parameter still takes the staged clips.
+        job, params, resolve = self.stage(video_suite_documents(clips={"STREAMS": VIDEO_CLIPS}, tool=False),
+                                          {"STREAMS": ""})
+        self.assertEqual(params[VIDEO_ENCODE_NAME], {"STREAMS": VIDEO_CLIPS})
+
+    def test_staged_clips_and_tool_for_one_suite(self):
+        job, params, resolve = self.stage(video_suite_documents(clips={"STREAMS": VIDEO_CLIPS}))
+        self.assertEqual(sorted(call.args[0] for call in resolve.call_args_list), ["test_binaries", "video"])
+        self.assertEqual(params[VIDEO_ENCODE_NAME],
+                         {"APP_FALLBACK_DIR": "/home/testkit-media/tools/bin", "STREAMS": VIDEO_CLIPS})
+
+    def test_suite_with_its_own_clip_directory_gets_only_the_tool(self):
+        # The decode conformance shape: CLIP_DIR names its pack, CLIPS_TAR is an
+        # optional archive of that pack, not of the iris clips.
+        clips = {"CLIP_DIR": "/home/testkit-media/video_conformance", "CLIPS_TAR": None, "MANIFEST": None}
+        job, params, resolve = self.stage(video_suite_documents(clips=clips))
+        resolve.assert_called_once_with("test_binaries")
+        self.assertNotIn("testkit-video", job["actions"][0]["deploy"]["qcomflash"]["overlays"])
+        self.assertEqual(params[VIDEO_ENCODE_NAME], {"APP_FALLBACK_DIR": "/home/testkit-media/tools/bin"})
+
+    def test_declared_clip_parameters_keep_explicit_paths(self):
+        for clips, override in (({"STREAMS": VIDEO_CLIPS}, {"STREAMS": "/data/clips"}),
+                                ({"CLIPS_TAR": VIDEO_CLIPS}, {"CLIPS_TAR": "/data/clips.tar.gz"}),
+                                # An explicit source in one parameter keeps the other unstaged.
+                                ({"STREAMS": VIDEO_CLIPS, "CLIPS_TAR": VIDEO_CLIPS}, {"STREAMS": "/data/clips"}),
+                                ({"STREAMS": VIDEO_CLIPS, "CLIPS_TAR": VIDEO_CLIPS},
+                                 {"CLIPS_TAR": "/data/clips.tar.gz"})):
+            with self.subTest(clips=clips, override=override):
+                job, params, resolve = self.stage(video_suite_documents(clips=clips, tool=False), override)
+                resolve.assert_not_called()
+                self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+                self.assertEqual(params[VIDEO_ENCODE_NAME], override)
+
+    def test_clip_parameters_without_the_staged_default_are_not_staged(self):
+        for suite, clips in ((VIDEO_ENCODE_SUITE, {"STREAMS": None}), (VIDEO_ENCODE_SUITE, {"CLIPS_TAR": None}),
+                             (VIDEO_ENCODE_SUITE, {"STREAMS": "/data/clips", "CLIPS_TAR": None}),
+                             (VIDEO_ENCODE_SUITE, {"CLIP": None, "CLIP_DIR": "/home/testkit-media/video_conformance"}),
+                             ("Runner/suites/Multimedia/GSTreamer/Video/Video_Decode_DRC", {"STREAMS": VIDEO_CLIPS}),
+                             ("Runner/suites/Multimedia/GSTreamer/Video/Video_Decode_DRC", {"VIDEO_CLIP_PATH": ""})):
+            with self.subTest(suite=suite, clips=clips):
+                job, params, resolve = self.stage(video_suite_documents(suite, clips=clips, tool=False))
+                resolve.assert_not_called()
+                self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+
+
+VIDEO_ENCODE_SUITE = "Runner/suites/Multimedia/Video/Video_V4L2_Encode_Temporal_Layers"
+VIDEO_ENCODE_NAME = PurePosixPath(VIDEO_ENCODE_SUITE).name
+VIDEO_ENCODE_DEFINITION = f"{VIDEO_ENCODE_SUITE}/{VIDEO_ENCODE_NAME}.yaml"
+
+
+def video_suite_documents(suite=VIDEO_ENCODE_SUITE, clips=None, tool=True, steps=None):
+    """A video suite YAML that is not listed in STAGED_TOOL_SUITES, keyed by definition path."""
+    name = PurePosixPath(suite).name
+    params = {"CODECS": "avc hevc", **(clips or {})}
+    if tool:
+        params.update(APP=None, APP_FALLBACK_DIR="/home/testkit-media/tools/Lava_binaries")
+    options = " ".join(f'${{{key}:+--{key.lower().replace("_", "-")} "${{{key}}}"}}' for key in params)
+    document = {"metadata": {"name": name, "format": "Lava-Test Test Definition 1.0"}, "params": params,
+                "run": {"steps": steps or [f"cd {suite}", f"./run.sh {options} || true"]}}
+    return {f"{suite}/{name}.yaml": document,
+            DEFINITION: {"metadata": {"name": "Example"}, "run": {"steps": ["./run.sh"]}}}
 
 
 def qdl_job(root, stages=("",)):
@@ -1372,6 +1828,361 @@ class ModelBundleTests(unittest.TestCase):
     def test_rerun_without_a_pinned_bundle_needs_a_new_run(self):
         with self.assertRaisesRegex(ValueError, "No aiml media bundle is pinned"):
             self.inspect(["model.tflite"], urls={})
+
+
+STRESS_SUITES = ("Runner/suites/Kernel/Stress/Stressapptest", "Runner/suites/Kernel/Stress/Cache_Coherency_Stress")
+STRESS_DEFINITIONS = (f"{STRESS_SUITES[0]}/Stressapptest.yaml", f"{STRESS_SUITES[0]}/Stressapptest_Warm.yaml",
+                      f"{STRESS_SUITES[1]}/Cache_Coherency_Stress.yaml")
+STAGED_TOOLS_DIR = "/home/testkit-media/tools/Lava_binaries"
+STANDALONE_URL = QLI_MEDIA + "Kernel/stressapptest"
+STANDALONE_DIR = "/home/testkit-media/tools/Kernel"
+
+
+def stress_documents(steps=None):
+    """Stress YAMLs as PR #713 shapes them, with BINARY and APP_FALLBACK_DIR."""
+    documents = {}
+    for path in STRESS_DEFINITIONS:
+        documents[path] = {
+            "metadata": {"name": PurePosixPath(path).stem, "format": "Lava-Test Test Definition 1.0"},
+            "params": {"BINARY": None, "APP_FALLBACK_DIR": None, "DURATION": 300},
+            "run": {"steps": steps or [
+                f"cd {PurePosixPath(path).parent}",
+                'if [ -n "${BINARY:-}" ]; then set -- "$@" --binary "${BINARY}"; fi',
+                'if [ -n "${APP_FALLBACK_DIR:-}" ]; then set -- "$@" --binary-dir "${APP_FALLBACK_DIR}"; fi',
+                './run.sh -s "${DURATION}" "$@" || true']}}
+    return documents | {DEFINITION: {"metadata": {"name": "Example"}, "run": {"steps": ["./run.sh"]}}}
+
+
+class StressToolStagingTests(unittest.TestCase):
+    def stage(self, documents, params=None, tools=None, standalone=(), paths=STRESS_DEFINITIONS, resolve=None):
+        job = template_jobs()["pre-merge-basic"]
+        job["actions"][0]["deploy"]["rootfs_image"] = "image/rootfs.img"
+        definitions = job["actions"][-1]["test"]["definitions"]
+        for path in paths:
+            definitions.append({"name": PurePosixPath(path).stem, "path": path, "repository": SOURCE_URL,
+                                "from": "url", "params": dict(params or {})})
+        bundles = {"test_binaries": dict(url=QLI_MEDIA + "Test_binaries.tar.gz", sha256sum="2" * 64,
+                                         directory=STAGED_TOOLS_DIR,
+                                         tools={"iris_v4l2_test": STAGED_TOOLS_DIR,
+                                                "stressapptest": STAGED_TOOLS_DIR} if tools is None else tools),
+                   "stressapptest": dict(url=STANDALONE_URL, sha256sum="3" * 64, bytes=4096,
+                                         tools={"stressapptest": STANDALONE_DIR}),
+                   "video": dict(url=QLI_MEDIA + "test-media-assets/video_clips_iris.tar.gz", sha256sum="1" * 64)}
+        resolve = resolve or Mock(side_effect=bundles.__getitem__)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            preparation.stage_media(job, documents, resolve, "fixture-token-name", standalone)
+        return job, {item["name"]: item.get("params", {}) for item in definitions}, resolve, output.getvalue()
+
+    def test_defaults_stage_the_tool_bundle(self):
+        job, params, resolve, output = self.stage(stress_documents())
+        resolve.assert_called_once_with("test_binaries")
+        overlay = job["actions"][0]["deploy"]["qcomflash"]["overlays"]["testkit-test_binaries"]
+        self.assertEqual(overlay, dict(url=QLI_MEDIA + "Test_binaries.tar.gz", sha256sum="2" * 64,
+                                       headers={"QLIAuthorization": "fixture-token-name"},
+                                       format="tar", compression="gz", path="/home/testkit-media/tools"))
+        for path in STRESS_DEFINITIONS:
+            self.assertEqual(params[PurePosixPath(path).stem], {"APP_FALLBACK_DIR": STAGED_TOOLS_DIR})
+            self.assertIn(f"Media staged: {PurePosixPath(path).stem} uses APP_FALLBACK_DIR={STAGED_TOOLS_DIR}", output)
+        self.assertEqual(params["Baseline"], {})
+
+    def test_stressapptest_uses_its_own_directory(self):
+        tools = {"iris_v4l2_test": "/home/testkit-media/tools/video", "stressapptest": "/home/testkit-media/tools/stress"}
+        job, params, resolve, output = self.stage(stress_documents(), tools=tools)
+        self.assertEqual(params["Cache_Coherency_Stress"], {"APP_FALLBACK_DIR": "/home/testkit-media/tools/stress"})
+
+    def test_overrides_are_kept(self):
+        for override in ({"BINARY": "/opt/stressapptest"}, {"APP_FALLBACK_DIR": "/opt/tools"}):
+            with self.subTest(override=override):
+                job, params, resolve, output = self.stage(stress_documents(), override)
+                resolve.assert_not_called()
+                self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+                for path in STRESS_DEFINITIONS:
+                    self.assertEqual(params[PurePosixPath(path).stem], override)
+
+    def test_bundle_without_stressapptest_fails_preparation(self):
+        with self.assertRaisesRegex(ValueError, "one ARM64 stressapptest at an unambiguous path, required by "
+                                                "Runner/suites/Kernel/Stress/Stressapptest/Stressapptest.yaml"):
+            self.stage(stress_documents(), tools={"iris_v4l2_test": STAGED_TOOLS_DIR})
+
+    def test_failed_tool_check_leaves_the_deployment_unchanged(self):
+        job = template_jobs()["pre-merge-basic"]
+        job["actions"][0]["deploy"]["rootfs_image"] = "image/rootfs.img"
+        job["actions"][-1]["test"]["definitions"].append(
+            {"name": "Stressapptest", "path": STRESS_DEFINITIONS[0], "repository": SOURCE_URL, "from": "url"})
+        before = deepcopy(job)
+        bundle = dict(url=QLI_MEDIA + "Test_binaries.tar.gz", sha256sum="2" * 64, tools={})
+        with self.assertRaisesRegex(ValueError, "one ARM64 stressapptest"), redirect_stdout(io.StringIO()):
+            preparation.stage_media(job, stress_documents(), Mock(return_value=bundle), "fixture-token-name")
+        self.assertEqual(job, before)
+
+    def test_yaml_must_consume_the_declared_fallback_parameter(self):
+        with self.assertRaisesRegex(ValueError, "does not consume APP_FALLBACK_DIR"):
+            self.stage(stress_documents(steps=['./run.sh ${BINARY:+--binary "${BINARY}"}']))
+
+    def test_standalone_binary_is_staged_as_one_file(self):
+        job, params, resolve, output = self.stage(stress_documents(), standalone=("stressapptest",))
+        resolve.assert_called_once_with("stressapptest")
+        overlays = job["actions"][0]["deploy"]["qcomflash"]["overlays"]
+        self.assertNotIn("testkit-test_binaries", overlays)
+        self.assertEqual(overlays["testkit-stressapptest"], dict(
+            url=STANDALONE_URL, sha256sum="3" * 64, headers={"QLIAuthorization": "fixture-token-name"},
+            format="file", path=f"{STANDALONE_DIR}/stressapptest"))
+        for path in STRESS_DEFINITIONS:
+            self.assertEqual(params[PurePosixPath(path).stem], {"APP_FALLBACK_DIR": STANDALONE_DIR})
+            self.assertIn(f"Media staged: {PurePosixPath(path).stem} uses APP_FALLBACK_DIR={STANDALONE_DIR}", output)
+
+    def test_standalone_overrides_are_kept(self):
+        for override in ({"BINARY": "/opt/stressapptest"}, {"APP_FALLBACK_DIR": "/opt/tools"}):
+            with self.subTest(override=override):
+                job, params, resolve, output = self.stage(stress_documents(), override, standalone=("stressapptest",))
+                resolve.assert_not_called()
+                self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+
+    def test_unusable_standalone_binary_fails_preparation_with_its_url(self):
+        job = template_jobs()["pre-merge-basic"]
+        job["actions"][0]["deploy"]["rootfs_image"] = "image/rootfs.img"
+        for reason in (f"Cannot download standalone stressapptest from {STANDALONE_URL}: Artifact access denied",
+                       f"Standalone stressapptest at {STANDALONE_URL} is not an ARM64 ELF executable"):
+            with self.subTest(reason=reason):
+                resolve = Mock(side_effect=ValueError(reason))
+                with self.assertRaises(ValueError) as raised:
+                    self.stage(stress_documents(), standalone=("stressapptest",), resolve=resolve)
+                consumers = ", ".join(sorted(STRESS_DEFINITIONS))
+                self.assertEqual(str(raised.exception), f"{reason}, required by {consumers}")
+                resolve.assert_called_once_with("stressapptest")
+        # A failed check must leave the original deployment valid.
+        job["actions"][-1]["test"]["definitions"].append(
+            {"name": "Cache_Coherency_Stress", "path": STRESS_DEFINITIONS[2], "repository": SOURCE_URL, "from": "url"})
+        before = deepcopy(job)
+        with self.assertRaisesRegex(ValueError, "required by " + STRESS_DEFINITIONS[2]), \
+                redirect_stdout(io.StringIO()):
+            preparation.stage_media(job, stress_documents(), Mock(side_effect=ValueError("bad")),
+                                    "fixture-token-name", ("stressapptest",))
+        self.assertEqual(job, before)
+
+    def test_video_tool_keeps_the_bundle_beside_a_standalone_stressapptest(self):
+        documents = lifecycle_documents() | stress_documents()
+        paths = [*STRESS_DEFINITIONS, *(f"{suite}/{PurePosixPath(suite).name}.yaml" for suite in VIDEO_SUITES)]
+        job, params, resolve, output = self.stage(documents, standalone=("stressapptest",), paths=paths)
+        self.assertEqual(sorted(call.args[0] for call in resolve.call_args_list),
+                         ["stressapptest", "test_binaries", "video"])
+        overlays = job["actions"][0]["deploy"]["qcomflash"]["overlays"]
+        self.assertEqual(overlays["testkit-test_binaries"]["path"], "/home/testkit-media/tools")
+        self.assertEqual(overlays["testkit-stressapptest"]["path"], f"{STANDALONE_DIR}/stressapptest")
+        names = list(overlays)
+        self.assertLess(names.index("testkit-test_binaries"), names.index("testkit-stressapptest"))
+        for suite in VIDEO_SUITES:
+            self.assertEqual(params[PurePosixPath(suite).name]["APP_FALLBACK_DIR"], STAGED_TOOLS_DIR)
+        for path in STRESS_DEFINITIONS:
+            self.assertEqual(params[PurePosixPath(path).stem], {"APP_FALLBACK_DIR": STANDALONE_DIR})
+
+    def test_video_tool_is_not_affected_by_a_failing_standalone_stressapptest(self):
+        bundles = {"test_binaries": dict(url=QLI_MEDIA + "Test_binaries.tar.gz", sha256sum="2" * 64,
+                                         tools={"iris_v4l2_test": STAGED_TOOLS_DIR}),
+                   "video": dict(url=QLI_MEDIA + "test-media-assets/video_clips_iris.tar.gz", sha256sum="1" * 64)}
+        resolve = Mock(side_effect=bundles.__getitem__)
+        paths = [f"{suite}/{PurePosixPath(suite).name}.yaml" for suite in VIDEO_SUITES]
+        job, params, resolve, output = self.stage(lifecycle_documents(), standalone=("stressapptest",),
+                                                  paths=paths, resolve=resolve)
+        self.assertEqual(sorted(call.args[0] for call in resolve.call_args_list), ["test_binaries", "video"])
+        for suite in VIDEO_SUITES:
+            self.assertEqual(params[PurePosixPath(suite).name]["APP_FALLBACK_DIR"], STAGED_TOOLS_DIR)
+
+    def test_older_yaml_without_the_fallback_parameter_is_not_staged(self):
+        documents = stress_documents(steps=['./run.sh ${BINARY:+--binary "${BINARY}"}'])
+        for path in STRESS_DEFINITIONS:
+            del documents[path]["params"]["APP_FALLBACK_DIR"]
+        for standalone in ((), ("stressapptest",)):
+            with self.subTest(standalone=standalone):
+                job, params, resolve, output = self.stage(documents, standalone=standalone)
+                resolve.assert_not_called()
+                self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+                self.assertEqual(params["Stressapptest"], {})
+        self.assertIn("Media not staged: Stressapptest does not take APP_FALLBACK_DIR, "
+                      "it needs stressapptest from the image", output)
+
+
+def elf_header(machine=b"\xb7\x00", kind=b"\x02\x00"):
+    """A 64-byte little-endian ELF64 header for the given e_type and e_machine."""
+    return (b"\x7fELF\x02\x01\x01" + bytes(9) + kind + machine).ljust(64, b"\0")
+
+
+class ToolBundleTests(unittest.TestCase):
+    def inspect(self, members, saved=None):
+        def download(url, access, download_path=None):
+            with tarfile.open(download_path, "w:gz") as archive:
+                for member, payload in members:
+                    info = tarfile.TarInfo(member)
+                    info.size = len(payload)
+                    info.mode = 0o755
+                    archive.addfile(info, io.BytesIO(payload))
+            return dict(sha256sum="5" * 64, bytes=Path(download_path).stat().st_size)
+        access = {}
+        output = io.StringIO()
+        with patch.object(preparation, "check_download", side_effect=download), redirect_stdout(output):
+            metadata = preparation.media_asset("test_binaries", {"test_binaries": QLI_MEDIA + "Test_binaries.tar.gz"},
+                                               saved, {}, access, access)
+        return metadata, output.getvalue()
+
+    def test_each_arm64_tool_maps_to_its_directory(self):
+        metadata, output = self.inspect([("Lava_binaries/iris_v4l2_test", elf_header()),
+                                         ("Lava_binaries/stressapptest", elf_header(kind=b"\x03\x00")),
+                                         ("Lava_binaries/README", b"text")])
+        self.assertEqual(metadata["tools"], {"iris_v4l2_test": STAGED_TOOLS_DIR, "stressapptest": STAGED_TOOLS_DIR})
+        self.assertEqual(metadata["directory"], STAGED_TOOLS_DIR)
+        self.assertIn("Staged tool: stressapptest at Lava_binaries/stressapptest", output)
+
+    def test_unusable_stressapptest_is_not_offered(self):
+        x86 = elf_header(machine=b"\x3e\x00")
+        for members, reason in (
+                ([], "0 ARM64 ELF of 0 entries: none"),
+                ([("Lava_binaries/stressapptest", x86)], "0 ARM64 ELF of 1 entries: Lava_binaries/stressapptest"),
+                ([("Lava_binaries/stressapptest", b"#!/bin/sh\n".ljust(64))], "0 ARM64 ELF of 1 entries"),
+                ([("Lava_binaries/stressapptest", elf_header(kind=b"\x01\x00"))], "0 ARM64 ELF of 1 entries"),
+                ([("a/stressapptest", elf_header()), ("b/stressapptest", elf_header())], "2 ARM64 ELF of 2 entries"),
+                ([("a b/stressapptest", elf_header())], "1 ARM64 ELF of 1 entries: a b/stressapptest")):
+            with self.subTest(reason=reason):
+                metadata, output = self.inspect([("Lava_binaries/iris_v4l2_test", elf_header()), *members])
+                self.assertEqual(metadata["tools"], {"iris_v4l2_test": STAGED_TOOLS_DIR})
+                self.assertIn(f"Staged tool unavailable: stressapptest, {reason}", output)
+
+    def test_bundle_without_the_video_tool_still_serves_stressapptest(self):
+        metadata, output = self.inspect([("tools/stressapptest", elf_header())])
+        self.assertEqual(metadata["tools"], {"stressapptest": "/home/testkit-media/tools/tools"})
+        self.assertNotIn("directory", metadata)
+
+    def test_duplicate_entries_cannot_replace_an_inspected_tool(self):
+        x86 = elf_header(machine=b"\x3e\x00")
+        for later in ("Lava_binaries/stressapptest", "./Lava_binaries/stressapptest", "Lava_binaries//stressapptest"):
+            with self.subTest(later=later), self.assertRaisesRegex(
+                    ValueError, "entry Lava_binaries/stressapptest occurs more than once"):
+                self.inspect([("Lava_binaries/stressapptest", elf_header()), (later, x86)])
+
+    def test_pins_from_earlier_requests_remain_valid(self):
+        members = [("Lava_binaries/iris_v4l2_test", elf_header()), ("Lava_binaries/stressapptest", elf_header())]
+        current, _ = self.inspect(members)
+        legacy = {key: current[key] for key in ("url", "sha256sum", "bytes", "expanded_bytes", "directory")}
+        self.assertEqual(self.inspect(members, saved={"test_binaries": legacy})[0], current)
+        for key, value in (("sha256sum", "6" * 64), ("directory", "/home/testkit-media/tools/other")):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "media changed since the original attempt"):
+                self.inspect(members, saved={"test_binaries": legacy | {key: value}})
+
+
+class StandaloneToolTests(unittest.TestCase):
+    URLS = {"test_binaries": QLI_MEDIA + "Test_binaries.tar.gz", "stressapptest": STANDALONE_URL}
+
+    def inspect(self, payload=None, saved=None, error=None, urls=None, dispatcher=None, cache=None):
+        """Resolve the standalone tool from a fake download of payload or a download error."""
+        calls = []
+
+        def download(url, access, download_path=None):
+            calls.append((url, access, download_path is not None))
+            if error:
+                raise error
+            if download_path is None:
+                return None
+            Path(download_path).write_bytes(payload)
+            return dict(sha256sum=hashlib.sha256(payload).hexdigest(), bytes=len(payload))
+        access = {}
+        output = io.StringIO()
+        with patch.object(preparation, "check_download", side_effect=download), redirect_stdout(output):
+            metadata = preparation.media_asset("stressapptest", self.URLS if urls is None else urls, saved,
+                                               {} if cache is None else cache, access,
+                                               access if dispatcher is None else dispatcher)
+        return metadata, output.getvalue(), calls
+
+    def test_arm64_executable_is_pinned_and_mapped_to_the_kernel_tools_directory(self):
+        for kind in (b"\x02\x00", b"\x03\x00"):
+            with self.subTest(kind=kind):
+                payload = elf_header(kind=kind) + b"code"
+                metadata, output, calls = self.inspect(payload)
+                self.assertEqual(metadata, dict(sha256sum=hashlib.sha256(payload).hexdigest(), bytes=len(payload),
+                                                url=STANDALONE_URL, tools={"stressapptest": STANDALONE_DIR}))
+                self.assertEqual(calls, [(STANDALONE_URL, {}, True)])
+                self.assertIn(f"Staged tool: stressapptest at {STANDALONE_URL}", output)
+                self.assertIn(f"Media verified: stressapptest, {len(payload)} bytes", output)
+
+    def test_unusable_binary_is_rejected_with_its_url(self):
+        for payload, found in (
+                (elf_header(machine=b"\x3e\x00"), "ELF class 2, data 1, type 0x0002, machine 0x003e"),
+                (b"#!/bin/sh\nexec stressapptest\n".ljust(64), "not an ELF file"),
+                (elf_header(kind=b"\x01\x00"), "type 0x0001, machine 0x00b7"),
+                (b"\x7fELF\x01\x01\x01" + bytes(9) + b"\x02\x00\xb7\x00" + bytes(44), "ELF class 1"),
+                (b"\x7fELF\x02\x01\x01", "a truncated ELF of 7 bytes")):
+            with self.subTest(found=found):
+                cache = {}
+                with self.assertRaisesRegex(ValueError, f"^Standalone stressapptest at {STANDALONE_URL} is not "
+                                                        f"an ARM64 ELF executable \\(.*{found}"):
+                    self.inspect(payload, cache=cache)
+                # One rejection serves every board and variant without another download.
+                with self.assertRaisesRegex(ValueError, "not an ARM64 ELF executable"):
+                    metadata, output, calls = self.inspect(error=AssertionError("downloaded again"), cache=cache)
+
+    def test_download_failure_names_the_url(self):
+        for error in (RuntimeError("Artifact access denied: /qli-prd-kernel-gh-artifacts/test/Kernel/stressapptest, "
+                                   "HTTP 403"),
+                      preparation.ArtifactUnavailable("Required artifact unavailable: /x, HTTP 404"),
+                      ValueError("Empty or incomplete media download: /x")):
+            with self.subTest(error=error), self.assertRaisesRegex(
+                    ValueError, f"^Cannot download standalone stressapptest from {STANDALONE_URL}: {error}"):
+                self.inspect(error=error)
+
+    def test_presigned_url_is_refused_by_the_shared_download_path(self):
+        with self.assertRaisesRegex(ValueError, "Cannot download standalone stressapptest .*not a pre-signed URL"), \
+                redirect_stdout(io.StringIO()):
+            preparation.media_asset("stressapptest", {"stressapptest": STANDALONE_URL + "?X-Amz-Signature=abc"},
+                                    None, {}, {"qli_token": "t"}, {"qli_token": "t"})
+
+    def test_dispatcher_credentials_are_checked_first(self):
+        payload = elf_header()
+        metadata, output, calls = self.inspect(payload, dispatcher={"qli_token": "dispatcher"})
+        self.assertEqual(calls, [(STANDALONE_URL, {"qli_token": "dispatcher"}, False), (STANDALONE_URL, {}, True)])
+
+    def test_reruns_reuse_the_pinned_binary(self):
+        payload = elf_header() + b"code"
+        current, _, _ = self.inspect(payload)
+        pinned = {key: current[key] for key in ("url", "sha256sum", "bytes")}
+        # The pinned URL wins over a later configuration.
+        metadata, _, calls = self.inspect(payload, saved={"stressapptest": pinned},
+                                          urls={"stressapptest": QLI_MEDIA + "Kernel/other"})
+        self.assertEqual(metadata, current)
+        self.assertEqual([call[0] for call in calls], [STANDALONE_URL])
+        with self.assertRaisesRegex(ValueError, f"Standalone stressapptest at {STANDALONE_URL} changed since "
+                                                "the original attempt"):
+            self.inspect(payload + b"rebuilt", saved={"stressapptest": pinned})
+
+    def test_rerun_without_a_pinned_url_needs_a_new_run(self):
+        with self.assertRaisesRegex(ValueError, "No stressapptest media bundle is pinned"):
+            self.inspect(elf_header(), urls={})
+
+    def test_request_media_urls_select_the_tool_source(self):
+        config = json.loads((ROOT / ".github/ci/lava-pr-validation.json").read_text(encoding="utf-8"))
+        self.assertEqual(config["media_urls"]["stressapptest"], STANDALONE_URL)
+        self.assertEqual(preparation.standalone_tool_names(config["media_urls"]), ("stressapptest",))
+        # Requests saved before the standalone URL keep the test_binaries lookup.
+        legacy = {key: value for key, value in config["media_urls"].items() if key != "stressapptest"}
+        self.assertEqual(preparation.standalone_tool_names(legacy), ())
+        self.assertEqual(preparation.standalone_tool_names({}), ())
+
+
+class TestkitDeclaration(unittest.TestCase):
+    def test_declarations(self):
+        self.assertEqual(preparation.testkit_declaration({}, "x.yaml"), {})
+        reboot = {"mode": "warm"}
+        self.assertEqual(preparation.testkit_declaration({"testkit": {"reboot": reboot}}, "x.yaml"), {"reboot": reboot})
+        for bad in ({}, {"unknown": {}}, {"reboot": "warm"}, ["reboot"]):
+            with self.assertRaisesRegex(ValueError, "testkit may contain only reboot mappings"):
+                preparation.testkit_declaration({"testkit": bad}, "x.yaml")
+
+    def test_registered_key(self):
+        preparation.TESTKIT_KEYS.add("example")
+        try:
+            document = {"testkit": {"example": {"a": 1}}}
+            self.assertEqual(preparation.testkit_declaration(document, "x.yaml"), {"example": {"a": 1}})
+            self.assertIsNone(preparation.reboot_declaration(document, "x.yaml"))
+        finally:
+            preparation.TESTKIT_KEYS.discard("example")
 
 
 if __name__ == "__main__":

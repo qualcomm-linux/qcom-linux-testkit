@@ -92,6 +92,10 @@ case "$WORDS" in
     *[!0-9]*|0) test_result_finish FAIL "--words must be an integer from 1 to 127, got '$WORDS'" ;;
     *) [ "$WORDS" -le 127 ] || test_result_finish FAIL "--words must be at most 127, got $WORDS" ;;
 esac
+# The default GCC GPLL0 mode read is always one word, so only --words 1 fits it.
+if [ -n "$WORDS" ] && [ -z "$ADDRESS" ] && [ "$WORDS" -ne 1 ]; then
+    test_result_finish FAIL "--words $WORDS needs --address: the default GCC GPLL0 mode register is captured as one word"
+fi
 
 if ! CHECK_DEPS_NO_EXIT=1 check_dependencies awk od cat cmp sort tr mkdir; then
     test_result_finish SKIP "Image-provided utilities for DCC validation are unavailable (awk od cat cmp sort tr mkdir)"
@@ -177,6 +181,14 @@ for lst in $(dcc_lists); do
 done
 [ -z "$default_lists" ] ||
     log_info "Disabled the kernel default DCC lists$default_lists for the capture, they are restored afterwards"
+# dcc_disable() does not give a list's SRAM back: dcc_emit_config() keeps
+# placing new lists after the space of every list enabled since the last
+# config_reset (qualcomm-linux/kernel#1722). Only config_reset rewinds the
+# placement, and it deletes every list's configuration, which dcc_restore
+# replays from the snapshot. With no list enabled it is safe here.
+dcc_write "$DCC_DEBUGFS_ROOT/config_reset" 1 ||
+    test_result_finish FAIL "DCC config_reset was rejected, the SRAM placement of the disabled lists cannot be released before the test capture"
+log_info "Wrote config_reset so list $LIST is placed at the start of the DCC SRAM"
 
 if ! dcc_write "$DCC_DEV_DIR/$LIST/config" "R $ADDRESS $WORDS $BUS"; then
     test_result_finish FAIL "DCC list $LIST rejected the read instruction 'R $ADDRESS $WORDS $BUS'"
@@ -194,7 +206,7 @@ if ! dcc_write "$DCC_DEV_DIR/$LIST/enable" 1; then
         if dcc_restore "$OUT_DIR/snapshot"; then
             DCC_TOUCHED=0
             test_result_record PASS "DCC link lists match the pre-test configuration"
-            test_result_finish SKIP "DCC SRAM has no room for list $LIST ($WORDS words) after the space reserved by the kernel default lists"
+            test_result_finish SKIP "DCC SRAM ($(wc -c <"$OUT_DIR/sram-after-enable.bin" | tr -d ' ') bytes) has no room for list $LIST ($WORDS words) even with every list disabled and config_reset written"
         fi
         test_result_finish FAIL "DCC SRAM is full and the link lists could not be restored, compare $OUT_DIR/snapshot with the current debugfs state"
     fi

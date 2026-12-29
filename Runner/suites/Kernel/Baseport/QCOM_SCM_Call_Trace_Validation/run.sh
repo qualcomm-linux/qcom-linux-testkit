@@ -50,17 +50,31 @@ The download mode is never changed.
 USAGE
 }
 
+# Returns 1 when the trace instance or download_mode could not be restored,
+# so the shared finalization records the FAIL. The state is cleared once
+# handled, so the EXIT trap run after test_result_finish repeats nothing.
 cleanup() {
+    cleanup_rc=0
     if [ -n "$TRACE_INSTANCE" ]; then
-        tracefs_instance_remove "$TRACE_INSTANCE" || log_warn "Could not remove trace instance $TRACE_INSTANCE"
+        if ! tracefs_instance_remove "$TRACE_INSTANCE"; then
+            log_warn "Could not remove trace instance $TRACE_INSTANCE"
+            cleanup_rc=1
+        fi
+        TRACE_INSTANCE=""
     fi
     if [ -n "$DLOAD_ORIG" ] && [ "$(cat "$QCOM_SCM_PARAM_DIR/download_mode" 2>/dev/null)" != "$DLOAD_ORIG" ]; then
-        printf '%s\n' "$DLOAD_ORIG" >"$QCOM_SCM_PARAM_DIR/download_mode" 2>/dev/null ||
+        if ! printf '%s\n' "$DLOAD_ORIG" >"$QCOM_SCM_PARAM_DIR/download_mode" 2>/dev/null; then
             log_warn "Could not restore download_mode $DLOAD_ORIG"
+            cleanup_rc=1
+        fi
     fi
+    DLOAD_ORIG=""
+    return "$cleanup_rc"
 }
+# shellcheck disable=SC2034 # Consumed by shared finalization.
+TEST_RESULT_CLEANUP=cleanup
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+trap 'test_result_finish FAIL "SCM call trace validation interrupted before the calls were checked"' HUP INT TERM
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -186,18 +200,21 @@ fi
 if grep -q '^UNRESUMED ' "$OUT_DIR/calls.txt"; then
     test_result_record FAIL "SCM call(s) slept on the waitqueue and were never resumed: $(awk '/^UNRESUMED / && n < 3 { printf "%s%s", sep, $0; sep = "; "; n++ }' "$OUT_DIR/calls.txt")"
 fi
-waitq=$(awk '$1 == "WAITQ" { print $2 " sleep(s), " $3 " resume(s)" }' "$OUT_DIR/calls.txt")
+waitq=$(awk '$1 == "WAITQ" { print $2 " sleep(s), " $3 " resume(s), " $4 " resume request(s), " $5 " get-context request(s)" }' "$OUT_DIR/calls.txt")
 log_info "SCM waitqueue: $waitq"
 
 if [ -n "$mark" ] && kernel_log_since "$mark" "$OUT_DIR/kernel-during-test.log" 2>/dev/null; then
     qcom_scm_log_errors "$OUT_DIR/kernel-during-test.log" "$OUT_DIR/scm-errors.log" || true
-    kernel_log_filter_faults "$OUT_DIR/kernel-during-test.log" 'qcom_scm|qseecom|qcuefi' >"$OUT_DIR/kernel-faults.log" || true
+    kernel_fault_report "$OUT_DIR/kernel-during-test.log" 'qcom_scm|qseecom|qcuefi' "$OUT_DIR" "the SCM call path"
+    faults=$?
     if [ -s "$OUT_DIR/scm-errors.log" ]; then
         test_result_record FAIL "qcom_scm logged an error during the SCM calls: $(head -n 1 "$OUT_DIR/scm-errors.log")"
-    elif [ -s "$OUT_DIR/kernel-faults.log" ]; then
+    elif [ "$faults" -eq 0 ]; then
         test_result_record FAIL "The kernel faulted in the SCM call path: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
+    elif [ "$faults" -eq 2 ]; then
+        : # kernel_fault_report warned that the log could not be checked, no PASS
     else
-        test_result_record PASS "The kernel logged no SCM error or fault during the calls"
+        test_result_record PASS "The kernel logged no SCM error, and no fault in the SCM call path, during the calls"
     fi
 else
     log_warn "Kernel log is unavailable, SCM errors during the calls were not checked"

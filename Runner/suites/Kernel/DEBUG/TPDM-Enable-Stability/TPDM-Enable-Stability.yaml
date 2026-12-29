@@ -1,0 +1,26 @@
+metadata:
+  name: TPDM-Enable-Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of sustained TPDM enable/disable on the TPDMs feeding a TPDA input (coresight-tpda is loaded when not autoloaded): per-iteration readback with file handle, task, slab, kernel memory and tpdm/coresight kernel error tracking, bounded by MAX_SECONDS"
+  os:
+    - linux
+  scope:
+    - coresight
+    - stability
+  level: stability
+  area: Kernel/DEBUG
+  requirements:
+    - PR40249
+
+params:
+  ITERATIONS: "200"  # cycles over all TPDMs
+  MEM_GROWTH_KB: "65536"  # allowed growth of kernel-held memory (kernel_kb) over the run
+  DURATION: "0"      # seconds; when > 0 overrides ITERATIONS
+  MAX_SECONDS: "600"  # deadline for ITERATIONS, the verdict covers the iterations that ran
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TPDM-Enable-Stability
+    - ./run.sh --iterations "${ITERATIONS}" --duration "${DURATION}" --max-seconds "${MAX_SECONDS}" --mem-growth-kb "${MEM_GROWTH_KB}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TPDM-Enable-Stability.res || true

@@ -41,7 +41,8 @@ CHECK_DEPS_RECOVER=0
 ALGORITHMS="auto"
 SIZE_MB=64
 RUNS=3
-MIN_RATIO=""
+MIN_RATIO="auto"
+MAX_RATIO="auto"
 MIN_WRITE_MBPS=""
 MIN_READ_MBPS=""
 REQUIRED=0
@@ -53,25 +54,31 @@ Usage: $0 [options]
   --algorithms auto|ALG[,ALG...]  Algorithms to measure (default auto: all offered)
   --size-mb N                     Dataset size in MiB, 8 to 1024 (default $SIZE_MB)
   --runs N                        Measurements per algorithm, median reported, 1 to 20 (default $RUNS)
-  --min-ratio R                   Fail an algorithm whose compression ratio is below R
+  --min-ratio auto|R              Fail an algorithm whose compression ratio is below R.
+                                  auto (default) requires the compressible pages of the
+                                  dataset to shrink at least 2 times, 0 disables the floor
+  --max-ratio auto|R              Fail an algorithm whose compression ratio is above R.
+                                  auto (default) uses the highest ratio the dataset
+                                  allows when its random pages are stored uncompressed
   --min-write-mbps N              Fail an algorithm whose median write MiB/s is below N
   --min-read-mbps N               Fail an algorithm whose median read MiB/s is below N
   --required 0|1                  1 reports FAIL instead of SKIP when zram is unavailable
 
-Without thresholds the suite collects the KPIs and passes when every
-measurement completed with verified data.
+Without throughput thresholds the suite records the throughput KPIs and
+judges the compression ratio, the read-back data, io_stat and the kernel log.
 EOF
 }
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --algorithms|--size-mb|--runs|--min-ratio|--min-write-mbps|--min-read-mbps|--required)
+        --algorithms|--size-mb|--runs|--min-ratio|--max-ratio|--min-write-mbps|--min-read-mbps|--required)
             [ "$#" -ge 2 ] || test_result_finish FAIL "$1 needs a value"
             case "$1" in
                 --algorithms) ALGORITHMS=$2 ;;
                 --size-mb) SIZE_MB=$2 ;;
                 --runs) RUNS=$2 ;;
                 --min-ratio) MIN_RATIO=$2 ;;
+                --max-ratio) MAX_RATIO=$2 ;;
                 --min-write-mbps) MIN_WRITE_MBPS=$2 ;;
                 --min-read-mbps) MIN_READ_MBPS=$2 ;;
                 --required) REQUIRED=$2 ;;
@@ -97,13 +104,25 @@ fi
 if [ "$RUNS" -lt 1 ] || [ "$RUNS" -gt 20 ]; then
     test_result_finish FAIL "--runs must be from 1 to 20, got $RUNS"
 fi
-for t in "$MIN_RATIO" "$MIN_WRITE_MBPS" "$MIN_READ_MBPS"; do
+for t in "$MIN_WRITE_MBPS" "$MIN_READ_MBPS"; do
     case "$t" in
         ''|null) ;;
         *[!0-9.]*|.|*.*.*) test_result_finish FAIL "Thresholds must be positive numbers, got '$t'" ;;
     esac
 done
-[ "$MIN_RATIO" = "null" ] && MIN_RATIO=""
+# An empty or null ratio limit, as an omitted YAML parameter gives, keeps auto.
+case "$MIN_RATIO" in
+    ''|null|auto) MIN_RATIO="auto" ;;
+    *[!0-9.]*|.|*.*.*) test_result_finish FAIL "--min-ratio must be auto or a non-negative number, got '$MIN_RATIO'" ;;
+esac
+case "$MAX_RATIO" in
+    ''|null|auto) MAX_RATIO="auto" ;;
+    *[!0-9.]*|.|*.*.*) test_result_finish FAIL "--max-ratio must be auto or a positive number, got '$MAX_RATIO'" ;;
+esac
+if [ "$MIN_RATIO" != "auto" ] && [ "$MAX_RATIO" != "auto" ] &&
+   awk -v lo="$MIN_RATIO" -v hi="$MAX_RATIO" 'BEGIN { exit !(lo > hi) }'; then
+    test_result_finish FAIL "--min-ratio $MIN_RATIO is above --max-ratio $MAX_RATIO"
+fi
 [ "$MIN_WRITE_MBPS" = "null" ] && MIN_WRITE_MBPS=""
 [ "$MIN_READ_MBPS" = "null" ] && MIN_READ_MBPS=""
 case "$REQUIRED" in
@@ -133,10 +152,8 @@ DATA_BYTES=$((PAGES * PAGE_SIZE))
 COMP_PAGES=$((PAGES * 6 / 10))
 ZERO_PAGES=$((PAGES * 2 / 10))
 RAND_PAGES=$((PAGES - COMP_PAGES - ZERO_PAGES))
-avail_kb=$(awk '$1 == "MemAvailable:" { print $2 }' /proc/meminfo 2>/dev/null)
-case "$avail_kb" in
-    ''|*[!0-9]*) test_result_finish FAIL "Cannot read MemAvailable from /proc/meminfo" ;;
-esac
+avail_kb=$(meminfo_kb MemAvailable) ||
+    test_result_finish FAIL "Cannot read MemAvailable from /proc/meminfo"
 if [ "$avail_kb" -lt $((SIZE_MB * 3 * 1024)) ]; then
     test_result_finish SKIP "MemAvailable is ${avail_kb} kB, $((SIZE_MB * 3 * 1024)) kB is needed for --size-mb $SIZE_MB, lower --size-mb"
 fi
@@ -171,6 +188,7 @@ case $? in
         ;;
 esac
 
+LOG_MARK=$(kernel_log_mark || printf '0\n')
 zram_hot_add || test_result_finish FAIL "Reading $ZRAM_CONTROL_DIR/hot_add did not create a zram device"
 ZID=$ZRAM_NEW_ID
 ZDEV="/dev/zram$ZID"
@@ -205,6 +223,7 @@ if zram_init "$ZID" "${SELECTED%% *}" "$DATA_BYTES" &&
 fi
 zram_reset_wait "$ZID" || test_result_finish FAIL "zram$ZID did not reset within 10 s after the direct I/O probe, it is still open or holds data"
 log_info "Measuring $SELECTED with $PAGES pages of $PAGE_SIZE bytes, $RUNS runs each, $DIRECT_NOTE"
+log_info "Thresholds: min-ratio=$MIN_RATIO max-ratio=$MAX_RATIO min-write-mbps=${MIN_WRITE_MBPS:-none} min-read-mbps=${MIN_READ_MBPS:-none}"
 
 # mbps <bytes> <start-ns> <end-ns>
 # Print MiB/s with two decimals. Returns 1 when the interval is not positive,
@@ -258,6 +277,12 @@ for alg in $SELECTED; do
     done
     [ "$alg_ok" -eq 1 ] || continue
     zram_log_stats "$ZID" "$alg"
+    f_rd=$(zram_io_stat_field "$ZID" failed_reads || printf 'unreadable\n')
+    f_wr=$(zram_io_stat_field "$ZID" failed_writes || printf 'unreadable\n')
+    if [ "$f_rd" != "0" ] || [ "$f_wr" != "0" ]; then
+        test_result_record FAIL "$alg: io_stat reports failed_reads=$f_rd failed_writes=$f_wr"
+        continue
+    fi
     if [ -z "$writes" ]; then
         if [ -n "$MIN_WRITE_MBPS$MIN_READ_MBPS" ]; then
             test_result_record FAIL "$alg: no run lasted longer than the clock resolution, raise --size-mb to measure throughput against the requested thresholds"
@@ -273,6 +298,22 @@ for alg in $SELECTED; do
     huge=$(zram_mm_stat_field "$ZID" huge_pages || printf '0\n')
     stored=$(((PAGES - same) * PAGE_SIZE))
     ratio=$(awk -v o="$stored" -v c="$compr" 'BEGIN { if (c > 0) printf "%.2f", o / c; else print "0" }')
+    # The auto floor requires the compressible text pages to shrink at least
+    # 2 times, with random pages stored whole and zero pages not stored. It
+    # depends on the dataset only, so every offered algorithm is judged the
+    # same way (lz4 measures 3.08 against an auto floor of 1.60).
+    if [ "$MIN_RATIO" = "auto" ]; then
+        min_ratio=$(awk -v s="$((PAGES - same))" -v r="$RAND_PAGES" -v c="$COMP_PAGES" 'BEGIN { d = r + c / 2; if (d > 0) printf "%.2f", s / d; else print "" }')
+    else
+        min_ratio=$MIN_RATIO
+    fi
+    # Random pages do not compress, zram stores each one as a full page, so
+    # the stored pages cannot compress better than stored / random pages.
+    if [ "$MAX_RATIO" = "auto" ]; then
+        max_ratio=$(awk -v s="$((PAGES - same))" -v r="$RAND_PAGES" 'BEGIN { if (r > 0) printf "%.2f", s / r * 1.01; else print "" }')
+    else
+        max_ratio=$MAX_RATIO
+    fi
     saving=$(awk -v o="$orig" -v u="$used" 'BEGIN { if (u > 0) printf "%.2f", o / u; else print "0" }')
     if [ "$writes" = " unmeasured" ]; then
         w_med=unmeasured
@@ -284,11 +325,15 @@ for alg in $SELECTED; do
         r_med=$(median $reads)
     fi
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$alg" "$RUNS" "$ratio" "$saving" "$same" "$huge" "$w_med" "$r_med" >>"$KPI_TSV"
+    log_info "[KPI] $alg ratio limits min=${min_ratio:-none} ($MIN_RATIO) max=${max_ratio:-none} ($MAX_RATIO)"
     log_info "[KPI] $alg compression_ratio=$ratio memory_saving_ratio=$saving write_mibps=$w_med (runs:$writes) read_mibps=$r_med (runs:$reads)"
 
     gate_fail=""
-    if [ -n "$MIN_RATIO" ] && awk -v v="$ratio" -v m="$MIN_RATIO" 'BEGIN { exit !(v < m) }'; then
-        gate_fail="$gate_fail compression ratio $ratio < $MIN_RATIO"
+    if [ -n "$min_ratio" ] && awk -v v="$ratio" -v m="$min_ratio" 'BEGIN { exit !(v < m) }'; then
+        gate_fail="$gate_fail compression ratio $ratio < $min_ratio"
+    fi
+    if [ -n "$max_ratio" ] && awk -v v="$ratio" -v m="$max_ratio" 'BEGIN { exit !(v > m) }'; then
+        gate_fail="$gate_fail compression ratio $ratio > $max_ratio (more than the dataset allows with $RAND_PAGES incompressible pages, compr_data_size=$compr)"
     fi
     if [ -n "$MIN_WRITE_MBPS" ] && awk -v v="$w_med" -v m="$MIN_WRITE_MBPS" 'BEGIN { exit !(v < m) }'; then
         gate_fail="$gate_fail write $w_med MiB/s < $MIN_WRITE_MBPS"
@@ -297,7 +342,7 @@ for alg in $SELECTED; do
         gate_fail="$gate_fail read $r_med MiB/s < $MIN_READ_MBPS"
     fi
     if [ -n "$gate_fail" ]; then
-        test_result_record FAIL "$alg below KPI threshold:$gate_fail"
+        test_result_record FAIL "$alg outside the KPI limits:$gate_fail"
     else
         test_result_record PASS "$alg: compression ratio $ratio, memory saving $saving, write $w_med MiB/s, read $r_med MiB/s"
     fi
@@ -310,5 +355,16 @@ done <"$KPI_TSV"
 
 if ! zram_release_owned; then
     test_result_record FAIL "Test-owned zram$ZID could not be reset and removed"
+fi
+if kernel_log_since "$LOG_MARK" "$OUT_DIR/kernel-during-test.log"; then
+    if zram_scan_kernel_faults "$OUT_DIR/kernel-during-test.log" "$OUT_DIR/kernel-faults.log" "$OUT_DIR/kernel-other-faults.log"; then
+        log_file_with_label_escaped KERNEL-FAULT "$OUT_DIR/kernel-faults.log" 20
+        test_result_record FAIL "Kernel logged zram, block or fault messages during the measurement, see $OUT_DIR/kernel-faults.log: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
+    fi
+    if [ -s "$OUT_DIR/kernel-other-faults.log" ]; then
+        log_warn "The kernel logged $(wc -l <"$OUT_DIR/kernel-other-faults.log") WARNING lines outside the zram, swap and bio submission paths, not counted against zram: $(head -n 1 "$OUT_DIR/kernel-other-faults.log")"
+    fi
+else
+    log_warn "Kernel log is unavailable, zram messages during the measurement were not checked"
 fi
 test_result_finish

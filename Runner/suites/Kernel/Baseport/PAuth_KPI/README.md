@@ -14,7 +14,9 @@ After `--warmup` unmeasured samples, `--samples` samples give the median,
 minimum and maximum nanoseconds per pair or call. The overheads are
 `pacia_autia_pair - nop_pair` and `pacret_call - plain_call` of the medians.
 The table is printed and saved as `kpi.tsv`, with the kernel, machine,
-image, python version, pointer authentication level and cpufreq governors in
+image, python version, pointer authentication level (the highest of
+`ID_AA64ISAR1_EL1` APA/API and `ID_AA64ISAR2_EL1` APA3, with the field it came
+from) and cpufreq governors in
 `provenance.tsv`. The optional goals fail the test when an overhead exceeds
 them. Without the `paca` hwcap the test is skipped.
 The skip reason names the cause: a kernel command line override (such as

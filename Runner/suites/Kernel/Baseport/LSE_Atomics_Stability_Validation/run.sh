@@ -145,14 +145,12 @@ TEST_RESULT_CLEANUP=cleanup
 trap cleanup 0
 trap 'test_result_finish FAIL "Atomics stability validation interrupted"' HUP INT TERM
 
-CPUS=$(hardening_online_cpus)
-if [ "$(hardening_kv "$HARDENING_PROBE" atomics)" = 1 ]; then
-    OPS="ldadd cas llsc futex"
-else
+if [ "$(hardening_kv "$HARDENING_PROBE" atomics)" != 1 ]; then
     hardening_feature_absence lse || true
-    test_result_record SKIP "No Armv8.1 LSE atomics for user space (no atomics hwcap): $HARDENING_REASON. The rounds mix LL/SC and kernel FUTEX_WAKE_OP increments only"
-    OPS="llsc futex"
+    test_result_finish SKIP "No Armv8.1 LSE atomics for user space (no atomics hwcap): $HARDENING_REASON. LSE atomics stability cannot be validated"
 fi
+CPUS=$(hardening_online_cpus)
+OPS="ldadd cas llsc futex"
 HOTPLUG_CPU=""
 if [ "$HOTPLUG_EVERY" -gt 0 ]; then
     if HOTPLUG_CPU=$(hardening_hotplug_candidate); then
@@ -268,9 +266,9 @@ if [ "$(hardening_online_cpus)" != "$CPUS" ]; then
 fi
 if kernel_log_since "$LOG_MARK" "$OUT_DIR/kernel-during-test.log"; then
     if hardening_scan_kernel_faults "$OUT_DIR/kernel-during-test.log" "$OUT_DIR/kernel-faults.log"; then
-        test_result_record FAIL "Kernel logged faults in atomics, futex, signal, user fault or CPU hotplug handling during the run, see $OUT_DIR/kernel-faults.log: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
+        test_result_record FAIL "Kernel logged faults in futex code, user fault signal generation or frame setup, or CPU feature or hotplug code during the run, see $OUT_DIR/kernel-faults.log: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
     else
-        test_result_record PASS "Kernel log is free of faults in atomics, futex, signal, user fault and CPU hotplug handling during the run"
+        test_result_record PASS "Kernel log is free of faults in futex code, user fault signal generation and frame setup, and CPU feature and hotplug code during the run"
     fi
 else
     log_warn "Kernel log is unavailable, messages during the run were not checked"

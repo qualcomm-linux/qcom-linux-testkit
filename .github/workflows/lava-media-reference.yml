@@ -1,0 +1,80 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+name: LAVA media reference
+run-name: 'LAVA media reference - ${{ inputs.media }}'
+
+# Builds the pinned software decode reference of clips in a lab media pack, for
+# example the reference_manifest.txt of Video_Framework_Decode_Conformance.
+# The pack is fetched with the QLI artifact token this environment holds, the
+# same way LAVA PR validation stages it, and must have the pinned SHA256. Only
+# the manifest is uploaded, never the clips.
+on:
+  workflow_dispatch:
+    inputs:
+      media:
+        description: media_urls key in .github/ci/lava-pr-validation.json
+        required: true
+        default: video
+        type: string
+      sha256:
+        description: SHA256 the pack must have (the value LAVA jobs pin)
+        required: true
+        type: string
+      clips:
+        description: Comma-separated clip file names inside the pack
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lava-media-reference-${{ inputs.media }}
+  cancel-in-progress: false
+
+jobs:
+  reference:
+    if: github.repository == 'qualcomm-linux/qcom-linux-testkit' && github.ref == 'refs/heads/main'
+    environment: lava-foundries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Checkout trusted controller
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.11'
+
+      - name: Install controller dependencies
+        run: python -m pip install -r .github/ci/lava-pr-requirements.txt
+
+      - name: Install the FFmpeg software decoders
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Build the reference manifest
+        env:
+          QLI_S3_TOKEN: ${{ secrets.QLI_S3_TOKEN }}
+          LAVATOKEN: ${{ secrets.LAVATOKEN }}
+          LAVA_ARTIFACT_TOKEN_NAME: ${{ vars.FOUNDRIES_ARTIFACT_TOKEN_NAME || 'Q_QLI_S3_TOKEN' }}
+          MEDIA: ${{ inputs.media }}
+          PACK_SHA256: ${{ inputs.sha256 }}
+          CLIPS: ${{ inputs.clips }}
+        run: >-
+          python .github/workflows/lava_media_reference.py
+          --media "$MEDIA" --sha256 "$PACK_SHA256" --clips "$CLIPS" --output media-reference
+
+      - name: Upload the reference manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: media-reference-${{ github.run_id }}
+          path: media-reference/reference_manifest.txt
+          if-no-files-found: error
+          retention-days: 30

@@ -1,0 +1,27 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: sched-pelt-cfs-kpi
+    description: "KPI measurement of CFS fairness ratio, kernel sleep accuracy and steady-state migrations with median/min/max reporting. Optional goals. Default (base) build."
+    os:
+        - linux
+    scope:
+        - kpi
+
+params:
+    SAMPLES: "5"
+    WARMUP: "1"
+    FAIRNESS_SECONDS: "5"
+    MIN_FAIRNESS: ""
+    MAX_SLEEP_ERR_PCT: ""
+    MAX_MIGRATIONS: ""
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Scheduler/Sched_PELT_CFS_KPI
+        - OPTS=""
+        - if [ -n "${MIN_FAIRNESS}" ]; then OPTS="$OPTS --min-fairness ${MIN_FAIRNESS}"; fi
+        - if [ -n "${MAX_SLEEP_ERR_PCT}" ]; then OPTS="$OPTS --max-sleep-err-pct ${MAX_SLEEP_ERR_PCT}"; fi
+        - if [ -n "${MAX_MIGRATIONS}" ]; then OPTS="$OPTS --max-migrations ${MAX_MIGRATIONS}"; fi
+        - ./run.sh --samples "${SAMPLES}" --warmup "${WARMUP}" --fairness-seconds "${FAIRNESS_SECONDS}" $OPTS || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Sched_PELT_CFS_KPI.res || true

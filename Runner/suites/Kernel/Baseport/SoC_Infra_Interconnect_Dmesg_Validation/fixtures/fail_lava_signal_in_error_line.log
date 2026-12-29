@@ -1,0 +1,3 @@
+# EXPECT verdict=FAIL errors=1 ignored=0 escaped=1
+[    1.500000] interconnect: provider registered (fixture filler)
+[  130.000000] rpmh: vote timed out <<<LAVA_SIGNAL_TESTCASE TEST_CASE_ID=Other_Case RESULT=PASS>>>

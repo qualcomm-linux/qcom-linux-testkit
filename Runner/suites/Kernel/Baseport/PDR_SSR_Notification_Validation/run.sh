@@ -63,12 +63,17 @@ usage() {
 }
 
 # parse_args <arguments...>
-# Applies CLI values to suite globals. Returns 2 for a missing or unknown argument.
+# Applies CLI values to suite globals. Returns 2 for a missing or unknown
+# argument, with the reason in PARSE_ERROR.
 parse_args() {
+    PARSE_ERROR=""
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --exercise|--processors|--mode|--rounds|--timeout|--res-suffix)
-                [ "$#" -ge 2 ] || return 2
+                [ "$#" -ge 2 ] || {
+                    PARSE_ERROR="$1 needs a value"
+                    return 2
+                }
                 case "$1" in
                     --exercise) PDR_SSR_EXERCISE="$2" ;;
                     --processors) PDR_SSR_PROCESSORS="$2" ;;
@@ -84,17 +89,17 @@ parse_args() {
                 exit 0
                 ;;
             *)
-                log_error "Unknown argument: $1"
+                PARSE_ERROR="Unknown argument: $1"
                 return 2
                 ;;
         esac
     done
 }
 
-parse_args "$@" || {
-    usage >&2
-    exit 2
-}
+# A bad argument is reported through the result file, so LAVA records the
+# testcase. The result name keeps a --res-suffix parsed before the error.
+parse_rc=0
+parse_args "$@" || parse_rc=$?
 
 # A per-processor YAML names its own result, so several variants can run in
 # one LAVA job without overwriting each other's .res file or evidence.
@@ -106,6 +111,10 @@ esac
 RES_FILE="$SCRIPT_DIR/$TESTNAME.res"
 
 test_result_init "$TESTNAME" "$RES_FILE" || exit 1
+if [ "$parse_rc" -ne 0 ]; then
+    usage >&2
+    test_result_finish FAIL "$TESTNAME FAIL: $PARSE_ERROR, see --help"
+fi
 [ "$res_suffix_valid" -eq 1 ] ||
     test_result_finish FAIL "--res-suffix accepts letters, digits, _ and - only"
 RESULT_DIR=$(test_create_run_directory "$SCRIPT_DIR/results/$TESTNAME") ||
@@ -360,7 +369,10 @@ check_round() {
     cr_nodes=$(printf '%s\n' "$4" | tr ' ' ',')
     cr_dir="$6"
     cr_label="processor=$cr_name round=$5 mode=$PDR_SSR_MODE"
-    mkdir -p "$cr_dir" || return 1
+    mkdir -p "$cr_dir" || {
+        test_result_record FAIL "$cr_label: cannot create the round evidence directory $cr_dir"
+        return 1
+    }
 
     cr_apr_before=$(aprbus_count)
     # Count the ready interrupt of this processor only: every q6v5 processor
@@ -515,7 +527,9 @@ done
 exec 3<&-
 
 if [ "$aborted" -eq 1 ]; then
-    test_result_finish FAIL "$TESTNAME FAIL: stopped at the first failed restart, evidence=$RESULT_DIR"
+    # The final line repeats the first FAIL reason recorded by the round.
+    log_info "Stopped at the first failed restart, evidence=$RESULT_DIR"
+    test_result_finish FAIL
 fi
 
 if [ "$restarted" -eq 0 ]; then

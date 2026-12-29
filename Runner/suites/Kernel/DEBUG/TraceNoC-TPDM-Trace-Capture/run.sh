@@ -138,17 +138,7 @@ done <"$OUT_DIR/tnoc-dt-nodes.txt"
 
 # Route candidates: TPDMs whose output port feeds a TraceNoC directly, so the
 # data carries that TraceNoC's trace ID.
-: >"$OUT_DIR/candidates.txt"
-for src in "$CS_ROOT"/tpdm*; do
-    [ -e "$src/enable_source" ] || continue
-    [ -e "$src/integration_test" ] || continue
-    src_node=$(coresight_dt_node "$src" || printf 'none')
-    for tgt in $(coresight_out_targets "$src"); do
-        case " $tnoc_devs " in
-            *" $tgt "*) printf '%s %s %s\n' "${src##*/}" "$tgt" "${src_node##*/}" >>"$OUT_DIR/candidates.txt" ;;
-        esac
-    done
-done
+coresight_tpdm_tnoc_routes "$CS_ROOT" "$tnoc_devs" >"$OUT_DIR/candidates.txt"
 if [ ! -s "$OUT_DIR/candidates.txt" ]; then
     test_result_finish SKIP "No TPDM with an integration_test control is connected to a TraceNoC input, no route to exercise"
 fi
@@ -163,52 +153,13 @@ if [ -n "$TPDM_SEL" ]; then
     log_info "Exercising the route selected by --tpdm $TPDM_SEL"
 fi
 
-# route_traceid <device>
-# Print the trace ID that tags data leaving a TraceNoC: its own traceid, or
-# for an interconnect TNOC without one, the traceid of the nearest
-# downstream TraceNoC. A TPDA re-tags data without exporting its ID, so the
-# search stops there. Return 1 when the ID is not known.
-route_traceid() {
-    rt_frontier=$1
-    rt_depth=0
-    while [ -n "$rt_frontier" ] && [ "$rt_depth" -lt 8 ]; do
-        rt_next=""
-        for rt_dev in $rt_frontier; do
-            if [ -r "$CS_ROOT/$rt_dev/traceid" ]; then
-                cat "$CS_ROOT/$rt_dev/traceid" 2>/dev/null && return 0
-            fi
-            case "$rt_dev" in
-                tpda*) continue ;;
-            esac
-            rt_next="$rt_next $(coresight_out_targets "$CS_ROOT/$rt_dev" | tr '\n' ' ')"
-        done
-        rt_frontier=$rt_next
-        rt_depth=$((rt_depth + 1))
-    done
-    return 1
-}
-
-# id_bytes <trace-ids-file> <id>
-# Print the data byte count recorded for one trace ID, 0 when absent.
-id_bytes() {
-    awk -v id="$2" '$1 == id { n = $2 } END { print n + 0 }' "$1"
-}
-
-# grown_ids <control-ids> <test-ids> <min-bytes>
-# Print "<id> <test-bytes> <control-bytes>" for every trace ID whose data grew
-# by at least <min-bytes> from the control capture to the test capture.
-grown_ids() {
-    awk -v min="$3" '
-        FILENAME == ARGV[1] { ctl[$1] = $2; next }
-        $2 - ctl[$1] >= min { print $1, $2, ctl[$1] + 0 }
-    ' "$1" "$2"
-}
-
 MIN_DELTA=$((CORESIGHT_TPDM_TEST_WRITES * CORESIGHT_TPDM_TEST_BYTES_PER_WRITE))
 # Exercise only the first route with a readable sink, or the one selected by
 # --tpdm. integration_test checks that route's path and links, so a route
 # without the data fails; enabling TPDMs route after route has also reset
-# some SoCs.
+# some SoCs. Once a route was enabled, a capture error ends the loop too,
+# so a systematic error cannot walk every TPDM. Only routes without a
+# readable sink or with a busy source or sink are passed over.
 captured=0
 attempted=0
 busy=0
@@ -233,13 +184,14 @@ while read -r src tnoc _; do
             continue
             ;;
         *)
-            log_warn "Control capture through $src -> $tnoc -> ${sink##*/} failed, see $run_dir"
-            continue
+            captured=3
+            test_result_record FAIL "Control capture through $src -> $tnoc -> ${sink##*/} failed: $(tail -n 1 "$run_dir/control.log"), no further route is tried, see $run_dir"
+            break
             ;;
     esac
     coresight_frame_id_bytes "$run_dir/control/trace.bin" >"$run_dir/control/trace-ids.txt"
     ctl_seen=$(tr '\n' ';' <"$run_dir/control/trace-ids.txt")
-    id_hex=$(route_traceid "$tnoc") || id_hex=""
+    id_hex=$(coresight_route_traceid "$CS_ROOT" "$tnoc") || id_hex=""
     # integration_test value 1 emits 64-bit and value 2 emits 32-bit ATB
     # transfers. Value 2 runs only when value 1 delivered no test data, so a
     # route that carries just one of the two widths still proves the path.
@@ -262,8 +214,8 @@ while read -r src tnoc _; do
         log_info "Trace IDs in $src capture with integration_test=$mode: $ids_seen control: $ctl_seen"
         if [ -n "$id_hex" ]; then
             id=$((id_hex))
-            ctl_bytes=$(id_bytes "$run_dir/control/trace-ids.txt" "$id")
-            test_bytes=$(id_bytes "$cap_dir/trace-ids.txt" "$id")
+            ctl_bytes=$(coresight_id_bytes "$run_dir/control/trace-ids.txt" "$id")
+            test_bytes=$(coresight_id_bytes "$cap_dir/trace-ids.txt" "$id")
             if [ "$((test_bytes - ctl_bytes))" -ge "$MIN_DELTA" ]; then
                 test_result_record PASS "TPDM $src test data (integration_test=$mode) reached ${sink##*/} through $tnoc with trace ID $id_hex ($test_bytes bytes, control $ctl_bytes, expected at least $MIN_DELTA more)"
                 result=pass
@@ -274,7 +226,7 @@ while read -r src tnoc _; do
             # No trace ID is exported on this route. Only an ID whose data
             # grew by the integration-test volume over the control run is
             # attributed to it.
-            grown_ids "$run_dir/control/trace-ids.txt" "$cap_dir/trace-ids.txt" "$MIN_DELTA" \
+            coresight_grown_ids "$run_dir/control/trace-ids.txt" "$cap_dir/trace-ids.txt" "$MIN_DELTA" \
                 >"$cap_dir/grown-ids.txt"
             grown=$(awk 'END { print NR }' "$cap_dir/grown-ids.txt")
             if [ "$grown" -eq 1 ]; then
@@ -288,14 +240,15 @@ while read -r src tnoc _; do
         log_info "No test data from $src through $tnoc with integration_test=$mode"
     done
     if [ "$result" = error ]; then
-        log_warn "Capture through $src -> $tnoc -> ${sink##*/} failed, see $run_dir"
-        continue
+        captured=3
+        test_result_record FAIL "Test capture through $src -> $tnoc -> ${sink##*/} failed: $(tail -n 1 "$cap_dir/capture.log"), no further route is tried, see $run_dir"
+        break
     fi
     captured=1
     if [ "$result" != pass ]; then
         captured=2
         if [ -n "$id_hex" ]; then
-            test_result_record FAIL "Capture through $tnoc has no TPDM $src test data for trace ID $id_hex: control $ctl_bytes bytes,$tried expected at least $MIN_DELTA more from $CORESIGHT_TPDM_TEST_WRITES integration_test writes of 64-bit and of 32-bit data, so the TPDM, its TraceNoC input or their device-tree connection does not carry test data, see $run_dir"
+            test_result_record FAIL "Capture through $tnoc has no TPDM $src test data for trace ID $id_hex: control $ctl_bytes bytes,$tried expected at least $MIN_DELTA more from $CORESIGHT_TPDM_TEST_WRITES integration_test writes of 64-bit and of 32-bit data, so the TPDM, its TraceNoC input or their device-tree connection does not carry test data (some TPDMs have a known integration_test hardware issue, qualcomm-linux/kernel#1699, choose another route with --tpdm), see $run_dir"
         else
             test_result_record FAIL "Capture through $tnoc, which exports no trace ID, has no single trace ID that grew by at least $MIN_DELTA bytes over the control run ($tried), expected exactly one, see $run_dir"
         fi
@@ -303,26 +256,26 @@ while read -r src tnoc _; do
     break
 done <"$OUT_DIR/candidates.txt"
 
+# captured: 0 no route ran, 1 test data passed, 2 no test data, 3 error.
+route_skip=""
 if [ "$captured" -eq 0 ]; then
     if [ "$attempted" -eq 0 ]; then
-        test_result_record SKIP "No TPDM to TraceNoC route reaches a readable trace sink"
-    elif [ "$busy" -eq "$attempted" ]; then
-        test_result_record SKIP "Every TraceNoC route is in use by other tracing, leave existing sessions untouched"
+        route_skip="No TPDM to TraceNoC route reaches a readable trace sink, the TraceNoC data path was not exercised"
     else
-        test_result_record FAIL "No TPDM to TraceNoC route delivered framed trace data to its sink, $attempted routes tried, see $OUT_DIR"
+        route_skip="Every TraceNoC route with a readable sink is in use by other tracing ($busy routes busy), leave existing sessions untouched"
     fi
+    test_result_record SKIP "$route_skip"
 fi
 
 if kernel_log_since "$LOG_MARK" "$OUT_DIR/kernel-during-test.log"; then
-    {
-        grep -E 'Unable to handle kernel|Oops|BUG:' "$OUT_DIR/kernel-during-test.log"
-        grep -Ei '(coresight|tnoc|tpdm|tmc).*(error|fail|timeout)' "$OUT_DIR/kernel-during-test.log"
-    } >"$OUT_DIR/kernel-faults.log"
-    if [ -s "$OUT_DIR/kernel-faults.log" ]; then
-        test_result_record FAIL "Kernel logged trace path errors during the test, see $OUT_DIR/kernel-faults.log: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
+    if coresight_kernel_faults "$OUT_DIR/kernel-during-test.log" "$OUT_DIR/kernel-faults.log" "$OUT_DIR/kernel-known-issues.log"; then
+        test_result_record FAIL "Kernel logged CoreSight errors during the test, see $OUT_DIR/kernel-faults.log: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
+        log_file_with_label "kernel-fault" "$OUT_DIR/kernel-faults.log" 40
     fi
 else
     log_warn "Kernel log is unavailable, trace driver messages during the test were not checked"
 fi
 
+# The TraceNoC registration PASS alone does not validate the data path.
+[ -z "$route_skip" ] || test_result_finish_skip_unless_failed "$route_skip"
 test_result_finish

@@ -1,0 +1,20 @@
+metadata:
+  name: Memlat_Devfreq_User_Limit_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "SCMI memlat devfreq user min_freq/max_freq limits, clamp and release, repeated, checked against the kernel view (trans_stat) and the firmware vote (cur_freq), plus conflicting and out-of-range limits"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  CYCLES: "2"  # Clamp and release repetitions
+  LOAD_MS: "4000"  # Pointer-chase load window
+  SIZE_MIB: "64"  # Pointer-chase buffer
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/Memlat_Devfreq_User_Limit_Validation
+    - ./run.sh ${CYCLES:+--cycles "${CYCLES}"} ${LOAD_MS:+--load-ms "${LOAD_MS}"} ${SIZE_MIB:+--size-mib "${SIZE_MIB}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Memlat_Devfreq_User_Limit_Validation.res || true

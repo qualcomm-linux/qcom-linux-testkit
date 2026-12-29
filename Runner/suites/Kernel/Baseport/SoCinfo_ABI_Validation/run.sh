@@ -40,29 +40,35 @@ EXPECT_SOC_ID=""
 EXPECT_MACHINE=""
 EXPECT_REVISION=""
 REQUIRE_DT_MSM_ID=0
+REQUIRE_SOCINFO_NAME=0
 
 usage() {
     cat <<EOF
 Usage: $0 [--expect-soc-id N] [--expect-machine NAME] [--expect-revision M.N]
-          [--require-dt-msm-id 0|1] [--help]
+          [--require-dt-msm-id 0|1] [--require-socinfo-name 0|1] [--help]
 
   --expect-soc-id      Require this decimal soc_id (default: discovered only).
   --expect-machine     Require this machine name (default: discovered only).
   --expect-revision    Require this major.minor revision (default: discovered only).
   --require-dt-msm-id  1 fails when the device-tree qcom,msm-id does not list
                        the running soc_id (default 0: warn only).
+  --require-socinfo-name
+                       1 fails when machine is the device-tree model, which
+                       the kernel uses when soc_id is not in the socinfo.c
+                       table (default 0: reported as the fallback).
 EOF
 }
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --expect-soc-id|--expect-machine|--expect-revision|--require-dt-msm-id)
+        --expect-soc-id|--expect-machine|--expect-revision|--require-dt-msm-id|--require-socinfo-name)
             [ "$#" -ge 2 ] || test_result_finish FAIL "$1 needs a value"
             case "$1" in
                 --expect-soc-id) EXPECT_SOC_ID=$2 ;;
                 --expect-machine) EXPECT_MACHINE=$2 ;;
                 --expect-revision) EXPECT_REVISION=$2 ;;
                 --require-dt-msm-id) REQUIRE_DT_MSM_ID=$2 ;;
+                --require-socinfo-name) REQUIRE_SOCINFO_NAME=$2 ;;
             esac
             shift 2
             ;;
@@ -78,6 +84,10 @@ done
 case "$REQUIRE_DT_MSM_ID" in
     0|1) ;;
     *) test_result_finish FAIL "--require-dt-msm-id must be 0 or 1, got '$REQUIRE_DT_MSM_ID'" ;;
+esac
+case "$REQUIRE_SOCINFO_NAME" in
+    0|1) ;;
+    *) test_result_finish FAIL "--require-socinfo-name must be 0 or 1, got '$REQUIRE_SOCINFO_NAME'" ;;
 esac
 if [ -n "$EXPECT_SOC_ID" ] && ! is_unsigned_number "$EXPECT_SOC_ID"; then
     test_result_finish FAIL "--expect-soc-id must be a decimal number, got '$EXPECT_SOC_ID'"
@@ -167,9 +177,18 @@ case "$MACHINE" in
             dt_model=""
             [ -n "$dt_root" ] && dt_model=$(dt_property_text "$dt_root" model 2>/dev/null || true)
             if [ -n "$dt_model" ] && [ "$MACHINE" = "$dt_model" ]; then
-                log_warn "machine equals the device-tree model '$dt_model': soc_id $SOC_ID is not in this kernel's socinfo table, add it to drivers/soc/qcom/socinfo.c and include/dt-bindings/arm/qcom,ids.h"
+                # socinfo_machine() has no name for this id, and
+                # soc_device_register() then reads the device-tree model.
+                fallback="machine is the device-tree model '$dt_model', not a SoC name: soc_id $SOC_ID is not in this kernel's socinfo table, add it to drivers/soc/qcom/socinfo.c and include/dt-bindings/arm/qcom,ids.h"
+                if [ "$REQUIRE_SOCINFO_NAME" -eq 1 ]; then
+                    test_result_record FAIL "$fallback"
+                else
+                    log_warn "$fallback"
+                    test_result_record PASS "machine is the device-tree model fallback '$MACHINE', soc_id $SOC_ID has no socinfo table name (--require-socinfo-name 1 fails this)"
+                fi
+            else
+                test_result_record PASS "machine is the socinfo table name: $MACHINE"
             fi
-            test_result_record PASS "machine is reported: $MACHINE"
         else
             test_result_record FAIL "machine contains non-printable characters: '$MACHINE'"
         fi
@@ -282,9 +301,23 @@ else
     fi
 fi
 
-scan_dmesg_errors "$OUT_DIR" "qcom-socinfo|socinfo" "dummy regulator" || true
-if grep -Ei "Couldn't find socinfo|socinfo.*(fail|error)" "$OUT_DIR/dmesg_snapshot.log" >"$OUT_DIR/socinfo-errors.log" 2>/dev/null; then
-    test_result_record FAIL "Kernel log reports socinfo errors: $(head -n 1 "$OUT_DIR/socinfo-errors.log")"
+# scan_dmesg_errors reports socinfo lines with error wording and faults with
+# socinfo frames. "Couldn't find socinfo" (qcom_socinfo_probe()) has no such
+# wording, so the snapshot is also searched for it. An empty or unreadable
+# kernel log proves nothing and is a SKIP.
+if scan_dmesg_errors "$OUT_DIR" "qcom-socinfo|socinfo" "dummy regulator"; then
+    cp "$DMESG_ERRORS" "$OUT_DIR/socinfo-errors.log"
+fi
+if [ "${DMESG_ACCESS_STATUS:-unavailable}" != available ]; then
+    test_result_record SKIP "The kernel log is unavailable (dmesg status ${DMESG_ACCESS_STATUS:-unknown}, see $OUT_DIR/dmesg_access.log), socinfo probe errors cannot be checked"
+else
+    grep -Ei "Couldn't find socinfo|socinfo.*(fail|error)" "$OUT_DIR/dmesg_snapshot.log" >>"$OUT_DIR/socinfo-errors.log" 2>/dev/null
+    if [ -s "$OUT_DIR/socinfo-errors.log" ]; then
+        log_file_with_label "socinfo" "$OUT_DIR/socinfo-errors.log" 10
+        test_result_record FAIL "Kernel log reports socinfo errors: $(head -n 1 "$OUT_DIR/socinfo-errors.log")"
+    else
+        test_result_record PASS "No socinfo errors or faults in the kernel log ($(wc -l <"$OUT_DIR/dmesg_snapshot.log" | tr -d ' ') lines from $DMESG_ACCESS_PROVIDER)"
+    fi
 fi
 
 test_result_finish

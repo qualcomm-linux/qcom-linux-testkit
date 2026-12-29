@@ -10,7 +10,8 @@ metadata:
 params:
   KPI_SAMPLES: "5"  # measured offline/online cycles per CPU
   KPI_WARMUP: "1"  # unmeasured cycles per CPU first
-  HOTPLUG_CPUS: null  # Linux CPU list to measure, default every hot-pluggable CPU
+  HOTPLUG_CPUS: null  # Linux CPU list to measure, default every hot-pluggable CPU except the boot CPU0
+  INCLUDE_BOOT_CPU: "0"  # 1 adds the boot CPU0 to the default selection, measured last
   MAX_OFFLINE_MS: null  # fail a CPU whose median offline latency is above this, in ms
   MAX_ONLINE_MS: null  # fail a CPU whose median online latency is above this, in ms
 
@@ -18,5 +19,5 @@ run:
   steps:
     - REPO_PATH=$PWD
     - cd Runner/suites/Kernel/Baseport/CPU_Hotplug_Latency_KPI
-    - ./run.sh ${KPI_SAMPLES:+--samples "${KPI_SAMPLES}"} ${KPI_WARMUP:+--warmup "${KPI_WARMUP}"} ${HOTPLUG_CPUS:+--cpus "${HOTPLUG_CPUS}"} ${MAX_OFFLINE_MS:+--max-offline-ms "${MAX_OFFLINE_MS}"} ${MAX_ONLINE_MS:+--max-online-ms "${MAX_ONLINE_MS}"} || true
+    - ./run.sh ${KPI_SAMPLES:+--samples "${KPI_SAMPLES}"} ${KPI_WARMUP:+--warmup "${KPI_WARMUP}"} ${HOTPLUG_CPUS:+--cpus "${HOTPLUG_CPUS}"} ${INCLUDE_BOOT_CPU:+--include-boot-cpu "${INCLUDE_BOOT_CPU}"} ${MAX_OFFLINE_MS:+--max-offline-ms "${MAX_OFFLINE_MS}"} ${MAX_ONLINE_MS:+--max-online-ms "${MAX_ONLINE_MS}"} || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh CPU_Hotplug_Latency_KPI.res || true

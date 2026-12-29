@@ -1,0 +1,21 @@
+metadata:
+  name: CPUFreq_Governor_Bus_Vote_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Repeat the CPUFreq governor interconnect vote validation ITERATIONS times and check every run passes with stable MemAvailable and process count. Base build, debugfs required."
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  ITERATIONS: "5"
+  SETTLE_MS: "300"
+  MAX_MEM_DROP_KB: "65536"
+  MAX_SUNRECLAIM_KB: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/CPUFreq_Governor_Bus_Vote_Stability
+    - ./run.sh --iterations "${ITERATIONS}" --settle-ms "${SETTLE_MS}" --max-mem-drop-kb "${MAX_MEM_DROP_KB}" ${MAX_SUNRECLAIM_KB:+--max-sunreclaim-kb "${MAX_SUNRECLAIM_KB}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CPUFreq_Governor_Bus_Vote_Stability.res || true

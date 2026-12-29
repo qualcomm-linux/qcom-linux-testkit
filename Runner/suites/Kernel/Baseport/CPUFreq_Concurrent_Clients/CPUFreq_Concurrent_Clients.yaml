@@ -1,0 +1,19 @@
+metadata:
+  name: cpufreq-concurrent-clients
+  format: "Lava-Test Test Definition 1.0"
+  description: "Concurrency of cpufreq clients under CPU load: per policy two competing governor writers, a scaling_max_freq writer and two readers overlap with busy loops. Every write must be accepted, every read must be well formed and in range, and all policies must end with a valid governor and be restored. Base build."
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  DURATION: "10"
+  LOADERS: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/CPUFreq_Concurrent_Clients
+    - ./run.sh --duration "${DURATION}" ${LOADERS:+--loaders "$LOADERS"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CPUFreq_Concurrent_Clients.res

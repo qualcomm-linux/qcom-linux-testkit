@@ -21,7 +21,9 @@ devices register their region under the device name. It then:
   multi-bus SPMI PMIC arbiter does this: it claims each bus's `cnfg`,
   `chnl_owner` and `intr` registers as `c400000.arbiter <name>`;
 - requires the claimed region to lie inside that `reg` entry;
-- requires reading `/proc/iomem` not to fault the kernel.
+- requires reading `/proc/iomem` not to fault the kernel: a fault whose call
+  trace is in the `/proc/iomem` code fails the test, other kernel faults in
+  the window are printed as a warning and saved in `kernel-other-faults.log`.
 
 The kernel names a device after its translated first `reg` address. A device
 whose name does not match the translation, or whose bus cannot be translated

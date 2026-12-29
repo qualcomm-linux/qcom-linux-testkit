@@ -34,9 +34,12 @@ through ctypes:
   bti-kpi                  time indirect calls into guarded and unguarded pages
 
 Trap children install a handler that exits with 16 * signal + si_code, so an
-expected trap leaves no core dump or unhandled-signal kernel report. Workers
-started with --go print "ready" and wait for that file before the measured
-work, so a caller can start them together.
+expected trap leaves no core dump or unhandled-signal kernel report. Checks
+whose instructions must not trap run in such a child too, so a wrong trap is
+reported by name instead of killing the worker. Workers started with --go
+print "ready" and wait for that file before the measured work, so a caller
+can start them together, and --seconds keeps them repeating that work for at
+least that long. The atomic counters are 64-bit.
 
 Errors are printed to stderr with "arm64_hardening_client:" and exit 1. Check
 failures are printed as "FAIL: ..." lines and exit 1.
@@ -48,6 +51,7 @@ import mmap
 import os
 import resource
 import select
+import signal
 import struct
 import sys
 import time
@@ -68,10 +72,10 @@ ROUTINES = {
     ),
     "atomic_ldadd": (
         0xd503245f,  # bti c
-        0x52800024,  # mov w4, #0x1
+        0xd2800024,  # mov x4, #0x1
         0xd2800006,  # mov x6, #0x0
         0xd2800007,  # mov x7, #0x0
-        0xb8e40003,  # ldaddal w4, w3, [x0]
+        0xf8e40003,  # ldaddal x4, x3, [x0]
         0x8b0300c6,  # add x6, x6, x3
         0x9b031c67,  # madd x7, x3, x3, x7
         0xf1000421,  # subs x1, x1, #0x1
@@ -84,16 +88,16 @@ ROUTINES = {
         0xd503245f,  # bti c
         0xd2800006,  # mov x6, #0x0
         0xd2800007,  # mov x7, #0x0
-        0xb9400003,  # ldr w3, [x0]
-        0x11000464,  # add w4, w3, #0x1
-        0x2a0303e5,  # mov w5, w3
-        0x88e5fc04,  # casal w5, w4, [x0]
-        0x6b0300bf,  # cmp w5, w3
-        0x2a0503e3,  # mov w3, w5
+        0xf9400003,  # ldr x3, [x0]
+        0x91000464,  # add x4, x3, #0x1
+        0xaa0303e5,  # mov x5, x3
+        0xc8e5fc04,  # casal x5, x4, [x0]
+        0xeb0300bf,  # cmp x5, x3
+        0xaa0503e3,  # mov x3, x5
         0x54ffff61,  # b.ne .-20
         0x8b0500c6,  # add x6, x6, x5
         0x9b051ca7,  # madd x7, x5, x5, x7
-        0x2a0403e3,  # mov w3, w4
+        0xaa0403e3,  # mov x3, x4
         0xf1000421,  # subs x1, x1, #0x1
         0x54fffec1,  # b.ne .-40
         0xa9001c46,  # stp x6, x7, [x2]
@@ -104,9 +108,9 @@ ROUTINES = {
         0xd503245f,  # bti c
         0xd2800006,  # mov x6, #0x0
         0xd2800007,  # mov x7, #0x0
-        0x885ffc03,  # ldaxr w3, [x0]
-        0x11000464,  # add w4, w3, #0x1
-        0x8805fc04,  # stlxr w5, w4, [x0]
+        0xc85ffc03,  # ldaxr x3, [x0]
+        0x91000464,  # add x4, x3, #0x1
+        0xc805fc04,  # stlxr w5, x4, [x0]
         0x35ffffa5,  # cbnz w5, .-12
         0x8b0300c6,  # add x6, x6, x3
         0x9b031c67,  # madd x7, x3, x3, x7
@@ -287,15 +291,21 @@ ROUTINES = {
         0xd5380620,  # mrs x0, id_aa64isar1_el1
         0xd65f03c0,  # ret
     ),
+    "read_isar2": (
+        0xd503245f,  # bti c
+        0xd5380640,  # mrs x0, id_aa64isar2_el1
+        0xd65f03c0,  # ret
+    ),
 }
 
 # Routine contracts (AAPCS64 arguments x0, x1, x2, result x0):
 #   ret42, nolanding42()                  -> 42, nolanding42 has no landing pad
-#   atomic_ldadd|cas|llsc(addr, n, out)   n increments of the u32 at addr,
+#   atomic_ldadd|cas|llsc(addr, n, out)   n increments of the u64 at addr,
 #                                         out[0] sum and out[1] sum of squares
 #                                         of the values read, -> 0
 #   atomic_futex(addr, n, word)           n FUTEX_WAKE_OP calls whose operation
-#                                         adds 1 to the u32 at addr, -> number
+#                                         adds 1 to the u32 at addr, the low
+#                                         half of the u64 counter, -> number
 #                                         of calls that failed
 #   pac_sign|pac_auth(ptr, mod)           PACIA or AUTIA with the IA key
 #   pac_auth_load(ptr, mod)               AUTIA, then load from the result
@@ -316,8 +326,9 @@ ROUTINES = {
 #   kpi_indirect(n, target)               n BLR calls of target
 #   leaf_bti()                            landing pad and RET
 #   sig_handler(sig, info, ctx)           exit_group(16 * sig + si_code)
-#   read_isar1()                          MRS ID_AA64ISAR1_EL1, emulated by
-#                                         the kernel for EL0
+#   read_isar1(), read_isar2()            MRS ID_AA64ISAR1_EL1 or
+#                                         ID_AA64ISAR2_EL1, emulated by the
+#                                         kernel for EL0
 
 PROT_READ = 0x1
 PROT_WRITE = 0x2
@@ -342,7 +353,9 @@ SLOT_BYTES = 128
 ARRIVE_SLOT = COUNTER_BYTES // SLOT_BYTES - 1
 
 # Exit status of a trap child: 16 * signal + si_code from sig_handler, 0 when
-# the call returned, 3 when the child could not run the call.
+# the call returned (the expected value, when one was given), 3 when the
+# child could not run the call, WRONG_VALUE when it returned another value.
+WRONG_VALUE = 4
 TRAP_NAMES = {
     16 * SIGILL + 1: "SIGILL/ILL_ILLOPC",
     16 * SIGILL + 2: "SIGILL/ILL_ILLOPN",
@@ -458,8 +471,11 @@ def install_trap_handlers(code):
             raise fail_errno("sigaction %d" % sig)
 
 
-def run_trap_child(code, call, cpu):
-    """Run call() in a child on cpu, return its exit status (see TRAP_NAMES)."""
+def run_trap_child(code, call, cpu, expect=None):
+    """Run call() in a child on cpu, return its exit status (see TRAP_NAMES).
+
+    With expect, a call that returns another value exits WRONG_VALUE, so a
+    check whose instructions may trap runs without killing the caller."""
     sys.stdout.flush()
     sys.stderr.flush()
     pid = os.fork()
@@ -469,8 +485,9 @@ def run_trap_child(code, call, cpu):
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
             pin(cpu)
             install_trap_handlers(code)
-            call()
-            status = 0
+            result = call()
+            status = 0 if expect is None or result == expect else WRONG_VALUE
+            sys.stdout.flush()
         except BaseException:  # pylint: disable=broad-except
             status = 3
         os._exit(status)
@@ -485,6 +502,8 @@ def trap_name(status):
         return "returned normally"
     if status == 3:
         return "child setup failed"
+    if status == WRONG_VALUE:
+        return "returned a wrong value"
     if status >= 1000:
         return "killed by signal %d" % (status - 1000)
     return TRAP_NAMES.get(status, "exit status %d" % status)
@@ -516,18 +535,32 @@ def stats(values):
 
 # --------------------------------------------------------------- probe, elf
 
+def pauth_level(isar1, isar2):
+    """Return the address authentication level and the ID register field it
+    came from: the highest of ID_AA64ISAR1_EL1.APA (bits 7:4, QARMA5),
+    ID_AA64ISAR1_EL1.API (bits 11:8, IMPLEMENTATION DEFINED) and
+    ID_AA64ISAR2_EL1.APA3 (bits 15:12, QARMA3). The levels are the same in
+    every field: 1 PAuth, 2 EPAC, 3 PAuth2, 4 FPAC, 5 FPACCOMBINE."""
+    fields = (("ID_AA64ISAR1_EL1.APA", (isar1 >> 4) & 0xF),
+              ("ID_AA64ISAR1_EL1.API", (isar1 >> 8) & 0xF),
+              ("ID_AA64ISAR2_EL1.APA3", (isar2 >> 12) & 0xF))
+    name, level = max(fields, key=lambda item: item[1])
+    return level, (name if level else "none")
+
+
 def cmd_probe(args):
     cap, cap2 = hwcaps()
     level = "unknown"
+    field = "unknown"
     code = Code(args.workdir)
     if code.fn(FN_U64, "ret42")() != 42:
         raise ClientError("the mapped test routine did not return 42")
     if cap & HWCAP_CPUID:
-        isar1 = code.fn(FN_U64, "read_isar1")()
-        level = str(max((isar1 >> 4) & 0xF, (isar1 >> 8) & 0xF))
-    print("hwcap atomics=%d paca=%d pacg=%d bti=%d cpuid=%d pauth_level=%s" % (
+        value, field = pauth_level(code.fn(FN_U64, "read_isar1")(), code.fn(FN_U64, "read_isar2")())
+        level = str(value)
+    print("hwcap atomics=%d paca=%d pacg=%d bti=%d cpuid=%d pauth_level=%s pauth_field=%s" % (
         bool(cap & HWCAP_ATOMICS), bool(cap & HWCAP_PACA), bool(cap & HWCAP_PACG),
-        bool(cap2 & HWCAP2_BTI), bool(cap & HWCAP_CPUID), level))
+        bool(cap2 & HWCAP2_BTI), bool(cap & HWCAP_CPUID), level, field))
     print("native ok")
     return 0
 
@@ -621,6 +654,7 @@ def cmd_atomic_worker(args):
     home = pin(args.cpu)
     go_barrier(args.go, args.go_timeout)
     start = time.monotonic_ns()
+    busy_until = time.monotonic() + args.seconds
     status = 0
     if args.workers:
         # Count this worker as started, then repeat the batch until every
@@ -634,11 +668,14 @@ def cmd_atomic_worker(args):
         if args.op != "futex":
             total = (total + out[0]) & mask
             squares = (squares + out[1]) & mask
-        if not args.workers:
-            break
-        started = struct.unpack_from("<I", area, ARRIVE_SLOT * SLOT_BYTES)[0]
+        started = args.workers
+        if args.workers:
+            started = struct.unpack_from("<Q", area, ARRIVE_SLOT * SLOT_BYTES)[0]
         if started >= args.workers:
-            break
+            # --seconds keeps every worker incrementing for that long.
+            if errors or time.monotonic() >= busy_until:
+                break
+            continue
         if time.monotonic() > deadline:
             print("FAIL: only %d of %d workers started within %ss" % (started, args.workers, args.go_timeout))
             status = 1
@@ -659,33 +696,38 @@ def cmd_atomic_worker(args):
 
 def cmd_atomic_verify(args):
     area, _ = map_counter(args.counter)
-    observed = struct.unpack_from("<I", area, args.slot * SLOT_BYTES)[0]
+    observed = struct.unpack_from("<Q", area, args.slot * SLOT_BYTES)[0]
+    workers = []
+    for log in args.logs:
+        with open(log, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if line.startswith("worker "):
+                    workers.append(dict(item.split("=", 1) for item in line.split()[1:]))
     total = args.expect
     if total is None:
-        total = 0
-        for log in args.logs:
-            with open(log, "r", encoding="utf-8", errors="replace") as handle:
-                for line in handle:
-                    if line.startswith("worker "):
-                        total += int(dict(item.split("=", 1) for item in line.split()[1:])["iterations"])
+        total = sum(int(fields["iterations"]) for fields in workers)
     status = 0
     print("counter observed=%d expected=%d" % (observed, total))
-    if observed != total:
+    if any(fields.get("op") == "futex" for fields in workers):
+        # FUTEX_WAKE_OP adds to the low 32-bit futex word without a carry
+        # into the high half, so only the low 32 bits are exact.
+        if observed & 0xFFFFFFFF != total & 0xFFFFFFFF:
+            print("FAIL: the low 32 bits of the counter are %d after %d increments (%d modulo 2^32), increments were lost or duplicated" % (
+                observed & 0xFFFFFFFF, total, total & 0xFFFFFFFF))
+            status = 1
+        else:
+            print("counter exact modulo 2^32: FUTEX_WAKE_OP adds to the low 32-bit word of the counter")
+    elif observed != total:
         print("FAIL: the counter is %d after %d increments, %d increments were lost or duplicated" % (
             observed, total, total - observed))
         status = 1
     sums = [0, 0]
     readers = 0
-    for log in args.logs:
-        with open(log, "r", encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                if not line.startswith("worker "):
-                    continue
-                fields = dict(item.split("=", 1) for item in line.split()[1:])
-                if fields.get("op") in READ_OPS:
-                    readers += 1
-                    sums[0] += int(fields["sum"])
-                    sums[1] += int(fields["sumsq"])
+    for fields in workers:
+        if fields.get("op") in READ_OPS:
+            readers += 1
+            sums[0] += int(fields["sum"])
+            sums[1] += int(fields["sumsq"])
     if readers and readers == len(args.logs):
         mask = (1 << 64) - 1
         want_sum = (total * (total - 1) // 2) & mask
@@ -700,6 +742,9 @@ def cmd_atomic_verify(args):
         print("fetched values not checked: FUTEX_WAKE_OP increments do not return the value they read")
     del area
     return status
+
+
+KPI_READY_SECONDS = 60
 
 
 def cmd_atomic_kpi(args):
@@ -755,7 +800,7 @@ def cmd_atomic_kpi(args):
         os.close(go_r)
         os.close(res_w)
         got = b""
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + KPI_READY_SECONDS
         while len(got) < args.workers and time.monotonic() < deadline:
             readable, _, _ = select.select([ready_r], [], [], 1.0)
             if readable:
@@ -763,9 +808,20 @@ def cmd_atomic_kpi(args):
                 if not chunk:
                     break
                 got += chunk
-        os.close(go_w)
         if got != b"r" * args.workers:
-            print("FAIL: only %d of %d KPI workers became ready in sample %d" % (got.count(b"r"), args.workers, sample))
+            # Stop the workers before the release, so none of them runs a
+            # sample that is not contended as requested.
+            print("FAIL: only %d of %d KPI workers became ready within %ds in sample %d" % (
+                got.count(b"r"), args.workers, KPI_READY_SECONDS, sample), flush=True)
+            for pid in pids:
+                os.kill(pid, signal.SIGKILL)
+            for pid in pids:
+                os.waitpid(pid, 0)
+            for fd in (go_w, ready_r, res_r):
+                os.close(fd)
+            status = 1
+            break
+        os.close(go_w)
         elapsed = {}
         blob = b""
         while True:
@@ -788,10 +844,10 @@ def cmd_atomic_kpi(args):
             status = 1
             break
         if private:
-            counts = [struct.unpack_from("<I", area, i * SLOT_BYTES)[0] for i in range(args.workers)]
+            counts = [struct.unpack_from("<Q", area, i * SLOT_BYTES)[0] for i in range(args.workers)]
             expect = [args.iterations] * args.workers
         else:
-            counts = [struct.unpack_from("<I", area, 0)[0]]
+            counts = [struct.unpack_from("<Q", area, 0)[0]]
             expect = [args.iterations * args.workers]
         if counts != expect:
             print("FAIL: sample %d counted %s, expected %s" % (sample, counts, expect))
@@ -824,6 +880,26 @@ def pac_vectors(sign, generic):
             [generic(p, m) for p, m in zip(PAC_PTRS, PAC_MODS)])
 
 
+class Failures(list):
+    """Check failures, each printed as a FAIL line as soon as it is found, so
+    the reason reaches the log even if a later step kills the worker. Only
+    the first FAIL_LINES are printed."""
+
+    def add(self, text):
+        self.append(text)
+        if len(self) <= FAIL_LINES:
+            print("FAIL: " + text, flush=True)
+        elif len(self) == FAIL_LINES + 1:
+            print("FAIL: further failures are counted but not printed", flush=True)
+
+    def summary(self):
+        if len(self) > FAIL_LINES:
+            print("FAIL: %d failures in total, the first %d are printed above" % (len(self), FAIL_LINES))
+
+
+FAIL_LINES = 20
+
+
 def cmd_pac_worker(args):
     cap, _ = hwcaps()
     if not cap & HWCAP_PACA:
@@ -838,30 +914,49 @@ def cmd_pac_worker(args):
     home = pin(args.cpu)
     go_barrier(args.go, args.go_timeout)
     start = time.monotonic_ns()
-    fails = []
+    busy_until = time.monotonic() + args.seconds
+    fails = Failures()
     signed, gen = pac_vectors(sign, generic)
+
+    def auth_mismatches():
+        """AUTIA the signed pointers, print and count the wrong results."""
+        bad = 0
+        for s, p, m in zip(signed, PAC_PTRS, PAC_MODS):
+            got = auth(s, m)
+            if got != p:
+                bad += 1
+                print("auth-mismatch cpu=%d signed=0x%x modifier=0x%x got=0x%x want=0x%x" % (
+                    LIBC.sched_getcpu(), s, m, got, p))
+        return bad
+
+    # AUTIA traps on FPAC CPUs when the keys are wrong, so every AUT check
+    # that must succeed runs in a child and a trap becomes a named status.
     if all(s == p for s, p in zip(signed, PAC_PTRS)):
-        fails.append("PACIA returned all 8 pointers unchanged on CPU%d, the kernel did not enable the IA key for this task" % home)
-    for s, p, m in zip(signed, PAC_PTRS, PAC_MODS):
-        if auth(s, m) != p:
-            fails.append("AUTIA of 0x%x signed with modifier 0x%x on CPU%d gave 0x%x, not 0x%x" % (s, m, home, auth(s, m), p))
+        fails.add("PACIA returned all 8 pointers unchanged on CPU%d, the kernel did not enable the IA key for this task" % home)
+    status = run_trap_child(code, auth_mismatches, home, expect=0)
+    if status != 0:
+        fails.add("AUTIA of the 8 pointers signed on CPU%d did not return them on CPU%d: %s" % (home, home, trap_name(status)))
+    for s, p in zip(signed, PAC_PTRS):
         if strip(s) != p:
-            fails.append("XPACI of 0x%x gave 0x%x, not 0x%x" % (s, strip(s), p))
-    visited = 0
-    for _ in range(args.passes):
+            fails.add("XPACI of 0x%x gave 0x%x, not 0x%x" % (s, strip(s), p))
+    visited = passes = 0
+    # --seconds keeps the migrations going for that long, until a failure.
+    while passes < args.passes or (not fails and time.monotonic() < busy_until):
+        passes += 1
         for cpu in cpus:
             now = pin(cpu)
             if now != cpu:
-                fails.append("migration to CPU%d ran on CPU%d" % (cpu, now))
+                fails.add("migration to CPU%d ran on CPU%d" % (cpu, now))
                 continue
             visited += 1
             again, gen_again = pac_vectors(sign, generic)
             if again != signed:
-                fails.append("the IA signatures on CPU%d differ from CPU%d, the task's keys are not restored on every CPU" % (cpu, home))
+                fails.add("the IA signatures on CPU%d differ from CPU%d, the task's keys are not restored on every CPU" % (cpu, home))
             if gen_again != gen:
-                fails.append("the PACGA results on CPU%d differ from CPU%d" % (cpu, home))
-            if any(auth(s, m) != p for s, p, m in zip(signed, PAC_PTRS, PAC_MODS)):
-                fails.append("AUTIA of a pointer signed on CPU%d failed on CPU%d" % (home, cpu))
+                fails.add("the PACGA results on CPU%d differ from CPU%d" % (cpu, home))
+            status = run_trap_child(code, auth_mismatches, cpu, expect=0)
+            if status != 0:
+                fails.add("AUTIA of the pointers signed on CPU%d failed on CPU%d: %s" % (home, cpu, trap_name(status)))
     pin(home)
 
     # Fork inheritance and key reset, in a child that never returns through
@@ -883,39 +978,44 @@ def cmd_pac_worker(args):
     before = list(struct.unpack_from("<8Q", shared, 64))
     prctl_rc = struct.unpack_from("<q", shared, 128)[0]
     if not os.WIFEXITED(wstatus) or os.WEXITSTATUS(wstatus) != 0:
-        fails.append("the key reset child did not exit cleanly (wait status 0x%x)" % wstatus)
+        fails.add("the key reset child did not exit cleanly (wait status 0x%x)" % wstatus)
     elif before != signed:
-        fails.append("a forked child signs differently from its parent, fork did not inherit the keys")
+        fails.add("a forked child signs differently from its parent, fork did not inherit the keys")
     elif prctl_rc != 0:
-        fails.append("prctl(PR_PAC_RESET_KEYS) failed with %d" % prctl_rc)
+        fails.add("prctl(PR_PAC_RESET_KEYS) failed with %d" % prctl_rc)
     elif after == before:
-        fails.append("the signatures did not change after prctl(PR_PAC_RESET_KEYS)")
+        fails.add("the signatures did not change after prctl(PR_PAC_RESET_KEYS)")
     del shared
 
     # Authentication failures must trap.
     buf = U64(0x5A5A5A5A)
     target = ctypes.addressof(buf)
     good = sign(target, 0x77)
-    if auth_load(good, 0x77) != 0x5A5A5A5A:
-        fails.append("loading through a correctly signed pointer failed")
-    wrong = next(m for m in range(0x78, 0x78 + 4096) if sign(target, m) != good)
-    forged = run_trap_child(code, lambda: auth_load(good, wrong), home)
-    if forged not in (16 * SIGILL + 2, 16 * SIGSEGV + 1, 16 * SIGSEGV + 2):
-        fails.append("a load through a pointer authenticated with the wrong modifier did not trap on CPU%d: %s" % (home, trap_name(forged)))
-    if code.fn(FN_U64, "pac_ret_ok")() != 1:
-        fails.append("a pac-ret function did not return")
+    status = run_trap_child(code, lambda: auth_load(good, 0x77), home, expect=0x5A5A5A5A)
+    if status != 0:
+        fails.add("loading through a correctly signed pointer failed on CPU%d: %s" % (home, trap_name(status)))
+    forged = ret = None
+    wrong = next((m for m in range(0x78, 0x78 + 4096) if sign(target, m) != good), None)
+    if wrong is None:
+        fails.add("PACIA gave the same signature for modifiers 0x77 to 0x%x on CPU%d, no forged pointer can be built" % (0x78 + 4095, home))
+    else:
+        forged = run_trap_child(code, lambda: auth_load(good, wrong), home)
+        if forged not in (16 * SIGILL + 2, 16 * SIGSEGV + 1, 16 * SIGSEGV + 2):
+            fails.add("a load through a pointer authenticated with the wrong modifier did not trap on CPU%d: %s" % (home, trap_name(forged)))
+    status = run_trap_child(code, code.fn(FN_U64, "pac_ret_ok"), home, expect=1)
+    if status != 0:
+        fails.add("a pac-ret function did not return on CPU%d: %s" % (home, trap_name(status)))
     ret = run_trap_child(code, code.fn(FN_U64, "pac_ret_corrupt"), home)
     if ret not in (16 * SIGILL + 2, 16 * SIGSEGV + 1, 16 * SIGSEGV + 2):
-        fails.append("a return through a corrupted signed return address did not trap on CPU%d: %s" % (home, trap_name(ret)))
+        fails.add("a return through a corrupted signed return address did not trap on CPU%d: %s" % (home, trap_name(ret)))
 
     print("span start_ns=%d end_ns=%d" % (start, time.monotonic_ns()))
     print("keys cpu=%d %s" % (home, "".join("%016x" % v for v in signed + gen)))
-    for line in fails:
-        print("FAIL: " + line)
     if fails:
+        fails.summary()
         return 1
-    print("result ok cpu=%d cpus=%d visits=%d forged_pointer=%s corrupted_return=%s" % (
-        home, len(cpus), visited, trap_name(forged), trap_name(ret)))
+    print("result ok cpu=%d cpus=%d passes=%d visits=%d forged_pointer=%s corrupted_return=%s" % (
+        home, len(cpus), passes, visited, trap_name(forged), trap_name(ret)))
     return 0
 
 
@@ -978,38 +1078,44 @@ def cmd_bti_worker(args):
     home = pin(args.cpu)
     go_barrier(args.go, args.go_timeout)
     start = time.monotonic_ns()
-    fails = []
+    busy_until = time.monotonic() + args.seconds
+    fails = Failures()
     if "bt" not in smaps_flags(code.guarded):
-        fails.append("the PROT_BTI mapping at 0x%x has no bt VmFlag" % code.guarded)
+        fails.add("the PROT_BTI mapping at 0x%x has no bt VmFlag" % code.guarded)
     if "bt" in smaps_flags(code.base):
-        fails.append("the mapping at 0x%x without PROT_BTI has the bt VmFlag" % code.base)
-    if code.fn(FN_U64, "nolanding42")() != 42:
-        fails.append("the routine without a landing pad failed in an unguarded mapping")
+        fails.add("the mapping at 0x%x without PROT_BTI has the bt VmFlag" % code.base)
+    # Calls that must not trap run in a child too, so a wrong trap becomes a
+    # named status instead of killing this worker.
+    status = run_trap_child(code, code.fn(FN_U64, "nolanding42"), home, expect=42)
+    if status != 0:
+        fails.add("the routine without a landing pad failed in an unguarded mapping on CPU%d: %s" % (home, trap_name(status)))
     landing = code.fn(FN_U64, "ret42", guarded=True)
     bad = code.fn(FN_U64, "nolanding42", guarded=True)
     traps = {}
-    visited = 0
-    for _ in range(args.passes):
+    visited = passes = 0
+    # --seconds keeps the migrations going for that long, until a failure.
+    while passes < args.passes or (not fails and time.monotonic() < busy_until):
+        passes += 1
         for cpu in cpus:
             now = pin(cpu)
             if now != cpu:
-                fails.append("migration to CPU%d ran on CPU%d" % (cpu, now))
+                fails.add("migration to CPU%d ran on CPU%d" % (cpu, now))
                 continue
             visited += 1
-            if landing() != 42:
-                fails.append("an indirect call to a BTI landing pad in a guarded page failed on CPU%d" % cpu)
+            status = run_trap_child(code, landing, cpu, expect=42)
+            if status != 0:
+                fails.add("an indirect call to a BTI landing pad in a guarded page failed on CPU%d: %s" % (cpu, trap_name(status)))
             status = run_trap_child(code, bad, cpu)
             traps[trap_name(status)] = traps.get(trap_name(status), 0) + 1
             if status != 16 * SIGILL + 1:
-                fails.append("an indirect call to a non-landing-pad instruction in a guarded page did not trap with SIGILL/ILL_ILLOPC on CPU%d: %s" % (cpu, trap_name(status)))
+                fails.add("an indirect call to a non-landing-pad instruction in a guarded page did not trap with SIGILL/ILL_ILLOPC on CPU%d: %s" % (cpu, trap_name(status)))
     pin(home)
     print("span start_ns=%d end_ns=%d" % (start, time.monotonic_ns()))
-    for line in fails:
-        print("FAIL: " + line)
     if fails:
+        fails.summary()
         return 1
-    print("result ok cpu=%d cpus=%d visits=%d traps=%s" % (
-        home, len(cpus), visited, ",".join("%s:%d" % item for item in sorted(traps.items()))))
+    print("result ok cpu=%d cpus=%d passes=%d visits=%d traps=%s" % (
+        home, len(cpus), passes, visited, ",".join("%s:%d" % item for item in sorted(traps.items()))))
     return 0
 
 
@@ -1058,6 +1164,8 @@ def main():
         cmd.add_argument("--cpu", type=int, help="CPU to run on")
         cmd.add_argument("--go", help="start file to wait for after printing ready")
         cmd.add_argument("--go-timeout", type=float, default=120.0)
+        cmd.add_argument("--seconds", type=float, default=0.0,
+                         help="keep repeating the measured work for at least this long after the start")
 
     add("probe", cmd_probe)
     cmd = add("elfnote", cmd_elfnote, workdir=False)

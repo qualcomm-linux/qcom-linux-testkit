@@ -1,0 +1,18 @@
+metadata:
+  name: ETM-Config-Interface
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of the etm4x sysfs configuration ABI of every CPU trace source: addr_idx bounds against nr_addr_cmp, rejection of non-hexadecimal input, masked exception-level fields and reset restoring defaults. Attributes are restored afterwards. Debug build required."
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  SOURCE: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/ETM-Config-Interface
+    - ./run.sh ${SOURCE:+--source "${SOURCE}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ETM-Config-Interface.res || true

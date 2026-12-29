@@ -1,7 +1,7 @@
 metadata:
   name: Multi_Core_Boot_KPI
   format: "Lava-Test Test Definition 1.0"
-  description: "Measure secondary CPU bring-up time at boot from kernel log timestamps, with optional maximum thresholds"
+  description: "Measure secondary CPU bring-up time at boot from kernel printk timestamps, with optional maximum thresholds"
   os:
     - linux
   scope:

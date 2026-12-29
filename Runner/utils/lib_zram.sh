@@ -255,14 +255,56 @@ zram_stop_test_users() {
     return 0
 }
 
-# zram_scan_kernel_faults <kernel-log> <output-file>
-# Write zram and zsmalloc messages and kernel fault reports from a kernel log
-# window to <output-file>, leaving out routine device add, remove, capacity
-# and swap enable lines. Fault keywords are matched case-sensitively, so
-# "debug:" does not match "BUG:". Returns 0 when such lines were found.
+# zram_scan_kernel_faults <kernel-log> <output-file> [other-faults-file]
+# Save to <output-file> the kernel messages that report a fault in the zram,
+# swap or bio submission path during a test window:
+# - the BUG/WARNING/Oops blocks whose header or stack names zram, zsmalloc,
+#   zcomp, mm/swapfile.c, mm/page_io.c, the swap entry, swap-in and swapoff
+#   functions, or submit_bio, bio_endio and blk-core (kernel_log_filter_faults);
+# - the swap I/O and swap entry errors of mm/page_io.c and mm/swapfile.c:
+#   "Write-error on swap-device", "Read-error on swap-device", "Write error
+#   <N> on dio swapfile" and "Bad swap file/offset entry";
+# - every other zram and zsmalloc line, except the routine device add,
+#   remove, capacity change and "Adding <N>k swap" lines, "Modules linked
+#   in:" lists and systemd unit messages about the system zram swap;
+# - crash, oops, panic, hung task and lockup reports of any task.
+# At v7.4 a WARN header ends with ", CPU#<n>: <comm>/<pid>"
+# (kernel/panic.c __warn), so the header and stack are attributed without
+# that suffix. A task name such as swapper/0 or kswapd0 does not blame zram.
+# The saved lines are the original ones.
+# Other WARNING headers, for example a softirq driver warning, a shrinker
+# warning from kswapd or a blk-mq storage driver warning, go to
+# [other-faults-file] so the caller can report them without blaming zram.
+# Messages are matched case-sensitively, so "debug:" does not match "BUG:".
+# Returns 0 when <output-file> is not empty, 1 when the log is clean.
 zram_scan_kernel_faults() {
-    grep -E 'zram|zsmalloc|BUG:|Oops|Unable to handle kernel|hung_task|blocked for more than' "$1" 2>/dev/null |
-        grep -Ev 'zram[0-9]*: detected capacity change|Adding [0-9]+k swap|zram: Added device|zram: Removed device' >"$2"
+    zskf_stack='zram|zsmalloc|zs_(malloc|free|map|unmap|compact|obj)|zcomp|mm/swapfile\.c|mm/page_io\.c|swap_(read|write|entry|entries|free|range|cluster|put|dup|alloc|cache)|__swap_|swapin|swapoff|folio_alloc_swap|submit_bio|bio_endio|blk-core'
+    awk '{ l = $0; if (index(l, "WARNING:")) sub(/, CPU#[0-9]+: .*$/, "", l); print l }' "$1" >"$2.attr" 2>/dev/null
+    kernel_log_filter_faults "$2.attr" "$zskf_stack" >"$2.blocks" 2>/dev/null || true
+    # Restore the original header lines of the attributed blocks.
+    awk -v src="$1" '
+        FILENAME == src {
+            l = $0
+            if (index(l, "WARNING:")) sub(/, CPU#[0-9]+: .*$/, "", l)
+            if (!(l in raw)) raw[l] = $0
+            next
+        }
+        { print (($0 in raw) ? raw[$0] : $0) }
+    ' "$1" "$2.blocks" >"$2.lines" 2>/dev/null
+    grep -E 'zram|zsmalloc|Write-error on swap-device|Read-error on swap-device|Write error -?[0-9]+ on dio swapfile|Bad swap (file|offset) entry|BUG:|Oops|Unable to handle kernel|Kernel panic|kernel BUG at|Internal error:|hung_task|blocked for more than|soft lockup|hard LOCKUP' \
+        "$1" 2>/dev/null |
+        grep -Ev 'zram[0-9]*: detected capacity change|Adding [0-9]+k swap|zram: Added device|zram: Removed device|systemd\[[0-9]+\]: |Modules linked in:' >>"$2.lines"
+    # Fault blocks come first and stay whole. A zram frame or message they
+    # already hold is not listed again.
+    awk '!seen[$0]++' "$2.lines" >"$2" 2>/dev/null
+    rm -f "$2.attr" "$2.blocks" "$2.lines"
+    if [ -n "${3:-}" ]; then
+        awk -v listed="$2" '
+            FILENAME == listed { seen[$0] = 1; next }
+            /WARNING:/ && !($0 in seen)
+        ' "$2" "$1" >"$3" 2>/dev/null || true
+    fi
+    [ -s "$2" ]
 }
 
 # zram_release_owned

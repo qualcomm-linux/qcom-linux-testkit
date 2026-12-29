@@ -1,0 +1,32 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+metadata:
+  name: Strace_Smoke
+  format: "Lava-Test Test Definition 1.0"
+  description: "Smoke check that strace is installed, reports its version and usage, and traces a trivial program to a log with an execve record. Base build (strace ships in packagegroup-qcom-utilities-debug-utils, part of qcom-console-image)."
+  maintainer:
+    - "Qualcomm Linux Testkit"
+  os:
+    - linux
+  scope:
+    - smoke
+  level: smoke
+  area: System
+  requirements:
+    - PR77283
+
+params:
+  REQUIRE_STRACE: "true"  # fail instead of skip when strace is absent
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/Strace_Smoke"
+    - rm -f Strace_Smoke.res
+    - chmod +x ./run.sh
+    - ./run.sh --require-strace "${REQUIRE_STRACE}" || true
+    - grep -Eq '^Strace_Smoke (PASS|FAIL|SKIP)$' Strace_Smoke.res
+    - cat Strace_Smoke.res
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" Strace_Smoke.res --strict --expected-testcase-id Strace_Smoke'
+    - if grep -Eq '^Strace_Smoke FAIL$' Strace_Smoke.res; then lava-test-raise 'Strace_Smoke failed'; fi

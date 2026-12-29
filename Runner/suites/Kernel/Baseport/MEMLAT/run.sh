@@ -37,13 +37,14 @@ fi
 #   and opp-peak-kBps, where each CPUFreq policy CPU votes the bandwidth of
 #   its current OPP on its DDR and L3 paths (interconnect_summary "cpuN" rows).
 # The idle baseline is taken with every CPUFreq policy capped at
-# cpuinfo_min_freq, the cap is lifted for the load window, and the votes must
-# rise above that baseline.
+# cpuinfo_min_freq, the cap is lifted for the load window, and the load median
+# of every vote must rise above that baseline's range (keyed_samples_rise).
+# Each memlat bus gets its own result.
 
 TESTNAME="MEMLAT"
 RES_FILE="$SCRIPT_DIR/$TESTNAME.res"
 LOAD_SECONDS=10
-BASELINE_SAMPLES=3
+BASELINE_SAMPLES=15
 CAP_STATE=""
 
 usage() {
@@ -85,14 +86,19 @@ cleanup() {
 
 # sample_votes <phase>
 # Appends "<phase> <key> <value>" lines for the selected memory votes: the
-# cur_freq (Hz or level) of every memlat devfreq device, or the peak kBps of
-# every "cpuN" request row as "cpuN@<node>".
+# cur_freq (Hz or level) of every memlat devfreq device, with the
+# scaling_cur_freq of every CPUFreq policy as "cpufreq:<policy>", or the peak
+# kBps of every "cpuN" request row as "cpuN@<node>".
 # shellcheck disable=SC2317
 sample_votes() {
     if [ "$mode" = devfreq ]; then
         for sv_dev in $memlat_devices; do
             sv_freq=$(read_first_line "$sv_dev/cur_freq")
             is_unsigned_number "$sv_freq" && printf '%s %s %s\n' "$1" "${sv_dev##*/}" "$sv_freq" >>"$samples_file"
+        done
+        for sv_policy in /sys/devices/system/cpu/cpufreq/policy[0-9]*; do
+            sv_freq=$(read_first_line "$sv_policy/scaling_cur_freq")
+            is_unsigned_number "$sv_freq" && printf '%s cpufreq:%s %s\n' "$1" "${sv_policy##*/}" "$sv_freq" >>"$samples_file"
         done
         return 0
     fi
@@ -163,10 +169,6 @@ fi
 log_info "[MEMLAT] machine=$machine memlat_devfreq='${memlat_devices% }' scmi_vendor_protocol=${scmi_vendor:-none} dt_cpu_interconnects='${dt_cpu_icc:-none}' icc_cpu_consumers='${cpu_consumers:-none}'"
 
 memlat_config=$(kernel_config_value CONFIG_SCMI_QCOM_MEMLAT_DEVFREQ 2>/dev/null || printf '%s\n' "CONFIG_SCMI_QCOM_MEMLAT_DEVFREQ unknown")
-memlat_count=0
-for dev in $memlat_devices; do
-    memlat_count=$((memlat_count + 1))
-done
 
 mode=""
 if [ -n "$memlat_devices" ]; then
@@ -253,59 +255,119 @@ if ! memory_load_workers_stop; then
     test_result_record FAIL "$MEMORY_LOAD_FAILED of $workers memory load worker(s) failed, so the load did not run as intended: $(tail -q -n 1 "$OUT_DIR"/memory-load-*.log 2>/dev/null | sort -u | head -n 2 | tr '\n' ' ')"
 fi
 
-baseline_ranges=$(keyed_samples_range "$samples_file" baseline || true)
-load_ranges=$(keyed_samples_range "$samples_file" load || true)
-if [ -z "$baseline_ranges" ] || [ -z "$load_ranges" ]; then
-    test_result_finish FAIL "$TESTNAME FAIL: no $mode vote was sampled (baseline '$(printf '%s' "$baseline_ranges" | head -n 1)', load '$(printf '%s' "$load_ranges" | head -n 1)'), see $samples_file and $summary_log"
+if ! grep -q '^load ' "$samples_file" || ! grep -q '^baseline ' "$samples_file"; then
+    test_result_finish FAIL "$TESTNAME FAIL: no $mode vote was sampled in both the baseline and the load window, see $samples_file and $summary_log"
 fi
 baseline_note="idle baseline"
 [ "$capped" -eq 1 ] && baseline_note="baseline at cpuinfo_min_freq"
 
+# One result per memlat bus: each must rise on its own, keyed_samples_rise
+# compares its load median with its idle range and its top frequency.
 if [ "$mode" = devfreq ]; then
-    rose=""
-    stuck=""
-    at_top=0
+    # First pass: the verdict of every bus, so that a flat bus can be judged
+    # against the buses that rose in the same run.
+    rise_file="$OUT_DIR/memlat_rise.txt"
+    : >"$rise_file"
     for dev in $memlat_devices; do
         name=${dev##*/}
-        base=$(printf '%s\n' "$baseline_ranges" | awk -v k="$name" '$1 == k { print $2, $3 }')
-        load=$(printf '%s\n' "$load_ranges" | awk -v k="$name" '$1 == k { print $3 }')
         top=$(devfreq_max_available_freq "$dev" 2>/dev/null || printf '%s\n' -)
-        if [ -z "$base" ] || [ -z "$load" ]; then
-            stuck="$stuck $name(cur_freq unreadable)"
-            continue
-        fi
-        note="$name ${base% *}-${base#* } -> max $load (top $top)"
-        if [ "$load" -gt "${base% *}" ]; then
-            rose="$rose; $note"
-        elif [ "$top" != "-" ] && [ "${base% *}" -ge "$top" ]; then
-            at_top=$((at_top + 1))
-            stuck="$stuck; $note at top"
-        else
-            stuck="$stuck; $note"
+        rise=$(keyed_samples_rise "$samples_file" baseline load "$name" "$top") || rise=unsampled
+        printf '%s %s %s\n' "$dev" "$top" "$rise" >>"$rise_file"
+    done
+    rose_buses=$(awk '$3 == "raised" { n = $1; sub(/.*\//, "", n); printf "%s%s", sep, n; sep = " " }' "$rise_file")
+    # The scaling_cur_freq median and maximum of each CPUFreq policy under
+    # the load. A policy counts as at cpuinfo_max_freq by its load median, the
+    # statistic the bus verdicts use, so one sample at the maximum is not
+    # evidence that a frequency threshold held.
+    cpu_peak=""
+    cpu_at_max=0
+    for policy in /sys/devices/system/cpu/cpufreq/policy[0-9]*; do
+        pmax=$(read_first_line "$policy/cpuinfo_max_freq")
+        prise=$(keyed_samples_rise "$samples_file" baseline load "cpufreq:${policy##*/}") || continue
+        # shellcheck disable=SC2086 # One word per field of the verdict line.
+        set -- $prise
+        cpu_peak="$cpu_peak ${policy##*/}=$7/$8/${pmax:-?}"
+        if is_unsigned_number "$pmax" && [ "$7" -ge "$pmax" ]; then
+            cpu_at_max=1
         fi
     done
-    [ -z "$stuck" ] || log_info "memlat buses that did not rise:${stuck#;}"
-    if [ -n "$rose" ]; then
-        test_result_record PASS "memlat raised the memory frequency under $MEMORY_LOAD_TOOL load from the $baseline_note:${rose#;}"
-    elif [ "$at_top" -gt 0 ] && [ "$at_top" -eq "$memlat_count" ]; then
-        test_result_record SKIP "every memlat bus was already at its top frequency, so none could rise:${stuck#;}"
-    else
-        test_result_record FAIL "no memlat bus raised its frequency under $MEMORY_LOAD_TOOL load from the $baseline_note:${stuck#;}; check trans_stat under /sys/class/devfreq and dmesg for scmi-qcom-devfreq-memlat errors"
-    fi
+    cpu_peak="load median/max/cpuinfo_max_freq kHz:${cpu_peak:- none sampled}"
+    # The ddr bus holding its top for most of the load (load median at the
+    # top), from an idle median below it. Each SCMI memlat monitor raises its
+    # top ddr level at the same CPU frequency threshold as its ddr-qos boost
+    # level, with a stricter memory-boundness ceiling, so this shows that the
+    # boost condition held.
+    ddr_top_note=$(awk '{ n = $1; sub(/.*\//, "", n) } n == "ddr" && $3 != "at-top" && $3 != "unsampled" && $2 ~ /^[0-9]+$/ && $9 + 0 >= $2 + 0 { print "ddr held its top " $2 " (load median) under the load" }' "$rise_file")
+    case "$MEMORY_LOAD_TOOL" in
+        lat_mem_rd*) latency_load=1 ;;
+        *) latency_load=0 ;;
+    esac
+    while read -r dev top rise; do
+        name=${dev##*/}
+        if [ "$rise" = unsampled ]; then
+            test_result_record FAIL "memlat bus $name: cur_freq was not readable in both windows, see $samples_file"
+            continue
+        fi
+        # shellcheck disable=SC2086 # One word per field of the verdict line.
+        set -- $rise
+        detail="$name under $MEMORY_LOAD_TOOL load from the $baseline_note: idle median/p90/max $3/$4/$5 over $2 samples, load median/max $7/$8 over $6 samples, top $top"
+        case "$1" in
+            raised)
+                test_result_record PASS "memlat raised the frequency of $detail"
+                continue
+                ;;
+        esac
+        levels=$(read_first_line "$dev/available_frequencies" | wc -w | tr -d ' ')
+        if [ "$1" = at-top ]; then
+            # The memlat maps tie each memory level to the CPU frequency, so
+            # with every CPUFreq policy at cpuinfo_min_freq a bus at its top
+            # is a stuck vote. Without the cap the CPUs may have voted it up.
+            if [ "$capped" -eq 1 ] && [ "${levels:-0}" -ge 2 ]; then
+                test_result_record FAIL "memlat bus $name stayed at its top $top with every CPUFreq policy capped at cpuinfo_min_freq, so its vote does not follow the CPUs: $detail; check trans_stat under /sys/class/devfreq/$name and the CPUCP memlat firmware"
+            else
+                why="the baseline could not be taken with CPUFreq capped at cpuinfo_min_freq"
+                [ "$capped" -eq 0 ] || why="it lists ${levels:-0} available frequency"
+                test_result_record SKIP "memlat bus was already at its top frequency while idle and $why, so it could not rise: $detail"
+            fi
+            continue
+        fi
+        others=$(printf '%s\n' "$rose_buses" | tr ' ' '\n' | grep -Fvx "$name" | tr '\n' ' ' | sed 's/ $//')
+        if [ "$levels" -eq 2 ] && [ "$cpu_at_max" -eq 0 ] && [ -z "$ddr_top_note" ]; then
+            # A two-level bus (such as ddr-qos, levels 1 and 100) is a boost
+            # vote that the firmware raises only above a per-monitor CPU
+            # frequency threshold, which the kernel does not expose. Neither
+            # a policy load median at cpuinfo_max_freq nor the ddr bus load
+            # median at its top shows that the threshold was crossed.
+            test_result_record SKIP "memlat boost bus $name did not leave its base level, but neither a CPUFreq policy had its load median at its cpuinfo_max_freq ($cpu_peak) nor did the ddr bus hold its top (load median) under the load, so its per-monitor CPU frequency threshold may not have been crossed: $detail"
+        else
+            evidence="$cpu_peak"
+            if [ "$latency_load" -eq 0 ]; then
+                # memlat follows memory-latency-bound samples. A streaming
+                # bw_mem or dd load stalls on memory as well, so a bus that
+                # ignores it is still a failure, named with its load.
+                evidence="load was $MEMORY_LOAD_TOOL, the bandwidth fallback because lat_mem_rd is not in the image; $evidence"
+            fi
+            if [ -n "$ddr_top_note" ] && [ "$levels" -eq 2 ]; then
+                evidence="$ddr_top_note; $evidence"
+            fi
+            if [ -n "$others" ]; then
+                evidence="other memlat bus(es) that rose: $others; $evidence"
+            fi
+            test_result_record FAIL "memlat did not raise the median frequency of $detail ($evidence); check trans_stat under /sys/class/devfreq/$name and dmesg for scmi-qcom-devfreq-memlat errors"
+        fi
+    done <"$rise_file"
 else
     for consumer in $(printf '%s\n' "$cpu_consumers" | tr '|' ' '); do
         policy=$(readlink -f "/sys/devices/system/cpu/$consumer/cpufreq" 2>/dev/null || true)
-        rows=$(printf '%s\n%s\n' "$baseline_ranges" "$load_ranges" | awk -v c="$consumer@" 'index($1, c) == 1 { print $1 }' | sort -u)
+        rows=$(awk -v c="$consumer@" 'index($2, c) == 1 { print $2 }' "$samples_file" | sort -u)
         rose=""
         stuck=""
         for key in $rows; do
-            base=$(printf '%s\n' "$baseline_ranges" | awk -v k="$key" '$1 == k { print $2, $3 }')
-            load=$(printf '%s\n' "$load_ranges" | awk -v k="$key" '$1 == k { print $3 }')
-            if [ -z "$base" ] || [ -z "$load" ]; then
-                continue
-            fi
-            note="${key#*@} ${base% *}-${base#* } -> max $load kBps"
-            if [ "$load" -gt "${base% *}" ]; then
+            rise=$(keyed_samples_rise "$samples_file" baseline load "$key") || continue
+            # shellcheck disable=SC2086 # One word per field of the verdict line.
+            set -- $rise
+            note="${key#*@} idle median/max $3/$5 -> load median/max $7/$8 kBps"
+            if [ "$1" = raised ]; then
                 rose="$rose; $note"
             else
                 stuck="$stuck; $note"

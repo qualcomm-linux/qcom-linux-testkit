@@ -1,0 +1,31 @@
+metadata:
+  name: video-decode-playback-matrix
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional validation of V4L2 hardware decode playback over a codec, resolution, frame rate, container and audio matrix. Rows are generated with the V4L2 encoder and read from an optional lab clip manifest in VIDEO_CLIP_PATH. Every row is played back forced through the v4l2 decoder in realtime (no dropped frames) and free-running mode, checking decoder caps, frame count, parser profile and software-decoder absence. Base and overlay build."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/GSTreamer/Video
+  requirements:
+    - PR77441
+
+params:
+  VIDEO_CODECS: "h264,h265" # add vp9 together with a manifest clip
+  VIDEO_ROWSET: "smoke" # smoke | full | none (none = manifest clips only)
+  VIDEO_CLIP_PATH: "" # directory with manifest.txt: file|codec|WxH|fps|frames[|profile[|audio]]
+  VIDEO_ROWS: "" # optional comma separated row ids
+  VIDEO_PLAY_MODE: "both" # both | realtime | free
+  VIDEO_STACK: "auto"
+  VIDEO_TIMEOUT_MARGIN: "40" # seconds added to the stream duration as the pipeline bound
+  VIDEO_MAX_WIDTH: "" # optional width limit of the SoC, rows above it SKIP
+  VIDEO_GST_DEBUG: "2"
+  REQUIRE: "0" # 1 = FAIL instead of SKIP when no row can run
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/Video/Video_Decode_Playback_Matrix
+    - ./run.sh --codecs "${VIDEO_CODECS}" --rowset "${VIDEO_ROWSET}" --clip-path "${VIDEO_CLIP_PATH}" --rows "${VIDEO_ROWS}" --mode "${VIDEO_PLAY_MODE}" --stack "${VIDEO_STACK}" --timeout-margin "${VIDEO_TIMEOUT_MARGIN}" --max-width "${VIDEO_MAX_WIDTH}" --gst-debug "${VIDEO_GST_DEBUG}" --require "${REQUIRE}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_Decode_Playback_Matrix.res || true

@@ -118,7 +118,7 @@ hardening_cpu_cluster_leaders >"$OUT_DIR/clusters.txt"
     printf 'machine\t%s\n' "$(tr -d '\0' 2>/dev/null </proc/device-tree/model || printf 'unknown')"
     printf 'image\t%s\n' "$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null | tr -d '"')"
     printf 'python\t%s\n' "$(python3 -c 'import sys; print(sys.version.split()[0])' 2>/dev/null)"
-    printf 'pauth_level\t%s (ID_AA64ISAR1_EL1 APA/API)\n' "$(hardening_kv "$HARDENING_PROBE" pauth_level)"
+    printf 'pauth_level\t%s (%s)\n' "$(hardening_kv "$HARDENING_PROBE" pauth_level)" "$(hardening_kv "$HARDENING_PROBE" pauth_field)"
     for policy in /sys/devices/system/cpu/cpufreq/policy*; do
         [ -r "$policy/scaling_governor" ] || continue
         printf 'cpufreq_%s\t%s %s kHz\n' "${policy##*/}" "$(cat "$policy/scaling_governor")" "$(cat "$policy/scaling_cur_freq" 2>/dev/null)"

@@ -1,0 +1,22 @@
+metadata:
+  name: VM_Compaction_Proactiveness_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Stability of repeated vm.compaction_proactiveness transitions with kcompactd pid, fd and kernel log health checks every round (base image)"
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Kernel/Baseport
+  requirements:
+    - PR3205819
+
+params:
+  ITERATIONS: "30"  # Rounds of 0/100/20
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/VM_Compaction_Proactiveness_Stability
+    - ./run.sh --iterations "${ITERATIONS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh VM_Compaction_Proactiveness_Stability.res || true

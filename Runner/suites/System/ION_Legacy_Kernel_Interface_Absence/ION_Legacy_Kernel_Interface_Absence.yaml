@@ -1,0 +1,20 @@
+metadata:
+  name: ION_Legacy_Kernel_Interface_Absence
+  format: "Lava-Test Test Definition 1.0"
+  description: "No /dev/ion node, CONFIG_ION unset and no process mapping libion; logs dma-buf heap replacement (base image)"
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR77290
+
+params: {}
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/ION_Legacy_Kernel_Interface_Absence
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ION_Legacy_Kernel_Interface_Absence.res || true

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: BSD-3-Clause
-# Measure arm64 secondary CPU bring-up time at boot from the kernel log
+# Measure arm64 secondary CPU bring-up time at boot from the kernel printk
 # timestamps: the whole smp_init() bring-up and the slowest single CPU, with
 # optional maximum thresholds.
 
@@ -109,11 +109,21 @@ if [ "$present_count" -lt 2 ]; then
 fi
 
 boot_log="$OUT_DIR/boot-kernel.log"
-if ! kernel_boot_log_capture "$boot_log"; then
-    test_result_finish SKIP "The kernel log no longer covers early boot (no journalctl boot log and the dmesg ring buffer has wrapped), run the KPI early after boot or keep the journal"
+if ! kernel_boot_log_capture "$boot_log" printk; then
+    test_result_finish SKIP "No kernel log with printk timestamps reaches the boot banner (the dmesg ring buffer has wrapped and the journal has no kernel _SOURCE_BOOTTIME_TIMESTAMP/_SOURCE_MONOTONIC_TIMESTAMP records), run the KPI early after boot or keep the journal"
+fi
+log_info "Boot log source: $KERNEL_BOOT_LOG_SOURCE"
+# The boot banner is printed at printk time 0. A later banner means the log
+# carries another clock, such as the time a log daemon received the record,
+# and intervals between its lines do not time the bring-up.
+banner=$(kernel_log_first_seconds "$boot_log" 'Booting Linux on physical CPU|Linux version ') ||
+    test_result_finish SKIP "The first boot banner line in the $KERNEL_BOOT_LOG_SOURCE log has no timestamp, see boot-kernel.log"
+log_info "Boot banner timestamp: ${banner}s"
+if decimal_greater_than "$banner" 1; then
+    test_result_finish SKIP "The $KERNEL_BOOT_LOG_SOURCE log timestamps are not kernel printk times (boot banner at ${banner}s, expected below 1s), see boot-kernel.log"
 fi
 start=$(kernel_log_first_seconds "$boot_log" 'Bringing up secondary CPUs') ||
-    test_result_finish SKIP "The boot log has no timestamped 'Bringing up secondary CPUs' line, enable CONFIG_PRINTK_TIME or keep the journal to time CPU bring-up"
+    test_result_finish SKIP "The $KERNEL_BOOT_LOG_SOURCE boot log has no timestamped 'smp: Bringing up secondary CPUs' line, so the bring-up cannot be timed, see boot-kernel.log"
 end=$(kernel_log_first_seconds "$boot_log" 'Brought up [0-9]+ nodes?, [0-9]+ CPUs?') ||
     test_result_finish FAIL "The boot log has no timestamped 'smp: Brought up' line after 'Bringing up secondary CPUs', SMP bring-up did not complete"
 brought=$(grep -m 1 -E 'Brought up [0-9]+ nodes?, [0-9]+ CPUs?' "$boot_log" | sed 's/^.*Brought up [0-9]* nodes*, \([0-9]*\) CPU.*$/\1/')
@@ -146,8 +156,8 @@ while read -r cpu mpidr midr secs; do
     prev=$secs
     timed=$((timed + 1))
 done <"$OUT_DIR/boot-cpus.txt"
-printf 'total_bringup_ms=%s\nslowest_cpu=%s\nslowest_cpu_ms=%s\nsecondaries_timed=%s\nbrought_up_cpus=%s\npresent_cpus=%s\n' \
-    "$total_ms" "${max_cpu:-none}" "$max_ms" "$timed" "${brought:-unknown}" "$present_count" >"$OUT_DIR/multicore_boot_kpi.txt"
+printf 'total_bringup_ms=%s\nslowest_cpu=%s\nslowest_cpu_ms=%s\nsecondaries_timed=%s\nbrought_up_cpus=%s\npresent_cpus=%s\nlog_source=%s\n' \
+    "$total_ms" "${max_cpu:-none}" "$max_ms" "$timed" "${brought:-unknown}" "$present_count" "$KERNEL_BOOT_LOG_SOURCE" >"$OUT_DIR/multicore_boot_kpi.txt"
 log_info "[KPI] total_bringup_ms=$total_ms slowest_cpu=CPU${max_cpu:-none} slowest_cpu_ms=$max_ms secondaries_timed=$timed brought_up=${brought:-unknown}/$present_count"
 log_info "KPI table: $KPI"
 

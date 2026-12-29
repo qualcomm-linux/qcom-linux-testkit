@@ -132,17 +132,21 @@ if [ -z "$CHIP" ]; then
     esac
 fi
 if [ -z "$CHIP" ] && [ "$sim_rc" -eq 2 ]; then
-    # Without gpio-sim, hold real lines whose pins a request leaves as they are.
+    # Without gpio-sim, hold two real lines of one chip whose pins a request
+    # leaves as they are and that the board does not use.
+    sim_reason=$GPIO_REASON
     gpio_chip_list >"$OUT_DIR/gpiochips.txt" || : >"$OUT_DIR/gpiochips.txt"
-    sel=$(gpio_find_idle_input_lines 2 "$OUT_DIR/gpiochips.txt") ||
-        test_result_finish SKIP "$GPIO_REASON; no interrupt-capable gpiochip has two unused GPIO-function inputs resting at their pull level in pin-controller debugfs to use instead"
-    CHIP=${sel%% *}
-    # shellcheck disable=SC2086 # Two single-word offsets.
-    set -- ${sel#* }
-    LINE_A=$1
-    LINE_B=$2
-    log_info "$GPIO_REASON, using the idle input lines $CHIP:$LINE_A and $CHIP:$LINE_B"
-    PIN_BEFORE="$(gpio_debugfs_line_state "$CHIP" "$LINE_A") $(gpio_debugfs_line_pull "$CHIP" "$LINE_A") / $(gpio_debugfs_line_state "$CHIP" "$LINE_B") $(gpio_debugfs_line_pull "$CHIP" "$LINE_B")"
+    : >"$OUT_DIR/selection.log"
+    gpio_find_safe_lines 2 "$OUT_DIR/gpiochips.txt" "$OUT_DIR/selection.log" >"$OUT_DIR/safe-lines.txt" || true
+    while IFS= read -r l; do log_info "[selection] $l"; done <"$OUT_DIR/selection.log"
+    gpio_lines_same_chip "$OUT_DIR/safe-lines.txt" 2 >"$OUT_DIR/lines.txt" || : >"$OUT_DIR/lines.txt"
+    [ "$(awk 'END { print NR }' "$OUT_DIR/lines.txt")" -eq 2 ] ||
+        test_result_finish SKIP "$sim_reason; no interrupt-capable gpiochip has two unused GPIO-function inputs that rest at their pull level, that the board leaves unconnected and whose interrupt is free, see $OUT_DIR/selection.log"
+    CHIP=$(awk 'NR == 1 { print $1 }' "$OUT_DIR/lines.txt")
+    LINE_A=$(awk 'NR == 1 { print $2 }' "$OUT_DIR/lines.txt")
+    LINE_B=$(awk 'NR == 2 { print $2 }' "$OUT_DIR/lines.txt")
+    log_info "$sim_reason, using the unconnected input lines $CHIP:$LINE_A and $CHIP:$LINE_B"
+    PIN_BEFORE=$(gpio_lines_pin_states "$OUT_DIR/lines.txt" | tr '\n' ' ')
 elif [ -z "$CHIP" ]; then
     SIM=1
     CHIP=$GPIO_SIM_CHIP
@@ -204,11 +208,20 @@ else
     test_result_record FAIL "Held line $LINE_A line info does not name its consumer: $info_a"
 fi
 
-# Second requester on the held line must be refused.
+# Second requester on the held line must be refused with EBUSY, which
+# gpiod_request_commit returns when the line is already requested. Another
+# error is a client, adapter or driver failure, not exclusivity.
 if second=$(gpio_get "$CHIP" "$LINE_A" 0 2>&1); then
     test_result_record FAIL "A second request of held line $LINE_A succeeded (read $second), line ownership is not exclusive"
 else
-    test_result_record PASS "A second request of held line $LINE_A was refused"
+    case "$second" in
+        *EBUSY*|*[Bb]usy*)
+            test_result_record PASS "A second request of held line $LINE_A was refused as busy"
+            ;;
+        *)
+            test_result_record FAIL "A second request of held line $LINE_A failed without EBUSY: ${second:-no error message}"
+            ;;
+    esac
 fi
 if ! kill -0 "$HOLD_A" 2>/dev/null; then
     test_result_record FAIL "The first holder of line $LINE_A exited after the refused second request"
@@ -271,10 +284,10 @@ esac
 gpio_stop_pid "$HOLD_B"
 HOLD_B=""
 if [ -n "$PIN_BEFORE" ]; then
-    # The input level may follow the board, compare direction, mux and pull.
-    pin_after="$(gpio_debugfs_line_state "$CHIP" "$LINE_A") $(gpio_debugfs_line_pull "$CHIP" "$LINE_A") / $(gpio_debugfs_line_state "$CHIP" "$LINE_B") $(gpio_debugfs_line_pull "$CHIP" "$LINE_B")"
-    if [ "$(printf '%s\n' "$pin_after" | sed 's/ high / - /g; s/ low / - /g')" = "$(printf '%s\n' "$PIN_BEFORE" | sed 's/ high / - /g; s/ low / - /g')" ]; then
-        test_result_record PASS "Lines $LINE_A and $LINE_B kept their direction and pull after the requests ($pin_after)"
+    # Direction, function and pull, without the input level.
+    pin_after=$(gpio_lines_pin_states "$OUT_DIR/lines.txt" | tr '\n' ' ')
+    if [ "$pin_after" = "$PIN_BEFORE" ]; then
+        test_result_record PASS "Lines $LINE_A and $LINE_B kept their direction, function and pull after the requests ($pin_after)"
     else
         test_result_record FAIL "Lines $LINE_A and $LINE_B changed from '$PIN_BEFORE' to '$pin_after' after the requests"
     fi
@@ -292,7 +305,14 @@ if [ -n "$HOG_LINE" ]; then
     if hog_read=$(gpio_get "$CHIP" "$HOG_LINE" 0 2>&1); then
         test_result_record FAIL "User space requested kernel-hogged line $HOG_LINE (read $hog_read)"
     else
-        test_result_record PASS "User-space request of kernel-hogged line $HOG_LINE was refused"
+        case "$hog_read" in
+            *EBUSY*|*[Bb]usy*)
+                test_result_record PASS "User-space request of kernel-hogged line $HOG_LINE was refused as busy"
+                ;;
+            *)
+                test_result_record FAIL "User-space request of kernel-hogged line $HOG_LINE failed without EBUSY: ${hog_read:-no error message}"
+                ;;
+        esac
     fi
     hog_val=$(gpio_sim_value "$HOG_LINE" || printf 'unreadable\n')
     if [ "$hog_val" = 1 ]; then

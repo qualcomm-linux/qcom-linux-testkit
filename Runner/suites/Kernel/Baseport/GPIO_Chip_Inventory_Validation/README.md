@@ -14,10 +14,14 @@ requires:
 A controller without a gpiochip is classified from the device created for
 its node on any bus:
 
-- bound to a driver, or unbound although a driver matches its modalias or its
-  probe is deferred: FAIL, naming the device, driver and deferred reason;
-- unbound and no kernel driver matches its modalias (the DT describes
-  hardware this kernel does not support): SKIP for that controller;
+- bound to a driver, or unbound although a driver matches its modalias, its
+  probe is deferred or the kernel log has a probe error for the device: FAIL,
+  naming the device, driver, deferred reason or probe message;
+- unbound, no kernel driver matches its modalias and the kernel log has no
+  probe error for it (the DT describes hardware this kernel does not
+  support): SKIP for that controller. An empty modalias lookup alone is not
+  enough, because BusyBox `modprobe` without `-R` or a kernel without modules
+  also gives one;
 - no device at all, because its parent bus did not enumerate it (for example
   an absent PCIe or I2C device): SKIP for that controller.
 

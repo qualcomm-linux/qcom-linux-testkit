@@ -1,0 +1,26 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: Memory_Pattern_Verify_Validation
+    description: "Functional data-path check behind the memory load suites: memtester runs its stuck-address, bit-flip, walking-ones/zeroes, checkerboard and other pattern tests once over memory of nominal size (10% of the available memory, at most 128 MiB) and every test must report ok over the whole buffer; the bundled python3 pattern client (walking-ones, address-in-address, seeded random and inverse 64-bit words, first mismatching word printed) verifies the buffer instead when memtester is not installed or tested a smaller buffer (RLIMIT_MEMLOCK), or after it with ENGINE both. The kernel log must show no fault in mm code or in the test's tasks, uncorrectable EDAC error or OOM of the test. Base build."
+    os:
+        - linux
+    scope:
+        - functional
+    level: functional
+    area: Kernel/Baseport
+
+params:
+    SIZE_MIB: null  # buffer in MiB, default PERCENT of the available memory
+    PERCENT: "10"  # share of the available memory for the automatic size
+    MAX_MIB: "128"  # ceiling of the automatic size
+    ENGINE: "auto"  # auto (memtester, client fallback), memtester or both
+    TIMEOUT: "600"  # bound of the memtester run in seconds
+    PASSES: "3"  # client write and verify passes of its four patterns
+    CLIENT_TIMEOUT: "300"  # bound of the client run in seconds
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Baseport/Memory_Pattern_Verify_Validation
+        - ./run.sh ${SIZE_MIB:+--size-mib "${SIZE_MIB}"} ${PERCENT:+--percent "${PERCENT}"} ${MAX_MIB:+--max-mib "${MAX_MIB}"} ${ENGINE:+--engine "${ENGINE}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${PASSES:+--passes "${PASSES}"} ${CLIENT_TIMEOUT:+--client-timeout "${CLIENT_TIMEOUT}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Memory_Pattern_Verify_Validation.res || true

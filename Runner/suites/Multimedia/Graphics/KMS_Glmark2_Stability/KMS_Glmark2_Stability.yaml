@@ -1,0 +1,28 @@
+metadata:
+  name: KMS_Glmark2_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Stability of glmark2-es2-drm on the msm KMS display: ITERATIONS runs of the onscreen and --off-screen variants, each fully validated, with the score coefficient of variation per variant held within MAX_CV percent, no leftover glmark2 process, bounded growth of kernel memory, slab, file handles, tasks and glmark2 peak fds and threads, and the card still bound to msm. Base or overlay build."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Multimedia/Graphics
+  requirements:
+    - PR02836
+
+params:
+  DURATION: "5"
+  ITERATIONS: "3"
+  MAX_CV: "10"
+  MAX_KERNEL_GROWTH_KB: "65536"
+  MAX_SLAB_GROWTH_KB: "32768"
+  MAX_CHILD_GROWTH: "4"
+  VARIANTS: onscreen,offscreen
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/KMS_Glmark2_Stability
+    - ./run.sh --duration "${DURATION}" --iterations "${ITERATIONS}" --max-cv "${MAX_CV}" --max-kernel-growth-kb "${MAX_KERNEL_GROWTH_KB}" --max-slab-growth-kb "${MAX_SLAB_GROWTH_KB}" --max-child-fd-growth "${MAX_CHILD_GROWTH}" --variants "${VARIANTS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KMS_Glmark2_Stability.res || true

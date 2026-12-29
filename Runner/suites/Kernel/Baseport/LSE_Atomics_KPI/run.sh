@@ -108,13 +108,11 @@ OUT_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") ||
 log_info "Evidence: $OUT_DIR"
 hardening_native_ready "$OUT_DIR" || test_result_finish SKIP "$HARDENING_REASON"
 log_info "Client probe: $HARDENING_PROBE"
-if [ "$(hardening_kv "$HARDENING_PROBE" atomics)" = 1 ]; then
-    OPS="ldadd cas llsc"
-else
+if [ "$(hardening_kv "$HARDENING_PROBE" atomics)" != 1 ]; then
     hardening_feature_absence lse || true
-    test_result_record SKIP "No Armv8.1 LSE atomics for user space (no atomics hwcap): $HARDENING_REASON. Only the LL/SC cost is measured"
-    OPS="llsc"
+    test_result_finish SKIP "No Armv8.1 LSE atomics for user space (no atomics hwcap): $HARDENING_REASON. LSE atomics cost cannot be measured"
 fi
+OPS="ldadd cas llsc"
 
 CPUS=$(hardening_online_cpus)
 NCPU=$(printf '%s\n' "$CPUS" | tr ',' '\n' | grep -c .)
@@ -138,7 +136,7 @@ COUNTS="$COUNTS $NCPU"
         [ -r "$policy/scaling_governor" ] || continue
         printf 'cpufreq_%s\t%s %s kHz\n' "${policy##*/}" "$(cat "$policy/scaling_governor")" "$(cat "$policy/scaling_cur_freq" 2>/dev/null)"
     done
-    printf 'workload\t%s warm-up and %s measured samples, %s increments per worker, workers pinned to the first N online CPUs and released together, one 32-bit counter (shared) or one 128-byte line per worker (private)\n' \
+    printf 'workload\t%s warm-up and %s measured samples, %s increments per worker, workers pinned to the first N online CPUs and released together, one 64-bit counter (shared) or one 128-byte line per worker (private)\n' \
         "$WARMUP" "$SAMPLES" "$KPI_ITERATIONS"
 } >"$OUT_DIR/provenance.tsv"
 while IFS="$(printf '\t')" read -r k v; do log_info "[provenance] $k: $v"; done <"$OUT_DIR/provenance.tsv"
@@ -152,7 +150,7 @@ for op in $OPS; do
         RUNS="$RUNS $op:$n"
     done
 done
-[ "${OPS%% *}" = ldadd ] && RUNS="$RUNS ldadd-private:$NCPU"
+RUNS="$RUNS ldadd-private:$NCPU"
 for run in $RUNS; do
     op=${run%:*}
     n=${run#*:}
@@ -188,7 +186,7 @@ fi
 
 if kernel_log_since "$LOG_MARK" "$OUT_DIR/kernel-during-test.log"; then
     if hardening_scan_kernel_faults "$OUT_DIR/kernel-during-test.log" "$OUT_DIR/kernel-faults.log"; then
-        test_result_record FAIL "Kernel logged faults in atomics, signal or user fault handling during the measurement, see $OUT_DIR/kernel-faults.log: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
+        test_result_record FAIL "Kernel logged faults in futex code, user fault signal generation or frame setup, or CPU feature or hotplug code during the measurement, see $OUT_DIR/kernel-faults.log: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
     fi
 else
     log_warn "Kernel log is unavailable, messages during the measurement were not checked"

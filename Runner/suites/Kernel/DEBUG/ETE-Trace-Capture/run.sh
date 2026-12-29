@@ -180,6 +180,7 @@ else
     candidates=$ete_devs
 fi
 
+capture_skip=""
 # shellcheck disable=SC2086 # Space-separated device names.
 coresight_capture "$CS_ROOT" /dev "$OUT_DIR" "$(printf '%s ' $candidates)" >"$OUT_DIR/capture.log" 2>&1
 capture_rc=$?
@@ -207,7 +208,8 @@ case "$capture_rc" in
         fi
         ;;
     4)
-        test_result_record SKIP "No idle ETE source on a schedulable CPU reaches a sysfs-readable sink, see $OUT_DIR/capture.log"
+        capture_skip="No ETE trace was captured: $(tail -n 1 "$OUT_DIR/capture.log"), see $OUT_DIR/capture.log"
+        test_result_record SKIP "$capture_skip"
         ;;
     *)
         test_result_record FAIL "ETE trace capture failed, see $OUT_DIR/capture.log"
@@ -215,15 +217,14 @@ case "$capture_rc" in
 esac
 
 if kernel_log_since "$LOG_MARK" "$OUT_DIR/kernel-during-test.log"; then
-    {
-        grep -E 'Unable to handle kernel|Oops|BUG:' "$OUT_DIR/kernel-during-test.log"
-        grep -Ei '(coresight|ete[0-9]|etm4|tmc).*(error|fail|timeout)' "$OUT_DIR/kernel-during-test.log"
-    } >"$OUT_DIR/kernel-faults.log"
-    if [ -s "$OUT_DIR/kernel-faults.log" ]; then
-        test_result_record FAIL "Kernel logged trace errors during the test, see $OUT_DIR/kernel-faults.log: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
+    if coresight_kernel_faults "$OUT_DIR/kernel-during-test.log" "$OUT_DIR/kernel-faults.log" "$OUT_DIR/kernel-known-issues.log"; then
+        test_result_record FAIL "Kernel logged CoreSight errors during the test, see $OUT_DIR/kernel-faults.log: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
+        log_file_with_label "kernel-fault" "$OUT_DIR/kernel-faults.log" 40
     fi
 else
     log_warn "Kernel log is unavailable, trace driver messages during the test were not checked"
 fi
 
+# The registration PASS alone does not validate ETE trace.
+[ -z "$capture_skip" ] || test_result_finish_skip_unless_failed "$capture_skip"
 test_result_finish

@@ -38,7 +38,8 @@ The test requires:
   with ENOMEM, the list keeps every accepted SPR, and after a reset the CPU
   accepts SPRs again;
 - the lists are empty at the end, and the kernel logs no fault for the driver
-  during the test.
+  during the test. Other kernel faults in that window are printed as a
+  warning and saved in `kernel-other-faults.log`, but do not fail the test.
 
 The test needs root and an empty list at start. When SPR collection is
 already configured it prints the configured `<cpu> <spr>` entries, skips the

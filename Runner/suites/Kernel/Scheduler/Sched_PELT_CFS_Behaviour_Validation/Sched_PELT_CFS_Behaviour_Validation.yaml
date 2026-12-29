@@ -1,0 +1,23 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: sched-pelt-cfs-behaviour-validation
+    description: "Functional validation of CFS fairness, kernel sleep accounting and stable-load placement (PELT) on Qualcomm platforms. Default (base) build."
+    os:
+        - linux
+    scope:
+        - functional
+
+params:
+    ITERATIONS: "3"
+    FAIRNESS_SECONDS: "10"
+    MIN_RATIO: "0.80"
+    SLEEP_TOL_PCT: "20"
+    MAX_MIGRATIONS: "5"
+    CPU: "auto"
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Scheduler/Sched_PELT_CFS_Behaviour_Validation
+        - ./run.sh --iterations "${ITERATIONS}" --fairness-seconds "${FAIRNESS_SECONDS}" --min-ratio "${MIN_RATIO}" --sleep-tol-pct "${SLEEP_TOL_PCT}" --max-migrations "${MAX_MIGRATIONS}" --cpu "${CPU}" || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Sched_PELT_CFS_Behaviour_Validation.res || true

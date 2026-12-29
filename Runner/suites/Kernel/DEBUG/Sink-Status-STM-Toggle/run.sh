@@ -26,6 +26,8 @@ fi
 
 # shellcheck disable=SC1090,SC1091
 . "$TOOLS/functestlib.sh"
+# shellcheck disable=SC1091
+. "$TOOLS/coresight_common.sh"
 
 TESTNAME="Sink-Status-STM-Toggle"
 if command -v find_test_case_by_name >/dev/null 2>&1; then
@@ -94,6 +96,18 @@ check_sink_status() {
         return 0
     fi
 }
+
+if [ ! -d "$cs_base" ]; then
+    reason=$(coresight_bus_absent_reason)
+    if [ "$?" -eq 1 ]; then
+        log_fail "$reason"
+        echo "$TESTNAME FAIL" > "$res_file"
+        exit 1
+    fi
+    log_skip "$reason"
+    echo "$TESTNAME SKIP" > "$res_file"
+    exit 0
+fi
 
 if [ -z "$stm_path" ]; then
     log_fail "STM device not found in $cs_base"

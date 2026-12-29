@@ -176,6 +176,9 @@ fi
 save_entries initial || test_result_finish FAIL "spr_config is not readable"
 if [ -s "$OUT_DIR/entries-initial.txt" ]; then
     log_file_with_label "initial cpu spr" "$OUT_DIR/entries-initial.txt" 20
+    if [ "${TEST_RESULT_FAIL_COUNT:-0}" -gt 0 ]; then
+        test_result_finish FAIL "SPR dump collection is already configured and earlier checks recorded FAIL, the recorded failures are kept"
+    fi
     test_result_finish SKIP "SPR dump collection is already configured ($(wc -l <"$OUT_DIR/entries-initial.txt" | tr -d ' ') entries, see spr-config-initial.txt), so the list add and reset checks were skipped and the lists were left unchanged"
 fi
 log_info "SPR lists are empty at start for CPUs $cpus"
@@ -302,12 +305,9 @@ fi
 cleanup || test_result_record FAIL "The SPR lists are not empty after the test: $CLEANUP_ERR"
 
 if [ -n "$LOG_MARK" ] && kernel_log_since "$LOG_MARK" "$OUT_DIR/kernel-during-test.log" 2>/dev/null; then
-    kernel_log_filter_faults "$OUT_DIR/kernel-during-test.log" 'memory_dump|spr_config|sprs_|msm_mem_dump' >"$OUT_DIR/kernel-faults.log" || true
-    if [ -s "$OUT_DIR/kernel-faults.log" ]; then
+    # kernel_fault_report itself warns when the log cannot be checked.
+    if kernel_fault_report "$OUT_DIR/kernel-during-test.log" 'memory_dump|spr_config|sprs_|msm_mem_dump' "$OUT_DIR" "the SPR dump configuration"; then
         test_result_record FAIL "Configuring SPR dumps faulted the kernel: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
-        log_file_with_label "kernel fault" "$OUT_DIR/kernel-faults.log" 40
-    else
-        log_info "The kernel logged no memory dump fault during the test"
     fi
 else
     log_warn "Kernel log is unavailable, kernel faults during the test were not checked"

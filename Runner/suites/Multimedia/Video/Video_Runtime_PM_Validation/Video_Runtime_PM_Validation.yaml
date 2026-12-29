@@ -1,0 +1,25 @@
+metadata:
+  name: Video_Runtime_PM_Validation
+  format: Lava-Test Test Definition 1.0
+  description: Verify hardware decode correctness after an observed runtime suspend and resume of the codec device, or of its genpd power-domain consumers when the codec driver keeps runtime PM disabled.
+  os:
+    - linux
+  scope:
+    - functional
+params:
+  # Job-injected video_clips_iris.tar.gz, extracted under the suite CWD. No download.
+  STREAMS: "/home/testkit-media/video_clips_iris.tar.gz"
+  CODEC: "h264"
+  # Optional iris_v4l2_test path, an installed one is used when unset.
+  APP: null
+  # Job-staged iris_v4l2_test directory, used only when none is installed.
+  APP_FALLBACK_DIR: "/home/testkit-media/tools/Lava_binaries"
+  # Optional decoder JSON, default the Video_V4L2_Runner base case for CODEC.
+  CONFIG: null
+  TIMEOUT: "60"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_Runtime_PM_Validation
+    - ./run.sh ${STREAMS:+--streams "${STREAMS}"} ${CODEC:+--codec "${CODEC}"} ${APP:+--app "${APP}"} ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} ${CONFIG:+--config "${CONFIG}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_Runtime_PM_Validation.res

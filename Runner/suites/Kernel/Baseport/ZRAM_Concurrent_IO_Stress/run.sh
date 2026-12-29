@@ -41,6 +41,8 @@ CHECK_DEPS_RECOVER=0
 DEVICES=4
 WORKERS=2
 ITERATIONS=10
+DURATION=180
+DURATION_SET=0
 SIZE_MB=16
 SUSPEND_CYCLES=0
 SUSPEND_SECONDS=5
@@ -53,7 +55,9 @@ Usage: $0 [options]
 
   --devices N          Test-owned zram devices, 1 to 16 (default $DEVICES)
   --workers N          Concurrent workers per device, 1 to 16 (default $WORKERS)
-  --iterations N       Write and verify passes per worker, 1 to 10000 (default $ITERATIONS)
+  --iterations N       Minimum write and verify passes per worker, 1 to 10000 (default $ITERATIONS)
+  --duration N         Keep every worker writing and verifying for at least N
+                       seconds, 0 to stop after --iterations (default $DURATION)
   --size-mb N          Size of each device in MiB, 4 to 1024 (default $SIZE_MB)
   --suspend-cycles N   Suspend to RAM N times while the workers run (default $SUSPEND_CYCLES)
   --suspend-seconds N  RTC wake delay of each suspend, 2 to 300 (default $SUSPEND_SECONDS)
@@ -64,7 +68,7 @@ EOF
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --devices|--workers|--iterations|--size-mb|--suspend-cycles|--suspend-seconds|--timeout|--required)
+        --devices|--workers|--iterations|--duration|--size-mb|--suspend-cycles|--suspend-seconds|--timeout|--required)
             [ "$#" -ge 2 ] || test_result_finish FAIL "$1 needs a value"
             case "$2" in
                 ''|*[!0-9]*) test_result_finish FAIL "$1 must be a non-negative integer, got '$2'" ;;
@@ -73,6 +77,7 @@ while [ "$#" -gt 0 ]; do
                 --devices) DEVICES=$2 ;;
                 --workers) WORKERS=$2 ;;
                 --iterations) ITERATIONS=$2 ;;
+                --duration) DURATION=$2; DURATION_SET=1 ;;
                 --size-mb) SIZE_MB=$2 ;;
                 --suspend-cycles) SUSPEND_CYCLES=$2 ;;
                 --suspend-seconds) SUSPEND_SECONDS=$2 ;;
@@ -100,11 +105,23 @@ check_range() {
 check_range --devices "$DEVICES" 1 16
 check_range --workers "$WORKERS" 1 16
 check_range --iterations "$ITERATIONS" 1 10000
+check_range --duration "$DURATION" 0 86400
 check_range --size-mb "$SIZE_MB" 4 1024
 check_range --suspend-cycles "$SUSPEND_CYCLES" 0 100
 check_range --suspend-seconds "$SUSPEND_SECONDS" 2 300
 check_range --timeout "$TIMEOUT" 10 86400
 check_range --required "$REQUIRED" 0 1
+if [ "$DURATION" -ge "$TIMEOUT" ]; then
+    if [ "$DURATION_SET" -eq 1 ]; then
+        test_result_finish FAIL "--duration $DURATION must be shorter than --timeout $TIMEOUT"
+    fi
+    # Keep a short --timeout of an older invocation working: leave 60 s for
+    # the passes still running when the default duration ends.
+    clamped=$((TIMEOUT - 60))
+    [ "$clamped" -ge 0 ] || clamped=0
+    log_info "--duration was not given and its default $DURATION s is not below --timeout $TIMEOUT s, using --duration $clamped"
+    DURATION=$clamped
+fi
 
 if ! CHECK_DEPS_NO_EXIT=1 check_dependencies awk sed tr dd head wc cat sync sleep kill; then
     test_result_finish SKIP "Image-provided utilities for zram stress are unavailable (awk sed tr dd head wc cat sync sleep kill)"
@@ -121,13 +138,19 @@ DEV_PAGES=$((SIZE_MB * 1048576 / PAGE_SIZE))
 REGION_PAGES=$((DEV_PAGES / WORKERS))
 [ "$REGION_PAGES" -ge 4 ] ||
     test_result_finish FAIL "--size-mb $SIZE_MB is too small for $WORKERS workers of at least 4 pages each"
-avail_kb=$(awk '$1 == "MemAvailable:" { print $2 }' /proc/meminfo 2>/dev/null)
+avail_kb=$(meminfo_kb MemAvailable) ||
+    test_result_finish FAIL "Cannot read MemAvailable from /proc/meminfo"
 need_kb=$((DEVICES * SIZE_MB * 2 * 1024))
-case "$avail_kb" in
-    ''|*[!0-9]*) test_result_finish FAIL "Cannot read MemAvailable from /proc/meminfo" ;;
-esac
 if [ "$avail_kb" -lt "$need_kb" ]; then
     test_result_finish SKIP "MemAvailable is ${avail_kb} kB, $need_kb kB is needed for $DEVICES devices of $SIZE_MB MiB, lower --devices or --size-mb"
+fi
+# Every worker keeps datasets A and B, together twice the device size.
+free_kb=$(dir_free_kb "$OUT_DIR") ||
+    test_result_finish FAIL "Cannot read the free space of $OUT_DIR with df"
+need_disk_kb=$((DEVICES * SIZE_MB * 2 * 1024))
+log_info "MemAvailable ${avail_kb} kB (need $need_kb kB), free space under $OUT_DIR ${free_kb} kB (need $need_disk_kb kB)"
+if [ "$free_kb" -lt "$need_disk_kb" ]; then
+    test_result_finish SKIP "Free space under $OUT_DIR is ${free_kb} kB, $need_disk_kb kB is needed for the A/B datasets of $DEVICES devices of $SIZE_MB MiB, free space under CWD or lower --devices or --size-mb"
 fi
 
 if [ "$SUSPEND_CYCLES" -gt 0 ]; then
@@ -214,7 +237,7 @@ for zid in $ZIDS; do
     ALGS="$ALGS zram$zid=$alg"
     d=$((d + 1))
 done
-log_info "Devices:$ALGS, $WORKERS workers each, $REGION_PAGES pages of $PAGE_SIZE bytes per worker, $ITERATIONS iterations"
+log_info "Devices:$ALGS, $WORKERS workers each, $REGION_PAGES pages of $PAGE_SIZE bytes per worker, at least $ITERATIONS passes and $DURATION seconds"
 
 # Direct I/O keeps every verification read on the zram driver. Without it the
 # page cache is flushed before each read.
@@ -229,32 +252,50 @@ else
     log_info "dd lacks direct I/O, workers flush the device cache before each verification read"
 fi
 
-# zram_worker <device> <first-page> <pages> <dataset> <reference-digest> <status-file>
-# Write a region and read it back for every iteration, and keep going while
-# the suspend loop still runs (SUSPEND_FLAG exists), so I/O spans every
-# suspend cycle. Writes PASS or a FAIL reason to the status file.
+# zram_worker <device> <first-page> <pages> <dataset-a> <digest-a> <dataset-b> <digest-b> <status-file>
+# Write a region and read it back on every pass, alternating datasets A and
+# B, so each pass overwrites the slots with different data and a dropped or
+# stale rewrite reads back the previous pass. Runs at least ITERATIONS
+# passes, until END_TIME, and while the suspend loop still runs
+# (SUSPEND_FLAG exists), so I/O spans every suspend cycle. Writes PASS with
+# the pass count, or a FAIL reason, to the status file.
 zram_worker() {
     zw_i=1
-    while [ "$zw_i" -le "$ITERATIONS" ] || [ -e "$SUSPEND_FLAG" ]; do
+    while [ "$zw_i" -le "$ITERATIONS" ] || [ -e "$SUSPEND_FLAG" ] || [ "$(date +%s)" -lt "$END_TIME" ]; do
+        if [ $((zw_i % 2)) -eq 1 ]; then
+            zw_ds=$4
+            zw_ref=$5
+            zw_prev=$7
+            zw_set=A
+        else
+            zw_ds=$6
+            zw_ref=$7
+            zw_prev=$5
+            zw_set=B
+        fi
         # shellcheck disable=SC2086 # Optional dd flag is intentionally split.
-        if ! dd if="$4" of="$1" bs="$PAGE_SIZE" seek="$2" count="$3" conv=fsync $IOFLAG_W 2>"$6.dd"; then
-            printf 'FAIL %s pages %s+%s iteration %s: write failed: %s\n' "$1" "$2" "$3" "$zw_i" "$(tail -n 1 "$6.dd")" >"$6"
+        if ! dd if="$zw_ds" of="$1" bs="$PAGE_SIZE" seek="$2" count="$3" conv=fsync $IOFLAG_W 2>"$8.dd"; then
+            printf 'FAIL %s pages %s+%s pass %s: write of dataset %s failed: %s\n' "$1" "$2" "$3" "$zw_i" "$zw_set" "$(tail -n 1 "$8.dd")" >"$8"
             return 1
         fi
         [ -n "$IOFLAG_R" ] || zram_drop_device_cache "$1" || true
         # shellcheck disable=SC2086 # Optional dd flag is intentionally split.
-        zw_got=$(dd if="$1" bs="$PAGE_SIZE" skip="$2" count="$3" $IOFLAG_R 2>"$6.dd" | "$DIGEST" | awk '{ print $1 }')
-        if [ "$zw_got" != "$5" ]; then
-            printf 'FAIL %s pages %s+%s iteration %s: read-back %s, expected %s\n' "$1" "$2" "$3" "$zw_i" "$zw_got" "$5" >"$6"
+        zw_got=$(dd if="$1" bs="$PAGE_SIZE" skip="$2" count="$3" $IOFLAG_R 2>"$8.dd" | "$DIGEST" | awk '{ print $1 }')
+        if [ "$zw_got" != "$zw_ref" ]; then
+            zw_note=""
+            [ "$zw_i" -gt 1 ] && [ "$zw_got" = "$zw_prev" ] &&
+                zw_note=", which is the dataset of the previous pass, the rewrite was lost"
+            printf 'FAIL %s pages %s+%s pass %s: read-back of dataset %s is %s, expected %s%s\n' "$1" "$2" "$3" "$zw_i" "$zw_set" "$zw_got" "$zw_ref" "$zw_note" >"$8"
             return 1
         fi
         zw_i=$((zw_i + 1))
     done
-    printf 'PASS %s pages %s+%s %s iterations\n' "$1" "$2" "$3" $((zw_i - 1)) >"$6"
+    printf 'PASS %s pages %s+%s %s passes\n' "$1" "$2" "$3" $((zw_i - 1)) >"$8"
 }
 
-# Each worker writes its own tagged dataset, so data landing in another
-# worker's region or device is detected.
+# Each worker writes its own tagged datasets, so data landing in another
+# worker's region or device is detected, and alternates two of them, so every
+# pass is a fresh write.
 STATUS_FILES=""
 SUSPEND_FLAG="$OUT_DIR/suspend-active"
 rm -f "$SUSPEND_FLAG"
@@ -262,13 +303,26 @@ rm -f "$SUSPEND_FLAG"
 for zid in $ZIDS; do
     w=0
     while [ "$w" -lt "$WORKERS" ]; do
-        ds="$OUT_DIR/zram$zid-w$w.bin"
-        zram_write_dataset "$ds" "$PAGE_SIZE" $((REGION_PAGES / 2)) $((REGION_PAGES / 4)) \
-            $((REGION_PAGES - REGION_PAGES / 2 - REGION_PAGES / 4)) "zram$zid-w$w" ||
-            test_result_finish FAIL "Cannot write the dataset $ds"
-        ref=$("$DIGEST" <"$ds" | awk '{ print $1 }')
+        for set in a b; do
+            zram_write_dataset "$OUT_DIR/zram$zid-w$w-$set.bin" "$PAGE_SIZE" $((REGION_PAGES / 2)) $((REGION_PAGES / 4)) \
+                $((REGION_PAGES - REGION_PAGES / 2 - REGION_PAGES / 4)) "zram$zid-w$w-$set" ||
+                test_result_finish FAIL "Cannot write the dataset $OUT_DIR/zram$zid-w$w-$set.bin"
+        done
+        w=$((w + 1))
+    done
+done
+STRESS_START=$(date +%s)
+END_TIME=$((STRESS_START + DURATION))
+for zid in $ZIDS; do
+    w=0
+    while [ "$w" -lt "$WORKERS" ]; do
+        ref_a=$("$DIGEST" <"$OUT_DIR/zram$zid-w$w-a.bin" | awk '{ print $1 }')
+        ref_b=$("$DIGEST" <"$OUT_DIR/zram$zid-w$w-b.bin" | awk '{ print $1 }')
+        [ "$ref_a" != "$ref_b" ] ||
+            test_result_finish FAIL "Datasets A and B of zram$zid worker $w are identical ($ref_a), a lost rewrite could not be detected"
         st="$OUT_DIR/zram$zid-w$w.status"
-        zram_worker "/dev/zram$zid" $((w * REGION_PAGES)) "$REGION_PAGES" "$ds" "$ref" "$st" &
+        zram_worker "/dev/zram$zid" $((w * REGION_PAGES)) "$REGION_PAGES" \
+            "$OUT_DIR/zram$zid-w$w-a.bin" "$ref_a" "$OUT_DIR/zram$zid-w$w-b.bin" "$ref_b" "$st" &
         WORKER_PIDS="$WORKER_PIDS $!"
         STATUS_FILES="$STATUS_FILES $st"
         w=$((w + 1))
@@ -347,12 +401,17 @@ if [ -n "$SUSPEND_PID" ]; then
     fi
 fi
 
+STRESS_SECONDS=$(($(date +%s) - STRESS_START))
 worker_fail=0
+total_passes=0
 for st in $STATUS_FILES; do
     [ -s "$st" ] || continue
     line=$(head -n 1 "$st")
     case "$line" in
-        PASS*) log_info "$line" ;;
+        PASS*)
+            log_info "$line"
+            total_passes=$((total_passes + $(awk 'NR == 1 { print $(NF - 1) }' "$st")))
+            ;;
         *)
             test_result_record FAIL "$line"
             worker_fail=$((worker_fail + 1))
@@ -360,7 +419,8 @@ for st in $STATUS_FILES; do
     esac
 done
 
-expected_sectors=$((ITERATIONS * REGION_PAGES * PAGE_SIZE * WORKERS / 512))
+# Every pass writes and reads its whole region through zram, so the block
+# layer counters must cover the passes the workers of each device reported.
 for zid in $ZIDS; do
     zram_log_stats "$zid" "after stress"
     f_rd=$(zram_io_stat_field "$zid" failed_reads || printf 'unreadable\n')
@@ -368,21 +428,40 @@ for zid in $ZIDS; do
     if [ "$f_rd" != "0" ] || [ "$f_wr" != "0" ]; then
         test_result_record FAIL "zram$zid io_stat reports failed_reads=$f_rd failed_writes=$f_wr"
     fi
+    dev_passes=0
+    for st in "$OUT_DIR/zram$zid"-w*.status; do
+        [ -s "$st" ] || continue
+        case "$(head -n 1 "$st")" in
+            PASS*) dev_passes=$((dev_passes + $(awk 'NR == 1 { print $(NF - 1) }' "$st"))) ;;
+        esac
+    done
+    expected_sectors=$((dev_passes * REGION_PAGES * PAGE_SIZE / 512))
     rd=$(zram_block_sectors "$zid" read || printf '0\n')
-    if [ "$worker_fail" -eq 0 ] && [ "$TIMED_OUT" -eq 0 ] && [ "$rd" -lt "$expected_sectors" ]; then
-        test_result_record FAIL "zram$zid served $rd read sectors, expected at least $expected_sectors, verification reads did not reach zram"
+    wr=$(zram_block_sectors "$zid" write || printf '0\n')
+    log_info "zram$zid: $dev_passes passes, block stat read=$rd write=$wr sectors, at least $expected_sectors expected for each"
+    if [ "$worker_fail" -eq 0 ] && [ "$TIMED_OUT" -eq 0 ]; then
+        if [ "$rd" -lt "$expected_sectors" ]; then
+            test_result_record FAIL "zram$zid served $rd read sectors, expected at least $expected_sectors for $dev_passes passes, verification reads did not reach zram"
+        fi
+        if [ "$wr" -lt "$expected_sectors" ]; then
+            test_result_record FAIL "zram$zid received $wr write sectors, expected at least $expected_sectors for $dev_passes passes, the rewrites did not reach zram"
+        fi
     fi
 done
 if [ "$worker_fail" -eq 0 ] && [ "$TEST_RESULT_FAIL_COUNT" -eq 0 ]; then
-    test_result_record PASS "$((DEVICES * WORKERS)) concurrent workers verified $ITERATIONS write/read passes each on$ALGS"
+    test_result_record PASS "$((DEVICES * WORKERS)) concurrent workers verified $total_passes alternating A/B write/read passes in $STRESS_SECONDS s on$ALGS"
 fi
 
 if ! zram_release_owned; then
     test_result_record FAIL "Test-owned zram devices could not be reset and removed"
 fi
 if kernel_log_since "$LOG_MARK" "$OUT_DIR/kernel-during-test.log"; then
-    if zram_scan_kernel_faults "$OUT_DIR/kernel-during-test.log" "$OUT_DIR/kernel-faults.log"; then
-        test_result_record FAIL "Kernel logged zram or fault messages during the stress, see $OUT_DIR/kernel-faults.log: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
+    if zram_scan_kernel_faults "$OUT_DIR/kernel-during-test.log" "$OUT_DIR/kernel-faults.log" "$OUT_DIR/kernel-other-faults.log"; then
+        log_file_with_label_escaped KERNEL-FAULT "$OUT_DIR/kernel-faults.log" 20
+        test_result_record FAIL "Kernel logged zram, block or fault messages during the stress, see $OUT_DIR/kernel-faults.log: $(head -n 1 "$OUT_DIR/kernel-faults.log")"
+    fi
+    if [ -s "$OUT_DIR/kernel-other-faults.log" ]; then
+        log_warn "The kernel logged $(wc -l <"$OUT_DIR/kernel-other-faults.log") WARNING lines outside the zram, swap and bio submission paths, not counted against zram: $(head -n 1 "$OUT_DIR/kernel-other-faults.log")"
     fi
 else
     log_warn "Kernel log is unavailable, zram messages during the stress were not checked"

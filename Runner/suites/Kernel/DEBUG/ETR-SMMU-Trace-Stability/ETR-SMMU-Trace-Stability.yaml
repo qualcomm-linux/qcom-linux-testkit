@@ -1,0 +1,23 @@
+metadata:
+  name: ETR-SMMU-Trace-Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of CoreSight TMC-ETR stability behind the SMMU: repeated CPU trace captures through every ETR with iommus, rotating flat and scatter-gather buffer modes and buffer sizes for ITERATIONS or DURATION, each capture checked for the source trace, with ETR buffer release (MemAvailable), file handle, slab and task health, no SMMU context fault for the ETR stream IDs and a clean CoreSight kernel log, reporting the first failing capture"
+  os:
+    - linux
+  scope:
+    - functional
+    - stress
+
+params:
+  ITERATIONS: "0"
+  DURATION: "120"
+  ETR_BUFFER_SIZES: "0x10000,0x20000"
+  HEALTH_EVERY: "10"
+  MAX_MEM_DROP_KB: "65536"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/ETR-SMMU-Trace-Stability
+    - ./run.sh --iterations "${ITERATIONS}" --duration "${DURATION}" --buffer-sizes "${ETR_BUFFER_SIZES}" --health-every "${HEALTH_EVERY}" --max-mem-drop-kb "${MAX_MEM_DROP_KB}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ETR-SMMU-Trace-Stability.res || true

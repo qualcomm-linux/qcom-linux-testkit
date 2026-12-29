@@ -198,6 +198,16 @@ if [ "$eud_drv" != qcom_eud ]; then
     test_result_finish FAIL "$eud_name is bound to unexpected driver $eud_drv"
 fi
 test_result_record PASS "$eud_name is bound to qcom_eud"
+# Probe parses the secondary port, port@2 of the graph, but ignores the
+# result, so a board without one still logs "failed to get controller node
+# for port 1" (eud_parse_dt_port in qcom_eud.c). The message is expected
+# only when the device tree has no port@2 link to an enabled controller.
+EUD_SECONDARY=1
+if ! dt_graph_port_connected "$eud_node" port@2; then
+    EUD_SECONDARY=0
+    EUD_EXPECTED_MSG="$EUD_EXPECTED_MSG|failed to get controller node for port 1|EUD not supported on selected port"
+    log_info "Secondary EUD port not described: ${eud_node##*/} has no port@2 link to an enabled USB controller, the probe message 'failed to get controller node for port 1' is expected"
+fi
 
 EUD_ENABLE_FILE="$eud_dev/enable"
 EUD_PORT_FILE="$eud_dev/port"
@@ -259,6 +269,20 @@ else
         else
             test_result_record PASS "port rejects out-of-range port 2 ($(head -n 1 "$OUT_DIR/write-port-2.err"))"
         fi
+        # Without a port@2 link to an enabled controller the driver has no
+        # PHY for port 1, and port_store refuses it with EOPNOTSUPP before
+        # touching the hardware.
+        if [ "$EUD_SECONDARY" -eq 0 ]; then
+            if sysfs_attr_write "$EUD_PORT_FILE" 1 "$OUT_DIR/write-port-1.err"; then
+                test_result_record FAIL "$EUD_PORT_FILE accepted port 1, although ${eud_node##*/} has no port@2 link to an enabled secondary USB controller"
+                sysfs_attr_write "$EUD_PORT_FILE" "$port_value" "$OUT_DIR/write-port-restore.err" ||
+                    log_fail "Could not restore EUD port=$port_value"
+            elif [ "$(sysfs_attr_read "$EUD_PORT_FILE" || true)" != "$port_value" ]; then
+                test_result_record FAIL "A rejected port 1 write changed port from $port_value"
+            else
+                test_result_record PASS "port rejects port 1 without a secondary port ($(head -n 1 "$OUT_DIR/write-port-1.err"))"
+            fi
+        fi
     fi
 
     if [ "$EXERCISE" -eq 1 ] && [ "$enable_value" -eq 1 ] && [ "$ROLE_HOST" -eq 1 ]; then
@@ -319,7 +343,7 @@ else
 fi
 
 if kernel_log_since "$LOG_MARK" "$OUT_DIR/kernel-during-test.log"; then
-    kernel_log_filter_faults "$OUT_DIR/kernel-during-test.log" 'qcom_eud|eud_' >"$OUT_DIR/kernel-faults.log" || true
+    kernel_fault_report "$OUT_DIR/kernel-during-test.log" 'qcom_eud|eud_' "$OUT_DIR" "the EUD driver"
     grep -E "qcom_eud|$eud_name" "$OUT_DIR/kernel-during-test.log" |
         grep -Ev "$EUD_EXPECTED_MSG" |
         grep -Ei 'fail|error|unable|timed out|not supported' >>"$OUT_DIR/kernel-faults.log" || true

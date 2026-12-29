@@ -59,6 +59,12 @@ messages logged during the test, is under
 - PASS: reclaim swapped the data to zram, it read back intact and freeing it
   released the zram storage
 - FAIL: the write was OOM killed, too little data reached zram, data changed,
-  zram kept data after swapoff, the kernel logged faults or cleanup failed
+  zram kept data after swapoff, the kernel logged faults or cleanup failed.
+  Kernel faults are zram or zsmalloc errors, swap-device read or write errors
+  and bad swap entries (`mm/page_io.c`, `mm/swapfile.c`), BUG/WARNING splats
+  whose header or stack is in zram, zsmalloc, the swap code or bio
+  submission, and crash, oops, hung task or lockup reports of any task.
+  Other WARNING splats, for example from a Wi-Fi driver, a shrinker run by
+  kswapd or a blk-mq storage driver, are logged as warnings only.
 - SKIP: zram, swap tools, cgroup v2 memory control or enough free memory is
   unavailable and `--required` is `0`
