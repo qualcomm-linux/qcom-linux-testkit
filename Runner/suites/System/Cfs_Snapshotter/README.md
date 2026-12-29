@@ -61,7 +61,7 @@ covered.
 
 | Option | LAVA parameter | Default |
 |---|---|---|
-| `--image REF` | `IMAGE` | `docker.io/library/busybox@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4` (busybox 1.38.0) |
+| `--image REF` | `IMAGE` | `public.ecr.aws/docker/library/busybox@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4` (busybox 1.38.0) |
 
 An override must be a fully qualified reference, pinned by a sha256 digest,
 to a multi-arch or native image that provides `/bin/sh` and `sleep`, for

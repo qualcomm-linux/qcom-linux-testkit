@@ -45,8 +45,9 @@ fi
 TESTNAME="Cfs_Snapshotter"
 RES_FILE="./$TESTNAME.res"
 
-# busybox 1.38.0, multi-arch index.
-DEFAULT_IMAGE="docker.io/library/busybox@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4"
+# busybox 1.38.0, multi-arch index. This copy of the Docker official image is
+# used because some lab networks block Docker Hub.
+DEFAULT_IMAGE="public.ecr.aws/docker/library/busybox@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4"
 IMAGE="$DEFAULT_IMAGE"
 SERVICE_NAME="cfs-snapshotter"
 CTR_CONTAINER="cfs-test"
