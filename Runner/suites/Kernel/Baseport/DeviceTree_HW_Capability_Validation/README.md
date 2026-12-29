@@ -17,7 +17,7 @@ attached peripherals.
 | --- | --- |
 | `identity` | Runtime DT root, `compatible`, optional `model`, root address and size cells, and a profile identifier derived from the first compatible string; optional `--expected-compatible` / `--expected-model` expectations; socinfo `machine` source logged; root `qcom,msm-id` against socinfo `soc_id` and `revision`; root `qcom,board-id` against socinfo `hardware_platform` and `hardware_platform_subtype`; sha256 of `/sys/firmware/fdt` logged |
 | `boot` | Optional `/chosen` `stdout-path` and `bootargs`, including stdout target resolution through `/aliases` |
-| `cpu-memory` | Enabled DT CPU nodes cover kernel-exposed CPUs; memory nodes expose `reg`; reserved-memory children expose `reg` or `size`; declared NUMA node identifiers are inventoried |
+| `cpu-memory` | Enabled DT CPU nodes cover kernel-exposed CPUs; memory nodes expose `reg` (a DT without a memory node is accepted only on a UEFI boot, where the kernel takes RAM from the UEFI memory map, with `MemTotal` checked); reserved-memory children expose `reg` or `size`; declared NUMA node identifiers are inventoried |
 | `interrupts` | Readable `/proc/interrupts`, interrupt-controller providers, and GIC, PDC, and GPIO structural or runtime evidence as appropriate |
 | `fabric` | Clock, reset, regulator, power-domain, mailbox, interconnect, RPMh, LLCC, and SMMU provider structure with platform-driver evidence where applicable; optional regulator and generic power-domain debugfs summaries are retained when exposed |
 | `storage` | Enabled UFS, SDHCI, and SPI controller bindings; SPI-NOR DT inventory; optional NVMe and MTD runtime evidence |
@@ -27,7 +27,7 @@ attached peripherals.
 | `multimedia` | Display and GPU binding, audio and camera DT inventory, and optional DRM and ALSA runtime evidence |
 | `remoteproc` | Enabled Qualcomm remoteproc inventory, memory-region and firmware-name evidence, firmware provisioning status, and runtime instance correlation |
 | `security` | OP-TEE, SCM, TPM, and KVM EL2 DT inventory with optional TEE, TPM, and KVM runtime evidence, distinguishing a likely Qualcomm TEE flow from declared OP-TEE |
-| `health` | Captured relevant DT and controller probe failures plus capability-gated thermal-zone readings and cooling-device exposure. Optional or aggregate zones without a current temperature are reported separately when other readable zones establish runtime health |
+| `health` | Captured relevant DT and controller probe failures (error patterns matched on `KERN_ERR` and more severe records from `dmesg -r`, fault signatures at every level) plus capability-gated thermal-zone readings and cooling-device exposure. Optional or aggregate zones without a current temperature are reported separately when other readable zones establish runtime health |
 
 Existing focused suites remain responsible for active functional testing. For
 example, PCIe endpoint enumeration, Ethernet traffic, audio capture,
