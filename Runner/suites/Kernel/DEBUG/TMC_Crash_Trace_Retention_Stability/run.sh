@@ -5,8 +5,10 @@
 # TMC trace device (/dev/crash_<sink>, left by a panic and registered by
 # register_crash_dev_interface) stays correct under repeated open/read/close:
 # every iteration returns the same bytes, and kernel slab (SUnreclaim),
-# MemAvailable and the kernel log stay clean. Run it in the boot that
-# follows TMC_Crash_Trace_Retention; SKIP when no retained device exists.
+# MemAvailable and the kernel log stay clean. DESTRUCTIVE phased suite: arm
+# runs TMC_Crash_Trace_Retention --phase arm, the YAML's trigger step panics
+# the target, verify reads in the next boot (FAIL when the triggered crash
+# left no retained device, SKIP with the arm reason when nothing was armed).
 
 SCRIPT_DIR="$(
     cd "$(dirname "$0")" || exit 1
@@ -43,24 +45,38 @@ test_result_init "$TESTNAME" "$RES_FILE" || exit 1
 # shellcheck disable=SC2034 # Consumed by check_dependencies.
 CHECK_DEPS_RECOVER=0
 DEV_DIR="/dev"
+PHASE="auto"
+KIND="etm"
+STATE_DIR=""
+CRASH_DELAY=20
+RETENTION_RUN="$SCRIPT_DIR/../TMC_Crash_Trace_Retention/run.sh"
 ITERATIONS=200
 MEM_SLACK_KB=65536
 
 usage() {
     cat <<EOF2
-Usage: $0 [--iterations N] [--mem-slack-kb KB] [--dev-dir DIR] [--help]
+Usage: $0 [--phase arm|verify|auto] [--source-kind etm|stm] [--state-dir DIR]
+          [--crash-delay SEC] [--iterations N] [--mem-slack-kb KB]
+          [--dev-dir DIR] [--help]
+DESTRUCTIVE phased suite: arm runs TMC_Crash_Trace_Retention --phase arm into
+--state-dir, the YAML's next step runs its --phase trigger (panic), verify runs
+after the reset. auto: verify after a triggered crash, else arm.
 Reads every /dev/crash_tmc_* N times (default $ITERATIONS) and compares each read.
 EOF2
 }
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --iterations|--mem-slack-kb|--dev-dir)
+        --iterations|--mem-slack-kb|--dev-dir|--phase|--source-kind|--state-dir|--crash-delay)
             [ "$#" -ge 2 ] || test_result_finish FAIL "$1 needs a value"
             case "$1" in
                 --iterations) ITERATIONS=$2 ;;
                 --mem-slack-kb) MEM_SLACK_KB=$2 ;;
                 --dev-dir) DEV_DIR=$2 ;;
+                --phase) PHASE=$2 ;;
+                --source-kind) KIND=$2 ;;
+                --state-dir) STATE_DIR=$2 ;;
+                --crash-delay) CRASH_DELAY=$2 ;;
             esac
             shift 2
             ;;
@@ -68,7 +84,7 @@ while [ "$#" -gt 0 ]; do
         *) test_result_finish FAIL "Unsupported option: $1, see --help" ;;
     esac
 done
-for v in "$ITERATIONS" "$MEM_SLACK_KB"; do
+for v in "$ITERATIONS" "$MEM_SLACK_KB" "$CRASH_DELAY"; do
     case "$v" in
         ''|*[!0-9]*) test_result_finish FAIL "numeric options must be decimal numbers, got '$v'" ;;
     esac
@@ -77,11 +93,21 @@ done
 if ! CHECK_DEPS_NO_EXIT=1 check_dependencies awk cksum cat; then
     test_result_finish SKIP "Image-provided utilities are unavailable (awk cksum cat ls)"
 fi
+case "$PHASE" in
+    arm|verify|auto) ;;
+    *) test_result_finish FAIL "--phase must be arm, verify or auto, got '$PHASE'" ;;
+esac
+case "$KIND" in
+    etm|stm) ;;
+    *) test_result_finish FAIL "--source-kind must be etm or stm, got '$KIND'" ;;
+esac
+[ -n "$STATE_DIR" ] || STATE_DIR="/var/tmp/$TESTNAME-$KIND"
+[ -x "$RETENTION_RUN" ] || test_result_finish FAIL "$RETENTION_RUN is missing or not executable"
 trap 'test_result_finish FAIL "interrupted"' HUP INT TERM
-devs=$(tcr_crash_devices "$DEV_DIR")
-if [ -z "$devs" ]; then
-    test_result_finish SKIP "No $DEV_DIR/crash_tmc_* device: the previous boot did not retain TMC trace (run TMC_Crash_Trace_Retention first)"
-fi
+log_info "Test: $TESTNAME phase=$PHASE kind=$KIND state=$STATE_DIR kernel $(uname -r 2>/dev/null)"
+tcr_retained_phase "$PHASE" "$KIND" "$STATE_DIR" "$CRASH_DELAY" "$RETENTION_RUN"
+tcr_require_retained "$DEV_DIR"
+devs=$TCR_RETAINED
 OUT_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") ||
     test_result_finish FAIL "Cannot create evidence under CWD=$PWD"
 log_info "Test: $TESTNAME iterations=$ITERATIONS devices: $(printf '%s\n' "$devs" | tr '\n' ' ')"
