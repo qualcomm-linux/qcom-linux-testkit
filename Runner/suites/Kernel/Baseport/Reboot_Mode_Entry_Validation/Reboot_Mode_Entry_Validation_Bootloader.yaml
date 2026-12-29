@@ -6,6 +6,8 @@ metadata:
     - linux
   scope:
     - functional
+  level: functional
+  area: Kernel/Baseport
 
 testkit:
   reboot:

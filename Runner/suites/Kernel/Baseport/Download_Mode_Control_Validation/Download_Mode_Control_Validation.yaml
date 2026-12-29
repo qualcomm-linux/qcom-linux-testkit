@@ -6,6 +6,8 @@ metadata:
     - linux
   scope:
     - functional
+  level: functional
+  area: Kernel/Baseport
 
 params:
   MODES: "off,full,mini,full+mini"
