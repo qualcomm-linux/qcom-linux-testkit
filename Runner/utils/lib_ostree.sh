@@ -7,7 +7,7 @@
 # Helpers for the OSTree booted-deployment suites. Every input path can be
 # overridden through the environment so the host test can use fixtures:
 #   OSTREE_CMD, OSTREE_BOOTED_FILE, OSTREE_CMDLINE_FILE, OSTREE_OS_RELEASE,
-#   OSTREE_MOUNTS_FILE, OSTREE_REPO_DIR, OSTREE_BOOT_ID_FILE
+#   OSTREE_MOUNTS_FILE, OSTREE_REPO_DIR, OSTREE_BOOT_ID_FILE, OSTREE_BOOT_ENTRIES
 
 OSTREE_CMD="${OSTREE_CMD:-ostree}"
 OSTREE_BOOTED_FILE="${OSTREE_BOOTED_FILE:-/run/ostree-booted}"
@@ -16,6 +16,7 @@ OSTREE_OS_RELEASE="${OSTREE_OS_RELEASE:-/etc/os-release}"
 OSTREE_MOUNTS_FILE="${OSTREE_MOUNTS_FILE:-/proc/self/mounts}"
 OSTREE_REPO_DIR="${OSTREE_REPO_DIR:-/sysroot/ostree/repo}"
 OSTREE_BOOT_ID_FILE="${OSTREE_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
+OSTREE_BOOT_ENTRIES="${OSTREE_BOOT_ENTRIES:-/boot/loader/entries}"
 
 # ostree_prereq
 # Return 0 when booted from OSTree and the ostree binary exists (OSTREE_BIN
@@ -110,9 +111,10 @@ ostree_karg_path() {
     tr ' ' '\n' <"$OSTREE_CMDLINE_FILE" 2>/dev/null | sed -n 's/^ostree=//p' | head -n 1
 }
 
-# ostree_os_release_field <KEY>: print the unquoted value.
+# ostree_os_release_field <KEY> [file]: print the unquoted value from [file]
+# (default OSTREE_OS_RELEASE).
 ostree_os_release_field() {
-    sed -n "s/^$1=//p" "$OSTREE_OS_RELEASE" 2>/dev/null | head -n 1 | sed "s/^[\"']//; s/[\"']\$//"
+    sed -n "s/^$1=//p" "${2:-$OSTREE_OS_RELEASE}" 2>/dev/null | head -n 1 | sed "s/^[\"']//; s/[\"']\$//"
 }
 
 # ostree_mount_options <path>
@@ -388,6 +390,234 @@ ostree_schedule_reboot() {
         return 1
     fi
     log_info "reboot scheduled in ${1}s (pid $!)"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Deployments: snapshot, deploy, undeploy and the commit content an update
+# brings, shared by the deploy/rollback and the upgrade suites.
+# ---------------------------------------------------------------------------
+
+# ostree_snapshot <results-dir> <label> [timeout-s]
+# Run "ostree admin status" into <results-dir>/status_<label>.txt, parse it
+# (ostree_parse_status variables) and write the deployment list
+# (ostree_list_deployments) to <results-dir>/deployments_<label>.txt, logged.
+# Returns the ostree exit status.
+ostree_snapshot() {
+    ostree_run_status "$1/status_$2.txt" "${3:-60}"
+    osn_rc=$?
+    ostree_parse_status "$1/status_$2.txt"
+    ostree_list_deployments "$1/status_$2.txt" >"$1/deployments_$2.txt"
+    log_file_with_label "DEPLOYMENTS-$2" "$1/deployments_$2.txt"
+    return "$osn_rc"
+}
+
+# ostree_deployments_flagged <deployments-file> <flag-regex>: return 0 when
+# a deployment carries a flag matching <flag-regex>, e.g. "pending|staged".
+ostree_deployments_flagged() {
+    awk -F'|' -v re="$2" '$4 ~ re { found = 1 } END { exit !found }' "$1" 2>/dev/null
+}
+
+# ostree_deployment_ids <deployments-file>: print the checksum.serial ids,
+# space separated, in boot order.
+ostree_deployment_ids() {
+    cut -d'|' -f3 "$1" 2>/dev/null | tr '\n' ' '
+}
+
+# ostree_find_deployment <deployments-file> <checksum> <known-ids>
+# Print the first deployment of <checksum> whose id is not in the space
+# separated <known-ids>: the one a deploy created when its id was not saved.
+ostree_find_deployment() {
+    awk -F'|' -v c="$2" -v known=" $3 " '
+        { split($3, id, ".") }
+        id[1] == c && index(known, " " $3 " ") == 0 { print $3; exit }
+    ' "$1" 2>/dev/null
+}
+
+# ostree_deploy_retain <results-dir> <label> <stateroot> <checksum> <timeout-s> <known-ids> [--stage]
+# "ostree admin deploy --os=<stateroot> --retain [--stage] <checksum>", then snapshot
+# <label> and check the result: the default deployment is a new one of
+# <checksum>, the booted deployment is unchanged and every id of <known-ids>
+# is still listed. Sets OSTREE_NEW_ID (the new default deployment, also one
+# of another checksum, so the caller can remove it; empty when none exists),
+# OSTREE_DEPLOY_RC and OSTREE_DEPLOY_REASON. Returns 0, 1 when the deploy
+# failed, 2 when the default is not a new deployment of <checksum>, 3 when
+# the booted deployment changed, 4 when a known deployment was removed.
+ostree_deploy_retain() {
+    odr_dir=$1
+    odr_label=$2
+    odr_booted="$OSTREE_BOOTED_ID"
+    OSTREE_NEW_ID=""
+    OSTREE_DEPLOY_REASON=""
+    if [ -n "${7:-}" ]; then
+        ostree_run "$odr_dir/deploy_$odr_label.txt" "$5" admin deploy --os="$3" --retain "$7" "$4"
+    else
+        ostree_run "$odr_dir/deploy_$odr_label.txt" "$5" admin deploy --os="$3" --retain "$4"
+    fi
+    OSTREE_DEPLOY_RC=$OSTREE_RC
+    ostree_snapshot "$odr_dir" "$odr_label"
+    odr_line=$(head -n 1 "$odr_dir/deployments_$odr_label.txt")
+    odr_first=$(printf '%s\n' "$odr_line" | cut -d'|' -f3)
+    case " $6 " in
+        *" $odr_first "*) ;;
+        *) OSTREE_NEW_ID="$odr_first" ;;
+    esac
+    if [ "$OSTREE_DEPLOY_RC" -ne 0 ]; then
+        OSTREE_DEPLOY_REASON="ostree admin deploy --os=$3 --retain ${7:+$7 }$4 exited $OSTREE_DEPLOY_RC (timed out $OSTREE_TIMED_OUT)"
+        return 1
+    fi
+    if [ -z "$OSTREE_NEW_ID" ] || [ "${OSTREE_NEW_ID%.*}" != "$4" ]; then
+        OSTREE_DEPLOY_REASON="after ostree admin deploy the default deployment is '$odr_line', expected a new deployment of $4"
+        return 2
+    fi
+    if [ "$OSTREE_BOOTED_ID" != "$odr_booted" ]; then
+        OSTREE_DEPLOY_REASON="the booted deployment changed from $odr_booted to $OSTREE_BOOTED_ID without a reboot"
+        return 3
+    fi
+    for odr_id in $6; do
+        if [ -z "$(ostree_deployment_index "$odr_dir/status_$odr_label.txt" "$odr_id")" ]; then
+            OSTREE_DEPLOY_REASON="ostree admin deploy --retain removed deployment $odr_id"
+            return 4
+        fi
+    done
+    return 0
+}
+
+# ostree_undeploy_id <results-dir> <label> <checksum.serial> [timeout-s]
+# Remove that deployment when it is listed and not booted, with snapshots
+# <label>-before and <label>-after. Returns 0 when it is absent afterwards
+# (also when it was never listed), 1 when it is booted, 2 when undeploy did
+# not remove it.
+ostree_undeploy_id() {
+    oui_dir=$1
+    oui_label=$2
+    oui_id=$3
+    ostree_snapshot "$oui_dir" "$oui_label-before"
+    oui_idx=$(ostree_deployment_index "$oui_dir/status_$oui_label-before.txt" "$oui_id")
+    if [ -z "$oui_idx" ]; then
+        log_info "deployment $oui_id is not present, nothing to undeploy"
+        return 0
+    fi
+    if [ "$OSTREE_BOOTED_ID" = "$oui_id" ]; then
+        log_warn "deployment $oui_id is booted and cannot be undeployed in this boot"
+        return 1
+    fi
+    ostree_run "$oui_dir/undeploy_$oui_label.txt" "${4:-900}" admin undeploy "$oui_idx"
+    ostree_snapshot "$oui_dir" "$oui_label-after"
+    if [ -n "$(ostree_deployment_index "$oui_dir/status_$oui_label-after.txt" "$oui_id")" ]; then
+        log_fail "deployment $oui_id is still listed after ostree admin undeploy $oui_idx (exit $OSTREE_RC)"
+        return 2
+    fi
+    log_info "undeployed $oui_id (index $oui_idx)"
+    return 0
+}
+
+# ostree_commit_cat <repo> <checksum> <path> <outfile> [timeout-s]
+# Write the file <path> of the commit to <outfile> ("ostree cat"). Returns the
+# ostree exit status (OSTREE_RC). Only the status is logged, not the content.
+ostree_commit_cat() {
+    log_info "run: ${OSTREE_BIN:-$OSTREE_CMD} cat --repo=$1 $2 $3"
+    BOUNDED_TIMEOUT_EXPIRED=0
+    run_with_bounded_timeout "${5:-60}" "${OSTREE_BIN:-$OSTREE_CMD}" cat --repo="$1" "$2" "$3" >"$4" 2>"$4.err"
+    OSTREE_RC=$?
+    OSTREE_TIMED_OUT="$BOUNDED_TIMEOUT_EXPIRED"
+    if [ "$OSTREE_RC" -ne 0 ]; then
+        log_file_tail_with_label "OSTREE" "$4.err" 20
+    fi
+    rm -f "$4.err"
+    return "$OSTREE_RC"
+}
+
+# ostree_commit_kernels <repo> <checksum> <outfile> [timeout-s]
+# Write the kernel releases the commit ships (directory names below
+# /usr/lib/modules, "ostree ls") to <outfile>, one per line, and set
+# OSTREE_COMMIT_KERNELS to them space separated. Returns the ostree status.
+ostree_commit_kernels() {
+    OSTREE_COMMIT_KERNELS=""
+    ostree_run "$3.ls" "${4:-60}" ls --repo="$1" "$2" /usr/lib/modules || return "$OSTREE_RC"
+    # Lines: <type+mode> <uid> <gid> <size> <path>; directories start with d.
+    awk '$1 ~ /^d/ && $NF != "/usr/lib/modules" { n = split($NF, p, "/"); print p[n] }' "$3.ls" >"$3"
+    OSTREE_COMMIT_KERNELS=$(tr '\n' ' ' <"$3")
+    OSTREE_COMMIT_KERNELS="${OSTREE_COMMIT_KERNELS% }"
+    return 0
+}
+
+# ostree_commit_date <repo> <checksum> <outfile>
+# Set OSTREE_COMMIT_DATE to the commit timestamp "YYYY-MM-DD HH:MM:SS +0000"
+# (ostree show prints it in UTC, so two dates compare as strings), empty when
+# it cannot be read. Returns the ostree status.
+ostree_commit_date() {
+    OSTREE_COMMIT_DATE=""
+    ostree_run "$3" 60 show --repo="$1" "$2" || return "$OSTREE_RC"
+    OSTREE_COMMIT_DATE=$(sed -n 's/^Date: *//p' "$3" | head -n 1)
+    return 0
+}
+
+# ostree_boot_counting_tries: print sysroot.boot-counting-tries of the
+# system repository (0 when unset). With it, ostree names a new boot entry
+# ostree-<n>+<tries>.conf and systemd-boot counts its boots; after a good
+# boot systemd-bless-boot renames it to ostree-<n>.conf, else systemd-boot
+# falls back to the older entry once the tries are used up.
+ostree_boot_counting_tries() {
+    obct_v=$("${OSTREE_BIN:-$OSTREE_CMD}" config --repo="$OSTREE_REPO_DIR" get sysroot.boot-counting-tries 2>/dev/null | head -n 1)
+    case "$obct_v" in
+        ''|*[!0-9]*) echo 0 ;;
+        *) echo "$obct_v" ;;
+    esac
+}
+
+# ostree_boot_entry_for <ostree-karg>: print the file name below
+# OSTREE_BOOT_ENTRIES whose options carry exactly "ostree=<ostree-karg>",
+# nothing when none does.
+ostree_boot_entry_for() {
+    for obe_f in "$OSTREE_BOOT_ENTRIES"/*.conf; do
+        [ -f "$obe_f" ] || continue
+        if awk -v want="ostree=$1" '$1 == "options" { for (i = 2; i <= NF; i++) if ($i == want) f = 1 } END { exit !f }' "$obe_f"; then
+            printf '%s\n' "${obe_f##*/}"
+            return 0
+        fi
+    done
+    return 0
+}
+
+# ostree_phase_finish <state-dir> <step> <status> <message> <reboot 0|1> <delay-s> <reboot-log>
+# End one phase of a reset suite: record <step>_result and <step>_reason in
+# <state-dir> for the later phases, schedule the reboot the next phase needs
+# when <reboot> is 1, then publish the result. An empty <status> is FAIL when
+# a FAIL was recorded, else PASS. The caller restores first, so the reboot
+# never interrupts a restoration. Does not return.
+ostree_phase_finish() {
+    opf_status=$3
+    if [ -z "$opf_status" ]; then
+        opf_status=PASS
+        [ "${TEST_RESULT_FAIL_COUNT:-0}" -gt 0 ] && opf_status=FAIL
+    fi
+    ostree_state_set "$1" "${2}_result" "$opf_status" 2>/dev/null
+    ostree_state_set "$1" "${2}_reason" "$4" 2>/dev/null
+    if [ "$5" = 1 ]; then
+        if ! ostree_schedule_reboot "$6" "$7"; then
+            test_result_finish FAIL "$4; and the reboot could not be scheduled (setsid and nohup are unavailable)"
+        fi
+    fi
+    test_result_finish "$opf_status" "$4"
+}
+
+# ostree_undeploy_recorded <state-dir> <results-dir> <label> <csum-key> <timeout-s>
+# Remove the deployment a reset suite added: the id recorded as new_id in
+# <state-dir>, or, when the run stopped between the deploy and recording it
+# (deploy_started set), the deployment of the commit named by <csum-key> that
+# orig_ids does not list. Returns 0 when none is left, 1 when it is booted or
+# still listed (ostree_undeploy_id).
+ostree_undeploy_recorded() {
+    our_id=$(ostree_state_get "$1" new_id)
+    rm -f "$2/deployments_$3-after.txt"
+    if [ -z "$our_id" ] && [ -n "$(ostree_state_get "$1" deploy_started)" ]; then
+        ostree_snapshot "$2" "$3-find"
+        our_id=$(ostree_find_deployment "$2/deployments_$3-find.txt" "$(ostree_state_get "$1" "$4")" \
+            "$(ostree_state_get "$1" orig_ids)")
+    fi
+    [ -n "$our_id" ] || return 0
+    ostree_undeploy_id "$2" "$3" "$our_id" "$5" || return 1
     return 0
 }
 
