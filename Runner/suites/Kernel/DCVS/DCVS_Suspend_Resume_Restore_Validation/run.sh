@@ -116,9 +116,7 @@ parse_args() {
 restore_state() {
     rs_rc=0
     bounded_timeout_cancel 2>/dev/null || :
-    if [ -n "$ORIG_MEM_SLEEP" ] && [ "$(suspend_selected_mem_sleep 2>/dev/null)" != "$ORIG_MEM_SLEEP" ]; then
-        { printf '%s\n' "$ORIG_MEM_SLEEP" >/sys/power/mem_sleep; } 2>/dev/null || rs_rc=1
-    fi
+    suspend_mem_sleep_restore "$ORIG_MEM_SLEEP" || rs_rc=1
     [ -n "$OUT_DIR" ] || return "$rs_rc"
     cpufreq_saved_policies_restore "$OUT_DIR/policies" || rs_rc=1
     return "$rs_rc"
@@ -160,13 +158,7 @@ log_info "Settings: cycles=$CYCLES sleep=${SLEEP_S}s modes=$MODES rtc=$RTC time_
 log_info "kernel=$(uname -r) model=$(tr -d '\000' 2>/dev/null </proc/device-tree/model) state=[$(cat /sys/power/state 2>/dev/null)] mem_sleep=[$(cat /sys/power/mem_sleep 2>/dev/null)] global_boost=$(cat "$BOOST_ROOT" 2>/dev/null || echo absent)"
 
 # Suspend prerequisites.
-case " $(cat /sys/power/state 2>/dev/null) " in
-    *" mem "*) ;;
-    *) test_result_finish SKIP "$TESTNAME SKIP: /sys/power/state offers no mem state ([$(cat /sys/power/state 2>/dev/null)]), the image cannot suspend to RAM" ;;
-esac
-if level=$(suspend_pm_test_active); then
-    test_result_finish SKIP "$TESTNAME SKIP: /sys/power/pm_test selects '$level', a write to /sys/power/state would back out before suspending"
-fi
+preflight=$(suspend_ram_preflight mem) || test_result_finish SKIP "$TESTNAME SKIP: $preflight"
 # A cycle is judged from the suspend_stats counters, else from its kernel
 # log (suspend_rtc_wake_cycle_checked).
 if suspend_read_counter success >/dev/null; then
@@ -174,7 +166,7 @@ if suspend_read_counter success >/dev/null; then
 else
     log_warn "Suspend completion evidence: the kernel log of each cycle, no suspend_stats counter is readable (/sys/power/suspend_stats or /sys/kernel/debug/suspend_stats)"
 fi
-ORIG_MEM_SLEEP=$(suspend_selected_mem_sleep 2>/dev/null || true)
+ORIG_MEM_SLEEP=$(suspend_mem_sleep_save)
 MODES=$(suspend_modes_offered "$MODES") ||
     test_result_finish SKIP "$TESTNAME SKIP: --modes asks for $MODES, /sys/power/mem_sleep offers [$(cat /sys/power/mem_sleep 2>/dev/null)]"
 rtc_capture_inventory "$OUT_DIR/rtc-inventory.txt" >/dev/null 2>&1 || :
@@ -301,11 +293,9 @@ total=0
 cycles_ok=0
 suspend_failed=0
 for mode in $MODES; do
-    if [ "$mode" != default ] && [ "$(suspend_selected_mem_sleep 2>/dev/null)" != "$mode" ]; then
-        if ! { printf '%s\n' "$mode" >/sys/power/mem_sleep; } 2>"$OUT_DIR/mem_sleep.err"; then
-            test_result_record FAIL "Selecting mem_sleep $mode failed ($(cat "$OUT_DIR/mem_sleep.err")) although it is offered"
-            continue
-        fi
+    if ! suspend_mem_sleep_select "$mode" "$OUT_DIR/mem_sleep.err"; then
+        test_result_record FAIL "Selecting mem_sleep $mode failed ($(cat "$OUT_DIR/mem_sleep.err")) although it is offered"
+        continue
     fi
     cycle=0
     while [ "$cycle" -lt "$CYCLES" ]; do
