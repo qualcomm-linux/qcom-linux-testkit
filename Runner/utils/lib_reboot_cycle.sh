@@ -1020,3 +1020,273 @@ reboot_mode_unbound_reason() {
     esac
     return 0
 }
+
+# ---- Power-off validation ----
+#
+# A power-off suite arms in one step (reboot_state_init, then
+# shutdown_capture_install and its own state), powers the board off in a
+# last trigger step (shutdown_trigger) and judges the shutdown after the lab
+# power-cycled the board (shutdown_verify_load, shutdown_prev_evidence and
+# shutdown_current_boot_log). The arm state keys are mode, boot_id, capture,
+# dry_run, fs_type, fs_dev and state (armed, triggered, aborted or timeout).
+
+# Previous-boot lines of an orderly power-off, failed or timed-out stop jobs,
+# filesystem recovery in the next boot and the kernel's last power-off line.
+SHUTDOWN_ORDER_RE='Reached target[^[]*Power-?[ ]?Off|Starting[^[]*Power-?[ ]?Off|poweroff\.target|systemd-shutdown\['
+SHUTDOWN_STOPFAIL_RE='Timed out stopping|Stopping timed out|Failed unmounting|Failed to unmount|Failed deactivating|Failed to stop|\[FAILED\]|stop-sigterm.*timed out|stop-sigkill|Failed with result .timeout'
+SHUTDOWN_FS_RE='EXT4-fs \([^)]*\): (recovery complete|orphan cleanup on readonly fs|[0-9]+ orphan inodes? deleted|[0-9]+ truncates? cleaned up)|recovering journal|not cleanly unmounted|run fsck'
+SHUTDOWN_POWERDOWN_RE='reboot: Power down'
+SHUTDOWN_REASON=""
+
+# shutdown_capture_paths
+# Set SHUTDOWN_CAPTURE_SCRIPT, SHUTDOWN_CAPTURE_JOURNAL and
+# SHUTDOWN_CAPTURE_JOBS below REBOOT_STATE_DIR (set by reboot_state_init).
+# shellcheck disable=SC2034 # Read by the caller.
+shutdown_capture_paths() {
+    SHUTDOWN_CAPTURE_SCRIPT="$REBOOT_STATE_DIR/shutdown-capture.sh"
+    SHUTDOWN_CAPTURE_JOURNAL="$REBOOT_STATE_DIR/shutdown-journal.log"
+    SHUTDOWN_CAPTURE_JOBS="$REBOOT_STATE_DIR/shutdown-jobs.log"
+}
+
+# shutdown_capture_install <unit-dir> <unit> <writer>
+# Write the capture script and install it as the ExecStop of a late shutdown
+# hook (systemd_shutdown_hook_install). At power-off it saves the journal
+# from the cursor shutdown_trigger stored, and the queued systemd jobs, once
+# every normal service stopped, and records capture_boot_id, capture_uptime,
+# capture_journal_rc and capture_jobs_rc in the arm state. It writes nothing
+# unless this boot was armed and triggered, so a manual stop or another
+# shutdown leaves no capture. <writer> names the suite in the script. Returns
+# 1 with SHUTDOWN_REASON when it cannot be installed.
+shutdown_capture_install() {
+    shutdown_capture_paths
+    if ! cat >"$SHUTDOWN_CAPTURE_SCRIPT" <<EOF
+#!/bin/sh
+# Written by $3 (arm phase), ExecStop of $2.
+f='$REBOOT_STATE_FILE'
+get() { sed -n "s/^\$1=//p" "\$f" 2>/dev/null | tail -n 1; }
+[ "\$(get state)" = triggered ] || exit 0
+cur=\$(tr -d ' \t\r\n' </proc/sys/kernel/random/boot_id 2>/dev/null)
+[ -n "\$cur" ] && [ "\$(get boot_id)" = "\$cur" ] || exit 0
+up=\$(cut -d' ' -f1 /proc/uptime 2>/dev/null)
+t=""
+timeout 20 true >/dev/null 2>&1 && t="timeout 20"
+c=\$(get cursor)
+if [ -n "\$c" ]; then
+    \$t journalctl --no-pager -q --after-cursor="\$c" -o short-monotonic >'$SHUTDOWN_CAPTURE_JOURNAL.tmp' 2>'$SHUTDOWN_CAPTURE_JOURNAL.err'
+else
+    \$t journalctl --no-pager -q -b -o short-monotonic >'$SHUTDOWN_CAPTURE_JOURNAL.tmp' 2>'$SHUTDOWN_CAPTURE_JOURNAL.err'
+fi
+jrc=\$?
+mv -f '$SHUTDOWN_CAPTURE_JOURNAL.tmp' '$SHUTDOWN_CAPTURE_JOURNAL'
+printf 'capture_boot_id=%s\ncapture_uptime=%s\ncapture_journal_rc=%s\n' "\$cur" "\$up" "\$jrc" >>"\$f"
+sync
+\$t systemctl list-jobs --no-legend --no-pager >'$SHUTDOWN_CAPTURE_JOBS' 2>'$SHUTDOWN_CAPTURE_JOBS.err'
+printf 'capture_jobs_rc=%s\n' "\$?" >>"\$f"
+sync
+exit 0
+EOF
+    then
+        SHUTDOWN_REASON="cannot write the capture script $SHUTDOWN_CAPTURE_SCRIPT"
+        return 1
+    fi
+    if ! systemd_shutdown_hook_install "$1" "$2" "$REBOOT_STATE_DIR" "$(command -v sh)" "$SHUTDOWN_CAPTURE_SCRIPT"; then
+        SHUTDOWN_REASON="cannot install the late shutdown capture unit $1/$2: $SYSTEMD_SHUTDOWN_HOOK_REASON"
+        return 1
+    fi
+    return 0
+}
+
+# shutdown_disarm <unit-dir>
+# Remove the capture unit the arm state names, the capture files and the arm
+# state, and flush. Always returns 0.
+shutdown_disarm() {
+    shutdown_capture_paths
+    sdd_unit=$(reboot_state_get capture 2>/dev/null || true)
+    if [ -n "$sdd_unit" ] && [ "$sdd_unit" != none ]; then
+        systemd_shutdown_hook_remove "$1" "$sdd_unit" || log_warn "cannot remove $1/$sdd_unit"
+    fi
+    rm -f "$REBOOT_STATE_FILE" "$SHUTDOWN_CAPTURE_SCRIPT" "$SHUTDOWN_CAPTURE_JOURNAL" \
+        "$SHUTDOWN_CAPTURE_JOURNAL.err" "$SHUTDOWN_CAPTURE_JOBS" "$SHUTDOWN_CAPTURE_JOBS.err"
+    sync
+    return 0
+}
+
+# shutdown_trigger <command> <wait-seconds> <marker-prefix> <res-file>
+# Power the board off with <command> from an armed boot. The journal cursor,
+# a kernel log mark and the uptime are stored first (state triggered), so
+# every later line of every evidence source is after the trigger. A signal
+# from the power-off sequence removes <res-file> and exits 0, because it is
+# the expected outcome. Does not return when the board powers off. Returns 1
+# with SHUTDOWN_REASON when the board is still running <wait-seconds> later
+# (state timeout), and 2 when the arm state cannot be updated.
+shutdown_trigger() {
+    sdt_cursor=""
+    if command -v journalctl >/dev/null 2>&1; then
+        sdt_cursor=$(journalctl -q -n 1 --show-cursor -o cat --no-pager 2>/dev/null | sed -n 's/^-- cursor: //p' | tail -n 1)
+    fi
+    sdt_mark=$(reboot_marker_token "$3")
+    if ! reboot_write_marker "$sdt_mark"; then
+        sdt_mark=""
+    fi
+    sdt_up=$(awk '{ print $1 }' /proc/uptime 2>/dev/null || true)
+    log_info "Trigger window: uptime=${sdt_up:-unknown}s kernel log mark=${sdt_mark:-none (no writable /dev/kmsg)} journal cursor=${sdt_cursor:-none}"
+    if ! { reboot_state_set cursor "$sdt_cursor" &&
+           reboot_state_set marker "$sdt_mark" &&
+           reboot_state_set trigger_uptime "$sdt_up" &&
+           reboot_state_set state triggered; }; then
+        SHUTDOWN_REASON="cannot update the arm state $REBOOT_STATE_FILE"
+        return 2
+    fi
+    sync
+    SHUTDOWN_RES_FILE="$4"
+    trap 'log_info "Trigger: stopped by the power-off sequence"; rm -f "$SHUTDOWN_RES_FILE"; exit 0' HUP INT TERM
+    log_info "Triggering power-off: $1 (boot_id=$(reboot_boot_id))"
+    # shellcheck disable=SC2086 # The command and its arguments.
+    $1
+    sdt_rc=$?
+    log_info "Trigger command returned rc=$sdt_rc, waiting up to ${2}s for power-off"
+    sdt_i=0
+    while [ "$sdt_i" -lt "$2" ]; do
+        sleep 1
+        sdt_i=$((sdt_i + 1))
+    done
+    SHUTDOWN_REASON="board still running ${2}s after '$1' (rc=$sdt_rc)"
+    reboot_state_set reason "$SHUTDOWN_REASON" || true
+    reboot_state_set state timeout || log_warn "cannot record the power-off timeout in $REBOOT_STATE_FILE"
+    sync
+    return 1
+}
+
+# shutdown_verify_load <evidence-dir> <unit-dir>
+# Load the arm state for a verify phase into SV_MODE, SV_BOOT, SV_STATE,
+# SV_REASON, SV_CAPTURE, SV_MARK, SV_UP, SV_FS, SV_DEV, SV_DRY, SV_CAP_BOOT,
+# SV_CAP_UP and SV_CAP_RC, copy the state and capture files into
+# <evidence-dir>, then disarm (shutdown_disarm), so every outcome consumes
+# the arm. Returns 2 when there is no arm state and 1 when <evidence-dir>
+# cannot be created (the arm is consumed either way, except for a 2).
+# shellcheck disable=SC2034 # SV_* values are read by the caller.
+shutdown_verify_load() {
+    [ -s "$REBOOT_STATE_FILE" ] || return 2
+    SV_MODE=$(reboot_state_get mode 2>/dev/null || true)
+    SV_BOOT=$(reboot_state_get boot_id 2>/dev/null || true)
+    SV_STATE=$(reboot_state_get state 2>/dev/null || true)
+    SV_REASON=$(reboot_state_get reason 2>/dev/null || true)
+    SV_CAPTURE=$(reboot_state_get capture 2>/dev/null || true)
+    SV_MARK=$(reboot_state_get marker 2>/dev/null || true)
+    SV_UP=$(reboot_state_get trigger_uptime 2>/dev/null || true)
+    SV_FS=$(reboot_state_get fs_type 2>/dev/null || true)
+    SV_DEV=$(reboot_state_get fs_dev 2>/dev/null || true)
+    SV_DRY=$(reboot_state_get dry_run 2>/dev/null || true)
+    SV_CAP_BOOT=$(reboot_state_get capture_boot_id 2>/dev/null || true)
+    SV_CAP_UP=$(reboot_state_get capture_uptime 2>/dev/null || true)
+    SV_CAP_RC=$(reboot_state_get capture_journal_rc 2>/dev/null || true)
+    shutdown_capture_paths
+    if ! mkdir -p "$1" 2>/dev/null || [ ! -w "$1" ]; then
+        shutdown_disarm "$2"
+        return 1
+    fi
+    for svl_f in "$REBOOT_STATE_FILE" "$SHUTDOWN_CAPTURE_JOURNAL" "$SHUTDOWN_CAPTURE_JOURNAL.err" \
+        "$SHUTDOWN_CAPTURE_JOBS" "$SHUTDOWN_CAPTURE_JOBS.err"; do
+        if [ -f "$svl_f" ]; then
+            cp "$svl_f" "$1/" 2>/dev/null || true
+        fi
+    done
+    shutdown_disarm "$2"
+    return 0
+}
+
+# shutdown_prev_evidence <evidence-dir> [previous-boot-log]
+# Collect the previous boot's lines after the trigger, from the SV_* state
+# of shutdown_verify_load, into <evidence-dir>/shutdown.log, with the
+# console part also in <evidence-dir>/console.log. Sources: [previous-boot-log]
+# when given, else a pstore console record holding the trigger mark; then
+# the capture journal when the capture ran on the armed boot, else a
+# persistent journal of the armed boot. Sets SHUTDOWN_EV_CAP (1 when the
+# capture ran on the armed boot), SHUTDOWN_EV_CAP_FAILED (1 when its
+# journalctl failed), SHUTDOWN_EV_JOURNAL (1 when a journal is included),
+# SHUTDOWN_EV_CONSOLE (1 when a console source was selected),
+# SHUTDOWN_EV_LINES and SHUTDOWN_EV_SRC, and logs them.
+# shellcheck disable=SC2034 # SHUTDOWN_EV_* values are read by the caller.
+shutdown_prev_evidence() {
+    sdpe_ws="$1/shutdown.log"
+    sdpe_console="$1/console.log"
+    : >"$sdpe_ws"
+    : >"$sdpe_console"
+    SHUTDOWN_EV_SRC=""
+    SHUTDOWN_EV_CONSOLE=0
+    SHUTDOWN_EV_JOURNAL=0
+    SHUTDOWN_EV_CAP=0
+    SHUTDOWN_EV_CAP_FAILED=0
+    if [ -n "$SV_CAP_BOOT" ] && [ "$SV_CAP_BOOT" = "$SV_BOOT" ]; then
+        SHUTDOWN_EV_CAP=1
+    fi
+    if [ -n "${2:-}" ]; then
+        if [ -r "$2" ]; then
+            SHUTDOWN_EV_CONSOLE=1
+            log_lines_after_mark "$2" "$SV_MARK" "$SV_UP" >>"$sdpe_console" || cat "$2" >>"$sdpe_console"
+            SHUTDOWN_EV_SRC="file:$2"
+        fi
+    elif [ -n "$SV_MARK" ]; then
+        # Only a console record holding this trigger's mark is from this power-off.
+        for sdpe_rec in $(reboot_pstore_find "$SV_MARK" console || true); do
+            SHUTDOWN_EV_CONSOLE=1
+            tr -d '\000' <"$sdpe_rec" >"$1/pstore-console.tmp" 2>/dev/null
+            log_lines_after_mark "$1/pstore-console.tmp" "$SV_MARK" >>"$sdpe_console" || true
+            SHUTDOWN_EV_SRC="$SHUTDOWN_EV_SRC pstore:$sdpe_rec"
+        done
+        rm -f "$1/pstore-console.tmp"
+    fi
+    if [ "$SHUTDOWN_EV_CAP" -eq 1 ] && [ "$SV_CAP_RC" = 0 ]; then
+        log_lines_after_mark "$1/shutdown-journal.log" "$SV_MARK" "$SV_UP" >>"$sdpe_ws" ||
+            cat "$1/shutdown-journal.log" >>"$sdpe_ws"
+        SHUTDOWN_EV_JOURNAL=1
+        SHUTDOWN_EV_SRC="$SHUTDOWN_EV_SRC capture-journal"
+    elif [ "$SHUTDOWN_EV_CAP" -eq 1 ]; then
+        SHUTDOWN_EV_CAP_FAILED=1
+        log_file_with_label_escaped CAPTURE_ERR "$1/shutdown-journal.log.err" 10
+    elif [ -z "${2:-}" ] && command -v journalctl >/dev/null 2>&1; then
+        # A persistent journal, when the image (or a bind) keeps one.
+        if [ -n "$SV_MARK" ] && sdpe_off=$(reboot_marker_boot_log "$SV_MARK" "$1/journal-prev-kernel.log"); then
+            journalctl --no-pager -q -b "-$sdpe_off" -o short-monotonic >"$1/journal-prev.log" 2>/dev/null || true
+        else
+            journalctl --no-pager -q -b "$(printf '%s' "$SV_BOOT" | tr -d '-')" -o short-monotonic >"$1/journal-prev.log" 2>/dev/null || true
+        fi
+        if [ -s "$1/journal-prev.log" ]; then
+            log_lines_after_mark "$1/journal-prev.log" "$SV_MARK" "$SV_UP" >>"$sdpe_ws" ||
+                cat "$1/journal-prev.log" >>"$sdpe_ws"
+            SHUTDOWN_EV_JOURNAL=1
+            SHUTDOWN_EV_SRC="$SHUTDOWN_EV_SRC journal"
+        else
+            log_info "No persistent journal of boot $SV_BOOT"
+        fi
+    fi
+    cat "$sdpe_console" >>"$sdpe_ws"
+    SHUTDOWN_EV_LINES=$(awk 'END { print NR }' "$sdpe_ws")
+    log_info "Previous-boot evidence after the trigger: capture=$SHUTDOWN_EV_CAP (journal rc=${SV_CAP_RC:-none}) sources='${SHUTDOWN_EV_SRC# }' lines=$SHUTDOWN_EV_LINES (mark=${SV_MARK:-none} trigger_uptime=${SV_UP:-unknown})"
+    tail -n 15 "$sdpe_ws" >"$1/shutdown-tail.log"
+    log_file_with_label_escaped PREV "$1/shutdown-tail.log"
+    return 0
+}
+
+# shutdown_current_boot_log <output-file> [boot-log]
+# Save the current boot's kernel log and journal, or [boot-log] when given,
+# in <output-file>, filter the filesystem recovery lines (SHUTDOWN_FS_RE)
+# into <output-file>.fs and log both counts. Returns 0 when the log reaches
+# the boot banner, 1 when it does not.
+shutdown_current_boot_log() {
+    sdcb_rc=0
+    if [ -n "${2:-}" ]; then
+        cat "$2" >"$1" 2>/dev/null
+    else
+        kernel_boot_log_capture "$1" || sdcb_rc=1
+        if command -v journalctl >/dev/null 2>&1; then
+            journalctl --no-pager -q -b 0 -o short-monotonic >>"$1" 2>/dev/null
+        fi
+    fi
+    grep -E "$SHUTDOWN_FS_RE" "$1" 2>/dev/null | sort -u >"$1.fs"
+    log_info "Current-boot log for the filesystem check: $(awk 'END { print NR }' "$1") lines, reaches the boot banner: $([ "$sdcb_rc" -eq 0 ] && echo yes || echo no)"
+    if [ -s "$1.fs" ]; then
+        log_file_with_label_escaped FSRECOVERY "$1.fs" 30
+    fi
+    return "$sdcb_rc"
+}
