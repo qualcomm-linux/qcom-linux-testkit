@@ -1,0 +1,28 @@
+metadata:
+  name: imsdk-metamux-stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Stability test of qtimetamux and qtimlmetaextractor. Pipelines run back to back, alternating NV12 and RGBA video and cycling through nine metadata streams. Every iteration must finish and give back on every frame its own box with the frame timestamp. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: stability
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - FR100376
+    - PR78224
+    - FR99456
+
+params:
+  IMSDK_MM_ITERATIONS: "100" # pipelines to run
+  IMSDK_MM_MAX_SECONDS: "900" # stop starting iterations after this time, 0 = no limit
+  IMSDK_MM_FRAMES: "30" # frames per pipeline
+  IMSDK_MM_TIMEOUT: "60" # seconds per pipeline
+  IMSDK_MM_REQUIRE: "0" # 1 = FAIL instead of SKIP when the elements are not installed
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_MetaMux_Stability
+    - ./run.sh --iterations "${IMSDK_MM_ITERATIONS:-100}" --max-seconds "${IMSDK_MM_MAX_SECONDS:-900}" --frames "${IMSDK_MM_FRAMES:-30}" --timeout "${IMSDK_MM_TIMEOUT:-60}" --require "${IMSDK_MM_REQUIRE:-0}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_MetaMux_Stability.res || true
