@@ -1,0 +1,29 @@
+metadata:
+  name: imsdk-metamux-sync-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional test of qtimetamux sync mode. Detection boxes are sent for frames 0, 3 and 6 of a 9-frame stream with a stale entry stamped between frames 3 and 4. A frame matching an entry within 1 ms must carry it, a frame without a matching entry must keep the last matched entry, and the stale entry must be dropped. The boxes come back through qtimlmetaextractor with the frame timestamp. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - FR100376
+    - PR77198
+    - FR76291
+    - PR78224
+    - FR99456
+
+params:
+  IMSDK_MM_CASES: "640x480:RGBA 1920x1080:NV12" # WIDTHxHEIGHT:FORMAT video cases
+  IMSDK_MM_LATENCY_MS: "1000" # how long a frame may wait for its metadata beyond its due time
+  IMSDK_MM_TIMEOUT: "60" # seconds per pipeline
+  IMSDK_MM_REQUIRE: "0" # 1 = FAIL instead of SKIP when the elements are not installed
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_MetaMux_Sync_Validation
+    - ./run.sh --cases "${IMSDK_MM_CASES:-640x480:RGBA 1920x1080:NV12}" --latency-ms "${IMSDK_MM_LATENCY_MS:-1000}" --timeout "${IMSDK_MM_TIMEOUT:-60}" --require "${IMSDK_MM_REQUIRE:-0}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_MetaMux_Sync_Validation.res || true
