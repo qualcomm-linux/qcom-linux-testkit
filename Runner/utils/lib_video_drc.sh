@@ -101,7 +101,9 @@ vdrc_evidence_init() {
 # vdrc_codec_evidence: print the video nodes and the codec driver's latest
 # kernel lines to stderr (the LAVA console), for a codec that is present but
 # unusable. Callers resolve codecs inside command substitution, so nothing may
-# reach stdout.
+# reach stdout. The downstream driver of the overlay image logs as msm_vidc
+# (iris-video-dlkm), which the upstream module names of GST_CODEC_MODULE_RE
+# do not match, so it is added here.
 vdrc_codec_evidence() {
     vce_nodes=""
     for vce_n in /dev/video*; do
@@ -109,7 +111,12 @@ vdrc_codec_evidence() {
     done
     log_info "codec evidence: video nodes:${vce_nodes:- none}" >&2
     log_info "codec evidence: last codec driver kernel lines:" >&2
-    get_kernel_log 2>/dev/null | grep -E "$GST_CODEC_MODULE_RE" | tail -n 20 | cut -c 1-300 >&2
+    vce_lines=$(get_kernel_log 2>/dev/null | grep -E "$GST_CODEC_MODULE_RE|msm_vidc|iris_vpu" | tail -n 20 | cut -c 1-300)
+    if [ -n "$vce_lines" ]; then
+        printf '%s\n' "$vce_lines" >&2
+    else
+        log_info "codec evidence: no codec driver line in the kernel log" >&2
+    fi
 }
 
 # vdrc_codec_ready <codec>: set VDRC_DEC. Returns 0 when the decoder is usable,
