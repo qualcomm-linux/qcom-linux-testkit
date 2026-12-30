@@ -226,6 +226,100 @@ dimg_manifest_check() {
     return 0
 }
 
+# dimg_blob_hash_check <file> <hex> <what>
+# Check that a content-addressed blob hashes to its name. Returns 0 when it
+# matches, 1 when it differs, 2 when no sha256sum is available (logged).
+dimg_blob_hash_check() {
+    if ! command -v sha256sum >/dev/null 2>&1; then
+        log_info "sha256sum not found, content hash of $3 not checked"
+        return 2
+    fi
+    dbh_sum=$(sha256sum <"$1" | cut -d' ' -f1)
+    if [ "$dbh_sum" != "$2" ]; then
+        log_fail "$3 hashes to sha256:$dbh_sum, its name says sha256:$2"
+        return 1
+    fi
+    log_info "$3 hashes to its name sha256:$2"
+    return 0
+}
+
+# dimg_archive_id_check <tar> <image-id-hex> <config-entry>
+# Prove that a docker save archive identifies the image ID. A store keyed by
+# the config digest (graphdriver) names the config <hex>.json or
+# blobs/sha256/<hex>. The containerd image store uses the digest of the image
+# manifest or index as the image ID (moby daemon/containerd/image.go:
+# image.ID(img.Target.Digest)), so the archive must then carry
+# blobs/sha256/<hex>, hashing to <hex>, and that manifest, or a manifest the
+# index lists, must name the config blob. Sets DIMG_ID_EVIDENCE.
+dimg_archive_id_check() {
+    dai_tar=$1
+    dai_hex=$2
+    dai_cfg=$3
+    DIMG_ID_EVIDENCE=""
+    case "$dai_cfg" in
+        "$dai_hex.json"|"blobs/sha256/$dai_hex")
+            DIMG_ID_EVIDENCE="config entry $dai_cfg is named by the image ID $dai_hex"
+            return 0
+            ;;
+    esac
+    dai_cfg_hex=${dai_cfg##*/}
+    dai_cfg_hex=${dai_cfg_hex%.json}
+    case "$dai_cfg_hex" in
+        ""|*[!0-9a-f]*)
+            DIMG_ID_EVIDENCE="config entry '$dai_cfg' of manifest.json is not a sha256 digest name"
+            return 1
+            ;;
+    esac
+    if [ "${#dai_cfg_hex}" -ne 64 ]; then
+        DIMG_ID_EVIDENCE="config entry '$dai_cfg' of manifest.json is not a sha256 digest name"
+        return 1
+    fi
+    log_info "config entry $dai_cfg is not the image ID $dai_hex, checking for a manifest or index blob with that digest (containerd image store)"
+    dai_blob="$DIMG_WORK/idblob.${DIMG_OUT_TAG}$$"
+    if ! tar -xOf "$dai_tar" "blobs/sha256/$dai_hex" >"$dai_blob" 2>/dev/null || [ ! -s "$dai_blob" ]; then
+        DIMG_ID_EVIDENCE="config entry '$dai_cfg' is not the image ID $dai_hex and the archive has no blobs/sha256/$dai_hex manifest or index"
+        return 1
+    fi
+    dimg_blob_hash_check "$dai_blob" "$dai_hex" "blobs/sha256/$dai_hex"
+    dai_rc=$?
+    if [ "$dai_rc" -eq 1 ]; then
+        DIMG_ID_EVIDENCE="blobs/sha256/$dai_hex does not hash to the image ID"
+        return 1
+    fi
+    dai_cfg_blob="$dai_blob.cfg"
+    if tar -xOf "$dai_tar" "$dai_cfg" >"$dai_cfg_blob" 2>/dev/null && [ -s "$dai_cfg_blob" ]; then
+        dimg_blob_hash_check "$dai_cfg_blob" "$dai_cfg_hex" "config $dai_cfg"
+        dai_rc=$?
+        if [ "$dai_rc" -eq 1 ]; then
+            DIMG_ID_EVIDENCE="config $dai_cfg does not hash to its name"
+            return 1
+        fi
+    fi
+    dai_flat=$(tr -d '\n\r\t ' <"$dai_blob")
+    log_info "blobs/sha256/$dai_hex: $(printf '%s' "$dai_flat" | cut -c1-300)"
+    case "$dai_flat" in
+        *'"config":{'*"\"sha256:$dai_cfg_hex\""*)
+            DIMG_ID_EVIDENCE="image ID $dai_hex is the manifest digest and that manifest names config sha256:$dai_cfg_hex"
+            return 0
+            ;;
+    esac
+    case "$dai_flat" in
+        *'"manifests":['*) ;;
+        *)
+            DIMG_ID_EVIDENCE="blobs/sha256/$dai_hex is neither a manifest naming config sha256:$dai_cfg_hex nor an index"
+            return 1
+            ;;
+    esac
+    for dai_child in $(printf '%s' "$dai_flat" | grep -o '"digest":"sha256:[0-9a-f]*"' | sed 's/.*sha256://; s/"$//'); do
+        if tar -xOf "$dai_tar" "blobs/sha256/$dai_child" 2>/dev/null | tr -d '\n\r\t ' | grep -q "\"config\":{.*\"sha256:$dai_cfg_hex\""; then
+            DIMG_ID_EVIDENCE="image ID $dai_hex is the index digest, its manifest sha256:$dai_child names config sha256:$dai_cfg_hex"
+            return 0
+        fi
+    done
+    DIMG_ID_EVIDENCE="index blobs/sha256/$dai_hex lists no manifest in the archive that names config sha256:$dai_cfg_hex"
+    return 1
+}
+
 # dimg_probe_run <ref>
 # Find how to start a container of <ref> that exits 0 and set DIMG_RUN_ARGS.
 dimg_probe_run() {
