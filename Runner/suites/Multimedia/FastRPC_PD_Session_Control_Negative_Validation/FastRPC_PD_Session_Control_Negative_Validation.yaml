@@ -1,0 +1,28 @@
+metadata:
+  name: FastRPC_PD_Session_Control_Negative_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay build required. Invalid options, an invalid and an absent DSP domain and an empty skeleton search path against the image fastrpc_test: each case must end cleanly with a clean kernel log and a running DSP, and a valid run per domain and PD must still succeed afterwards."
+  maintainer:
+    - smuppand@qualcomm.com
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia
+  requirements:
+    - PR54672
+    - PR54674
+
+params:
+  DOMAIN_NAME: ""  # Optional DSP domain name (adsp, cdsp, cdsp1, gdsp0 or gdsp1); empty = every runnable domain
+  PD_MODE: both  # both, signed-only or unsigned-only
+  TIMEOUT: 120  # Bound of one test-binary run (s)
+  BIN_DIR: /usr/bin  # Directory of the image fastrpc_test
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_PD_Session_Control_Negative_Validation
+    # Publish only when this invocation completed and wrote its own result.
+    - if ./run.sh ${DOMAIN_NAME:+--domain-name "${DOMAIN_NAME}"} ${PD_MODE:+--pd-mode "${PD_MODE}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${BIN_DIR:+--bin-dir "${BIN_DIR}"}; then $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_PD_Session_Control_Negative_Validation.res || true; else echo "[ERROR] FastRPC_PD_Session_Control_Negative_Validation aborted before writing a result, nothing published"; fi
