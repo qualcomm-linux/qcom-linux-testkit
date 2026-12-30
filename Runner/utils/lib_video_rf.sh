@@ -244,9 +244,16 @@ vrf_case() {
         return 3
     fi
     if [ "$vc_rc" -ne 0 ]; then
-        # The tool's first error is often far above the replayed tail.
+        # The tool's first error is often far above the replayed tail. Its
+        # node scan logs every absent /dev/videoN as an error (ENOENT); those
+        # lines are counted, not replayed, so the real error is shown.
+        vc_scan=$(grep -c 'Failed to open video device: .*(No such file or directory)' \
+            "$OUT_DIR/$vc_tag.log" 2>/dev/null) || vc_scan=0
         grep -n -E '\[E\]|[Ee]rror|FAILED|[Ff]ailed|[Uu]nsupported|not supported|[Ii]nvalid|need ' \
-            "$OUT_DIR/$vc_tag.log" 2>/dev/null | head -n 20 >"$OUT_DIR/$vc_tag.errors" || true
+            "$OUT_DIR/$vc_tag.log" 2>/dev/null |
+            grep -v 'Failed to open video device: .*(No such file or directory)' |
+            head -n 20 >"$OUT_DIR/$vc_tag.errors" || true
+        log_info "[APP-ERRORS-$vc_tag] skipped $vc_scan absent-node scan lines (Failed to open video device ... No such file or directory)"
         log_file_with_label "APP-ERRORS-$vc_tag" "$OUT_DIR/$vc_tag.errors" 20
         log_file_tail_with_label "ENC-$vc_tag" "$OUT_DIR/$vc_tag.log" 30
         vrf_verdict "$vc_tag" FAIL "encode failed (rotate=$vc_rot hflip=$vc_hf vflip=$vc_vf ${vc_w}x${vc_h} $vc_codec) on $VRF_NODE, see $OUT_DIR/$vc_tag.log" "$vc_cs"
