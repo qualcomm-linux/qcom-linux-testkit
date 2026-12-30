@@ -111,12 +111,30 @@ Snapshot JSON files are currently expected only for targets where the files are 
 ## Desktop CAMX overlay flow
 
 Yocto and meta-qcom LAVA images keep their image-provided camera stack and do
-not use this flow. On Debian and Ubuntu, an explicit overlay request installs
-the `camera-nhx` package set:
+not use this flow. The runner selects `camera-nhx-<soc>` for the detected SoC
+when the package map defines it, otherwise the generic `camera-nhx` set.
+
+On Debian, an explicit overlay request installs the `camera-nhx` package set:
 
 ```text
 camx-dkms camx-glymur libcamx-glymur1 camx-firmware-glymur camx-nhx
 ```
+
+On Ubuntu, packages come from the apt sources already provisioned on the image,
+never the Debian Debusine repositories, and the set follows the SoC:
+
+| SoC | Packages |
+| --- | --- |
+| Glymur | `camx-dkms camx-glymur libcamx-glymur1 camx-firmware-glymur camx-nhx` |
+| Kodiak | `camx-nhx camx-firmware-kodiak camx-kodiak` |
+| Lemans | `camx-nhx camx-firmware-lemans camx-lemans` |
+| Monaco | `camx-nhx camx-firmware-monaco camx-lemans` |
+| Hamoa | `camx-nhx camx-firmware-hamoa camx-hamoa` |
+| Purwa | `camx-nhx camx-firmware-purwa camx-hamoa` |
+
+Other Ubuntu SoCs SKIP with the missing package-set name. Without `--overlay`
+nothing is installed, so a desktop image without a preinstalled NHX launcher
+SKIPs and asks for `--overlay`.
 
 On CentOS Stream 10, the runner follows the Qualcomm overlay installation
 guide and installs the Kodiak package set:
@@ -389,6 +407,12 @@ This script is LAVA-friendly and exits `0` even on FAIL/SKIP; gating is via `.re
 ---
 
 ## How to run in LAVA
+
+Camera NHX needs the overlay (Config 2) camera stack. On Yocto, run
+`Camera_NHX_Preview.yaml` on the overlay image. On Debian, Ubuntu and CentOS
+images, set its `OVERLAY` parameter to `1` so the runner installs the CAMX
+package set with `--overlay`. The default `0` uses only an image-provided NHX
+launcher.
 
 Default NHX preview flow:
 
