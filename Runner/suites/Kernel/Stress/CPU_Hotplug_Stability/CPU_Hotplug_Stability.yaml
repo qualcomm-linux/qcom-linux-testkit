@@ -11,12 +11,13 @@ metadata:
 params:
   ITERATIONS: "5"  # offline/online cycles per CPU
   DURATION: null  # seconds to keep iterating instead of a fixed count, must be below HOTPLUG_TIMEOUT
-  HOTPLUG_CPUS: null  # Linux CPU list to cycle, default every hot-pluggable CPU
+  HOTPLUG_CPUS: null  # Linux CPU list to cycle, default every hot-pluggable CPU except the boot CPU0
+  INCLUDE_BOOT_CPU: "0"  # 1 adds the boot CPU0 to the default selection, cycled last; run it in its own boot
   HOTPLUG_TIMEOUT: "1200"  # bound for the whole run, in seconds, raise it above DURATION plus one iteration
 
 run:
   steps:
     - REPO_PATH=$PWD
     - cd Runner/suites/Kernel/Stress/CPU_Hotplug_Stability
-    - ./run.sh ${ITERATIONS:+--iterations "${ITERATIONS}"} ${DURATION:+--duration "${DURATION}"} ${HOTPLUG_CPUS:+--cpus "${HOTPLUG_CPUS}"} ${HOTPLUG_TIMEOUT:+--timeout "${HOTPLUG_TIMEOUT}"} || true
+    - ./run.sh ${ITERATIONS:+--iterations "${ITERATIONS}"} ${DURATION:+--duration "${DURATION}"} ${HOTPLUG_CPUS:+--cpus "${HOTPLUG_CPUS}"} ${INCLUDE_BOOT_CPU:+--include-boot-cpu "${INCLUDE_BOOT_CPU}"} ${HOTPLUG_TIMEOUT:+--timeout "${HOTPLUG_TIMEOUT}"} || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh CPU_Hotplug_Stability.res || true

@@ -8,7 +8,7 @@ hot-pluggable CPU offline and back online through
 
 ```sh
 cd Runner/suites/Kernel/Stress/CPU_Hotplug_Stability
-./run.sh [--iterations N | --duration S] [--cpus LIST] [--timeout S] [--idle-wait S]
+./run.sh [--iterations N | --duration S] [--cpus LIST] [--include-boot-cpu 0|1] [--timeout S] [--idle-wait S]
 cat CPU_Hotplug_Stability.res
 ```
 
@@ -20,9 +20,17 @@ covers the longest iteration so far plus that margin; when that stops the run
 before the duration, the PASS line says so. When the timeout is reached after
 the duration has passed, the run ends there without a FAIL.
 
-The boot CPU (CPU0) is cycled last in every iteration, so a boot CPU that does
-not come back online does not stop the other CPUs being cycled, and the FAIL
-line then says that it stays offline until reboot. Before the boot CPU is
+By default the boot CPU (CPU0) is not cycled, and the PASS line says so. A
+boot CPU that does not come back online, or panics doing so, leaves every
+later suite in the same boot running without it, so `--include-boot-cpu 1`
+(YAML `INCLUDE_BOOT_CPU: "1"`) or `--cpus` listing CPU0 selects it, and that
+run belongs in its own boot (a `fresh_boot` LAVA selection). The option is the
+same as in CPU_Hotplug_Latency_KPI. With only the boot CPU hot-pluggable the
+default run SKIPs and names the option.
+
+When selected, the boot CPU is cycled last in every iteration, so a boot CPU
+that does not come back online does not stop the other CPUs being cycled, and
+the FAIL line then says that it stays offline until reboot. Before the boot CPU is
 cycled, the log names the CPUs that passed in that iteration, so a kernel
 panic while bringing it online leaves that record on the console.
 

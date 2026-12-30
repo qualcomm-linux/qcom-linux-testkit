@@ -43,6 +43,7 @@ CHECK_DEPS_RECOVER=0
 ITERATIONS=5
 DURATION=0
 SEL_CPUS=""
+INCLUDE_BOOT_CPU=0
 TIMEOUT=1200
 IDLE_WAIT=5
 # Resource growth allowed between the first and the last iteration.
@@ -53,14 +54,19 @@ FILE_GROWTH=256
 
 usage() {
     cat <<EOF
-Usage: $0 [--iterations N] [--duration S] [--cpus LIST] [--timeout S] [--idle-wait S] [--help]
+Usage: $0 [--iterations N] [--duration S] [--cpus LIST] [--include-boot-cpu 0|1] [--timeout S] [--idle-wait S] [--help]
 
   --iterations N  Offline/online cycles per CPU, 1 to 10000 (default $ITERATIONS)
   --duration S    Run iterations until S seconds have passed instead of a
                   fixed count, 0 to 86400 (default $DURATION, use --iterations),
                   must be below --timeout
   --cpus LIST     Hot-pluggable CPUs to cycle, Linux CPU list such as 1-3,5
-                  (default: every online CPU with a writable cpuN/online)
+                  (default: every online CPU with a writable cpuN/online,
+                  without the boot CPU0 unless --include-boot-cpu 1)
+  --include-boot-cpu B  1 adds the boot CPU0 to the default selection,
+                  cycled last (default $INCLUDE_BOOT_CPU). A boot CPU that does
+                  not come back online leaves the rest of the boot without it,
+                  so run it in its own boot
   --timeout S     Bound for the whole run, 60 to 86400 (default $TIMEOUT)
   --idle-wait S   Seconds to wait for a restored CPU to enter cpuidle again,
                   1 to 60 (default $IDLE_WAIT)
@@ -72,12 +78,13 @@ EOF
 parse_args() {
     while [ "$#" -gt 0 ]; do
         case "$1" in
-            --iterations|--duration|--cpus|--timeout|--idle-wait)
+            --iterations|--duration|--cpus|--include-boot-cpu|--timeout|--idle-wait)
                 [ "$#" -ge 2 ] || test_result_finish FAIL "$1 needs a value"
                 case "$1" in
                     --iterations) ITERATIONS=$2 ;;
                     --duration) DURATION=$2 ;;
                     --cpus) SEL_CPUS=$2 ;;
+                    --include-boot-cpu) INCLUDE_BOOT_CPU=$2 ;;
                     --timeout) TIMEOUT=$2 ;;
                     --idle-wait) IDLE_WAIT=$2 ;;
                 esac
@@ -108,6 +115,7 @@ check_range() {
 parse_args "$@"
 check_range --iterations "$ITERATIONS" 1 10000
 check_range --duration "$DURATION" 0 86400
+check_range --include-boot-cpu "$INCLUDE_BOOT_CPU" 0 1
 check_range --timeout "$TIMEOUT" 60 86400
 check_range --idle-wait "$IDLE_WAIT" 1 60
 if [ "$DURATION" -gt 0 ] && [ "$DURATION" -ge "$TIMEOUT" ]; then
@@ -139,6 +147,7 @@ if [ -z "$CAPABLE" ]; then
     fi
     test_result_finish SKIP "No online CPU has a writable cpuN/online (CONFIG_HOTPLUG_CPU=$hp_cfg), build the kernel with CONFIG_HOTPLUG_CPU=y"
 fi
+boot_note=""
 if [ -n "$SEL_CPUS" ]; then
     kernel_cpu_list_valid "$SEL_CPUS" || test_result_finish FAIL "--cpus '$SEL_CPUS' is not a Linux CPU list"
     SELECTED=$(expand_cpu_list "$SEL_CPUS" | tr '\n' ' ')
@@ -148,8 +157,22 @@ if [ -n "$SEL_CPUS" ]; then
             *) test_result_finish FAIL "--cpus selects CPU$hp_cpu, which is not an online hot-pluggable CPU (hot-pluggable: $CAPABLE)" ;;
         esac
     done
+    case " $SELECTED " in
+        *" 0 "*) ;;
+        *) [ "$INCLUDE_BOOT_CPU" -eq 0 ] ||
+            log_info "--include-boot-cpu 1 is ignored: --cpus '$SEL_CPUS' does not list the boot CPU0, only the listed CPUs are cycled" ;;
+    esac
 else
     SELECTED=$CAPABLE
+    # A boot CPU that does not come back online, or panics doing so, takes
+    # the rest of the boot with it: cycle it only when selected.
+    # shellcheck disable=SC2086 # Split the CPU list.
+    if [ "$INCLUDE_BOOT_CPU" -eq 0 ] && SELECTED=$(cpu_hotplug_without_boot_cpu $CAPABLE); then
+        boot_note=", the boot CPU0 not cycled (--include-boot-cpu 1)"
+        log_info "The boot CPU0 is not cycled, select it with --include-boot-cpu 1 (INCLUDE_BOOT_CPU) or --cpus, in its own boot"
+        [ -n "$SELECTED" ] ||
+            test_result_finish SKIP "Only the boot CPU0 is hot-pluggable ($CAPABLE), cycle it with --include-boot-cpu 1 (INCLUDE_BOOT_CPU) or --cpus 0"
+    fi
 fi
 # shellcheck disable=SC2086 # Split the CPU list.
 SELECTED=$(cpu_hotplug_boot_cpu_last $SELECTED)
@@ -158,7 +181,7 @@ if [ "$sel_count" -ge "$online_count" ]; then
     log_info "Every online CPU is hot-pluggable, they are cycled one at a time so $((online_count - 1)) stay online"
 fi
 log_info "Kernel: $(uname -r) cpuidle driver: $(read_first_line /sys/devices/system/cpu/cpuidle/current_driver || true) online: $BASE_ONLINE"
-log_info "Hot-pluggable CPUs: $CAPABLE, cycled in order: $SELECTED (boot CPU last)"
+log_info "Hot-pluggable CPUs: $CAPABLE, cycled in order: $SELECTED (boot CPU last when selected)"
 if boot_off=$(cpu_hotplug_boot_cpu_offline_note "$BASE_ONLINE"); then
     log_warn "$boot_off"
 fi
@@ -342,7 +365,7 @@ boot_lost=$(cpu_hotplug_boot_cpu_lost $SELECTED || true)
 if [ -n "$first_fail" ]; then
     test_result_record FAIL "First failing iteration $first_fail${boot_lost:+, $boot_lost}, see $CYCLES"
 else
-    test_result_record PASS "$iter_done iterations in $elapsed_s s$short, $cycles_ok offline/online cycles on CPUs $SELECTED: each CPU left and rejoined the online mask, ran a pinned task again and got its CPUFreq policy and cpuidle states back"
+    test_result_record PASS "$iter_done iterations in $elapsed_s s$short, $cycles_ok offline/online cycles on CPUs $SELECTED: each CPU left and rejoined the online mask, ran a pinned task again and got its CPUFreq policy and cpuidle states back${boot_note:-}"
 fi
 
 # Resource health from the end of the first (warm-up) iteration to the end.
