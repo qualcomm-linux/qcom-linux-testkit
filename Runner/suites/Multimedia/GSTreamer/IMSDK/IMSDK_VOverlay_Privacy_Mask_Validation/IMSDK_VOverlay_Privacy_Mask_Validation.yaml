@@ -1,0 +1,30 @@
+metadata:
+  name: imsdk-voverlay-privacy-mask-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional test of qtivoverlay privacy masks. Polygons of 4 to 7 edges are drawn as filled and as inverse masks at 640x480, 1280x720 and 1920x1080, with filled rectangle and circle masks, inverse rectangle and circle masks and a translucent mask. In the first and last frame every pixel inside a filled mask must hold its colour and every pixel outside the background; an inverse mask must cover the frame and leave the shape at the background; a translucent mask must blend at its alpha. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - PR77206
+    - FR62398
+    - FR86479
+
+params:
+  IMSDK_VO_CASES: null # optional WIDTHxHEIGHT:fill|inv|half:SHAPE[+SHAPE] entries, null runs the default cases
+  IMSDK_VO_COLORS: null # optional three 0xRRGGBBFF mask colours, null keeps the default
+  IMSDK_VO_BACKGROUND: "0x307050" # background colour 0xRRGGBB
+  IMSDK_VO_FRAMES: "4" # frames per pipeline
+  IMSDK_VO_TOLERANCE: "24" # largest channel difference of a checked pixel
+  IMSDK_VO_TIMEOUT: "90" # seconds per pipeline
+  IMSDK_VO_REQUIRE: "0" # 1 = FAIL instead of SKIP when qtivoverlay is not installed
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_VOverlay_Privacy_Mask_Validation
+    - ./run.sh ${IMSDK_VO_CASES:+--cases "$IMSDK_VO_CASES"} ${IMSDK_VO_COLORS:+--colors "$IMSDK_VO_COLORS"} --background "${IMSDK_VO_BACKGROUND:-0x307050}" --frames "${IMSDK_VO_FRAMES:-4}" --tolerance "${IMSDK_VO_TOLERANCE:-24}" --timeout "${IMSDK_VO_TIMEOUT:-90}" --require "${IMSDK_VO_REQUIRE:-0}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_VOverlay_Privacy_Mask_Validation.res || true
