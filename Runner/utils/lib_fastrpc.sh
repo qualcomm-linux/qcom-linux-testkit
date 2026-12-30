@@ -1216,6 +1216,18 @@ fastrpc_remoteproc_identity_domain() {
     esac
 }
 
+# fastrpc_remoteproc_state_up STATE
+# True when a remoteproc sysfs state means the DSP runs: "running" after
+# Linux booted it, or "attached" when Linux attached to a DSP the boot
+# firmware had already started (remoteproc_sysfs.c rproc_state_string;
+# qcom_q6v5_pas early_boot DSPs start DETACHED and are attached).
+fastrpc_remoteproc_state_up() {
+    case "$1" in
+        running|attached) return 0 ;;
+    esac
+    return 1
+}
+
 # fastrpc_remoteproc_domain_state DOMAIN_ID
 # Resolve an exact-domain running remoteproc record, retaining the first exact non-running match for diagnostics.
 # Input: numeric domain ID. Output: state|path|firmware|name on stdout.
@@ -1246,7 +1258,7 @@ fastrpc_remoteproc_domain_state() {
 
             remoteproc_record="${remoteproc_state}|${remoteproc_path}|${remoteproc_firmware}|${remoteproc_name}"
 
-            if [ "$remoteproc_state" = "running" ]; then
+            if fastrpc_remoteproc_state_up "$remoteproc_state"; then
                 printf '%s\n' "$remoteproc_record"
                 return 0
             fi
@@ -1316,8 +1328,8 @@ fastrpc_domain_ready() {
 $remoteproc_record
 EOF
 
-    if [ "$remoteproc_state" != "running" ]; then
-        log_fail "[FASTRPC-CAPABILITY] domain=$(domain_to_name "$domain_id") expected=remoteproc-running observed=$remoteproc_state path=$remoteproc_path firmware=$remoteproc_firmware name=$remoteproc_name"
+    if ! fastrpc_remoteproc_state_up "$remoteproc_state"; then
+        log_fail "[FASTRPC-CAPABILITY] domain=$(domain_to_name "$domain_id") expected=remoteproc-running-or-attached observed=$remoteproc_state path=$remoteproc_path firmware=$remoteproc_firmware name=$remoteproc_name"
         return 1
     fi
 
@@ -1345,7 +1357,7 @@ discover_supported_domains() {
                 d="$(fastrpc_remoteproc_identity_domain "$rname" "$rfirm" || true)"
 
                 if [ -n "$d" ]; then
-                    if [ "$rstate" != "running" ]; then
+                    if ! fastrpc_remoteproc_state_up "$rstate"; then
                         log_info "[FASTRPC-DISCOVERY] domain=$(domain_to_name "$d") eligible=no reason=remoteproc-state-$rstate" >&2
                     else
                         if fastrpc_domain_endpoint_available "$d"; then
