@@ -1,0 +1,17 @@
+metadata:
+  name: nvme-detection-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Verify that every NVMe controller is detected and live, its namespaces are registered, and the kernel log has no NVMe errors."
+  os:
+    - linux
+  scope:
+    - functional
+  level: smoke
+  area: Kernel/Baseport/Storage
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Storage/nvme_detection_validation
+    - ./run.sh
+    - $REPO_PATH/Runner/utils/send-to-lava.sh nvme_detection_validation.res
