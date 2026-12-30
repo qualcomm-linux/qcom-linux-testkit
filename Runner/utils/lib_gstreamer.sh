@@ -5620,3 +5620,279 @@ gstreamer_voverlay_operation() {
   esac
   return 0
 }
+
+# ==================== ML detection metadata as text ====================
+# A detection box is given as LABEL:ID:CONFIDENCE:0xRRGGBBAA:X,Y,W,H with the
+# rectangle relative to the frame (0 to 1). LABEL starts with a letter, as
+# a GStreamer structure name must, and then takes letters, digits, '_', '-'
+# and '.'; qtimetamux turns '.' into a space in the ROI label and
+# qtimlmetaextractor turns it back.
+
+# gstreamer_mlmeta_box_valid <box>
+# Returns 0 when <box> is LABEL:ID:CONFIDENCE:0xRRGGBBAA:X,Y,W,H.
+gstreamer_mlmeta_box_valid() {
+  printf '%s\n' "$1" |
+    grep -Eq '^[A-Za-z][A-Za-z0-9_.-]*:[0-9]+:[0-9]+(\.[0-9]+)?:0x[0-9A-Fa-f]{8}:[0-9]+(\.[0-9]+)?(,[0-9]+(\.[0-9]+)?){3}$'
+}
+
+# gstreamer_mlmeta_detection_line <timestamp-ns> <box>...
+# Prints one qtimetamux text input line: a list holding one ObjectDetection
+# structure with the boxes, the timestamp and a sequence of one entry. The
+# rectangle is typed float, the type qtimetamux reads. Returns 1 on a
+# malformed box.
+# The qtimetamux text input format, shared by gstreamer_mlmeta_detection_line
+# and gstreamer_mlmeta_sequence_write: one box entry (label, id, confidence,
+# colour, the four rectangle values, all as strings) and the line holding the
+# box list and the timestamp.
+GSTREAMER_MLMETA_BOX_FMT='[%s, id=(uint)%s, confidence=(double)%s, color=(uint)%s, rectangle=(float)< %s, %s, %s, %s >]'
+GSTREAMER_MLMETA_LINE_FMT='{ (structure)[ObjectDetection, bounding-boxes=(structure)< %s >, timestamp=(guint64)%s, sequence-index=(uint)1, sequence-num-entries=(uint)1] }'
+
+gstreamer_mlmeta_detection_line() {
+  gmdl_ts=$1
+  shift
+  is_unsigned_number "$gmdl_ts" || return 1
+  gmdl_boxes=""
+  for gmdl_box in "$@"; do
+    gstreamer_mlmeta_box_valid "$gmdl_box" || return 1
+    gmdl_entry=$(printf '%s\n' "$gmdl_box" | awk -F: -v bfmt="$GSTREAMER_MLMETA_BOX_FMT" '{
+      split($5, r, ",")
+      printf bfmt, $1, $2, $3, $4, r[1], r[2], r[3], r[4] }')
+    gmdl_boxes="$gmdl_boxes${gmdl_boxes:+, }$gmdl_entry"
+  done
+  # shellcheck disable=SC2059 # the shared input line format
+  printf "$GSTREAMER_MLMETA_LINE_FMT\n" "$gmdl_boxes" "$gmdl_ts"
+}
+
+# gstreamer_mlmeta_expected_box <width> <height> <box>
+# Prints "LABEL ID CONFIDENCE COLOR X Y W H" as qtimlmetaextractor reports
+# the box after qtimetamux attached it to a WIDTHxHEIGHT frame: the
+# rectangle is scaled to pixels, both corners are clamped to the frame and
+# rounded, and the result is divided by the frame size again. COLOR is
+# decimal. Keep X*WIDTH and the other products away from .5 so the float
+# the element reads rounds the same way.
+gstreamer_mlmeta_expected_box() {
+  gstreamer_mlmeta_box_valid "$3" || return 1
+  gmeb_color=$(printf '%s' "$3" | cut -d: -f4)
+  printf '%s\n' "$3" | awk -F: -v W="$1" -v H="$2" -v C="$((gmeb_color))" '
+    function clamp(v, hi) { return (v < 0) ? 0 : ((v > hi) ? hi : v) }
+    function rnd(v) { return int(v + 0.5) }
+    {
+      split($5, r, ",")
+      x = r[1] * W; y = r[2] * H; w = r[3] * W; h = r[4] * H
+      x1 = rnd(clamp(x + w, W)); y1 = rnd(clamp(y + h, H))
+      x = rnd(clamp(x, W)); y = rnd(clamp(y, H))
+      printf "%s %s %s %s %.6f %.6f %.6f %.6f\n", $1, $2, $3, C, x / W, y / H, (x1 - x) / W, (y1 - y) / H
+    }'
+}
+
+# gstreamer_mlmeta_detection_parse <file>
+# Reads qtimlmetaextractor output, one serialized list per frame, and
+# prints per line N (from 0):
+#   F N TIMESTAMP BOXES
+#   B N LABEL ID CONFIDENCE COLOR X Y W H      (one per box)
+#   X N <first 160 characters>                  (a line that is not a detection list)
+# Nested structures may be quoted and escaped or in brackets, depending on
+# the GStreamer version, both are read. Returns 1 when the file is
+# missing.
+gstreamer_mlmeta_detection_parse() {
+  [ -f "$1" ] || return 1
+  awk '
+    {
+      n = NR - 1
+      s = $0
+      gsub(/[]["\\]/, "", s)
+      if (s !~ /ObjectDetection/ || !match(s, /timestamp=\(guint64\)[0-9]+/)) {
+        print "X " n " " substr($0, 1, 160)
+        next
+      }
+      ts = substr(s, RSTART, RLENGTH); sub(/.*\)/, "", ts)
+      k = 0; rest = s; out = ""
+      while (match(rest, /[A-Za-z0-9_.-]+, id=\(uint\)[0-9]+, confidence=\(double\)[-+0-9.eE]+, color=\(uint\)[0-9]+, rectangle=\(float\)< [^>]*>/)) {
+        b = substr(rest, RSTART, RLENGTH)
+        rest = substr(rest, RSTART + RLENGTH)
+        label = b; sub(/,.*/, "", label)
+        id = b; sub(/.*id=\(uint\)/, "", id); sub(/,.*/, "", id)
+        conf = b; sub(/.*confidence=\(double\)/, "", conf); sub(/,.*/, "", conf)
+        col = b; sub(/.*color=\(uint\)/, "", col); sub(/,.*/, "", col)
+        rect = b; sub(/.*rectangle=\(float\)< */, "", rect); sub(/ *>.*/, "", rect)
+        gsub(/[ ]/, "", rect); gsub(/,/, " ", rect)
+        k++
+        out = out "B " n " " label " " id " " conf " " col " " rect "\n"
+      }
+      printf "F %d %s %d\n%s", n, ts, k, out
+    }' "$1"
+}
+
+# gstreamer_mlmeta_boxes_match <parsed-file> <frame> <width> <height> <box>...
+# Compares the boxes of one frame of gstreamer_mlmeta_detection_parse
+# output with the expected boxes (gstreamer_mlmeta_expected_box of each
+# <box>), matched by id: the number of boxes, and per box the label,
+# confidence, colour and rectangle (within 0.0005, the float precision of
+# the serialized values). No <box> expects a frame without boxes. Sets
+# GSTREAMER_MLMETA_REASON. Returns 0 on a match, 2 on a mismatch, 3 when
+# the frame is missing or not a detection list, 1 on a malformed box.
+gstreamer_mlmeta_boxes_match() {
+  GSTREAMER_MLMETA_REASON=""
+  gmbm_file=$1
+  gmbm_frame=$2
+  gmbm_w=$3
+  gmbm_h=$4
+  shift 4
+  gmbm_expect=""
+  for gmbm_box in "$@"; do
+    if ! gmbm_line=$(gstreamer_mlmeta_expected_box "$gmbm_w" "$gmbm_h" "$gmbm_box"); then
+      GSTREAMER_MLMETA_REASON="box '$gmbm_box' is not LABEL:ID:CONFIDENCE:0xRRGGBBAA:X,Y,W,H"
+      return 1
+    fi
+    gmbm_expect="$gmbm_expect$gmbm_line;"
+  done
+  if grep -q "^X $gmbm_frame " "$gmbm_file"; then
+    GSTREAMER_MLMETA_REASON="frame $gmbm_frame output is not a detection list: $(grep "^X $gmbm_frame " "$gmbm_file" | cut -d' ' -f3-)"
+    return 3
+  fi
+  if ! grep -q "^F $gmbm_frame " "$gmbm_file"; then
+    GSTREAMER_MLMETA_REASON="frame $gmbm_frame has no output line"
+    return 3
+  fi
+  GSTREAMER_MLMETA_REASON=$(awk -v f="$gmbm_frame" -v expect="$gmbm_expect" '
+    function absv(v) { return (v < 0) ? -v : v }
+    BEGIN {
+      ne = (expect == "") ? 0 : split(expect, e, ";") - 1
+      for (i = 1; i <= ne; i++) { split(e[i], p, " "); want[p[2]] = e[i] }
+    }
+    $1 == "B" && $2 == f { got[$4] = $3 " " $4 " " $5 " " $6 " " $7 " " $8 " " $9 " " $10; ng++ }
+    END {
+      if (ng != ne) { printf "frame %d has %d boxes, expected %d", f, ng, ne; exit }
+      for (id in want) {
+        split(want[id], w, " ")
+        if (!(id in got)) { printf "frame %d has no box with id %s (expected %s)", f, id, want[id]; exit }
+        split(got[id], g, " ")
+        if (g[1] != w[1]) { printf "frame %d box %s: label %s, expected %s", f, id, g[1], w[1]; exit }
+        if (absv(g[3] - w[3]) > 0.0005) { printf "frame %d box %s: confidence %s, expected %s", f, id, g[3], w[3]; exit }
+        if (g[4] != w[4]) { printf "frame %d box %s: colour %s, expected %s", f, id, g[4], w[4]; exit }
+        for (c = 5; c <= 8; c++)
+          if (g[c] == "" || absv(g[c] - w[c]) > 0.0005) { printf "frame %d box %s: rectangle %s %s %s %s, expected %s %s %s %s", f, id, g[5], g[6], g[7], g[8], w[5], w[6], w[7], w[8]; exit }
+      }
+    }' "$gmbm_file")
+  [ -z "$GSTREAMER_MLMETA_REASON" ] && return 0
+  return 2
+}
+
+# gstreamer_frame_pts_ns <index> <fps-num> <fps-den>
+# Prints the timestamp videotestsrc gives frame <index> at the frame rate,
+# index * den * 1e9 / num rounded down.
+gstreamer_frame_pts_ns() {
+  awk -v i="$1" -v n="$2" -v d="$3" 'BEGIN { v = i * d * 1000000000 / n; printf "%.0f\n", int(v + 1e-6) }'
+}
+
+# GSTREAMER_MLMETA_SEQ_AWK: awk functions that define metadata stream
+# <s> (1 to 9) of the qtimetamux concurrency and stability tests, the one
+# definition gstreamer_mlmeta_sequence_box, _write and _check share.
+# mlseq_box(k, s) sets for frame k: mlseq_label (streamS), mlseq_id
+# (S*100000+k), mlseq_conf (50+S), mlseq_hex (RRGGBBAA of the stream) and
+# the rectangle mlseq_x/y/w/h, a 100x60 box on a 640x480 frame in the row of
+# the stream that moves one pixel right per frame (wrapping after 400
+# frames), so two streams never share a box. mlseq_pts(k) is the 30 fps
+# videotestsrc timestamp of frame k in ns, mlseq_hex2dec() converts the
+# colour to the decimal the extractor prints.
+GSTREAMER_MLMETA_SEQ_AWK='
+function mlseq_box(k, s,    c) {
+  split("E03040FF 30D0C0FF F0C020FF 4030E0FF 20E020FF E020E0FF 808080FF 2060A0FF A06020FF", c, " ")
+  mlseq_label = "stream" s; mlseq_id = s * 100000 + k; mlseq_conf = 50 + s; mlseq_hex = c[s]
+  mlseq_x = (16 + (k % 400)) / 640; mlseq_y = 40 * s / 480; mlseq_w = 100 / 640; mlseq_h = 60 / 480
+}
+function mlseq_hex2dec(h,    i, v) {
+  v = 0; h = toupper(h)
+  for (i = 1; i <= length(h); i++) v = v * 16 + index("0123456789ABCDEF", substr(h, i, 1)) - 1
+  return v
+}
+function mlseq_pts(k) { return sprintf("%.0f", int(k * 1000000000 / 30 + 1e-6)) }
+'
+
+# gstreamer_mlmeta_sequence_box <frame> <stream>
+# Prints the detection box of frame <frame> of metadata stream <stream>
+# (1 to 9, GSTREAMER_MLMETA_SEQ_AWK) as LABEL:ID:CONFIDENCE:0xRRGGBBAA:X,Y,W,H.
+gstreamer_mlmeta_sequence_box() {
+  awk -v k="$1" -v s="$2" "$GSTREAMER_MLMETA_SEQ_AWK"'BEGIN {
+    mlseq_box(k, s)
+    printf "%s:%d:%d:0x%s:%.6f,%.6f,%.6f,%.6f\n", mlseq_label, mlseq_id, mlseq_conf, mlseq_hex, mlseq_x, mlseq_y, mlseq_w, mlseq_h }'
+}
+
+# gstreamer_mlmeta_sequence_write <file> <frames> <stream>
+# Writes the qtimetamux input of <frames> frames of stream <stream> at 30
+# fps in one awk run: per frame the line gstreamer_mlmeta_detection_line
+# builds (the same GSTREAMER_MLMETA_BOX_FMT and _LINE_FMT) for the frame
+# timestamp and gstreamer_mlmeta_sequence_box.
+gstreamer_mlmeta_sequence_write() {
+  awk -v n="$2" -v s="$3" -v bfmt="$GSTREAMER_MLMETA_BOX_FMT" -v lfmt="$GSTREAMER_MLMETA_LINE_FMT" "$GSTREAMER_MLMETA_SEQ_AWK"'BEGIN {
+    for (k = 0; k < n; k++) {
+      mlseq_box(k, s)
+      box = sprintf(bfmt, mlseq_label, sprintf("%d", mlseq_id), sprintf("%d", mlseq_conf), "0x" mlseq_hex, sprintf("%.6f", mlseq_x), sprintf("%.6f", mlseq_y), sprintf("%.6f", mlseq_w), sprintf("%.6f", mlseq_h))
+      printf "%s\n", sprintf(lfmt, box, mlseq_pts(k))
+    } }' >"$1"
+}
+
+# gstreamer_mlmeta_sequence_check <parsed-file> <frames> <stream>
+# Checks gstreamer_mlmeta_detection_parse output of a 640x480 stream that
+# carried gstreamer_mlmeta_sequence_write metadata: exactly <frames> lines,
+# each frame with the frame timestamp and only its own box (label, id,
+# confidence, colour and rectangle). Sets GSTREAMER_MLMETA_REASON to the
+# first mismatch. Returns 0 on a match and 2 otherwise.
+gstreamer_mlmeta_sequence_check() {
+  GSTREAMER_MLMETA_REASON=$(awk -v n="$2" -v s="$3" "$GSTREAMER_MLMETA_SEQ_AWK"'
+    function absv(v) { return (v < 0) ? -v : v }
+    $1 == "X" { if (!bad) bad = sprintf("frame %d is not a detection list: %s", $2, $3); next }
+    $1 == "F" {
+      lines++
+      if (!bad && $3 != mlseq_pts($2)) bad = sprintf("frame %d carries timestamp %s, expected %s", $2, $3, mlseq_pts($2))
+      if (!bad && $4 != 1) bad = sprintf("frame %d carries %d boxes, expected its own one", $2, $4)
+      next
+    }
+    $1 == "B" && !bad {
+      mlseq_box($2, s); wcol = mlseq_hex2dec(mlseq_hex)
+      if ($3 != mlseq_label || $4 != mlseq_id || absv($5 - mlseq_conf) > 0.0005 || $6 + 0 != wcol || absv($7 - mlseq_x) > 0.0005 || absv($8 - mlseq_y) > 0.0005 || absv($9 - mlseq_w) > 0.0005 || absv($10 - mlseq_h) > 0.0005)
+        bad = sprintf("frame %d carries box %s id %s confidence %s colour %s at %s %s %s %s, expected %s id %d confidence %d colour %.0f at %.6f %.6f %.6f %.6f", $2, $3, $4, $5, $6, $7, $8, $9, $10, mlseq_label, mlseq_id, mlseq_conf, wcol, mlseq_x, mlseq_y, mlseq_w, mlseq_h)
+    }
+    END {
+      if (!bad && lines != n) bad = sprintf("%d output lines for %d frames", lines, n)
+      print bad
+    }' "$1")
+  [ -z "$GSTREAMER_MLMETA_REASON" ] && return 0
+  return 2
+}
+
+# gstreamer_rgba_edge_band_check <file> <frame> <width> <height> <bg-R/G/B> <name:id:R/G/B:x,y,w,h> <log-prefix>
+# Checks one edge band of a drawn box outline in a packed RGBA capture:
+# at least a quarter of the band pixels must be closer to R/G/B than to the
+# background (gstreamer_rgb_midpoint_tolerance), and those pixels must span
+# at least 90% of the band length (the width of a top or bottom band, the
+# height of a left or right band). <name> is top, bottom, left or right,
+# <id> names the box in the messages. Logs the measured counts with
+# <log-prefix>. Sets GSTREAMER_EDGE_REASON. Returns 0 when the outline is
+# there, 2 when it is missing, 1 when the band cannot be read.
+# shellcheck disable=SC2034 # GSTREAMER_EDGE_REASON is read by the caller.
+gstreamer_rgba_edge_band_check() {
+  GSTREAMER_EDGE_REASON=""
+  gebc_name=$(field_get : "$6" 1); gebc_id=$(field_get : "$6" 2)
+  gebc_rgb=$(field_get : "$6" 3); gebc_rect=$(field_get : "$6" 4)
+  gebc_prefix=$7
+  gebc_tol=$(gstreamer_rgb_midpoint_tolerance "$gebc_rgb" "$5")
+  if ! gebc_cov=$(gstreamer_rgba_color_coverage "$1" "$2" "$3" "$4" "$gebc_tol" "$gebc_rgb" "$gebc_rect"); then
+    GSTREAMER_EDGE_REASON="cannot read the $gebc_name edge band $gebc_rect of box $gebc_id"
+    return 1
+  fi
+  gebc_ew=$(field_get , "$gebc_rect" 3); gebc_eh=$(field_get , "$gebc_rect" 4)
+  # shellcheck disable=SC2086 # cov is six numbers.
+  set -- $gebc_cov
+  case "$gebc_name" in
+    top|bottom) gebc_span=$(($5 - $3 + 1)); gebc_want=$gebc_ew ;;
+    *) gebc_span=$(($6 - $4 + 1)); gebc_want=$gebc_eh ;;
+  esac
+  [ "$3" -lt 0 ] && gebc_span=0
+  log_info "$gebc_prefix: box $gebc_id $gebc_name edge band $gebc_rect: $1 of $2 pixels within $gebc_tol of R/G/B $gebc_rgb, spanning $gebc_span of $gebc_want pixels"
+  if [ $(($1 * 4)) -lt "$2" ] || [ $((gebc_span * 10)) -lt $((gebc_want * 9)) ]; then
+    GSTREAMER_EDGE_REASON="box $gebc_id has no outline along its $gebc_name edge ($gebc_rect): $1 of $2 band pixels hold R/G/B $gebc_rgb, spanning $gebc_span of $gebc_want pixels"
+    return 2
+  fi
+  return 0
+}
