@@ -1,0 +1,37 @@
+metadata:
+  name: FastRPC_PD_Session_Control_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay build required. Bounded repetition of FastRPC session workloads over every runnable domain and PD, rotating payload groups when provisioned; per-iteration success, /dev/fastrpc* descriptors, leftover clients, DSP state, kernel log and kernel memory trend."
+  maintainer:
+    - smuppand@qualcomm.com
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Multimedia
+  requirements:
+    - PR54672
+    - PR54674
+
+params:
+  DOMAIN_NAME: ""  # Optional DSP domain name (adsp, cdsp, cdsp1, gdsp0 or gdsp1); empty = every runnable domain
+  PD_MODE: both  # both, signed-only or unsigned-only
+  TIMEOUT: 120  # Bound of one test-binary run (s)
+  BIN_DIR: /usr/bin  # Directory of the image fastrpc_test
+  FASTRPC_TEST_BIN: ""  # Payload test binary with the PD/session groups
+  FASTRPC_TEST_SKEL_DIR: ""  # DSP test skeletons of the payload
+  FASTRPC_TEST_URL: ""  # Tarball with the payload, used when FASTRPC_TEST_BIN is empty
+  FASTRPC_TEST_GROUP_FLAG: -g  # Payload option that selects a group
+  ITERATIONS: 5  # Iterations
+  DURATION: 0  # Run for this many seconds instead of ITERATIONS, 0 = off
+  BUDGET: 600  # Run-time budget (s)
+  STAB_GROUPS: "remote_session_control mcdm dl version"  # Payload groups rotated per iteration
+  MAX_KERNEL_GROWTH_KB: ""  # Optional ceiling of steady kernel memory growth (kB); logged only when empty
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_PD_Session_Control_Stability
+    # Publish only when this invocation completed and wrote its own result.
+    - if ./run.sh ${DOMAIN_NAME:+--domain-name "${DOMAIN_NAME}"} ${PD_MODE:+--pd-mode "${PD_MODE}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${BIN_DIR:+--bin-dir "${BIN_DIR}"} ${FASTRPC_TEST_BIN:+--payload-bin "${FASTRPC_TEST_BIN}"} ${FASTRPC_TEST_SKEL_DIR:+--payload-skel-dir "${FASTRPC_TEST_SKEL_DIR}"} ${FASTRPC_TEST_URL:+--payload-url "${FASTRPC_TEST_URL}"} ${FASTRPC_TEST_GROUP_FLAG:+--group-flag "${FASTRPC_TEST_GROUP_FLAG}"} ${ITERATIONS:+--iterations "${ITERATIONS}"} ${DURATION:+--duration "${DURATION}"} ${BUDGET:+--budget "${BUDGET}"} ${STAB_GROUPS:+--groups "${STAB_GROUPS}"} ${MAX_KERNEL_GROWTH_KB:+--max-kernel-growth-kb "${MAX_KERNEL_GROWTH_KB}"}; then $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_PD_Session_Control_Stability.res || true; else echo "[ERROR] FastRPC_PD_Session_Control_Stability aborted before writing a result, nothing published"; fi
