@@ -193,8 +193,10 @@ vl_case() (
         # /dev/video* (V4l2Driver.cpp), which goes on to the next node.
         vc_err=$(grep -E '\[E\]|[Ee]rror|FAILED' "$vc_log" |
             grep -v -E 'input dump file|this device is not for video|Failed to open video device: |Failed to query capabilities' |
-            head -n 1 | cut -c1-160)
-        vc_fail "iris_v4l2_test encode failed rc=${vc_rc:-unknown} plan=$vc_plan, first app error: ${vc_err:-none logged} (ENC-$vc_tag log tail above)"
+            head -n 3 | cut -c1-160 | awk '{ printf "%s%s", (NR > 1 ? " | " : ""), $0 } END { if (NR) print "" }')
+        # The app's libav input parser writes to stderr unbuffered, so its
+        # lines can split an [E] line; three lines keep the error readable.
+        vc_fail "iris_v4l2_test encode failed rc=${vc_rc:-unknown} plan=$vc_plan, first app errors: ${vc_err:-none logged} (ENC-$vc_tag log tail above)"
     fi
     [ -s "$vc_bit" ] || vc_fail "encoder wrote no bitstream $vc_bit"
     printf '%s\n' "$(wc -c <"$vc_bit")" >"$VL_OUT/$vc_tag.bytes"
@@ -213,9 +215,17 @@ vl_case() (
         case "$vc_plan" in
             *,*)
                 # A dynamic plan: show whether the app sent the layer change.
-                log_info "[$vc_tag] encoder app dynamic control lines (setDynamicControls, layer controls):"
-                grep -E 'setDynamicControls|[Hh]ierarchical|HIER' "$vc_log" | head -n 12 | cut -c1-200 |
-                    sed 's/^/    /' | awk 'NF { print; n++ } END { if (!n) print "    (none logged)" }'
+                # The static setup prints its own Hierarchical lines first, so
+                # list the mid-stream ones (setDynamicControls and the layer
+                # setControl calls) with their log line numbers.
+                log_info "[$vc_tag] encoder app layer control lines (line: text):"
+                grep -n -E 'setDynamicControls|setControl: .*([Ll]ayer|LAYER)' "$vc_log" | head -n 20 |
+                    cut -c1-200 | sed 's/^/    /' | awk 'NF { print; n++ } END { if (!n) print "    (none logged)" }'
+                if grep -q 'setDynamicControls' "$vc_log"; then
+                    log_info "[$vc_tag] the app sent the mid-stream layer control (setDynamicControls above)"
+                else
+                    log_info "[$vc_tag] no setDynamicControls line: the app did not send the mid-stream layer control"
+                fi
                 ;;
         esac
         vc_fail "stream check failed plan=$vc_plan: $(grep '^FAIL' "$VL_OUT/$vc_tag.nals" | head -n 2 | tr '\n' ';')"
