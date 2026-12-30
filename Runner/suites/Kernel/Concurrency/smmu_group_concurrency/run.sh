@@ -230,14 +230,14 @@ while IFS='|' read -r c_dev c_sys c_dma c_group c_drv; do
         log_warn "$c_dev is not readable by uid $uid, skipped as DMA load device (run as root)"
         continue
     fi
-    if block_read_load_start "$c_dev" "$c_sys"; then
+    if block_read_load_start "$c_dev" "$c_sys" "$OUT_DIR/dma-load.err"; then
         IO_DEV=$c_dev
         IO_SYS=$c_sys
         IO_DESC="$c_dev via $c_dma ($c_drv, IOMMU group $c_group)"
         log_info "DMA load started on $IO_DESC, mode $BLOCK_READ_LOAD_MODE"
         break
     fi
-    log_warn "Probe read of $c_dev ($c_drv, IOMMU group $c_group) failed, trying the next candidate"
+    log_warn "Probe read of $c_dev ($c_drv, IOMMU group $c_group) failed ($(tail -n 1 "$OUT_DIR/dma-load.err" 2>/dev/null || true)), trying the next candidate"
     probe_failed="$probe_failed $c_dev"
 done <"$OUT_DIR/dma_candidates.txt"
 if [ -z "$IO_DEV" ] && [ -n "$probe_failed" ]; then
@@ -384,9 +384,15 @@ fi
 
 # The DMA load must have kept reading from the device while the readers ran.
 if [ -n "$IO_DEV" ]; then
+    # The reader falls back to buffered reads when dd rejects a direct read.
+    io_mode=$BLOCK_READ_LOAD_MODE
+    if grep -q 'continuing buffered$' "$OUT_DIR/dma-load.err" 2>/dev/null; then
+        io_mode="direct, then buffered after dd rejected a direct read"
+    fi
+    io_err=$(grep -v 'continuing buffered$' "$OUT_DIR/dma-load.err" 2>/dev/null | tail -n 2 | tr '\n' ' ')
     case "$io_rc" in
-        0) test_result_record PASS "DMA load read $BLOCK_READ_LOAD_READ_MIB MiB from $IO_DESC in ${io_ms} ms while the readers ran ($((BLOCK_READ_LOAD_READ_MIB * 1000 / (io_ms + 1))) MiB/s, mode $BLOCK_READ_LOAD_MODE)" ;;
-        1) test_result_record FAIL "The DMA load reader on $IO_DEV had exited before the readers finished (it read ${BLOCK_READ_LOAD_READ_MIB:-?} MiB), a dd read failed" ;;
+        0) test_result_record PASS "DMA load read $BLOCK_READ_LOAD_READ_MIB MiB from $IO_DESC in ${io_ms} ms while the readers ran ($((BLOCK_READ_LOAD_READ_MIB * 1000 / (io_ms + 1))) MiB/s, mode $io_mode)" ;;
+        1) test_result_record FAIL "The DMA load reader on $IO_DEV had exited before the readers finished (it read ${BLOCK_READ_LOAD_READ_MIB:-?} MiB, mode $io_mode): a buffered dd read failed${io_err:+: $io_err}" ;;
         2) test_result_record FAIL "The DMA load read only ${BLOCK_READ_LOAD_READ_MIB} MiB from $IO_DEV in ${io_ms} ms while the readers ran, below the ${io_floor} MiB floor" ;;
         *) test_result_record FAIL "The read counter of $IO_SYS/stat is unreadable, the DMA load cannot be confirmed" ;;
     esac

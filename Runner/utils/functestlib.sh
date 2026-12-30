@@ -23211,37 +23211,53 @@ cpu_load_stop() {
     CPU_LOAD_PIDS=""
 }
 
-# block_read_load_start <device-node> <sysfs-block-dir>
+# block_read_load_start <device-node> <sysfs-block-dir> [stderr-file]
 # Start one background reader that keeps the device's DMA path busy until
-# block_read_load_stop: after a 1 MiB probe read, dd reads 4 MiB at offsets
-# stepping through the whole device, with iflag=direct when dd supports it so
-# that every read is a device transfer rather than a page cache hit. The
-# reader exits when a read fails, so block_read_load_verify sees it stopped.
-# Read-only. Sets
-# BLOCK_READ_LOAD_MODE to direct or buffered and appends the PID to
-# BLOCK_READ_LOAD_PIDS. Returns 1 when the device cannot be read or is
-# smaller than 64 MiB, and 3 for bad input.
+# block_read_load_stop: dd reads 4 MiB at offsets stepping through the whole
+# device, with iflag=direct when dd supports it so that every read is a
+# device transfer rather than a page cache hit. The probe is one read in the
+# loop's own form (bs=1M count=4 skip=4). Some dd builds reject a direct read
+# that another one accepted: rust-coreutils dd before 0.11.0 reads O_DIRECT
+# into an unaligned buffer, which block devices with a strict dma_alignment
+# refuse with EINVAL (Launchpad bug 2125968). A failed direct loop read is
+# therefore retried once buffered, and the loop continues buffered when that
+# works; the reader exits only when a buffered read fails too, so
+# block_read_load_verify sees it stopped. dd's error output goes to
+# [stderr-file] (default: discarded), and the mode switch is noted there and
+# on the console. Read-only. Sets BLOCK_READ_LOAD_MODE to direct or buffered
+# and BLOCK_READ_LOAD_ERR to the stderr file, and appends the PID to
+# BLOCK_READ_LOAD_PIDS. Returns 1 when the device cannot be read or is smaller
+# than 64 MiB, and 3 for bad input.
 # shellcheck disable=SC2317,SC2034
 block_read_load_start() {
     [ -b "${1:-}" ] && [ -d "${2:-}" ] || return 3
+    BLOCK_READ_LOAD_ERR=${3:-/dev/null}
     brls_sectors=$(cat "$2/size" 2>/dev/null)
     is_unsigned_number "$brls_sectors" || return 1
     brls_span=$((brls_sectors / 2048 - 4))
     [ "$brls_span" -ge 60 ] || return 1
-    if dd if="$1" of=/dev/null bs=1M count=1 iflag=direct >/dev/null 2>&1; then
+    if dd if="$1" of=/dev/null bs=1M count=4 skip=4 iflag=direct >/dev/null 2>>"$BLOCK_READ_LOAD_ERR"; then
         BLOCK_READ_LOAD_MODE=direct
-        brls_flag=iflag=direct
-    elif dd if="$1" of=/dev/null bs=1M count=1 >/dev/null 2>&1; then
+    elif dd if="$1" of=/dev/null bs=1M count=4 skip=4 >/dev/null 2>>"$BLOCK_READ_LOAD_ERR"; then
         BLOCK_READ_LOAD_MODE=buffered
-        brls_flag=""
     else
         return 1
     fi
     (
         brls_offset=0
+        brls_mode=$BLOCK_READ_LOAD_MODE
         while :; do
-            # shellcheck disable=SC2086 # Empty or one dd operand.
-            dd if="$1" of=/dev/null bs=1M count=4 skip="$brls_offset" $brls_flag >/dev/null 2>&1 || exit 1
+            if [ "$brls_mode" = direct ]; then
+                if ! dd if="$1" of=/dev/null bs=1M count=4 skip="$brls_offset" iflag=direct >/dev/null 2>>"$BLOCK_READ_LOAD_ERR"; then
+                    dd if="$1" of=/dev/null bs=1M count=4 skip="$brls_offset" >/dev/null 2>>"$BLOCK_READ_LOAD_ERR" || exit 1
+                    brls_mode=buffered
+                    brls_why=$(tail -n 1 "$BLOCK_READ_LOAD_ERR" 2>/dev/null)
+                    printf 'direct read of %s at %s MiB rejected by dd, continuing buffered\n' "$1" "$brls_offset" >>"$BLOCK_READ_LOAD_ERR"
+                    log_warn "dd rejected a direct read of $1 at $brls_offset MiB (${brls_why:-no error text}), the DMA load continues with buffered reads"
+                fi
+            else
+                dd if="$1" of=/dev/null bs=1M count=4 skip="$brls_offset" >/dev/null 2>>"$BLOCK_READ_LOAD_ERR" || exit 1
+            fi
             brls_offset=$(( (brls_offset + 4) % brls_span ))
         done
     ) &

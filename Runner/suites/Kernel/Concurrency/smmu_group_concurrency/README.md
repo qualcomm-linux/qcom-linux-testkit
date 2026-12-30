@@ -21,8 +21,14 @@ checks are in [smmu_group_abi](../../Baseport/smmu_group_abi).
   `--io-load 1`, a reader streams a block device whose controller is in an
   IOMMU group (UFS, SDHCI or NVMe), so the IOMMU maps and unmaps DMA buffers
   during the snapshots. `iflag=direct` is used when `dd` supports it. The
-  candidates are tried in order and the first one whose probe read succeeds
-  is used.
+  candidates are tried in order and the first one whose probe read (one
+  read in the loop's own form) succeeds is used. When `dd` rejects a direct
+  read during the run, as rust-coreutils `dd` before 0.11.0 does on block
+  devices with a strict DMA alignment (Launchpad bug 2125968), the reader
+  repeats it buffered and continues buffered, and the PASS line names the
+  switch; the load FAILs only when a buffered read fails too. `dd`'s error
+  output is kept in `results/smmu_group_concurrency/dma-load.err` and its
+  last lines are printed in that FAIL.
 - Every snapshot must equal the reference, the readers must overlap in time
   and finish within `--timeout`, and the state must be unchanged afterwards.
   A member that binds after the reference, in a new or an existing group,
