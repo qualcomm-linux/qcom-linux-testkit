@@ -123,8 +123,12 @@ same "ADSP device, instance and fastrpc errors are kept, WPSS and benign lines d
 # The filter reads a device name only from lines that stay in the block
 # (header, CPU line, registers, stack), so the samples carry it as the task
 # name on the CPU line.
-fault_regex='fastrpc|remoteproc|qcom.*pas|qcom_q6v5'
-identity_regex='[[:alnum:]_-]+[.]remoteproc[[:alnum:]_-]*'
+# Both are read from run.sh, so the cases always use what it passes.
+run_sh="$REPO_DIR/Runner/suites/Multimedia/DSP_AudioPD/run.sh"
+fault_regex=$(sed -n "s/^adsp_fault_regex='\(.*\)'\$/\1/p" "$run_sh")
+identity_regex=$(sed -n "s/^adsp_identity_regex='\(.*\)'\$/\1/p" "$run_sh")
+same "fault regex read from run.sh" 'fastrpc|remoteproc|qcom.*pas|qcom_q6v5' "$fault_regex"
+check "identity regex read from run.sh" 0 test -n "$identity_regex"
 cat >"$WORK/faults.log" <<'EOF'
 [   20.000001] ------------[ cut here ]------------
 [   20.000002] WARNING: CPU: 2 PID: 120 at drivers/remoteproc/qcom_q6v5.c:200 q6v5_wdog_interrupt+0x40/0x80 [qcom_q6v5]
@@ -141,12 +145,24 @@ cat >"$WORK/faults.log" <<'EOF'
 [   22.000002] Call trace:
 [   22.000003]  adsp_start+0x10/0x90 [qcom_q6v5_pas]
 [   22.000004] ---[ end trace 0000000000000000 ]---
+[   23.000001] WARNING: CPU: 0 PID: 150 at drivers/remoteproc/qcom_q6v5.c:200 q6v5_wdog_interrupt+0x40/0x80 [qcom_q6v5]
+[   23.000002] CPU: 0 UID: 0 PID: 150 Comm: irq/150-a300000.remoteproc Not tainted 6.18.0 #1
+[   23.000003] Call trace:
+[   23.000004]  q6v5_wdog_interrupt+0x40/0x80 [qcom_q6v5]
+[   23.000005] ---[ end trace 0000000000000000 ]---
+[   24.000001] WARNING: CPU: 0 PID: 160 at drivers/remoteproc/qcom_q6v5.c:200 q6v5_wdog_interrupt+0x40/0x80 [qcom_q6v5]
+[   24.000002] CPU: 0 UID: 0 PID: 160 Comm: irq/142-3700000.remoteproc Not tainted 6.18.0 #1
+[   24.000003] Call trace:
+[   24.000004]  q6v5_wdog_interrupt+0x40/0x80 [qcom_q6v5]
+[   24.000005] ---[ end trace 0000000000000000 ]---
 EOF
 faults=$(kernel_log_filter_instance_faults "$WORK/faults.log" "$fault_regex" "$identity_regex" 3700000.remoteproc)
 check "fault filter succeeds" 0 kernel_log_filter_instance_faults "$WORK/faults.log" "$fault_regex" "$identity_regex" 3700000.remoteproc
 check "WPSS-named fault block is dropped" 1 contains "$faults" 8a00000.remoteproc
 check "ADSP-named fault block is kept" 0 contains "$faults" 'Comm: 3700000.remoteproc'
 check "unnamed driver fault block is kept" 0 contains "$faults" 'adsp_start+0x10'
+check "hyphen-joined CDSP fault block is dropped" 1 contains "$faults" 'irq/150-a300000.remoteproc'
+check "hyphen-joined ADSP fault block is kept" 0 contains "$faults" 'irq/142-3700000.remoteproc'
 
 printf '%s checks, %s failures\n' "$checks" "$failures"
 [ "$failures" -eq 0 ]

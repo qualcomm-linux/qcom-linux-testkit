@@ -251,9 +251,11 @@ fi
 # qcom_q6v5_pas, with no device name. Keep the broad driver regex for them
 # and drop a block only when it names a remoteproc platform device other than
 # the ADSP. Unnamed driver faults still fail. With several ADSP instances or
-# an unrecognized device name, no block is dropped.
+# an unrecognized device name, no block is dropped. A device name is the hex
+# unit address plus the node name, so 'irq/142-3700000.remoteproc' names
+# 3700000.remoteproc.
 adsp_fault_regex='fastrpc|remoteproc|qcom.*pas|qcom_q6v5'
-adsp_identity_regex='[[:alnum:]_-]+[.]remoteproc[[:alnum:]_-]*'
+adsp_identity_regex='[[:xdigit:]]+[.]remoteproc[[:alnum:]_-]*'
 adsp_faults="$OUT_DIR/adsp_fault_blocks.log"
 : >"$adsp_faults" || test_result_finish FAIL "Cannot create ADSP fault evidence"
 if [ "${DMESG_ACCESS_STATUS:-unavailable}" = available ]; then
