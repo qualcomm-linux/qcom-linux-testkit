@@ -297,6 +297,12 @@ qcom-multimedia-image.bb`, so userspace is the same on both. The distro sets
 | debug | runs | as base |
 | RT | runs | as base |
 
+On Debian, Ubuntu and CentOS the images do not ship `sysbench`. When the
+command is missing, `check_dependencies` installs the `sysbench` package
+through the shared package provider (Debian and Ubuntu archives; EPEL 10 on
+CentOS, which the image enables with `epel-release`). This needs a network
+uplink. Without one, the suite SKIPs with `missing dependencies sysbench`.
+
 ## License
 
 Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.  
