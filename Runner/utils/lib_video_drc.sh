@@ -103,15 +103,24 @@ vdrc_evidence_init() {
 # unusable. Callers resolve codecs inside command substitution, so nothing may
 # reach stdout. The downstream driver of the overlay image logs as msm_vidc
 # (iris-video-dlkm), which the upstream module names of GST_CODEC_MODULE_RE
-# do not match, so it is added here.
+# do not match, so it is added here. With [mark] (kernel_log_mark taken before
+# the failed operation) and a work file [file], it prints the codec driver
+# lines logged since that mark, so the lines of the hung session are not
+# lost behind older ones; otherwise the last lines of the whole log.
 vdrc_codec_evidence() {
     vce_nodes=""
     for vce_n in /dev/video*; do
         [ -e "$vce_n" ] && vce_nodes="$vce_nodes $vce_n"
     done
     log_info "codec evidence: video nodes:${vce_nodes:- none}" >&2
-    log_info "codec evidence: last codec driver kernel lines:" >&2
-    vce_lines=$(get_kernel_log 2>/dev/null | grep -E "$GST_CODEC_MODULE_RE|msm_vidc|iris_vpu" | tail -n 20 | cut -c 1-300)
+    vce_re="$GST_CODEC_MODULE_RE|msm_vidc|iris_vpu"
+    if [ -n "${1:-}" ] && [ -n "${2:-}" ] && kernel_log_since "$1" "$2" 2>/dev/null; then
+        log_info "codec evidence: codec driver kernel lines since the operation started (window ${KERNEL_LOG_SINCE_STATUS:-unknown}, $(wc -l <"$2") lines):" >&2
+        vce_lines=$(grep -E "$vce_re" "$2" 2>/dev/null | tail -n 40 | cut -c 1-300)
+    else
+        log_info "codec evidence: last codec driver kernel lines:" >&2
+        vce_lines=$(get_kernel_log 2>/dev/null | grep -E "$vce_re" | tail -n 20 | cut -c 1-300)
+    fi
     if [ -n "$vce_lines" ]; then
         printf '%s\n' "$vce_lines" >&2
     else
@@ -362,13 +371,14 @@ vdrc_build_stream() {
     for vbs_s in $vbs_sizes; do
         vbs_i=$((vbs_i + 1))
         vbs_seg="$vbs_dir/seg_${vbs_codec}_${vbs_seq}_$vbs_i.bin"
+        vbs_mark=$(kernel_log_mark 2>/dev/null) || vbs_mark=""
         vdrc_encode_segment "$vbs_codec" "$VDRC_ENC" "${vbs_s%x*}" "${vbs_s#*x}" "$vbs_frames" "$vbs_seg" "$vbs_secs" "$vbs_fps"
         vbs_rc=$?
         if [ "$vbs_rc" = "${GST_RC_TIMEDOUT:-124}" ]; then
             VDRC_REASON="$VDRC_ENC did not finish a $vbs_frames frame ${vbs_s} encode within ${vbs_secs}s (rc=$vbs_rc): the encoder hung (see $vbs_seg.log)"
             log_info "tail of $vbs_seg.log:"
             tail -n 5 "$vbs_seg.log" 2>/dev/null | cut -c 1-300
-            vdrc_codec_evidence
+            vdrc_codec_evidence "$vbs_mark" "$vbs_seg.kernel.log"
             rm -f "$vbs_tmp"
             return 1
         fi
@@ -744,9 +754,11 @@ vdrc_kernel_begin() {
 # modules and their fatal firmware or HFI error lines count; a v4l2 message
 # of another device or an encoder refusal that the suite turns into a SKIP
 # does not. Records PASS, FAIL (with the attributed lines on the console) or
-# SKIP when the log cannot be read.
+# SKIP when the log cannot be read. The downstream msm_vidc driver (overlay
+# image) reports a firmware watchdog or system error and the forced core
+# deinit that follows in its own words, which the generic fault words miss.
 vdrc_kernel_scan() {
-    vks_re='(iris|venus|vidc)[^ ]*[: ].*(fatal|sys[_ ]?error|timed? ?out|firmware.*(fail|crash)|hfi.*(error|fail))'
+    vks_re='(iris|venus|vidc)[^ ]*[: ].*(fatal|sys[_ ]?error|timed? ?out|firmware.*(fail|crash)|hfi.*(error|fail))|msm_vidc: .*(received watchdog interrupt|CPU WD error received|system error received|force deinit core)'
     if [ -z "${VDRC_KMARK:-}" ]; then
         test_result_record SKIP "kernel log window unavailable (dmesg unreadable at start)"
         return 0
