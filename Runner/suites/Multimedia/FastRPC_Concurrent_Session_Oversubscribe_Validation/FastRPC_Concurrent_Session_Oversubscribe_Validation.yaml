@@ -1,0 +1,29 @@
+metadata:
+  name: FastRPC_Concurrent_Session_Oversubscribe_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay image only (FastRPC/DSP). Starts the enabled compute context-bank count plus EXTRA fastrpc_test sessions at once on one DSP domain (signed PD), ITERATIONS rounds. The extra sessions may be refused; at least one must pass and no session may hang, leak /dev/fastrpc-*, fault the FastRPC/remoteproc paths, crash the DSP or stop its remoteproc."
+  os:
+    - linux
+  scope:
+    - functional
+  build_requirement: overlay
+  level: functional
+  area: Multimedia
+  requirements:
+    - PR54670
+    - PR54672
+
+params:
+  EXTRA: "2"
+  ITERATIONS: "3"
+  DOMAIN_NAME: ""
+  DEADLINE: "600"
+  TIMEOUT: "60"
+  BIN_DIR: "/usr/bin"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_Concurrent_Session_Oversubscribe_Validation
+    - ./run.sh --extra "${EXTRA}" --iterations "${ITERATIONS}" ${DOMAIN_NAME:+--domain-name "${DOMAIN_NAME}"} --deadline "${DEADLINE}" --timeout "${TIMEOUT}" --bin-dir "${BIN_DIR}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_Concurrent_Session_Oversubscribe_Validation.res || true
