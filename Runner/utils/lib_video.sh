@@ -2839,19 +2839,120 @@ video_iris_decode_output() (
     [ -s "$3" ]
 )
 
-# video_rebind_driver <device> <driver-directory> <timeout-seconds> <log-file>
+# video_codec_firmware_dirs <resolved-device> [firmware-name]
+# Print the firmware directories, relative to the firmware search roots, that
+# hold the codec firmware: the directory of [firmware-name], else of the DT
+# firmware-name property of <resolved-device> (index 0, which iris and venus
+# read first), else every directory of the driver default names that exists
+# in a search root (iris qcom/vpu, venus qcom/venus-<ver> and qcom/vpu-<ver>,
+# per iris_platform_*.c and venus core.c). The source is printed on stderr.
+# Return 1 when nothing applies.
+video_codec_firmware_dirs() (
+    name=${2:-}
+    source=caller
+    if [ -z "$name" ]; then
+        name=$(dt_property_string_at "$1/of_node" firmware-name 0 2>/dev/null) || name=""
+        source=dt
+    fi
+    if [ -n "$name" ]; then
+        case "$name" in
+            */*)
+                printf '%s\n' "[VIDEO-FIRMWARE] firmware=$name source=$source" >&2
+                printf '%s\n' "${name%/*}"
+                exit 0
+                ;;
+        esac
+        printf '%s\n' "[VIDEO-FIRMWARE] firmware=$name source=$source has no directory part" >&2
+        exit 1
+    fi
+    roots=$(firmware_search_roots) || exit 1
+    found=1
+    seen=""
+    while IFS= read -r root; do
+        for dir in "$root"/qcom/vpu "$root"/qcom/vpu-* "$root"/qcom/venus-*; do
+            [ -d "$dir" ] || continue
+            rel=${dir#"$root"/}
+            case " $seen " in
+                *" $rel "*)
+                    continue
+                    ;;
+            esac
+            seen="$seen $rel"
+            printf '%s\n' "[VIDEO-FIRMWARE] no DT firmware-name, driver default directory=$rel in $root" >&2
+            printf '%s\n' "$rel"
+            found=0
+        done
+    done <<EOF
+$roots
+EOF
+    exit "$found"
+)
+
+# video_rebind_driver <device> <driver-directory> <timeout-seconds> <log-file> [state-file]
 # Bind <device> to its original <driver-directory> unless it is already bound
 # there, never switching drivers. The sysfs write is bounded by
-# run_with_bounded_timeout, call it directly. Returns 0 when bound to that
-# driver, 1 otherwise.
+# run_with_bounded_timeout, call it directly. With [state-file] the write runs
+# under run_with_bounded_timeout_capture, so a write that times out leaves the
+# writer's process state there for video_driver_write_report. Returns 0 when
+# bound to that driver, 1 otherwise.
 video_rebind_driver() {
     [ -d "$1" ] || return 1
     if [ ! -L "$1/driver" ]; then
-        # shellcheck disable=SC2016 # Positional arguments belong to the bounded child.
-        run_with_bounded_timeout "$3" sh -c 'printf "%s\n" "$1" >"$2/bind"' \
-            sh "${1##*/}" "$2" >"$4" 2>&1 </dev/null || return 1
+        if [ -n "${5:-}" ]; then
+            # shellcheck disable=SC2016 # Positional arguments belong to the bounded child.
+            run_with_bounded_timeout_capture "$3" "$5" sh -c 'printf "%s\n" "$1" >"$2/bind"' \
+                sh "${1##*/}" "$2" >"$4" 2>&1 </dev/null || return 1
+        else
+            # shellcheck disable=SC2016 # Positional arguments belong to the bounded child.
+            run_with_bounded_timeout "$3" sh -c 'printf "%s\n" "$1" >"$2/bind"' \
+                sh "${1##*/}" "$2" >"$4" 2>&1 </dev/null || return 1
+        fi
     fi
     [ "$(readlink -f "$1/driver" 2>/dev/null)" = "$2" ]
+}
+
+# Kernel stack frames of the codec bind and unbind paths: the driver core,
+# runtime PM, the iris, venus and msm_vidc drivers, and the SCM and PAS calls
+# their power and firmware steps make into TrustZone.
+VIDEO_WRITE_STACK_RE='scm|_pas_|iris|venus|vidc|rpm_(resume|suspend|idle)|device_release_driver|driver_attach|driver_probe'
+
+# video_driver_write_report <label> <state-file> <device> <nodes-list> <mark> <output-prefix>
+# Print where a bind or unbind write of <device> that timed out waits: the
+# writer's State, wchan, syscall and stack that run_with_bounded_timeout_capture
+# kept in <state-file>, the runtime PM state of <device>, every task in
+# uninterruptible sleep, every task in any state (TASK_IDLE included) whose
+# kernel stack is in the paths of VIDEO_WRITE_STACK_RE, the processes holding
+# a node listed in <nodes-list> and the kernel log since <mark>. Evidence goes
+# to <output-prefix>.* and the console. Sets VIDEO_WRITE_WCHAN to the writer's
+# wchan, empty when unknown. Returns 0 when <state-file> holds a capture, so
+# the write timed out, and 1 when it is empty, so the write returned.
+# shellcheck disable=SC2034 # VIDEO_WRITE_WCHAN is read by callers.
+video_driver_write_report() {
+    VIDEO_WRITE_WCHAN=""
+    [ -s "$2" ] || return 1
+    bounded_timeout_log_wait_state "$1-WAIT" "$2"
+    VIDEO_WRITE_WCHAN=$(bounded_timeout_wait_channel "$2") || VIDEO_WRITE_WCHAN=""
+    log_info "[$1-PM] ${3##*/} $(device_runtime_pm_state "$3")"
+    if kernel_blocked_tasks "$6.blocked"; then
+        log_file_with_label_escaped "$1-BLOCKED" "$6.blocked" 80
+    else
+        log_info "[$1-BLOCKED] no task in uninterruptible sleep"
+    fi
+    if kernel_tasks_in_stack "$VIDEO_WRITE_STACK_RE" "$6.stacks"; then
+        log_file_with_label_escaped "$1-STACKS" "$6.stacks" 120
+    else
+        log_info "[$1-STACKS] no task waits in the codec, runtime PM or SCM paths"
+    fi
+    while IFS= read -r vdwr_node; do
+        [ -n "$vdwr_node" ] || continue
+        if device_node_users "$vdwr_node" >"$6.users-${vdwr_node##*/}"; then
+            log_file_with_label "$1-USERS" "$6.users-${vdwr_node##*/}"
+        fi
+    done <"$4"
+    if kernel_log_since "$5" "$6.kernel"; then
+        log_file_with_label_escaped "$1-KERNEL" "$6.kernel" 60
+    fi
+    return 0
 }
 
 # -----------------------------------------------------------------------------

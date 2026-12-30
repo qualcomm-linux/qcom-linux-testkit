@@ -4573,6 +4573,20 @@ bounded_timeout_log_wait_state() {
     log_file_with_label_escaped "$btlws_label" "$btlws_file.wait" 80
 }
 
+# bounded_timeout_wait_channel FILE
+# Print the wchan of the timed out command from the process state retained in
+# FILE by run_with_bounded_timeout_capture(), for example qcom_scm_call or
+# rpm_resume, to name the kernel function in a FAIL reason. Prints nothing
+# when FILE holds no wchan or the task was running (wchan 0).
+# Returns 0 when a wait channel was printed, 1 otherwise.
+bounded_timeout_wait_channel() {
+    [ -s "${1:-}" ] || return 1
+    btwc_channel=$(awk 'found { if ($0 != "0" && $0 !~ /^--- /) print; exit }
+        /\/wchan ---$/ { found = 1 }' "$1" 2>/dev/null) || return 1
+    [ -n "$btwc_channel" ] || return 1
+    printf '%s\n' "$btwc_channel"
+}
+
 # Purpose: Run a command with a timeout and capture stdout and stderr.
 # Arguments:
 #   $1 - Timeout in seconds.
@@ -10303,6 +10317,43 @@ remoteproc_state_changes() {
 }
 
 ###############################################################################
+# firmware_search_roots
+# Prints, one per line and in the kernel firmware loader's order, the existing
+# directories request_firmware() searches: the firmware_class custom path, the
+# update and running-kernel directories and the standard roots, under /lib and
+# /usr/lib. Returns 1 when none exists.
+###############################################################################
+firmware_search_roots() {
+    fsr_release=$(uname -r 2>/dev/null || true)
+    fsr_custom=$(cat /sys/module/firmware_class/parameters/path 2>/dev/null || true)
+    fsr_found=1
+    for fsr_root in \
+        "$fsr_custom" \
+        "/lib/firmware/updates/$fsr_release" \
+        "/usr/lib/firmware/updates/$fsr_release" \
+        /lib/firmware/updates \
+        /usr/lib/firmware/updates \
+        "/lib/firmware/$fsr_release" \
+        "/usr/lib/firmware/$fsr_release" \
+        /lib/firmware \
+        /usr/lib/firmware; do
+        [ -n "$fsr_release" ] || {
+            case "$fsr_root" in
+                /lib/firmware/|/usr/lib/firmware/)
+                    continue
+                    ;;
+            esac
+        }
+        if [ -z "$fsr_root" ] || [ ! -d "$fsr_root" ]; then
+            continue
+        fi
+        printf '%s\n' "$fsr_root"
+        fsr_found=0
+    done
+    return "$fsr_found"
+}
+
+###############################################################################
 # find_image_firmware <firmware-name>
 # Prints the first matching image-provided firmware path under custom, update,
 # running-kernel or standard roots, accepting uncompressed, .xz, and .zst files.
@@ -10311,31 +10362,9 @@ remoteproc_state_changes() {
 ###############################################################################
 find_image_firmware() {
     firmware_name="$1"
-    firmware_release=$(uname -r 2>/dev/null || true)
     [ -n "$firmware_name" ] || return 3
-
-    firmware_custom_root=""
-    if [ -r /sys/module/firmware_class/parameters/path ]; then
-        IFS= read -r firmware_custom_root </sys/module/firmware_class/parameters/path || true
-    fi
-    for firmware_root in \
-        "$firmware_custom_root" \
-        "/lib/firmware/updates/$firmware_release" \
-        "/usr/lib/firmware/updates/$firmware_release" \
-        /lib/firmware/updates \
-        /usr/lib/firmware/updates \
-        "/lib/firmware/$firmware_release" \
-        "/usr/lib/firmware/$firmware_release" \
-        /lib/firmware \
-        /usr/lib/firmware; do
-        [ -n "$firmware_release" ] || {
-            case "$firmware_root" in
-                /lib/firmware/|/usr/lib/firmware/)
-                    continue
-                    ;;
-            esac
-        }
-        [ -d "$firmware_root" ] || continue
+    firmware_roots=$(firmware_search_roots) || return 1
+    while IFS= read -r firmware_root; do
         for firmware_path in \
             "$firmware_root/$firmware_name" \
             "$firmware_root/$firmware_name.xz" \
@@ -10345,8 +10374,76 @@ find_image_firmware() {
                 return 0
             fi
         done
-    done
+    done <<EOF
+$firmware_roots
+EOF
     return 1
+}
+
+###############################################################################
+# firmware_mask_dir <relative-dir> <empty-dir> <record-file>
+# Hides <relative-dir> (for example qcom/vpu) in every firmware search root
+# from the kernel firmware loader by bind-mounting the empty directory
+# <empty-dir> over it. Nothing on the root filesystem is moved or written, so
+# it works on read-only roots, and a reboot clears it. Each mount point,
+# resolved so that /lib and /usr/lib aliases are mounted once, is appended to
+# <record-file> before the mount, for firmware_unmask_dirs. Returns 0 when at
+# least one directory is hidden, 1 when no root has <relative-dir>, 2 when a
+# mount fails (the record keeps the mounts made) and 3 for invalid arguments.
+###############################################################################
+firmware_mask_dir() {
+    case "${1:-}" in
+        ''|/*|..|../*|*/..|*/../*)
+            return 3
+            ;;
+    esac
+    if [ ! -d "${2:-}" ] || [ -z "${3:-}" ]; then
+        return 3
+    fi
+    [ -z "$(ls -A "$2" 2>/dev/null)" ] || return 3
+    fmd_roots=$(firmware_search_roots) || return 1
+    fmd_status=1
+    while IFS= read -r fmd_root; do
+        [ -d "$fmd_root/$1" ] || continue
+        fmd_target=$(readlink -f "$fmd_root/$1") || return 2
+        if grep -Fxq -- "$fmd_target" "$3" 2>/dev/null; then
+            continue
+        fi
+        printf '%s\n' "$fmd_target" >>"$3" || return 2
+        if ! mount --bind "$2" "$fmd_target"; then
+            sed -i '$d' "$3" 2>/dev/null || true
+            return 2
+        fi
+        fmd_status=0
+    done <<EOF
+$fmd_roots
+EOF
+    return "$fmd_status"
+}
+
+###############################################################################
+# firmware_unmask_dirs <record-file>
+# Unmounts, newest first, every mount point firmware_mask_dir recorded and
+# empties the record. Returns 0 when all are unmounted (or none was recorded),
+# 1 when an unmount fails, the failed ones stay recorded.
+###############################################################################
+firmware_unmask_dirs() {
+    [ -s "${1:-}" ] || return 0
+    fud_left=""
+    fud_status=0
+    fud_targets=$(awk '{ line[NR] = $0 } END { for (i = NR; i > 0; i--) print line[i] }' "$1") || return 1
+    while IFS= read -r fud_target; do
+        [ -n "$fud_target" ] || continue
+        if ! umount "$fud_target"; then
+            fud_left="$fud_target
+$fud_left"
+            fud_status=1
+        fi
+    done <<EOF
+$fud_targets
+EOF
+    printf '%s' "$fud_left" >"$1" || return 1
+    return "$fud_status"
 }
 
 ###############################################################################
@@ -16266,6 +16363,30 @@ device_link_exists() {
     [ -e "$1/supplier:$dle_bus:$dle_name" ] || [ -L "$1/supplier:$dle_bus:$dle_name" ]
 }
 
+# device_runtime_pm_state <device-dir>
+# Print the runtime PM state of <device-dir> as one line, for example
+# "runtime_status=suspended usage=0 active_ms=1520 suspended_ms=40210",
+# with "unexposed" for attributes the kernel does not expose. Returns 0.
+device_runtime_pm_state() {
+    drps_line=""
+    for drps_attr in runtime_status runtime_usage runtime_active_time runtime_suspended_time; do
+        drps_value=$(cat "$1/power/$drps_attr" 2>/dev/null) || drps_value=unexposed
+        case "$drps_attr" in
+            runtime_usage)
+                drps_attr=usage
+                ;;
+            runtime_active_time)
+                drps_attr=active_ms
+                ;;
+            runtime_suspended_time)
+                drps_attr=suspended_ms
+                ;;
+        esac
+        drps_line="$drps_line${drps_line:+ }$drps_attr=${drps_value:-unexposed}"
+    done
+    printf '%s\n' "$drps_line"
+}
+
 # device_runtime_status_wait <state> <timeout-seconds> <log-file> <device-dir>...
 # Poll power/runtime_status of every <device-dir> about once a second until
 # all of them report <state> in the same poll, without changing PM policy.
@@ -21384,6 +21505,60 @@ kernel_blocked_tasks() {
         } >>"$1"
     done
     return "$kbt_found"
+}
+
+# kernel_tasks_in_stack <stack-regex> <output-file>
+# Record every task and thread, in any state, whose wchan or kernel stack
+# matches the extended <stack-regex>, with its pid, tid, comm, State, wchan
+# and stack. Unlike kernel_blocked_tasks and sysrq-w, tasks in TASK_IDLE
+# (State I) are included, such as a waiter of a TrustZone call in
+# qcom_scm_wait_for_wq_completion, and so are running holders of a lock.
+# Reads procfs only; kernel stacks need root.
+# Returns 0 when a task matched, 1 when none, 2 when <output-file> cannot be
+# written or <stack-regex> is empty.
+kernel_tasks_in_stack() {
+    [ -n "${1:-}" ] || return 2
+    : >"${2:-}" 2>/dev/null || return 2
+    for ktis_dir in /proc/[0-9]*/task/[0-9]*; do
+        printf '%s\n' "$ktis_dir"
+    done | awk -v re="$1" -v out="$2" '
+        # read_all FILE: the file contents, lines joined by newlines, or "".
+        function read_all(file,    line, text, status) {
+            text = ""
+            while ((status = (getline line < file)) > 0) {
+                text = text line "\n"
+            }
+            close(file)
+            return text
+        }
+        {
+            dir = $0
+            wchan = read_all(dir "/wchan")
+            sub(/\n$/, "", wchan)
+            stack = read_all(dir "/stack")
+            if ((wchan stack) !~ re) {
+                next
+            }
+            state = read_all(dir "/status")
+            sub(/^.*State:[ \t]*/, "", state)
+            sub(/\n.*$/, "", state)
+            comm = read_all(dir "/comm")
+            sub(/\n$/, "", comm)
+            split(dir, part, "/")
+            printf "pid=%s tid=%s comm=%s state=%s wchan=%s\n", part[3], part[5], comm, state, wchan > out
+            count = split(stack, frame, "\n")
+            for (i = 1; i <= count; i++) {
+                if (frame[i] != "") {
+                    printf "    %s\n", frame[i] > out
+                }
+            }
+            found = 1
+        }
+        END {
+            close(out)
+            exit(found ? 0 : 1)
+        }
+    '
 }
 
 # kernel_log_window_faults <mark> <output-file> <fault-module-regex> [error-regex]
