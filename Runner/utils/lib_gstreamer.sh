@@ -3997,46 +3997,49 @@ gstreamer_inspect_reason() {
   return 1
 }
 
-# gstreamer_inspect_property_names <inspect-file>
-# Prints the names listed under "Element Properties", one per line, so a
-# missing-property FAIL can show what the element does offer.
+# Section selection shared by the property parsers below. Without a pad
+# template the section is "Element Properties", whose names gst-inspect
+# indents by two spaces. With one, it is the "Pad Properties" block printed
+# inside "SINK template: '<template>'" (or SRC), with names indented by six.
+# gst-inspect prints "%-20s: ", so names of 20 or more characters are
+# followed by the colon without a space.
+# shellcheck disable=SC2016 # awk program text, $0 is awk's
+GST_INSPECT_SECTION_AWK='
+  BEGIN { namere = (tmpl == "") ? "^  [a-zA-Z0-9_-]+[ \t]*:" : "^      [a-zA-Z0-9_-]+[ \t]*:" }
+  tmpl == "" && /^Element Properties:/ { inprops = 1; next }
+  tmpl != "" && /^  [A-Z]+ template: / { intmpl = (index($0, q tmpl q) > 0); inprops = 0; next }
+  tmpl != "" && intmpl && /^    Pad Properties:/ { inprops = 1; next }
+  /^[A-Za-z]/ { inprops = 0; intmpl = 0 }
+  !inprops { next }
+  $0 ~ namere { name = $0; sub(/^[ \t]+/, "", name); sub(/[ \t]*:.*/, "", name); isname = 1 }
+  $0 !~ namere { isname = 0 }
+'
+
+# gstreamer_inspect_property_names <inspect-file> [pad-template]
+# Prints the names listed under "Element Properties", or with [pad-template]
+# under that template's "Pad Properties", one per line, so a missing-property
+# FAIL can show what the element does offer.
 gstreamer_inspect_property_names() {
-  awk '
-    /^Element Properties:/ { inprops = 1; next }
-    inprops && /^[A-Za-z]/ { inprops = 0 }
-    # gst-inspect prints "  %-20s: ", so names of 20 or more characters
-    # are followed by the colon without a space.
-    inprops && /^  [a-zA-Z0-9_-]+[ \t]*:/ {
-      name = $0
-      sub(/^  /, "", name)
-      sub(/[ \t]*:.*/, "", name)
-      print name
-    }
+  awk -v tmpl="${2:-}" -v q="'" "$GST_INSPECT_SECTION_AWK"'
+    isname { print name }
   ' "$1" 2>/dev/null
 }
 
-# gstreamer_inspect_has_property <inspect-file> <property>
-# True when the element lists <property> under "Element Properties".
+# gstreamer_inspect_has_property <inspect-file> <property> [pad-template]
+# True when the element lists <property> under "Element Properties", or with
+# [pad-template] (for example sink_%u) under that template's "Pad Properties".
 gstreamer_inspect_has_property() {
-  gstreamer_inspect_property_names "$1" | grep -qxF -- "$2"
+  gstreamer_inspect_property_names "$1" "${3:-}" | grep -qxF -- "$2"
 }
 
-# gstreamer_inspect_enum_nicks <inspect-file> <property>
+# gstreamer_inspect_enum_nicks <inspect-file> <property> [pad-template]
 # Prints the nick of every value of an enum property, one per line, so a test
 # can iterate over the settings this build actually offers (for example the
-# qtivtransform engine or the qtimltflite delegate).
+# qtivtransform engine, the qtimltflite delegate or, with [pad-template], the
+# qtivcomposer sink pad rotate values).
 gstreamer_inspect_enum_nicks() {
-  awk -v prop="$2" '
-    /^Element Properties:/ { inprops = 1; next }
-    inprops && /^[A-Za-z]/ { inprops = 0 }
-    !inprops { next }
-    /^  [a-zA-Z0-9_-]+[ \t]*:/ {
-      name = $0
-      sub(/^  /, "", name)
-      sub(/[ \t]*:.*/, "", name)
-      inside = (name == prop)
-      next
-    }
+  awk -v prop="$2" -v tmpl="${3:-}" -v q="'" "$GST_INSPECT_SECTION_AWK"'
+    isname { inside = (name == prop); next }
     inside && /^[ \t]+\([0-9-]+\):/ {
       line = $0
       sub(/^[ \t]+\([0-9-]+\):[ \t]*/, "", line)
