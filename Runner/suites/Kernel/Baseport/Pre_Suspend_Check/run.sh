@@ -73,6 +73,10 @@ SLEEP_MODE="${SLEEP_MODE:-}"
 # deep). When set, it is appended to the result name, and a mode other than
 # default must be offered by /sys/power/mem_sleep.
 SUSPEND_MODE="${SUSPEND_MODE:-}"
+# Extra tag appended to the result name after the mode, e.g. the wake source
+# (rtc, button), so that jobs testing the same mode differently report
+# different results. Letters, digits, _ and - only.
+SUSPEND_RES_SUFFIX="${SUSPEND_RES_SUFFIX:-}"
 # Seconds to hold a systemd-logind lock on the power key, for jobs that wake
 # the machine with a power button press: logind powers off on that press by
 # default. Empty or 0 takes no lock.
@@ -89,6 +93,7 @@ usage() {
         "  --state-file PATH     where to save the recorded state (default: /tmp/pre-suspend-state.txt)" \
         "  --sleep-mode STATE    check that STATE (mem|freeze|standby|disk) is offered by /sys/power/state" \
         "  --suspend-mode MODE   suspend-to-RAM variant (default|s2idle|shallow|deep), appended to the result name" \
+        "  --res-suffix NAME     appends _NAME to the result name, after the mode" \
         "  --inhibit-power-key SECONDS" \
         "                        keep logind from handling the power key for SECONDS (0: off)" \
         "  -h, --help" \
@@ -100,7 +105,7 @@ usage() {
 arg_error=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
-    --state-file | --sleep-mode | --suspend-mode | --inhibit-power-key)
+    --state-file | --sleep-mode | --suspend-mode | --inhibit-power-key | --res-suffix)
         if [ "$#" -lt 2 ]; then
             arg_error="option $1 requires a value"
             break
@@ -112,6 +117,7 @@ while [ "$#" -gt 0 ]; do
             --state-file) STATE_FILE="$2" ;;
             --sleep-mode) SLEEP_MODE="$2" ;;
             --suspend-mode) SUSPEND_MODE="$2" ;;
+            --res-suffix) SUSPEND_RES_SUFFIX="$2" ;;
             --inhibit-power-key) INHIBIT_POWER_KEY="$2" ;;
             esac
         fi
@@ -128,12 +134,24 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+result_name="$TESTNAME"
 if [ -n "$SUSPEND_MODE" ]; then
     if suspend_mode_is_valid "$SUSPEND_MODE"; then
-        test_result_init "${TESTNAME}_$SUSPEND_MODE" "$RES_FILE" || exit 1
+        result_name="${result_name}_$SUSPEND_MODE"
     else
         arg_error="${arg_error:-unknown suspend mode: $SUSPEND_MODE}"
     fi
+fi
+case "$SUSPEND_RES_SUFFIX" in
+*[!A-Za-z0-9_-]*)
+    arg_error="${arg_error:-invalid result suffix: $SUSPEND_RES_SUFFIX}"
+    ;;
+?*)
+    result_name="${result_name}_$SUSPEND_RES_SUFFIX"
+    ;;
+esac
+if [ "$result_name" != "$TESTNAME" ]; then
+    test_result_init "$result_name" "$RES_FILE" || exit 1
 fi
 
 case "$SLEEP_MODE" in

@@ -20,6 +20,10 @@ params:
   # deep. When set, it is appended to the result name (e.g. Pre_Suspend_Check_deep).
   # Leave empty for a result named Pre_Suspend_Check.
   SUSPEND_MODE: ""
+  # Extra tag appended to the result name after the mode, e.g. the wake
+  # source: SUSPEND_MODE=deep and SUSPEND_RES_SUFFIX=rtc give
+  # Pre_Suspend_Check_deep_rtc. Letters, digits, _ and - only. Leave empty for none.
+  SUSPEND_RES_SUFFIX: ""
   # Seconds to keep systemd-logind from handling the power key, for jobs that
   # wake the board with a power button press (logind powers off on it by
   # default). Cover the whole cycle, e.g. 300. Leave empty to take no lock.
@@ -29,5 +33,5 @@ run:
   steps:
     - REPO_PATH=$PWD
     - cd Runner/suites/Kernel/Baseport/Pre_Suspend_Check
-    - ./run.sh --state-file "${STATE_FILE}" --sleep-mode "${SLEEP_MODE}" --suspend-mode "${SUSPEND_MODE}" --inhibit-power-key "${INHIBIT_POWER_KEY}" || true
-    - $REPO_PATH/Runner/utils/send-to-lava.sh Pre_Suspend_Check.res --strict --expected-testcase-id "Pre_Suspend_Check${SUSPEND_MODE:+_${SUSPEND_MODE}}"
+    - ./run.sh --state-file "${STATE_FILE}" --sleep-mode "${SLEEP_MODE}" --suspend-mode "${SUSPEND_MODE}" --res-suffix "${SUSPEND_RES_SUFFIX}" --inhibit-power-key "${INHIBIT_POWER_KEY}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Pre_Suspend_Check.res --strict --expected-testcase-id "Pre_Suspend_Check${SUSPEND_MODE:+_${SUSPEND_MODE}}${SUSPEND_RES_SUFFIX:+_${SUSPEND_RES_SUFFIX}}"

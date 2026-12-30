@@ -65,7 +65,10 @@ written to `Resume_Check.res`:
 
 With `--suspend-mode MODE` the result is named `Resume_Check_MODE` instead,
 e.g. `Resume_Check_deep`, so that the result shows which mode the cycle
-used. Only the `PM: suspend entry (<mode>)` record of the cycle proves the
+used. `--res-suffix NAME` appends `_NAME` after the mode, e.g.
+`Resume_Check_deep_rtc`, so that jobs testing the same mode with different
+wake sources report different results; letters, digits, `_` and `-` only.
+Only the `PM: suspend entry (<mode>)` record of the cycle proves the
 mode: the `/sys/power/mem_sleep` selection is logged for diagnosis, but a
 write of `freeze` to `/sys/power/state` runs s2idle whatever it selects, so
 without that record (unreadable kernel log, or a kernel older than v4.15)
@@ -76,12 +79,13 @@ PASS. The result of an earlier run is removed first.
 
 ```sh
 ./run.sh [--state-file PATH] [--baseline-success N] [--baseline-fail N] \
-         [--error-pattern REGEXP] [--suspend-mode default|s2idle|shallow|deep]
+         [--error-pattern REGEXP] [--suspend-mode default|s2idle|shallow|deep] \
+         [--res-suffix NAME]
 ```
 
 The same values can be passed through the `STATE_FILE`, `BASELINE_SUCCESS`,
-`BASELINE_FAIL`, `ERROR_PATTERN` and `SUSPEND_MODE` environment variables;
-command line options take precedence. An empty option value counts as not
+`BASELINE_FAIL`, `ERROR_PATTERN`, `SUSPEND_MODE` and `SUSPEND_RES_SUFFIX`
+environment variables; command line options take precedence. An empty option value counts as not
 given, so the environment variable or the default applies.
 
 ## Example LAVA job
