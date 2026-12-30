@@ -1,0 +1,129 @@
+#!/bin/sh
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+# ---------- Repo env + helpers ----------
+SCRIPT_DIR="$(
+  cd "$(dirname "$0")" || exit 1
+  pwd
+)"
+INIT_ENV=""
+SEARCH="$SCRIPT_DIR"
+
+while [ "$SEARCH" != "/" ]; do
+    if [ -f "$SEARCH/init_env" ]; then
+        INIT_ENV="$SEARCH/init_env"
+        break
+    fi
+    SEARCH=$(dirname "$SEARCH")
+done
+
+if [ -z "$INIT_ENV" ]; then
+    echo "[ERROR] Could not find init_env (starting at $SCRIPT_DIR)" >&2
+    exit 1
+fi
+
+if [ -z "${__INIT_ENV_LOADED:-}" ]; then
+    # shellcheck disable=SC1090
+    . "$INIT_ENV"
+    __INIT_ENV_LOADED=1
+fi
+
+# shellcheck disable=SC1090
+. "$INIT_ENV"
+# shellcheck disable=SC1091
+. "$TOOLS/functestlib.sh"
+# shellcheck disable=SC1091
+. "$TOOLS/lib_display.sh"
+# shellcheck disable=SC1091
+. "$TOOLS/lib_kgsl.sh"
+
+TESTNAME="KGSL_Cache_Ops_Validation"
+RES_FILE="$PWD/$TESTNAME.res"
+test_result_init "$TESTNAME" "$RES_FILE" || exit 1
+
+DEVICE="/dev/kgsl-3d0"
+SIZE_KIB="256"
+MODES="writecombine uncached writethrough writeback"
+CLIENT="$TOOLS/kgsl_uapi_client.py"
+ONLY=""
+TIMEOUT="600"
+
+# usage
+# Print supported options without executing validation.
+usage() {
+    cat <<EOF2
+Usage: $0 [options]
+Validate KGSL GPU memory cache maintenance ioctls (sync cache, bulk, gpuobj sync).
+  --device <path>     KGSL device node (default /dev/kgsl-3d0)
+  --size-kib <n>      Buffer size in KiB, at least 16 (default 256)
+  --modes <list>      Space separated cache modes: writecombine uncached writethrough writeback
+  --client <path>     KGSL UAPI python client (default Runner/utils/kgsl_uapi_client.py)
+  --only <text>       Run only the cases whose name contains the text
+  --timeout <sec>     Maximum client runtime (default 600)
+EOF2
+}
+
+# parse_args <arguments>...
+# Parse explicit values before touching the device.
+parse_args() {
+    while [ "$#" -gt 0 ]; do
+        if [ "$1" = --help ]; then
+            usage
+            test_result_finish SKIP "Help requested, no test executed"
+        fi
+        if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+            test_result_finish FAIL "Missing value for $1"
+        fi
+        case "$2" in
+            --*)
+                test_result_finish FAIL "Missing value for $1 before option=$2"
+                ;;
+        esac
+        case "$1" in
+            --device) DEVICE="$2" ;;
+            --size-kib) SIZE_KIB="$2" ;;
+            --modes) MODES="$2" ;;
+            --client) CLIENT="$2" ;;
+            --only) ONLY="$2" ;;
+            --timeout) TIMEOUT="$2" ;;
+            *)
+                test_result_finish FAIL "Unknown option=$1"
+                ;;
+        esac
+        shift 2
+    done
+}
+
+trap kgsl_on_signal HUP INT TERM
+
+parse_args "$@"
+
+if ! printf '%s\n' "$SIZE_KIB" | grep -Eq '^[1-9][0-9]{1,6}$' || [ "$SIZE_KIB" -lt 16 ]; then
+    test_result_finish FAIL "--size-kib must be a decimal integer of at least 16"
+fi
+if ! printf '%s\n' "$TIMEOUT" | grep -Eq '^[1-9][0-9]{0,5}$'; then
+    test_result_finish FAIL "--timeout must be a positive decimal integer"
+fi
+for m in $MODES; do
+    case "$m" in
+        writecombine|uncached|writethrough|writeback) ;;
+        *) test_result_finish FAIL "--modes entry $m is not one of writecombine uncached writethrough writeback" ;;
+    esac
+done
+[ -n "$MODES" ] || test_result_finish FAIL "--modes is empty"
+
+OUT_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") ||
+    test_result_finish FAIL "Cannot create retained evidence under CWD=$PWD"
+
+log_info "Selection: device=$DEVICE size_kib=$SIZE_KIB modes=[$MODES] only=[${ONLY:-all}] client=$CLIENT timeout=${TIMEOUT}s"
+log_info "Environment: kernel=$(uname -r 2>/dev/null) machine=$(uname -m 2>/dev/null)"
+
+kgsl_prepare "$DEVICE" "$CLIENT"
+
+set -- "$CLIENT" run --device "$DEVICE" --size-kib "$SIZE_KIB" --modes "$MODES"
+if [ -n "$ONLY" ]; then
+    set -- "$@" --only "$ONLY"
+fi
+kgsl_run_client "$OUT_DIR" "$TIMEOUT" "$@"
+kgsl_finish "$OUT_DIR"
