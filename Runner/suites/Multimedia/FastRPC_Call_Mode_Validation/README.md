@@ -9,8 +9,8 @@ Every call-mode group (basic, in/rout buffers, sync, async, async DMA) of the Fa
 2. Each group (default `all`: the image `fastrpc_test` run once; `basic`, `inrout`, `sync`, `async`, `async_dma` for a staged payload with group selection) runs the payload bounded by `--timeout`; the `[PASS]`/`[FAIL]`/`[SKIP]` line of every test is parsed. A hang, a failing test, a non-zero exit or an output without any PASS line is a FAIL.
 3. After each step the kernel-log delta must hold no fault block attributed to FastRPC, DSP, remoteproc or SMMU (`kernel_fault_report`), no remoteproc crash or recovery, no SMMU context fault, and, reported as a warning by default, FastRPC driver error lines (`--klog-fastrpc-errors fail` makes them fatal), and the domain remoteproc must still be `running`.
 
-## Payload (not in the image)
-Provide the FastRPC test payload with `--bin`/`FASTRPC_TEST_BIN`, its DSP test skeletons with `--skel-dir`/`FASTRPC_TEST_SKEL_DIR`, or a tar with `--url`/`FASTRPC_TEST_URL` (relative `--bin` and `--skel-dir` are then resolved inside the extracted tree). It is run as `BIN -d <domain> -U <0|1> <group-opt> <group>`; `--group-opt` (default `-g`) and `--extra-args` adapt that to the payload.
+## Payload
+By default the image `fastrpc_test` is used (Config 2/overlay image). A staged payload can be given instead with `--bin`/`FASTRPC_TEST_BIN`, its DSP test skeletons with `--skel-dir`/`FASTRPC_TEST_SKEL_DIR`, or a tar with `--url`/`FASTRPC_TEST_URL` (relative `--bin` and `--skel-dir` are then resolved inside the extracted tree). It is run as `BIN -d <domain> -U <0|1> <group-opt> <group>`; `--group-opt` (default `-g`) and `--extra-args` adapt that to the payload.
 
 ## Parameters
 | Option | YAML param | Default | |
@@ -32,7 +32,7 @@ cat FastRPC_Call_Mode_Validation.res
 The same verdict is produced under LAVA; nothing needs the controller or a network (unless `--url` is used). Run as root.
 
 ## SKIP conditions
-Not root; payload binary or skeleton directory unset or missing (named in the message); kernel log unreadable; no domain with a running remoteproc and a FastRPC endpoint; every test of a group skipped as not applicable. A present domain that misbehaves FAILs.
+Not root; `fastrpc_test` absent (base image) or a given payload or skeleton directory missing (named in the message); kernel log unreadable; no domain with a running remoteproc and a FastRPC endpoint; every test of a group skipped as not applicable. A present domain that misbehaves FAILs.
 
 ## Output
 The console shows the configuration, targets, every step, the parsed per-test table, the payload tail on a FAIL, the kernel window summary and the final counts. Evidence is under `results/FastRPC_Call_Mode_Validation/`.
