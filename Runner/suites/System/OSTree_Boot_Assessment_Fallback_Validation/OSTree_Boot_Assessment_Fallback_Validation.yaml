@@ -1,0 +1,34 @@
+metadata:
+  name: OSTree_Boot_Assessment_Fallback_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Reset suite, destructive: needs a catchall (OSTree, systemd-boot) image. An OSTree deployment that fails its boot health check must be abandoned automatically. The booted commit is deployed again as the new default (ostree admin deploy --retain, no bundle), a unit that boot-complete.target requires and that always fails is installed in the new deployment's /etc only, and the board reboots once per phase. On every boot of the new deployment, systemd-boot must count the boot (LoaderBootCountPath), the entry's sysroot.boot-counting-tries counter must drop by one (ostree-<n>+<left>-<done>.conf), the check must fail, boot-complete.target must not be reached and systemd-bless-boot must not bless the entry. Once the tries (3, meta-updater sota_qcom.bbclass) are used up, systemd-boot must boot the original deployment by itself, the new entry must be bad (+0-<tries>) and the original entry blessed. The new deployment is then undeployed and the deployment list must be the original one. Every failure path makes the original deployment the default again and removes the failing check. REBOOT_CYCLES must be at least tries + 1 (phases arm, verify x REBOOT_CYCLES). Run it on iq-9075-evk (lemans-evk) units, each from a fresh boot, in its own job; the controller isolates reset suites. Runs on qcom-distro-catchall only and skips on images that do not boot OSTree."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR78569
+
+testkit:
+  reboot:
+    mode: warm
+    minutes: 15
+    cycles: REBOOT_CYCLES
+
+params:
+  PHASE: "arm"
+  STATE_DIR: null
+  REBOOT_CYCLES: "4"
+  DELAY: "15"
+  FALLBACK_REBOOT: "1"
+  TIMEOUT_S: "900"
+  SETTLE_S: "180"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/OSTree_Boot_Assessment_Fallback_Validation
+    - ./run.sh --phase "${PHASE}" ${STATE_DIR:+--state-dir "${STATE_DIR}"} --cycles "${REBOOT_CYCLES}" --delay "${DELAY}" --fallback-reboot "${FALLBACK_REBOOT}" --timeout "${TIMEOUT_S}" --settle "${SETTLE_S}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh OSTree_Boot_Assessment_Fallback_Validation.res || true

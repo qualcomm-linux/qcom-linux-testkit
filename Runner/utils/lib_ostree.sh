@@ -643,3 +643,47 @@ ostree_process_count() {
     done
     printf '%s\n' "$opc_n"
 }
+
+# ostree_boot_entry_counter <entry-file-name>
+# Print the systemd-boot boot counter of a boot entry name as "<left> <done>":
+# ostree-2+3.conf -> "3 0", ostree-2+1-2.conf -> "1 2". Prints "blessed" for
+# a name without a counter (ostree-2.conf), nothing for an empty name.
+ostree_boot_entry_counter() {
+    case "$1" in
+        '') return 0 ;;
+        *+*) ;;
+        *) echo blessed; return 0 ;;
+    esac
+    obec_c=${1##*+}
+    obec_c=${obec_c%.conf}
+    obec_left=${obec_c%%-*}
+    obec_done=0
+    case "$obec_c" in
+        *-*) obec_done=${obec_c#*-} ;;
+    esac
+    printf '%s %s\n' "$obec_left" "$obec_done"
+}
+
+# ostree_boot_entry_by_stem <stem>: print the entry file name below
+# OSTREE_BOOT_ENTRIES for <stem> ("ostree-2"), with or without a boot
+# counter (ostree-2.conf, ostree-2+1-2.conf), nothing when absent.
+ostree_boot_entry_by_stem() {
+    for obes_f in "$OSTREE_BOOT_ENTRIES/$1.conf" "$OSTREE_BOOT_ENTRIES/$1"+*.conf; do
+        if [ -f "$obes_f" ]; then
+            printf '%s\n' "${obes_f##*/}"
+            return 0
+        fi
+    done
+    return 0
+}
+
+# ostree_loader_var <name>: print the systemd-boot loader EFI variable <name>
+# (LoaderInfo, LoaderEntrySelected, LoaderBootCountPath, ...) as text: the
+# 4 attribute bytes are dropped and the UTF-16 NULs removed. Prints nothing
+# when the variable is not set. OSTREE_EFIVARS_DIR overrides the efivarfs path.
+ostree_loader_var() {
+    olv_f="${OSTREE_EFIVARS_DIR:-/sys/firmware/efi/efivars}/$1-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+    [ -r "$olv_f" ] || return 0
+    tail -c +5 "$olv_f" 2>/dev/null | tr -d '\000'
+    echo
+}
