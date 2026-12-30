@@ -22,6 +22,8 @@ Uses the generic TEE uAPI of include/uapi/linux/tee.h directly:
       is positive, the last size must span at least that many physically
       discontiguous ranges (read from /proc/self/pagemap, needs
       CAP_SYS_ADMIN), so the registration needs a fragmented descriptor.
+      The pages are faulted in even first, then odd, so that neighbouring
+      pages are not physically contiguous.
 
   alloc DEVICE ROUNDS CHURN PAGES...
       for each PAGES size, ROUNDS times allocate driver shared memory with
@@ -143,7 +145,10 @@ def reclaim_size(fd, pages, rounds, min_ranges, page_size):
     try:
         address = ctypes.addressof(anchor)
         pattern = bytes((index * 7 + pages) & 0xFF for index in range(page_size))
-        for page in range(pages):
+        # Fault the even pages first, then the odd ones, so that neighbouring
+        # pages are not physically contiguous and a large buffer needs a
+        # descriptor with many ranges (fragmented over FF-A).
+        for page in list(range(0, pages, 2)) + list(range(1, pages, 2)):
             buffer[page * page_size:(page + 1) * page_size] = pattern
         if min_ranges:
             ranges = physical_ranges(address, pages, page_size)
