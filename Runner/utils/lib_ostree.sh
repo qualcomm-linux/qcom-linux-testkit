@@ -380,12 +380,19 @@ ostree_state_get() {
 # ostree_schedule_reboot <delay-s> <logfile>
 # Start a detached "sleep <delay-s>; sync; reboot" so the caller can publish its
 # result first. Returns 1 when neither setsid nor nohup exists.
+# Descriptors 3 to 9 are closed in the detached shell. init_env keeps the
+# runner's original stdout and stderr on 3 and 4, and a runner started by
+# another runner has its parent's capture pipe there: a sleeper that inherited
+# them would hold that pipe open until the reboot, and the parent, which waits
+# for its capture to drain at exit, would not publish its result in time.
 ostree_schedule_reboot() {
     # shellcheck disable=SC2016 # $1 expands in the detached shell
     if command -v setsid >/dev/null 2>&1; then
-        setsid sh -c 'sleep "$1"; sync; reboot' ostree-reboot "$1" </dev/null >>"$2" 2>&1 &
+        setsid sh -c 'sleep "$1"; sync; reboot' ostree-reboot "$1" </dev/null >>"$2" 2>&1 \
+            3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- &
     elif command -v nohup >/dev/null 2>&1; then
-        nohup sh -c 'sleep "$1"; sync; reboot' ostree-reboot "$1" </dev/null >>"$2" 2>&1 &
+        nohup sh -c 'sleep "$1"; sync; reboot' ostree-reboot "$1" </dev/null >>"$2" 2>&1 \
+            3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- &
     else
         return 1
     fi
