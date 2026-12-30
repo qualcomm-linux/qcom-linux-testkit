@@ -262,6 +262,36 @@ fcs_leaked_holders() {
     done
 }
 
+# fcs_journal_cursor
+# Print the current journal cursor, or nothing when journalctl is absent.
+fcs_journal_cursor() {
+    command -v journalctl >/dev/null 2>&1 || return 0
+    journalctl -n 0 --show-cursor --no-pager 2>/dev/null | sed -n 's/^-- cursor: //p' | tail -n 1
+}
+
+# fcs_session_journal DIR TAG CURSOR
+# Print the journal lines of the failed session's fastrpc_test process (pid on
+# line 1 of DIR/TAG.pid) logged after CURSOR. libadsprpc reports the failing
+# step and the DSP loader error only to syslog. Returns: 0.
+fcs_session_journal() {
+    command -v journalctl >/dev/null 2>&1 || return 0
+    fsj_pid=$(sed -n 1p "$1/$2.pid" 2>/dev/null)
+    case "$fsj_pid" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    if [ -n "$3" ]; then
+        journalctl -q --no-pager -o short-monotonic --after-cursor="$3" "_PID=$fsj_pid" >"$1/$2.journal" 2>/dev/null
+    else
+        journalctl -q --no-pager -o short-monotonic -b "_PID=$fsj_pid" >"$1/$2.journal" 2>/dev/null
+    fi
+    if [ -s "$1/$2.journal" ]; then
+        log_file_with_label_escaped "JOURNAL-$2" "$1/$2.journal" 60
+    else
+        log_info "[FCS] $2 pid=$fsj_pid: no journal lines"
+    fi
+    return 0
+}
+
 # fcs_round LABEL "SPECS" MUST_PASS STRICT
 # Start every session of SPECS at once, wait for each, then judge the round.
 # MUST_PASS sessions have to pass, further ones may fail but never time out.
@@ -289,6 +319,7 @@ fcs_round() {
         return 1
     fi
     fr_mark=$(kernel_log_mark) || fr_mark=""
+    fr_cursor=$(fcs_journal_cursor)
     fr_t0=$(fcs_now_cs)
     fr_n=0
     fr_pids=""
@@ -329,6 +360,7 @@ fcs_round() {
         esac
         if [ "$fr_res" != pass ]; then
             log_file_with_label_escaped "FASTRPC-s$fr_i" "$fr_dir/s$fr_i.log" 40
+            fcs_session_journal "$fr_dir" "s$fr_i" "$fr_cursor"
         fi
         fr_i=$((fr_i + 1))
     done
