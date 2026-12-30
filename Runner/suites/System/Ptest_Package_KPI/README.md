@@ -24,8 +24,8 @@ Options: `--package`, `--warmup`, `--samples`, `--timeout`, `--max-median-s`, `-
 
 | Image | ptest-runner / package ptest | Expectation |
 |---|---|---|
-| Base build with the `ptest` distro feature (ptest-enabled) | present | run and judge |
-| Base or overlay build without `ptest` (OSTree/SOTA images opt out) | absent | SKIP naming the missing `ptest-runner` or `/usr/lib/<package>/ptest` |
+| Image that installs `ptest-runner` and `<package>-ptest` (`ptest` distro feature plus the `ptest-pkgs` image feature or the packages listed) | present | run and judge |
+| Base and overlay multimedia images (no qcom image installs ptest packages), OSTree/SOTA builds (`ptest` opted out in meta-qcom-distro `conf/distro/include/qcom-distro-sota.inc`) | absent | SKIP naming the missing `ptest-runner` or `/usr/lib/<package>/ptest` |
 
 Packaging of the ptest subpackages beyond the meta-qcom recipes that ship a
 `run-ptest` (for example fastrpc, protobuf) was not traced in the

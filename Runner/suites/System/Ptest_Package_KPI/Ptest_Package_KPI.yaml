@@ -1,7 +1,7 @@
 metadata:
   name: Ptest_Package_KPI
   format: "Lava-Test Test Definition 1.0"
-  description: "Base build with the ptest distro feature: measure the ptest-runner wall time of PACKAGE over warm-up and sample runs and report median, min and max in ms with tests per second. MAX_MEDIAN_S is an optional goal, 0 disables it."
+  description: "Image that installs ptest-runner and the package ptest (ptest distro feature plus the ptest-pkgs image feature; no current qcom image does): measure the ptest-runner wall time of PACKAGE over warm-up and sample runs and report median, min and max in ms with tests per second. MAX_MEDIAN_S is an optional goal, 0 disables it."
   os:
     - linux
   scope:

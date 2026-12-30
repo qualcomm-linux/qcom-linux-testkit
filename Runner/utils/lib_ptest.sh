@@ -31,11 +31,11 @@ ptest_prereq() {
     pp_root="$2"
     PT_SKIP_REASON=""
     if ! command -v ptest-runner >/dev/null 2>&1; then
-        PT_SKIP_REASON="ptest-runner not found: the image was built without the ptest distro feature (OSTree/SOTA images opt out of it)"
+        PT_SKIP_REASON="ptest-runner not found: this image installs no ptest packages (no qcom image adds ptest-runner or the ptest-pkgs image feature; OSTree/SOTA builds also opt the ptest distro feature out)"
         return 1
     fi
     if [ ! -d "$pp_root/$pp_pkg/ptest" ]; then
-        PT_SKIP_REASON="$pp_root/$pp_pkg/ptest is absent: package $pp_pkg has no ptest subpackage installed (ptest distro feature not enabled in this image)"
+        PT_SKIP_REASON="$pp_root/$pp_pkg/ptest is absent: package $pp_pkg has no ptest subpackage installed (the image does not install ${pp_pkg}-ptest)"
         return 1
     fi
     return 0

@@ -1,7 +1,7 @@
 metadata:
   name: Ptest_Package_Stability
   format: "Lava-Test Test Definition 1.0"
-  description: "Base build with the ptest distro feature: repeat ptest-runner for PACKAGE, requiring the same test total, no unexpected FAIL and no leftover ptest process on every iteration."
+  description: "Image that installs ptest-runner and the package ptest (ptest distro feature plus the ptest-pkgs image feature; no current qcom image does): repeat ptest-runner for PACKAGE, requiring the same test total, no unexpected FAIL and no leftover ptest process on every iteration."
   os:
     - linux
   scope:

@@ -77,7 +77,7 @@ ptest_log_dir_init "$OUT_DIR" || test_result_finish FAIL "cannot create evidence
 log_info "Starting $TEST_NAME: package=$PACKAGE ptest-root=$PTEST_ROOT out=$OUT_DIR"
 ptest_env_report
 if ! command -v ptest-runner >/dev/null 2>&1; then
-    test_result_finish SKIP "ptest-runner not found: the image was built without the ptest distro feature (OSTree/SOTA images opt out of it)"
+    test_result_finish SKIP "ptest-runner not found: this image installs no ptest packages (no qcom image adds ptest-runner or the ptest-pkgs image feature; OSTree/SOTA builds also opt the ptest distro feature out)"
 fi
 
 FX=""

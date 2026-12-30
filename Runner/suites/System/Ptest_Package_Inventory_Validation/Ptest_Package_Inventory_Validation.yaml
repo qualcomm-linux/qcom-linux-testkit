@@ -1,7 +1,7 @@
 metadata:
   name: Ptest_Package_Inventory_Validation
   format: "Lava-Test Test Definition 1.0"
-  description: "Base build with the ptest distro feature: ptest-runner -l lists PACKAGE, run-ptest is executable and every listed path holds an executable run-ptest."
+  description: "Image that installs ptest-runner and the package ptest (ptest distro feature plus the ptest-pkgs image feature; no current qcom image does): ptest-runner -l lists PACKAGE, run-ptest is executable and every listed path holds an executable run-ptest."
   os:
     - linux
   scope:

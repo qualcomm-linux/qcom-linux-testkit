@@ -30,8 +30,8 @@ Options: `--package`, `--timeout` (s), `--expected-fail`, `--ptest-root` (defaul
 
 | Image | ptest-runner / package ptest | Expectation |
 |---|---|---|
-| Base build with the `ptest` distro feature (ptest-enabled) | present | run and judge |
-| Base or overlay build without `ptest` (OSTree/SOTA images opt out) | absent | SKIP naming the missing `ptest-runner` or `/usr/lib/<package>/ptest` |
+| Image that installs `ptest-runner` and `<package>-ptest` (`ptest` distro feature plus the `ptest-pkgs` image feature or the packages listed) | present | run and judge |
+| Base and overlay multimedia images (no qcom image installs ptest packages), OSTree/SOTA builds (`ptest` opted out in meta-qcom-distro `conf/distro/include/qcom-distro-sota.inc`) | absent | SKIP naming the missing `ptest-runner` or `/usr/lib/<package>/ptest` |
 
 Packaging: a search of qualcomm-linux/meta-qcom-distro through the source
 broker found no recipe or image file that selects `ptest-pkgs` or
