@@ -622,6 +622,15 @@ def artifact_token_name():
     return name
 
 
+def check_artifact_token(api, name):
+    """Confirm the token is registered from the status only.
+
+    Some servers answer HEAD with the full body, which proxies then log, so use
+    GET and close the response without reading the stored credential.
+    """
+    api.request("GET", f"/api/v0.2/remote-artifact-tokens/{name}/", stream=True).close()
+
+
 def preflight():
     """Check org credentials and token registration without submitting jobs."""
     api = lava()
@@ -634,7 +643,7 @@ def preflight():
         print("Registered LAVA artifact token names: " + (", ".join(names) or "none"))
         raise ValueError("Set FOUNDRIES_ARTIFACT_TOKEN_NAME to the token registered for QLI image downloads")
     name = artifact_token_name()
-    api.request("HEAD", f"/api/v0.2/remote-artifact-tokens/{name}/")
+    check_artifact_token(api, name)
     print("LAVA artifact token is registered. Download permission is verified when fetching artifacts.")
 
 
@@ -862,8 +871,7 @@ def validate_jobs(api, folder, manifest):
     """Check each workload independently against the live authenticated inventory."""
     if manifest.get("lava_url") != LAVA:
         raise ValueError("This request belongs to another LAVA instance, start a new workflow run")
-    # HEAD confirms registration without fetching the stored credential.
-    api.request("HEAD", f"/api/v0.2/remote-artifact-tokens/{manifest['artifact_token_name']}/")
+    check_artifact_token(api, manifest["artifact_token_name"])
     paths = {definition["path"] for entry in manifest["jobs"] for definition in entry["definitions"]}
     definition_errors = {}
     for path in sorted(paths):

@@ -1302,7 +1302,7 @@ class SchedulingTests(OfflineTest):
         self.assertEqual(results[0]["error"], "")
         self.assertTrue(results[1]["skip"])
         self.assertIn("missing tags", results[1]["error"])
-        api.request.assert_called_once_with("HEAD", "/api/v0.2/remote-artifact-tokens/fixture/")
+        api.request.assert_called_once_with("GET", "/api/v0.2/remote-artifact-tokens/fixture/", stream=True)
 
 
 
