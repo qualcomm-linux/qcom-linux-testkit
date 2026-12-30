@@ -5205,3 +5205,418 @@ gstreamer_kernel_window_faults() {
   [ "$gkwf_rc" -eq 2 ] && return 2
   return 1
 }
+
+# ==================== RGBA shape checks and qtivoverlay drawings ====================
+# qtivoverlay draws in place through the IMSDK video converter engine, whose
+# GLES and C2D backends take only FD (dma-buf) backed frames
+# (gles-video-converter.cc and c2d-video-converter.c: "buffer memory is not FD
+# backed"). qtivoverlay offers no buffer pool upstream, so a frame from
+# videotestsrc or pngdec reaches it in system memory and every draw fails with
+# "Failed to apply overlays!". qtivtransform between equal input and output
+# caps passes the frames through unchanged, but it offers its dma-buf image
+# pool upstream (videotransform.c propose_allocation), so the source writes
+# its frames into dma-buf memory. Put GSTREAMER_VOVERLAY_FEED right before
+# qtivoverlay, after a caps filter that fixes the format and size.
+# shellcheck disable=SC2034 # Used by the IMSDK_VOverlay runners.
+GSTREAMER_VOVERLAY_FEED="qtivtransform"
+# The dma-buf frames keep the GPU stride and height alignment
+# (gst_video_retrieve_gpu_alignment), so written as they are a raw file would
+# not hold packed WIDTHxHEIGHT RGBA frames. Two lossless channel swaps by
+# videoconvert copy each frame into packed system-memory RGBA (one
+# videoconvert between equal caps is a passthrough and would copy nothing).
+# Put GSTREAMER_VOVERLAY_PACK between qtivoverlay and a raw filesink.
+# shellcheck disable=SC2034 # Used by the IMSDK_VOverlay runners.
+GSTREAMER_VOVERLAY_PACK="videoconvert ! video/x-raw,format=BGRA ! videoconvert ! video/x-raw,format=RGBA"
+
+# gstreamer_voverlay_error <log>
+# Prints the first ERROR line of qtivoverlay or of the IMSDK
+# video-converter-engine in a pipeline log written with GST_DEBUG at level 1
+# or higher for those categories and GST_DEBUG_NO_COLOR=1, from the category
+# name on, such as "video-converter-engine gles-video-converter.cc:324:...
+# Output buffer memory is not FD backed!". The pipeline error ("Internal data
+# stream error") does not name the failed call, this line does. Prints
+# nothing when there is none. Always returns 0.
+gstreamer_voverlay_error() {
+  grep -m 1 -E 'ERROR[[:space:]]+(qtivoverlay|video-converter-engine)[[:space:]]' "$1" 2>/dev/null |
+    sed 's/^.*ERROR[[:space:]]*//' | cut -c1-220
+  return 0
+}
+
+# gstreamer_hex_rgb <0xRRGGBB|0xRRGGBBAA>
+# Prints the colour as decimal R/G/B, the form the RGBA pixel checks take.
+# Returns 1 when the value is not 0xRRGGBB or 0xRRGGBBAA.
+gstreamer_hex_rgb() {
+  printf '%s\n' "$1" | grep -Eq '^0x[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$' || return 1
+  printf '%d/%d/%d\n' "0x$(printf '%s' "$1" | cut -c3-4)" "0x$(printf '%s' "$1" | cut -c5-6)" "0x$(printf '%s' "$1" | cut -c7-8)"
+}
+
+# gstreamer_rgb_midpoint_tolerance <R/G/B> <R/G/B>
+# Prints half the largest channel difference of two colours: a pixel within
+# that tolerance of one colour is closer to it than to the other, so a line
+# blended with the background by scaling still counts as drawn.
+gstreamer_rgb_midpoint_tolerance() {
+  printf '%s %s\n' "$1" "$2" | tr '/' ' ' |
+    awk 'NF == 6 { m = 0; for (c = 1; c <= 3; c++) { d = $c - $(c + 3); if (d < 0) d = -d; if (d > m) m = d } print int(m / 2); ok = 1 } END { exit !ok }'
+}
+
+# gstreamer_rgba_shape_check <file> <index|last> <width> <height> <tolerance> <border> <outside> <shape=colour>...
+# Checks one frame of a packed RGBA capture against filled shapes drawn on
+# a solid background. <shape> is rect:X,Y,W,H, circle:CX,CY,R or
+# poly:X0,Y0,X1,Y1,... (3 to 20 points, even-odd fill), <colour> and
+# <outside> are R/G/B or "-" (not checked). A pixel centre inside a shape
+# must hold the colour of the last shape that contains it, a pixel outside
+# every shape must hold <outside>. Pixels closer than <border> to any shape
+# outline are not checked, because drawing at a lower resolution and
+# scaling blend the colours there. Alpha is not checked. Every channel may
+# differ by <tolerance>. Logs the checked count and observed minimum and
+# maximum per class and the first mismatching pixels, and counts the
+# mismatches that hold the expected colour with red and blue swapped.
+# Sets GSTREAMER_SHAPE_REASON to the evidence and GSTREAMER_SHAPE_FRAMES to
+# the number of complete frames. Returns 0 when every checked pixel
+# matches, 2 when one does not, 3 when the frame is not in the capture or
+# od is missing, and 1 on a usage error.
+# shellcheck disable=SC2034 # GSTREAMER_SHAPE_* results are read by the caller.
+gstreamer_rgba_shape_check() {
+  GSTREAMER_SHAPE_REASON=""
+  GSTREAMER_SHAPE_FRAMES=0
+  grsc_file=$1
+  grsc_index=$2
+  grsc_w=$3
+  grsc_h=$4
+  grsc_tol=$5
+  grsc_border=$6
+  grsc_outside=$7
+  shift 7
+  if ! is_decimal_in_range "$grsc_w" 1 16384 || ! is_decimal_in_range "$grsc_h" 1 16384 ||
+    ! is_unsigned_number "$grsc_tol" || ! is_unsigned_number "$grsc_border"; then
+    GSTREAMER_SHAPE_REASON="width, height, tolerance and border must be non-negative integers (got '$grsc_w' '$grsc_h' '$grsc_tol' '$grsc_border')"
+    return 1
+  fi
+  grsc_rgb='[0-9]+/[0-9]+/[0-9]+'
+  printf '%s\n' "$grsc_outside" | grep -Eq "^(-|$grsc_rgb)\$" || {
+    GSTREAMER_SHAPE_REASON="outside colour '$grsc_outside' is not R/G/B or -"
+    return 1
+  }
+  grsc_shapes=""
+  for grsc_shape in "$@"; do
+    printf '%s\n' "$grsc_shape" | grep -Eq "^(rect:[0-9]+(,[0-9]+){3}|circle:[0-9]+(,[0-9]+){2}|poly:[0-9]+(,[0-9]+){5,39})=(-|$grsc_rgb)\$" || {
+      GSTREAMER_SHAPE_REASON="shape '$grsc_shape' is not rect:X,Y,W,H, circle:CX,CY,R or poly:X0,Y0,... (3 to 20 points) followed by =R/G/B or =-"
+      return 1
+    }
+    case "$grsc_shape" in
+      poly:*)
+        grsc_n=$(printf '%s\n' "${grsc_shape%%=*}" | tr -cd , | wc -c)
+        if [ $((grsc_n % 2)) -ne 1 ]; then
+          GSTREAMER_SHAPE_REASON="polygon '$grsc_shape' has an odd number of coordinates"
+          return 1
+        fi
+        ;;
+    esac
+    grsc_shapes="$grsc_shapes${grsc_shapes:+;}$grsc_shape"
+  done
+  grsc_bytes=$((grsc_w * grsc_h * 4))
+  grsc_count=$(gstreamer_raw_frame_count "$grsc_file" "$grsc_bytes")
+  GSTREAMER_SHAPE_FRAMES=${grsc_count:-0}
+  if [ "${grsc_count:-0}" -eq 0 ] 2>/dev/null || ! gstreamer_raw_frame_count "$grsc_file" "$grsc_bytes" >/dev/null; then
+    GSTREAMER_SHAPE_REASON="$grsc_file ($(gstreamer_file_size_bytes "$grsc_file" 2>/dev/null || echo 0) bytes) is not a whole number of ${grsc_w}x$grsc_h RGBA frames ($grsc_bytes bytes each)"
+    return 3
+  fi
+  [ "$grsc_index" = last ] && grsc_index=$((grsc_count - 1))
+  if ! is_unsigned_number "$grsc_index" || [ "$grsc_index" -ge "$grsc_count" ]; then
+    GSTREAMER_SHAPE_REASON="frame $grsc_index is not in $grsc_file, it holds $grsc_count"
+    return 3
+  fi
+  command -v od >/dev/null 2>&1 || {
+    GSTREAMER_SHAPE_REASON="reading pixels needs od (coreutils or BusyBox), it is not installed"
+    return 3
+  }
+  grsc_out=$(od -An -v -tu1 -j $((grsc_index * grsc_bytes)) -N "$grsc_bytes" "$grsc_file" 2>/dev/null | awk \
+    -v W="$grsc_w" -v tol="$grsc_tol" -v border="$grsc_border" -v outside="$grsc_outside" -v shapes="$grsc_shapes" '
+    function absv(v) { return (v < 0) ? -v : v }
+    # Squared distance from the point to the segment, no math library
+    # needed (BusyBox awk may be built without one).
+    function segdist2(qx, qy, ax, ay, bx, by,    dx, dy, t, l) {
+      dx = bx - ax; dy = by - ay; l = dx * dx + dy * dy
+      t = (l > 0) ? ((qx - ax) * dx + (qy - ay) * dy) / l : 0
+      if (t < 0) t = 0
+      if (t > 1) t = 1
+      dx = ax + t * dx - qx; dy = ay + t * dy - qy
+      return dx * dx + dy * dy
+    }
+    # Sets IN (1 inside) and NEAR (1 closer than border to the outline) of
+    # shape k, comparing squared distances.
+    function measure(k, qx, qy,    j, n, ax, ay, bx, by, d, dx, dy, x1, y1, r) {
+      IN = 0; NEAR = 0
+      if (typ[k] == "rect") {
+        x1 = sx[k, 0] + sx[k, 1]; y1 = sy[k, 0] + sy[k, 1]
+        if (qx > sx[k, 0] && qx < x1 && qy > sy[k, 0] && qy < y1) {
+          IN = 1
+          if (qx - sx[k, 0] < border || x1 - qx < border || qy - sy[k, 0] < border || y1 - qy < border) NEAR = 1
+        } else {
+          dx = (qx < sx[k, 0]) ? sx[k, 0] - qx : ((qx > x1) ? qx - x1 : 0)
+          dy = (qy < sy[k, 0]) ? sy[k, 0] - qy : ((qy > y1) ? qy - y1 : 0)
+          if (dx * dx + dy * dy < border * border) NEAR = 1
+        }
+      } else if (typ[k] == "circle") {
+        dx = qx - sx[k, 0]; dy = qy - sy[k, 0]; d = dx * dx + dy * dy; r = sx[k, 1]
+        IN = (d < r * r) ? 1 : 0
+        if (d < (r + border) * (r + border) && (r <= border || d > (r - border) * (r - border))) NEAR = 1
+      } else {
+        n = np[k]
+        for (j = 0; j < n; j++) {
+          ax = sx[k, j]; ay = sy[k, j]; bx = sx[k, (j + 1) % n]; by = sy[k, (j + 1) % n]
+          if (((ay > qy) != (by > qy)) && (qx < (bx - ax) * (qy - ay) / (by - ay) + ax)) IN = 1 - IN
+          if (!NEAR && segdist2(qx, qy, ax, ay, bx, by) < border * border) NEAR = 1
+        }
+      }
+    }
+    function setcolor(k, spec,    v) {
+      if (spec == "-") { has[k] = 0; return }
+      split(spec, v, "/"); has[k] = 1; er[k] = v[1] + 0; eg[k] = v[2] + 0; eb[k] = v[3] + 0
+    }
+    BEGIN {
+      ns = split(shapes, list, ";")
+      for (k = 1; k <= ns; k++) {
+        split(list[k], part, "="); setcolor(k, part[2])
+        c = index(part[1], ":"); typ[k] = substr(part[1], 1, c - 1)
+        nv = split(substr(part[1], c + 1), v, ",")
+        if (typ[k] == "rect") {
+          sx[k, 0] = v[1]; sy[k, 0] = v[2]; sx[k, 1] = v[3]; sy[k, 1] = v[4]
+          lx[k] = v[1]; ly[k] = v[2]; hx[k] = v[1] + v[3]; hy[k] = v[2] + v[4]
+        } else if (typ[k] == "circle") {
+          sx[k, 0] = v[1]; sy[k, 0] = v[2]; sx[k, 1] = v[3]
+          lx[k] = v[1] - v[3]; ly[k] = v[2] - v[3]; hx[k] = v[1] + v[3]; hy[k] = v[2] + v[3]
+        } else {
+          np[k] = int(nv / 2); lx[k] = 1e9; ly[k] = 1e9; hx[k] = -1e9; hy[k] = -1e9
+          for (j = 0; j < np[k]; j++) {
+            sx[k, j] = v[2 * j + 1]; sy[k, j] = v[2 * j + 2]
+            if (sx[k, j] < lx[k]) lx[k] = sx[k, j]
+            if (sx[k, j] > hx[k]) hx[k] = sx[k, j]
+            if (sy[k, j] < ly[k]) ly[k] = sy[k, j]
+            if (sy[k, j] > hy[k]) hy[k] = sy[k, j]
+          }
+        }
+        cname[k] = "shape " k " (" list[k] ")"
+      }
+      setcolor(0, outside); cname[0] = "outside the shapes"
+      i = 0; checked = 0; bad = 0; swapped = 0
+    }
+    {
+      for (f = 1; f <= NF; f++) {
+        ch = i % 4
+        if (ch == 0) R = $f + 0
+        else if (ch == 1) G = $f + 0
+        else if (ch == 2) B = $f + 0
+        else {
+          p = int(i / 4); x = p % W; y = int(p / W); qx = x + 0.5; qy = y + 0.5
+          hit = 0; near = 0
+          for (k = 1; k <= ns; k++) {
+            if (qx < lx[k] - border || qx > hx[k] + border || qy < ly[k] - border || qy > hy[k] + border) continue
+            measure(k, qx, qy)
+            if (NEAR) near = 1
+            if (IN) hit = k
+          }
+          if (!near && has[hit]) {
+            checked++; n[hit]++
+            if (!(hit in mnr) || R < mnr[hit]) mnr[hit] = R
+            if (!(hit in mxr) || R > mxr[hit]) mxr[hit] = R
+            if (!(hit in mng) || G < mng[hit]) mng[hit] = G
+            if (!(hit in mxg) || G > mxg[hit]) mxg[hit] = G
+            if (!(hit in mnb) || B < mnb[hit]) mnb[hit] = B
+            if (!(hit in mxb) || B > mxb[hit]) mxb[hit] = B
+            if (absv(R - er[hit]) > tol || absv(G - eg[hit]) > tol || absv(B - eb[hit]) > tol) {
+              bad++; nb[hit]++
+              if (absv(R - eb[hit]) <= tol && absv(G - eg[hit]) <= tol && absv(B - er[hit]) <= tol) swapped++
+              if (bad <= 5) printf "BAD pixel %d,%d (%s) R G B %d %d %d, expected %d %d %d\n", x, y, cname[hit], R, G, B, er[hit], eg[hit], eb[hit]
+            }
+          }
+        }
+        i++
+      }
+    }
+    END {
+      for (k = 0; k <= ns; k++) {
+        if (!has[k]) continue
+        if (!(k in n)) { printf "STAT %s: no pixel checked\n", cname[k]; continue }
+        printf "STAT %s: %d pixels, %d mismatching, expected R G B %d %d %d, observed R %d-%d G %d-%d B %d-%d\n", cname[k], n[k], nb[k] + 0, er[k], eg[k], eb[k], mnr[k], mxr[k], mng[k], mxg[k], mnb[k], mxb[k]
+      }
+      printf "SUMMARY %d %d %d %d\n", i, checked, bad, swapped
+    }')
+  printf '%s\n' "$grsc_out" | grep -E '^(STAT|BAD) ' | sed 's/^/[shape] /' | while IFS= read -r grsc_line; do
+    log_info "$grsc_line"
+  done
+  grsc_sum=$(printf '%s\n' "$grsc_out" | sed -n 's/^SUMMARY //p')
+  # shellcheck disable=SC2086 # the summary is four numbers.
+  set -- $grsc_sum
+  if [ $# -ne 4 ] || [ "$1" -ne "$grsc_bytes" ]; then
+    GSTREAMER_SHAPE_REASON="od read ${1:-no} of $grsc_bytes bytes of frame $grsc_index from $grsc_file"
+    return 3
+  fi
+  if [ "$2" -eq 0 ]; then
+    GSTREAMER_SHAPE_REASON="no pixel was checked, the shapes and border $grsc_border leave nothing to compare"
+    return 1
+  fi
+  if [ "$3" -gt 0 ]; then
+    GSTREAMER_SHAPE_REASON="frame $grsc_index: $3 of $2 checked pixels differ by more than $grsc_tol, first: $(printf '%s\n' "$grsc_out" | sed -n 's/^BAD //p' | head -n 1)"
+    [ "$4" -gt 0 ] && GSTREAMER_SHAPE_REASON="$GSTREAMER_SHAPE_REASON; $4 of them hold the expected colour with red and blue swapped"
+    return 2
+  fi
+  GSTREAMER_SHAPE_REASON="frame $grsc_index: $2 checked pixels within $grsc_tol"
+  return 0
+}
+
+# gstreamer_rgba_color_coverage <file> <index|last> <width> <height> <tolerance> <R/G/B> <x,y,w,h>
+# Counts the pixels of rectangle <x,y,w,h> in one frame of a packed RGBA
+# capture whose channels are all within <tolerance> of <R/G/B>, reading
+# only the rows of the rectangle. Prints "matched total min-x min-y max-x
+# max-y", the extent of the matching pixels in frame coordinates (-1 when
+# none matched). Returns 1 when the frame or the rectangle is not in the
+# capture or od is not installed.
+gstreamer_rgba_color_coverage() {
+  grcc_bytes=$(($3 * $4 * 4))
+  grcc_count=$(gstreamer_raw_frame_count "$1" "$grcc_bytes") || return 1
+  grcc_index=$2
+  [ "$grcc_index" = last ] && grcc_index=$((grcc_count - 1))
+  is_unsigned_number "$grcc_index" && [ "$grcc_index" -lt "$grcc_count" ] || return 1
+  printf '%s\n' "$7" | grep -Eq '^[0-9]+,[0-9]+,[0-9]+,[0-9]+$' || return 1
+  grcc_x=$(field_get , "$7" 1); grcc_y=$(field_get , "$7" 2)
+  grcc_rw=$(field_get , "$7" 3); grcc_rh=$(field_get , "$7" 4)
+  [ $((grcc_x + grcc_rw)) -le "$3" ] && [ $((grcc_y + grcc_rh)) -le "$4" ] && [ "$grcc_rw" -gt 0 ] && [ "$grcc_rh" -gt 0 ] || return 1
+  command -v od >/dev/null 2>&1 || return 1
+  od -An -v -tu1 -j $((grcc_index * grcc_bytes + grcc_y * $3 * 4)) -N $((grcc_rh * $3 * 4)) "$1" 2>/dev/null | awk \
+    -v W="$3" -v x0="$grcc_x" -v y0="$grcc_y" -v rw="$grcc_rw" -v rh="$grcc_rh" -v tol="$5" -v want="$6" '
+    function absv(v) { return (v < 0) ? -v : v }
+    BEGIN { split(want, e, "/"); i = 0; m = 0; t = 0; ax = -1; ay = -1; bx = -1; by = -1 }
+    {
+      for (f = 1; f <= NF; f++) {
+        ch = i % 4
+        if (ch == 0) R = $f + 0
+        else if (ch == 1) G = $f + 0
+        else if (ch == 2) B = $f + 0
+        else {
+          p = int(i / 4); x = p % W; y = y0 + int(p / W)
+          if (x >= x0 && x < x0 + rw) {
+            t++
+            if (absv(R - e[1]) <= tol && absv(G - e[2]) <= tol && absv(B - e[3]) <= tol) {
+              m++
+              if (ax < 0 || x < ax) ax = x
+              if (x > bx) bx = x
+              if (ay < 0) ay = y
+              by = y
+            }
+          }
+        }
+        i++
+      }
+    }
+    END { if (t != rw * rh) exit 1; printf "%d %d %d %d %d %d\n", m, t, ax, ay, bx, by }'
+}
+
+# gstreamer_voverlay_mask_border <width> <height> <inverse 0|1> <region-w> <region-h>
+# Prints the band in frame pixels around a qtivoverlay privacy mask outline
+# where the colours may blend. The element draws a mask in a square blit
+# of max(max(width, height) / 8, 256) pixels rounded up to 128, a region
+# larger than the blit at reduced size and an inverse mask over the whole
+# frame, with a 4-pixel line, and scales the blit to the frame (overlay.c).
+# The band is 3 pixels plus two scaled blit pixels.
+gstreamer_voverlay_mask_border() {
+  gvmb_side=$1
+  [ "$2" -gt "$gvmb_side" ] && gvmb_side=$2
+  gvmb_blit=$((gvmb_side / 8))
+  [ "$gvmb_blit" -lt 256 ] && gvmb_blit=256
+  gvmb_blit=$(( (gvmb_blit + 127) / 128 * 128 ))
+  if [ "$3" = 1 ]; then
+    gvmb_reg=$gvmb_side
+  else
+    gvmb_reg=$4
+    [ "$5" -gt "$gvmb_reg" ] && gvmb_reg=$5
+  fi
+  gvmb_scale=$(( (gvmb_reg + gvmb_blit - 1) / gvmb_blit ))
+  printf '%s\n' $((3 + 2 * gvmb_scale))
+}
+
+# gstreamer_voverlay_mask_entry <name> <0xRRGGBBAA> <shape> <inverse 0|1>
+# Builds one qtivoverlay masks entry from a shape in the form
+# gstreamer_rgba_shape_check takes (rect:X,Y,W,H, circle:CX,CY,R or
+# poly:X0,Y0,X1,Y1,...). Sets VO_MASK_ENTRY to the (structure)"..."
+# element of the masks list, without spaces so gst-launch-1.0 keeps it in
+# one word, and VO_MASK_W and VO_MASK_H to the size of the region the
+# element draws (the polygon region has a 2-pixel margin, overlay.c).
+# Returns 1 for a malformed shape.
+# shellcheck disable=SC2034 # The VO_MASK_* values are read by the caller.
+gstreamer_voverlay_mask_entry() {
+  gvme_inv=""
+  [ "$4" = 1 ] && gvme_inv=",inverse=true"
+  gvme_coords=${3#*:}
+  case "$3" in
+    rect:*)
+      printf '%s\n' "$gvme_coords" | grep -Eq '^[0-9]+,[0-9]+,[0-9]+,[0-9]+$' || return 1
+      VO_MASK_W=$(field_get , "$gvme_coords" 3); VO_MASK_H=$(field_get , "$gvme_coords" 4)
+      VO_MASK_ENTRY="(structure)\"$1,color=$2,rectangle=<$gvme_coords>$gvme_inv;\"" ;;
+    circle:*)
+      printf '%s\n' "$gvme_coords" | grep -Eq '^[0-9]+,[0-9]+,[0-9]+$' || return 1
+      VO_MASK_W=$(( $(field_get , "$gvme_coords" 3) * 2 )); VO_MASK_H=$VO_MASK_W
+      VO_MASK_ENTRY="(structure)\"$1,color=$2,circle=<$gvme_coords>$gvme_inv;\"" ;;
+    poly:*)
+      printf '%s\n' "$gvme_coords" | grep -Eq '^[0-9]+,[0-9]+(,[0-9]+,[0-9]+)+$' || return 1
+      gvme_pts=$(printf '%s\n' "$gvme_coords" | awk -F, '{ s = ""; sep = ""; for (i = 1; i < NF; i += 2) { s = s sep "<" $i "," $(i + 1) ">"; sep = "," } print s }')
+      gvme_box=$(printf '%s\n' "$gvme_coords" | awk -F, '{ lx = $1; hx = $1; ly = $2; hy = $2; for (i = 1; i < NF; i += 2) { if ($i < lx) lx = $i; if ($i > hx) hx = $i; if ($(i + 1) < ly) ly = $(i + 1); if ($(i + 1) > hy) hy = $(i + 1) } print hx - lx + 4, hy - ly + 4 }')
+      VO_MASK_W=${gvme_box% *}; VO_MASK_H=${gvme_box#* }
+      VO_MASK_ENTRY="(structure)\"$1,color=$2,polygon=<$gvme_pts>$gvme_inv;\"" ;;
+    *) return 1 ;;
+  esac
+  return 0
+}
+
+# gstreamer_voverlay_operation <operation> <width> <height>
+# One qtivoverlay privacy mask drawing on a solid 0x307050 (R G B 48 112
+# 80) RGBA background, shared by the concurrency, stability and KPI tests:
+#   rectangle: a filled 0xE03040FF rectangle over the centre quarter.
+#   circle:    a filled 0x30D0C0FF circle of radius height/4 in the centre.
+#   polygon:   a filled 0xF0C020FF five-point polygon around the centre.
+#   inverse:   the same polygon with inverse=true in 0x4030E0FF: the
+#              frame is masked and the polygon shows the background.
+# <width> and <height> are multiples of 8. Sets VO_OP_SRC (the
+# videotestsrc options of the background, without num-buffers), VO_OP_CAPS,
+# VO_OP_PROPS (the qtivoverlay masks property), VO_OP_OUTSIDE,
+# VO_OP_SHAPES (the gstreamer_rgba_shape_check arguments),
+# VO_OP_BORDER (unchecked pixels at the outline, the mask is drawn in a
+# blit of at least 256 pixels and scaled to the frame) and VO_OP_WHAT.
+# Returns 1 for an unknown operation or size.
+# shellcheck disable=SC2034 # The VO_OP_* values are read by the caller.
+gstreamer_voverlay_operation() {
+  gvoo_w=$2
+  gvoo_h=$3
+  is_decimal_in_range "$gvoo_w" 64 7680 && is_decimal_in_range "$gvoo_h" 64 4320 || return 1
+  [ $((gvoo_w % 8)) -eq 0 ] && [ $((gvoo_h % 8)) -eq 0 ] || return 1
+  VO_OP_SRC="pattern=solid-color foreground-color=0xFF307050"
+  VO_OP_CAPS="video/x-raw,format=RGBA,width=$gvoo_w,height=$gvoo_h,framerate=30/1"
+  VO_OP_OUTSIDE="48/112/80"
+  gvoo_cx=$((gvoo_w / 2)); gvoo_cy=$((gvoo_h / 2)); gvoo_q=$((gvoo_h / 4))
+  gvoo_poly="$((gvoo_cx - gvoo_q)),$((gvoo_cy - gvoo_q)),$((gvoo_cx + gvoo_q)),$((gvoo_cy - gvoo_q / 2)),$((gvoo_cx + gvoo_q / 2)),$((gvoo_cy + gvoo_q)),$((gvoo_cx - gvoo_q / 2)),$((gvoo_cy + gvoo_q)),$((gvoo_cx - gvoo_q - gvoo_q / 2)),$gvoo_cy"
+  gvoo_points="<<$((gvoo_cx - gvoo_q)),$((gvoo_cy - gvoo_q))>,<$((gvoo_cx + gvoo_q)),$((gvoo_cy - gvoo_q / 2))>,<$((gvoo_cx + gvoo_q / 2)),$((gvoo_cy + gvoo_q))>,<$((gvoo_cx - gvoo_q / 2)),$((gvoo_cy + gvoo_q))>,<$((gvoo_cx - gvoo_q - gvoo_q / 2)),$gvoo_cy>>"
+  # The inverse mask is scaled from the blit to the whole frame, the widest
+  # band of the four drawings.
+  VO_OP_BORDER=$(gstreamer_voverlay_mask_border "$gvoo_w" "$gvoo_h" 1 0 0)
+  case "$1" in
+    rectangle)
+      VO_OP_PROPS="masks={(structure)\"Mask1,color=0xE03040FF,rectangle=<$((gvoo_w / 4)),$((gvoo_h / 4)),$gvoo_cx,$gvoo_cy>;\"}"
+      VO_OP_SHAPES="rect:$((gvoo_w / 4)),$((gvoo_h / 4)),$gvoo_cx,$gvoo_cy=224/48/64"
+      VO_OP_WHAT="filled 0xE03040FF rectangle over the centre quarter" ;;
+    circle)
+      VO_OP_PROPS="masks={(structure)\"Mask1,color=0x30D0C0FF,circle=<$gvoo_cx,$gvoo_cy,$gvoo_q>;\"}"
+      VO_OP_SHAPES="circle:$gvoo_cx,$gvoo_cy,$gvoo_q=48/208/192"
+      VO_OP_WHAT="filled 0x30D0C0FF circle of radius $gvoo_q in the centre" ;;
+    polygon)
+      VO_OP_PROPS="masks={(structure)\"Mask1,color=0xF0C020FF,polygon=$gvoo_points;\"}"
+      VO_OP_SHAPES="poly:$gvoo_poly=240/192/32"
+      VO_OP_WHAT="filled 0xF0C020FF five-point polygon around the centre" ;;
+    inverse)
+      VO_OP_PROPS="masks={(structure)\"Mask1,color=0x4030E0FF,polygon=$gvoo_points,inverse=true;\"}"
+      VO_OP_OUTSIDE="64/48/224"
+      VO_OP_SHAPES="poly:$gvoo_poly=48/112/80"
+      VO_OP_WHAT="0x4030E0FF inverse mask: the frame is masked and the five-point polygon shows the background" ;;
+    *) return 1 ;;
+  esac
+  return 0
+}
