@@ -19,6 +19,8 @@ K8S_CNI_CREATED=0
 K8S_SWAP_LIST=""
 K8S_SYSCTL_SAVED=""
 K8S_KUBELET_WAS_ACTIVE=0
+K8S_CLOCK_READY=0
+K8S_SA_MS=0
 K8S_SKIP_REASON=""
 export K8S_SKIP_REASON
 K8S_FAIL_REASON=""
@@ -643,6 +645,9 @@ k8s_images_ready() {
     fi
     kir_src=${K8S_IMAGE_REPOSITORY:-the default registry}
     K8S_IMG_CACHE_OK=0
+    # The pull verifies the registry's TLS certificates against the wall
+    # clock, so settle the clock first (it can still read 1970 this early).
+    k8s_clock_prepare
     log_info "cmd: kubeadm config images pull $kir_args --cri-socket unix://$K8S_SOCK (from $kir_src, timeout ${K8S_PULL_TIMEOUT}s, network probe status $kir_net)"
     kir_t0=$(get_monotonic_ms)
     # shellcheck disable=SC2086
@@ -1083,12 +1088,15 @@ k8s_fault_end() {
 }
 
 # k8s_clock_prepare
-# kubeadm issues certificates from the wall clock: make sure it is sane and
-# synchronised once before the first init (FF19). Durations use the monotonic
-# clock.
+# kubeadm issues certificates from the wall clock and the image pull checks
+# the registry's: make sure it is sane and synchronised once, before the first
+# pull or init (FF19). Durations use the monotonic clock.
 k8s_clock_prepare() {
+    [ "$K8S_CLOCK_READY" = 1 ] && return 0
     ensure_reasonable_clock || log_warn "system clock still looks invalid"
     wait_for_time_sync || log_warn "time sync not confirmed, certificates use the current clock"
+    K8S_CLOCK_READY=1
+    log_info "wall clock for certificates: $(date -u '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null)"
 }
 
 # k8s_bringup_verified
@@ -1121,7 +1129,22 @@ k8s_bringup_verified() {
         k8s_diag
         return 1
     fi
+    # The API server admits a pod only once the controller-manager has created
+    # the namespace's default ServiceAccount, a few seconds after init.
+    if k8s_wait_for "$K8S_WAIT_TIMEOUT" "default ServiceAccount" k8s_default_sa_ready; then
+        K8S_SA_MS=$K8S_WAIT_MS
+        test_result_record PASS "default ServiceAccount present in namespace default (${K8S_SA_MS}ms after node Ready)"
+    else
+        test_result_record FAIL "default ServiceAccount not created within ${K8S_WAIT_TIMEOUT}s (kube-controller-manager serviceaccount controller), pods cannot be admitted"
+        k8s_diag
+        return 1
+    fi
     return 0
+}
+
+# k8s_default_sa_ready: the default ServiceAccount exists in namespace default.
+k8s_default_sa_ready() {
+    k8s_kc -n default get serviceaccount default >/dev/null 2>&1
 }
 
 # k8s_teardown_record

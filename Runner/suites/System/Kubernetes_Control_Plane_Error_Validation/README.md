@@ -24,7 +24,7 @@ The verdict, the steps and the evidence print on stdout; `results/` keeps the
 1. `kubeadm init --dry-run` with an invalid pod CIDR and with a nonexistent runtime socket must exit non-zero and write no manifest.
 2. `kubeadm reset -f` on a node without a control plane must exit 0.
 3. Bring a control plane up (as in `Kubernetes_Control_Plane_Validation`).
-4. Pod with an absent image and `imagePullPolicy=Never` stays Pending with `ErrImageNeverPull`.
+4. Pod with an absent image and `imagePullPolicy=Never` stays Pending with `ErrImageNeverPull` (the transient `ContainerCreating` reason is waited past, up to 90 s).
 5. Pod exiting with 3 ends Failed, exit code 3 in the status and logs kept.
 6. Duplicate pod name: AlreadyExists. Absent pod delete: NotFound. Pod without containers: validation error.
 7. `kubeadm reset -f` and restore.
@@ -48,6 +48,8 @@ The suite is meaningful only on the container orchestration image
 (`build_requirement` container-orchestration). LAVA dispatches it there.
 
 ## Control plane images
+
+Before any pull the suite settles the wall clock (`ensure_reasonable_clock`, then `wait_for_time_sync`), because the registry's TLS certificates are checked against it and the board clock can read 1970 this early in a boot. Durations stay on the monotonic clock. After the node is Ready, the suite also waits for the controller-manager to create the `default` ServiceAccount, since the API server admits no pod before it exists. A ServiceAccount still missing after `--wait-timeout` is a FAIL.
 
 The image ships the Kubernetes binaries but no control plane container images.
 `meta-virtualization` `recipes-containers/kubernetes/kubernetes_git.bb` builds

@@ -47,6 +47,8 @@ The suite is meaningful only on the container orchestration image
 
 ## Control plane images
 
+Before any pull the suite settles the wall clock (`ensure_reasonable_clock`, then `wait_for_time_sync`), because the registry's TLS certificates are checked against it and the board clock can read 1970 this early in a boot. Durations stay on the monotonic clock. After the node is Ready, the suite also waits for the controller-manager to create the `default` ServiceAccount, since the API server admits no pod before it exists. A ServiceAccount still missing after `--wait-timeout` is a FAIL.
+
 The image ships the Kubernetes binaries but no control plane container images.
 `meta-virtualization` `recipes-containers/kubernetes/kubernetes_git.bb` builds
 `make cross` (release-1.38 branch, `PV = "1.37.0+git"`) and packages `kubeadm`,

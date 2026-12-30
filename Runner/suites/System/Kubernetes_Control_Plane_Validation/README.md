@@ -23,13 +23,13 @@ The verdict, the steps and the evidence print on stdout; `results/` keeps the
 
 1. Preflight (SKIP conditions below), clock check, kernel log baseline.
 2. `kubeadm init --kubernetes-version=<upstream release> --pod-network-cidr=<CIDR> --cri-socket=unix://<socket>` (plus `--image-repository` when given), untaint the node.
-3. Wait, bounded by `--wait-timeout`, for the `component=` pods of kube-apiserver, etcd, kube-scheduler and kube-controller-manager to be Running and ready, then the node Ready.
+3. Wait, bounded by `--wait-timeout`, for the `component=` pods of kube-apiserver, etcd, kube-scheduler and kube-controller-manager to be Running and ready, then the node Ready and the `default` ServiceAccount.
 4. `/readyz`, node count, `kubectl run` a pod from the local image with `imagePullPolicy=Never`, require Running on the node and its logs.
 5. `kubeadm reset -f`, host restore, verify nothing is left and the API is gone. Kernel fault scan limited to veth, bridge, netfilter, overlay and cgroup.
 
 ## Cases
 
-Cluster up, four components, node Ready, `/readyz`, single node, pod Running, scheduling, logs, clean reset, no API afterwards, kernel faults (11 PASS records).
+Cluster up, four components, node Ready, default ServiceAccount, `/readyz`, single node, pod Running, scheduling, logs, clean reset, no API afterwards, kernel faults (12 PASS records).
 
 Result file: `Kubernetes_Control_Plane_Validation.res`. Build: container orchestration image
 (`kubeadm`, `kubernetes`, `kubernetes-misc`, containerd) on the base or overlay
@@ -46,6 +46,8 @@ The suite is meaningful only on the container orchestration image
 (`build_requirement` container-orchestration). LAVA dispatches it there.
 
 ## Control plane images
+
+Before any pull the suite settles the wall clock (`ensure_reasonable_clock`, then `wait_for_time_sync`), because the registry's TLS certificates are checked against it and the board clock can read 1970 this early in a boot. Durations stay on the monotonic clock. After the node is Ready, the suite also waits for the controller-manager to create the `default` ServiceAccount, since the API server admits no pod before it exists. A ServiceAccount still missing after `--wait-timeout` is a FAIL.
 
 The image ships the Kubernetes binaries but no control plane container images.
 `meta-virtualization` `recipes-containers/kubernetes/kubernetes_git.bb` builds

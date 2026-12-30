@@ -171,11 +171,16 @@ pod_failed() {
 
 log_info "cmd: kubectl run tk-missing --image=registry.invalid/testkit/none:0 --image-pull-policy=Never"
 k8s_kc run tk-missing --image=registry.invalid/testkit/none:0 --image-pull-policy=Never --restart=Never --command -- sh -c true 2>&1 | sed 's/^/  /'
+# The kubelet first reports the transient ContainerCreating, then the
+# verdict for the image; wait for a reason past the transient one.
 missing_reason=""
 t0=$(get_monotonic_seconds)
 while [ $(($(get_monotonic_seconds) - t0)) -lt 90 ]; do
     missing_reason=$(k8s_kc get pod tk-missing -o 'jsonpath={.status.containerStatuses[0].state.waiting.reason}' 2>/dev/null)
-    [ -n "$missing_reason" ] && break
+    case "$missing_reason" in
+        ""|ContainerCreating|PodInitializing) ;;
+        *) break ;;
+    esac
     sleep 2
 done
 missing_phase=$(k8s_pod_phase tk-missing)
