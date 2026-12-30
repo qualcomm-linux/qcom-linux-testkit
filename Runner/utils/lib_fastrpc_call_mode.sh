@@ -330,6 +330,37 @@ fcm_exec() {
     ) >"$4" 2>&1
 }
 
+# fcm_journal_cursor
+# Print the cursor of the newest journal entry, nothing when journalctl is
+# missing or the journal is empty. Taken before a payload run so that
+# fcm_payload_evidence prints only the entries of that run.
+fcm_journal_cursor() {
+    command -v journalctl >/dev/null 2>&1 || return 0
+    journalctl -q --no-pager -n 1 --show-cursor 2>/dev/null | sed -n 's/^-- cursor: //p' | tail -n 1
+}
+
+# fcm_payload_evidence LOG [JOURNAL_CURSOR]
+# Print the evidence of a failed payload run on the console: the last lines of
+# LOG, the error lines the test libraries print above that tail (failing
+# selector, "ERROR 0x...: Unable to create FastRPC session") and, when a
+# cursor is given, the libadsprpc journal entries logged since it.
+fcm_payload_evidence() {
+    tail -n 15 "$1" 2>/dev/null | sed 's/^/[PAYLOAD-TAIL] /'
+    grep -E 'ERROR 0x|Error occurred with selector|function FAILED|\[FAIL\]' "$1" 2>/dev/null |
+        head -n 20 | sed 's/^/[PAYLOAD-ERR] /'
+    if [ -n "${2:-}" ] && command -v journalctl >/dev/null 2>&1; then
+        fpe_wrap=""
+        if command -v timeout >/dev/null 2>&1; then
+            fpe_wrap="timeout 20"
+        fi
+        # shellcheck disable=SC2086 # fpe_wrap is an optional command prefix.
+        $fpe_wrap journalctl -q --no-pager -o short-monotonic --after-cursor="$2" 2>/dev/null |
+            grep -E 'fastrpc|adsprpc|apps_mem|apps_std|listener|dlerror|remote_init' |
+            tail -n 40 | sed 's/^/[PAYLOAD-JOURNAL] /'
+    fi
+    return 0
+}
+
 # fcm_count_state LOG STATE
 # Count "[STATE] name" lines of a payload log.
 fcm_count_state() {
@@ -443,6 +474,7 @@ fcm_step() {
     FCM_STEP_LOG="$fcs_dir/payload.log"
     log_info "[STEP] $fcs_lab domain=$fcs_dom pd=$fcs_pdv group=$2"
     fcs_mark=$(kernel_log_mark) || fcs_mark=0
+    fcs_cur=$(fcm_journal_cursor)
     fcs_t0=$(fcm_now_ms)
     fcm_exec "$fcs_dom" "$fcs_pdv" "$2" "$FCM_STEP_LOG"
     FCM_STEP_MS=$(($(fcm_now_ms) - fcs_t0))
@@ -451,7 +483,7 @@ fcm_step() {
     fcs_prc=$?
     if [ "$FCM_V" = fail ]; then
         test_result_record FAIL "$fcs_lab: $FCM_REASON (${FCM_STEP_MS}ms, log $FCM_STEP_LOG)"
-        tail -n 15 "$FCM_STEP_LOG" | sed 's/^/[PAYLOAD-TAIL] /'
+        fcm_payload_evidence "$FCM_STEP_LOG" "$fcs_cur"
         return 1
     fi
     if [ "$fcs_prc" -ne 0 ]; then
@@ -500,14 +532,17 @@ fcm_first_group() {
 
 # fcm_negative_case TARGET NAME DOMAIN PD DSP_PATH EXPECT
 # Run the first group with a bad input. EXPECT=fail requires that the payload
-# does not report a PASS and does not hang. In every case the kernel window must
-# be clean and the remoteproc running. Records the result.
+# does not report a PASS and does not hang. EXPECT=pass requires a pass (an
+# input the payload is documented to tolerate); a failure prints its evidence.
+# In every case the kernel window must be clean and the remoteproc running.
+# Records the result.
 fcm_negative_case() {
     fcz_nt=$1
     fcz_dir="$FCM_RESULT_DIR/neg_$2"
     mkdir -p "$fcz_dir" || return 1
     log_info "[NEG] case=$2 domain=$3 pd=$4 dsp-path=$5"
     fcz_mark=$(kernel_log_mark) || fcz_mark=0
+    fcz_cur=$(fcm_journal_cursor)
     fcm_exec "$3" "$4" "$(fcm_first_group)" "$fcz_dir/payload.log" "$5"
     fcm_verdict "$fcz_dir/payload.log"
     fcm_post_check "${fcz_nt%%:*}" "neg_$2" "$fcz_mark" "$fcz_dir" no-fastrpc-errors
@@ -518,6 +553,11 @@ fcm_negative_case() {
         test_result_record FAIL "negative $2: $FCM_POST_REASON"
     elif [ "$6" = fail ] && [ "$FCM_V" = pass ]; then
         test_result_record FAIL "negative $2: bad input reported as passing (pass=$FCM_NP), expected a failure or skip"
+    elif [ "$6" = pass ] && [ "$FCM_V" = fail ]; then
+        test_result_record FAIL "negative $2: $FCM_REASON, expected a pass (the image fastrpc_test resolves its own skeletons)"
+        fcm_payload_evidence "$fcz_dir/payload.log" "$fcz_cur"
+    elif [ "$6" = pass ] && [ "$FCM_V" = skip ]; then
+        test_result_record SKIP "negative $2: $FCM_REASON"
     else
         test_result_record PASS "negative $2: verdict=$FCM_V ($FCM_REASON), no hang, kernel clean, remoteproc running"
     fi
@@ -604,9 +644,12 @@ fcm_run_negative() {
         fcr_lab=$(fcm_target_label "$fcr_t" | tr '/' '_')
         fcm_negative_case "$fcr_t" "${fcr_lab}_invalid_domain" 99 "${fcr_t##*:}" "$FCM_SKEL_DIR" fail
         fcm_step "$fcr_t" "$(fcm_first_group)" after_invalid_domain || true
-        # Hang, fault and remoteproc check only: fastrpc_test appends its own
-        # test directory to DSP_LIBRARY_PATH, so the skeletons may still resolve.
-        fcm_negative_case "$fcr_t" "${fcr_lab}_empty_skel_path" "${fcr_t%%:*}" "${fcr_t##*:}" "$fcn_empty" any
+        # The image fastrpc_test appends its own test directory to
+        # DSP_LIBRARY_PATH, so with no staged skeleton directory an empty path
+        # must still pass; a staged payload must fail or skip without it.
+        fcn_expect=pass
+        [ -z "$FCM_SKEL_DIR" ] || fcn_expect=fail
+        fcm_negative_case "$fcr_t" "${fcr_lab}_empty_skel_path" "${fcr_t%%:*}" "${fcr_t##*:}" "$fcn_empty" "$fcn_expect"
         fcm_step "$fcr_t" "$(fcm_first_group)" after_empty_skel || true
         fcm_kill_midcall "$fcr_t"
         fcm_step "$fcr_t" "$(fcm_first_group)" after_client_kill || true
@@ -764,6 +807,7 @@ fcm_run_concurrency() {
         fcr_cdir="$FCM_RESULT_DIR/conc_$fcr_g"
         mkdir -p "$fcr_cdir" || test_result_finish FAIL "cannot create $fcr_cdir"
         fcr_cmark=$(kernel_log_mark) || fcr_cmark=0
+        fcr_cur=$(fcm_journal_cursor)
         fcr_jobs=""
         fcr_n=0
         for fcr_p in $FCM_CONC_PLAN; do
@@ -795,7 +839,10 @@ fcm_run_concurrency() {
             log_info "[CONC] worker=$fcr_wn target=$(fcm_target_label "$fcr_wt")"
             fcm_verdict "$fcr_cdir/w$fcr_wn/payload.log"
             case "$FCM_V" in
-                fail) test_result_record FAIL "conc $fcr_g worker $fcr_wn $(fcm_target_label "$fcr_wt"): $FCM_REASON" ;;
+                fail)
+                    test_result_record FAIL "conc $fcr_g worker $fcr_wn $(fcm_target_label "$fcr_wt"): $FCM_REASON"
+                    fcm_payload_evidence "$fcr_cdir/w$fcr_wn/payload.log" "$fcr_cur"
+                    ;;
                 skip) test_result_record SKIP "conc $fcr_g worker $fcr_wn $(fcm_target_label "$fcr_wt"): $FCM_REASON" ;;
                 pass) test_result_record PASS "conc $fcr_g worker $fcr_wn $(fcm_target_label "$fcr_wt"): $FCM_REASON" ;;
             esac
