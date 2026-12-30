@@ -1,0 +1,34 @@
+metadata:
+  name: CPU_Feature_Expectations_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Decode the AArch64 ID registers (EL0 view and, with /dev/kvm, a fresh KVM vCPU view with the NV probe) into Arm FEAT_* names with idregs-arm64. Every capability the kernel logged as detected must not decode as absent, nested virtualization must be consistent with KVM_CAP_ARM_EL2, every FEAT in EXPECTED must be present and none in ABSENT. EXPECTED and ABSENT are per-board lists of FEAT_* names, empty by default."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+
+params:
+  # Space separated FEAT_* names that must be present, empty checks none.
+  EXPECTED: null
+  # Space separated FEAT_* names that must be absent, empty checks none.
+  ABSENT: null
+  # Optional idregs-arm64 path, an installed one is used otherwise.
+  BINARY: null
+  # Optional directory of a staged idregs-arm64, used when none is installed.
+  APP_FALLBACK_DIR: null
+  TIMEOUT: "120"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/CPU_Feature_Expectations_Validation
+    - rm -f CPU_Feature_Expectations_Validation.res
+    - set --
+    - if [ -n "${BINARY:-}" ]; then set -- "$@" --binary "${BINARY}"; fi
+    - if [ -n "${APP_FALLBACK_DIR:-}" ]; then set -- "$@" --binary-dir "${APP_FALLBACK_DIR}"; fi
+    - if [ -n "${EXPECTED:-}" ]; then set -- "$@" --expected "${EXPECTED}"; fi
+    - if [ -n "${ABSENT:-}" ]; then set -- "$@" --absent "${ABSENT}"; fi
+    - ./run.sh --timeout "${TIMEOUT}" "$@" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CPU_Feature_Expectations_Validation.res || true
