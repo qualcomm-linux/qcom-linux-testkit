@@ -3687,6 +3687,8 @@ display_ensure_graphics_package_set() {
 }
 
 # Print the first package in a mapped set that matches an extended regex.
+# DKMS members whose module the running kernel ships in-tree are excluded,
+# matching package-set installation and verification.
 # Diagnostics are intentionally omitted because callers use command substitution.
 display_package_set_member_matching() {
     dpsmm_set_name="$1"
@@ -3694,11 +3696,13 @@ display_package_set_member_matching() {
     dpsmm_packages=""
 
     if [ -z "$dpsmm_set_name" ] || [ -z "$dpsmm_pattern" ] ||
-       ! command -v pkg_lookup_package_set >/dev/null 2>&1; then
+       ! command -v pkg_package_set_effective_packages >/dev/null 2>&1; then
         return 1
     fi
 
-    dpsmm_packages="$(pkg_lookup_package_set "$dpsmm_set_name" 2>/dev/null || true)"
+    if pkg_package_set_effective_packages "$dpsmm_set_name" quiet; then
+        dpsmm_packages="$PKG_SET_EFFECTIVE_PACKAGES"
+    fi
 
     for dpsmm_package in $dpsmm_packages; do
         if printf '%s\n' "$dpsmm_package" | grep -Eq "$dpsmm_pattern"; then
@@ -5982,6 +5986,9 @@ display_prepare_desktop_weston_runtime() {
 # Validate the base mapping before removing overlay packages or boot artifacts.
 # Return 0 when ready, 1 on preparation failure, or 2 when runtime validation
 # must be skipped, including when a reboot is required.
+# On a kernel that ships the KGSL module in-tree, overlay mode skips kgsl-dkms
+# and selects the in-tree KGSL driver for the next boot through a modprobe
+# policy, then reports SKIP until the target has been rebooted.
 display_prepare_desktop_graphics_stack() {
     dpdgs_testname="${1:-display-test}"
     dpdgs_mode="${2:-auto}"
@@ -5998,6 +6005,9 @@ display_prepare_desktop_graphics_stack() {
     dpdgs_apt_source="none"
     dpdgs_gbm_path=""
     dpdgs_mapped_gbm_package=""
+    dpdgs_kgsl_module=""
+    dpdgs_kgsl_in_tree=""
+    dpdgs_boot_mode=""
 
     if command -v pkg_detect_os_id >/dev/null 2>&1; then
         dpdgs_os_id="$(pkg_detect_os_id 2>/dev/null || true)"
@@ -6024,6 +6034,10 @@ display_prepare_desktop_graphics_stack() {
                 pkg_ensure_optional_package_set_present \
                 pkg_installed_package_version \
                 pkg_package_has_file_matching \
+                pkg_dkms_package_module \
+                pkg_kernel_module_in_tree_path \
+                mrv_qcom_gpu_boot_mode \
+                mrv_qcom_gpu_select_kgsl_boot \
                 mrv_qcom_gpu_validate_boot_mode \
                 display_select_egl_vendor; do
                 if ! command -v "$dpdgs_helper" >/dev/null 2>&1; then
@@ -6077,6 +6091,24 @@ display_prepare_desktop_graphics_stack() {
                 return 1
             fi
 
+            # The package provider skips kgsl-dkms when the running kernel
+            # ships the same module in-tree. Use the same map entry here.
+            dpdgs_kgsl_module="$(
+                pkg_dkms_package_module \
+                    "$dpdgs_dkms_package" 2>/dev/null || true
+            )"
+
+            if [ -n "$dpdgs_kgsl_module" ]; then
+                dpdgs_kgsl_in_tree="$(
+                    pkg_kernel_module_in_tree_path \
+                        "$dpdgs_kgsl_module" 2>/dev/null || true
+                )"
+            fi
+
+            if [ -n "$dpdgs_kgsl_in_tree" ]; then
+                log_info "Running kernel $(uname -r) provides in-tree $dpdgs_kgsl_module at $dpdgs_kgsl_in_tree, $dpdgs_dkms_package is not required"
+            fi
+
             dpdgs_dkms_before="$(
                 pkg_installed_package_version \
                     "$dpdgs_dkms_package" 2>/dev/null || true
@@ -6098,6 +6130,11 @@ display_prepare_desktop_graphics_stack() {
 
             if [ "$dpdgs_dkms_before" != "$dpdgs_dkms_after" ]; then
                 log_info "Qualcomm graphics kernel package changed, package=$dpdgs_dkms_package version=${dpdgs_dkms_before:-not-installed}->${dpdgs_dkms_after:-not-installed}"
+
+                if [ -n "$dpdgs_kgsl_in_tree" ]; then
+                    log_warn "$dpdgs_dkms_package was installed as a dependency although the running kernel provides in-tree $dpdgs_kgsl_module at $dpdgs_kgsl_in_tree"
+                fi
+
                 log_skip "$dpdgs_testname SKIP - Qualcomm overlay packages are ready, reboot required to activate KGSL"
                 return 2
             fi
@@ -6107,6 +6144,45 @@ display_prepare_desktop_graphics_stack() {
                 '/gbm/msm_gbm[.]so$'; then
                 log_fail "$dpdgs_testname FAIL - Qualcomm GBM backend is unavailable from $dpdgs_gbm_package"
                 return 1
+            fi
+
+            if [ -n "$dpdgs_kgsl_in_tree" ]; then
+                dpdgs_boot_mode="$(
+                    mrv_qcom_gpu_boot_mode \
+                        "$dpdgs_gpu_module" \
+                        "$dpdgs_gpu_device" \
+                        msm 2>/dev/null || true
+                )"
+            fi
+
+            if [ -n "$dpdgs_kgsl_in_tree" ] &&
+               [ "$dpdgs_boot_mode" != "kgsl" ]; then
+                log_info "In-tree KGSL is not active, GPU boot mode=${dpdgs_boot_mode:-unknown} msm skip_gpu=$(cat /sys/module/msm/parameters/skip_gpu 2>/dev/null || echo unavailable)"
+
+                mrv_qcom_gpu_select_kgsl_boot \
+                    "$dpdgs_kgsl_in_tree" \
+                    "$dpdgs_kgsl_module" \
+                    msm
+                dpdgs_rc=$?
+
+                case "$dpdgs_rc" in
+                    0)
+                        log_skip "$dpdgs_testname SKIP - KGSL selected for the next boot via ${MRV_QCOM_GPU_KGSL_POLICY_SOURCE:-unknown} (msm skip_gpu=1, in-tree $dpdgs_kgsl_module at $dpdgs_kgsl_in_tree), reboot the target and rerun $dpdgs_testname"
+                        return 2
+                        ;;
+                    2)
+                        log_skip "$dpdgs_testname SKIP - ${MRV_QCOM_GPU_KGSL_POLICY_SOURCE:-unknown} sets msm skip_gpu=${MRV_QCOM_GPU_KGSL_POLICY_VALUE:-unknown}, KGSL overlay validation needs msm skip_gpu=1 for in-tree $dpdgs_kgsl_module at $dpdgs_kgsl_in_tree. Testkit does not override that setting, change it, reboot and rerun $dpdgs_testname"
+                        return 2
+                        ;;
+                    3)
+                        log_fail "$dpdgs_testname FAIL - KGSL boot policy ${MRV_QCOM_GPU_KGSL_POLICY_SOURCE:-unknown} (msm skip_gpu=1) was active at boot, but GPU boot mode=${dpdgs_boot_mode:-unknown}, msm skip_gpu=$(cat /sys/module/msm/parameters/skip_gpu 2>/dev/null || echo unavailable), $dpdgs_gpu_device present=$([ -e "$dpdgs_gpu_device" ] && echo yes || echo no), in-tree $dpdgs_kgsl_module at $dpdgs_kgsl_in_tree. Check modprobe -c and the initramfs, and the $dpdgs_kgsl_module probe in dmesg"
+                        return 1
+                        ;;
+                    *)
+                        log_fail "$dpdgs_testname FAIL - failed to select in-tree KGSL $dpdgs_kgsl_module at $dpdgs_kgsl_in_tree for the next boot"
+                        return 1
+                        ;;
+                esac
             fi
 
             mrv_qcom_gpu_validate_boot_mode \
