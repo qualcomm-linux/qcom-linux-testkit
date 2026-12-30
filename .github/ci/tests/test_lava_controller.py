@@ -630,7 +630,7 @@ class PreparationTests(OfflineTest):
 
     def test_requests_pin_the_standalone_tool_and_reruns_keep_their_source(self):
         config = json.loads((ROOT / ".github/ci/lava-pr-validation.json").read_text(encoding="utf-8"))
-        legacy_urls = {key: value for key, value in config["media_urls"].items() if key != "stressapptest"}
+        legacy_urls = {key: value for key, value in config["media_urls"].items() if key not in STANDALONE_TOOLS}
         url = f"https://github.com/{controller.REPOSITORY}/archive/{self.merge}.tar.gz"
         payload = elf_header() + b"code"
         build = dict(id=456, prefix="https://example.invalid/images/", url="https://example.invalid/run",
@@ -653,8 +653,8 @@ class PreparationTests(OfflineTest):
             for tool in standalone_tools:
                 resolve(tool)
 
-        for name, previous_urls, expected in (("new", None, ("stressapptest",)),
-                                              ("rerun", config["media_urls"], ("stressapptest",)),
+        for name, previous_urls, expected in (("new", None, STANDALONE_TOOLS),
+                                              ("rerun", config["media_urls"], STANDALONE_TOOLS),
                                               ("older-rerun", legacy_urls, ())):
             with self.subTest(name=name):
                 output = self.folder / f"standalone-{name}"
@@ -669,9 +669,9 @@ class PreparationTests(OfflineTest):
                                     distro="qcom-distro", image_type="multimedia", plans_revision=PLAN,
                                     repository="example/testkit", merge_base=self.base, changes=[],
                                     test_names="", media_urls=previous_urls, audio_url="", build=build,
-                                    media_assets={} if name == "older-rerun" else {"stressapptest": dict(
-                                        url=STANDALONE_URL, sha256sum=hashlib.sha256(payload).hexdigest(),
-                                        bytes=len(payload))},
+                                    media_assets={} if name == "older-rerun" else {tool: dict(
+                                        url=config["media_urls"][tool], sha256sum=hashlib.sha256(payload).hexdigest(),
+                                        bytes=len(payload)) for tool in STANDALONE_TOOLS},
                                     **{key: self.pins[key] for key in ("tested_sha", "tested_repository",
                                                                         "base_sha", "source_mode",
                                                                         "controller_sha")})
@@ -693,12 +693,13 @@ class PreparationTests(OfflineTest):
                 manifest = json.loads((output / "manifest.json").read_text())
                 self.assertEqual(staged, [expected])
                 self.assertEqual(manifest["media_urls"], previous_urls or config["media_urls"])
-                if expected:
-                    self.assertEqual(manifest["media_assets"]["stressapptest"], dict(
-                        sha256sum=hashlib.sha256(payload).hexdigest(), bytes=len(payload),
-                        url=config["media_urls"]["stressapptest"], tools={"stressapptest": STANDALONE_DIR}))
-                else:
-                    self.assertNotIn("stressapptest", manifest["media_assets"])
+                for tool in STANDALONE_TOOLS:
+                    if expected:
+                        self.assertEqual(manifest["media_assets"][tool], dict(
+                            sha256sum=hashlib.sha256(payload).hexdigest(), bytes=len(payload),
+                            url=config["media_urls"][tool], tools={tool: STANDALONE_DIR}))
+                    else:
+                        self.assertNotIn(tool, manifest["media_assets"])
 
     def test_board_without_a_template_is_skipped_and_the_others_run(self):
         manifest, stdout = self.prepare_two_boards(["new-board"])
@@ -1786,7 +1787,7 @@ class MediaStagingTests(unittest.TestCase):
         self.assertEqual(preparation.staged_tool_use(VIDEO_SUITES[0], {})["override"], "APP")
         self.assertEqual(preparation.staged_tool_use(
             "Runner/suites/Multimedia/Video/Video_V4L2_Runner", {})["override"], "APP_PATH")
-        self.assertEqual(preparation.STAGED_TOOLS, ("iris_v4l2_test", "stressapptest"))
+        self.assertEqual(preparation.STAGED_TOOLS, ("idregs-arm64", "iris_v4l2_test", "stressapptest", "tee-shm-reclaim"))
 
     def test_declared_video_suite_stages_the_tool_bundle(self):
         job, params, resolve = self.stage(video_suite_documents())
@@ -2167,6 +2168,8 @@ STRESS_DEFINITIONS = (f"{STRESS_SUITES[0]}/Stressapptest.yaml", f"{STRESS_SUITES
 STAGED_TOOLS_DIR = "/home/testkit-media/tools/Lava_binaries"
 STANDALONE_URL = QLI_MEDIA + "Kernel/stressapptest"
 STANDALONE_DIR = "/home/testkit-media/tools/Kernel"
+# Every staged tool with its own media URL in lava-pr-validation.json.
+STANDALONE_TOOLS = ("idregs-arm64", "stressapptest", "tee-shm-reclaim")
 
 
 def stress_documents(steps=None):
@@ -2334,6 +2337,100 @@ class StressToolStagingTests(unittest.TestCase):
                       "it needs stressapptest from the image", output)
 
 
+
+CPU_TOOL_SUITES = ("Runner/suites/Kernel/Baseport/CPU_ID_Register_Views_Validation",
+                   "Runner/suites/Kernel/Baseport/CPU_Feature_Expectations_Validation",
+                   "Runner/suites/Kernel/Baseport/CPU_Pointer_Auth_Keys_Validation",
+                   "Runner/suites/Kernel/Baseport/CPU_SVE_SME_Consistency_Validation",
+                   "Runner/suites/Virtualization/KVM/KVM_Guest_Pointer_Auth_Validation")
+TEE_TOOL_SUITE = "Runner/suites/Kernel/Baseport/TEE_Memory_Reclaim_Validation"
+
+
+def operator_tool_documents(suites, steps=None):
+    """Consumer YAMLs with BINARY and APP_FALLBACK_DIR, passed as --binary and --binary-dir."""
+    documents = {}
+    for suite in suites:
+        documents[f"{suite}/{PurePosixPath(suite).name}.yaml"] = {
+            "metadata": {"name": PurePosixPath(suite).name, "format": "Lava-Test Test Definition 1.0"},
+            "params": {"BINARY": None, "APP_FALLBACK_DIR": None},
+            "run": {"steps": steps or [
+                f"cd {suite}",
+                'if [ -n "${BINARY:-}" ]; then set -- "$@" --binary "${BINARY}"; fi',
+                'if [ -n "${APP_FALLBACK_DIR:-}" ]; then set -- "$@" --binary-dir "${APP_FALLBACK_DIR}"; fi',
+                './run.sh "$@" || true']}}
+    return documents
+
+
+class OperatorToolStagingTests(unittest.TestCase):
+    """idregs-arm64 and tee-shm-reclaim are staged like stressapptest, each as its own file."""
+
+    def stage(self, documents, params=None, resolve=None):
+        job = template_jobs()["pre-merge-basic"]
+        job["actions"][0]["deploy"]["rootfs_image"] = "image/rootfs.img"
+        definitions = job["actions"][-1]["test"]["definitions"]
+        for path in documents:
+            definitions.append({"name": PurePosixPath(path).stem, "path": path, "repository": SOURCE_URL,
+                                "from": "url", "params": dict(params or {})})
+        bundles = {tool: dict(url=QLI_MEDIA + "Kernel/" + tool, sha256sum=str(index) * 64, bytes=4096,
+                              tools={tool: STANDALONE_DIR})
+                   for index, tool in enumerate(("idregs-arm64", "tee-shm-reclaim"), start=4)}
+        resolve = resolve or Mock(side_effect=bundles.__getitem__)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            preparation.stage_media(job, documents | {DEFINITION: {"metadata": {"name": "Example"},
+                                                                   "run": {"steps": ["./run.sh"]}}},
+                                    resolve, "fixture-token-name", ("idregs-arm64", "tee-shm-reclaim"))
+        return job, {item["name"]: item.get("params", {}) for item in definitions}, resolve, output.getvalue()
+
+    def test_consumers_are_listed_with_their_override(self):
+        for suite in CPU_TOOL_SUITES:
+            self.assertEqual(preparation.staged_tool_use(suite, {})["tool"], "idregs-arm64")
+            self.assertEqual(preparation.staged_tool_use(suite, {})["override"], "BINARY")
+        self.assertEqual(preparation.staged_tool_use(TEE_TOOL_SUITE, {})["tool"], "tee-shm-reclaim")
+        self.assertTrue(all(preparation.staged_tool_use(suite, {})["optional"]
+                            for suite in (*CPU_TOOL_SUITES, TEE_TOOL_SUITE)))
+
+    def test_each_tool_is_one_file_overlay_in_the_kernel_tools_folder(self):
+        job, params, resolve, output = self.stage(operator_tool_documents((*CPU_TOOL_SUITES, TEE_TOOL_SUITE)))
+        self.assertEqual(sorted(call.args[0] for call in resolve.call_args_list), ["idregs-arm64", "tee-shm-reclaim"])
+        overlays = job["actions"][0]["deploy"]["qcomflash"]["overlays"]
+        self.assertNotIn("testkit-test_binaries", overlays)
+        for index, tool in enumerate(("idregs-arm64", "tee-shm-reclaim"), start=4):
+            self.assertEqual(overlays[f"testkit-{tool}"], dict(
+                url=QLI_MEDIA + "Kernel/" + tool, sha256sum=str(index) * 64,
+                headers={"QLIAuthorization": "fixture-token-name"},
+                format="file", path=f"{STANDALONE_DIR}/{tool}"))
+        for suite in (*CPU_TOOL_SUITES, TEE_TOOL_SUITE):
+            self.assertEqual(params[PurePosixPath(suite).name], {"APP_FALLBACK_DIR": STANDALONE_DIR})
+            self.assertIn(f"Media staged: {PurePosixPath(suite).name} uses APP_FALLBACK_DIR={STANDALONE_DIR}", output)
+        self.assertEqual(params["Baseline"], {})
+
+    def test_overrides_are_kept(self):
+        for override in ({"BINARY": "/opt/idregs-arm64"}, {"APP_FALLBACK_DIR": "/opt/tools"}):
+            with self.subTest(override=override):
+                job, params, resolve, output = self.stage(operator_tool_documents(CPU_TOOL_SUITES), override)
+                resolve.assert_not_called()
+                self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+                for suite in CPU_TOOL_SUITES:
+                    self.assertEqual(params[PurePosixPath(suite).name], override)
+
+    def test_definition_without_the_fallback_parameter_is_not_staged(self):
+        steps = ['./run.sh ${BINARY:+--binary "${BINARY}"}']
+        documents = operator_tool_documents((TEE_TOOL_SUITE,), steps=steps)
+        for document in documents.values():
+            del document["params"]["APP_FALLBACK_DIR"]
+        job, params, resolve, output = self.stage(documents)
+        resolve.assert_not_called()
+        self.assertIn("Media not staged: TEE_Memory_Reclaim_Validation does not take APP_FALLBACK_DIR, "
+                      "it needs tee-shm-reclaim from the image", output)
+
+    def test_unhosted_tool_fails_preparation_with_its_url_and_consumers(self):
+        reason = f"Cannot download standalone idregs-arm64 from {QLI_MEDIA}Kernel/idregs-arm64: Artifact access denied"
+        with self.assertRaises(ValueError) as raised:
+            self.stage(operator_tool_documents(CPU_TOOL_SUITES[:2]), resolve=Mock(side_effect=ValueError(reason)))
+        consumers = ", ".join(sorted(f"{suite}/{PurePosixPath(suite).name}.yaml" for suite in CPU_TOOL_SUITES[:2]))
+        self.assertEqual(str(raised.exception), f"{reason}, required by {consumers}")
+
 def elf_header(machine=b"\xb7\x00", kind=b"\x02\x00"):
     """A 64-byte little-endian ELF64 header for the given e_type and e_machine."""
     return (b"\x7fELF\x02\x01\x01" + bytes(9) + kind + machine).ljust(64, b"\0")
@@ -2490,9 +2587,16 @@ class StandaloneToolTests(unittest.TestCase):
     def test_request_media_urls_select_the_tool_source(self):
         config = json.loads((ROOT / ".github/ci/lava-pr-validation.json").read_text(encoding="utf-8"))
         self.assertEqual(config["media_urls"]["stressapptest"], STANDALONE_URL)
-        self.assertEqual(preparation.standalone_tool_names(config["media_urls"]), ("stressapptest",))
+        for tool in ("idregs-arm64", "tee-shm-reclaim"):
+            self.assertEqual(config["media_urls"][tool], QLI_MEDIA + "Kernel/" + tool)
+        self.assertEqual(preparation.standalone_tool_names(config["media_urls"]), STANDALONE_TOOLS)
+        # tflite-run has a URL but no consumer suite yet, so it is not a staged tool.
+        self.assertEqual(config["media_urls"]["tflite-run"], QLI_MEDIA + "AI_ML/tflite-run")
+        self.assertNotIn("tflite-run", preparation.STAGED_TOOLS)
         # Requests saved before the standalone URL keep the test_binaries lookup.
         legacy = {key: value for key, value in config["media_urls"].items() if key != "stressapptest"}
+        self.assertEqual(preparation.standalone_tool_names(legacy), ("idregs-arm64", "tee-shm-reclaim"))
+        legacy = {key: value for key, value in legacy.items() if key not in STANDALONE_TOOLS}
         self.assertEqual(preparation.standalone_tool_names(legacy), ())
         self.assertEqual(preparation.standalone_tool_names({}), ())
 
