@@ -1,12 +1,12 @@
 # Docker_Image_Save_Load_Integrity
 
-docker save and load integrity: archive layout and config name, repeat saves list the same layers, save by image ID, save piped into load, one archive with two tags, round trip layers and a file written into a new layer read back after save, rmi and load.
+docker save and load integrity: archive layout and the image ID it carries (config name, or manifest or index digest on the containerd image store), repeat saves list the same layers, save by image ID, save piped into load, one archive with two tags, round trip layers and a file written into a new layer read back after save, rmi and load.
 
 Level: functional. Image: base build, also on overlay and container-orchestration images (see Image matrix).
 
 ## What this suite checks
 
-- manifest.json, RepoTags, config name equal to the image ID and every layer present in the archive.
+- manifest.json, RepoTags and every layer present in the archive, and the archive identifies the image ID: with a store keyed by the config digest the config is named `<id>.json` or `blobs/sha256/<id>`; with the containerd image store (docker 29 default, image ID = manifest or index digest) the archive carries `blobs/sha256/<id>`, hashing to the ID, and that manifest, or a manifest the index lists, names the config blob.
 - Second save and save after load list the same layers.
 - Save by ID, pipe `docker save | docker load`, and a two-tag archive restore the same image ID and tags.
 - A marker file committed into a new layer reads back unchanged after save, rmi and load (SKIP of that case when the source image has no `sh`).

@@ -1,7 +1,7 @@
 metadata:
     name: Docker_Image_Save_Load_Integrity
     format: Lava-Test Test Definition 1.0
-    description: "Base image (docker through packagegroup-container when the virtualization distro feature is set); SKIP when docker is absent. docker save and load integrity: archive layout and config name, repeat saves list the same layers, save by image ID, save piped into load, one archive with two tags, round trip layers and a file written into a new layer read back after save, rmi and load."
+    description: "Base image (docker through packagegroup-container when the virtualization distro feature is set); SKIP when docker is absent. docker save and load integrity: archive layout and the image ID it carries (config name, or manifest or index digest on the containerd image store), repeat saves list the same layers, save by image ID, save piped into load, one archive with two tags, round trip layers and a file written into a new layer read back after save, rmi and load."
     os:
         - linux
     scope:

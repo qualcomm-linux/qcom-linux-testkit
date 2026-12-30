@@ -139,14 +139,11 @@ suite_main() {
     fi
     cp "$DIMG_LAYERS_FILE" "$DIMG_WORK/layers.first"
     cfg=$(tar -xOf "$t1" manifest.json 2>/dev/null | tr -d '\n\r\t ' | sed -n 's/.*"Config":"\([^"]*\)".*/\1/p')
-    case "$cfg" in
-        "$hex.json"|"blobs/sha256/$hex")
-            test_result_record PASS "config entry $cfg is named by the image ID $hex"
-            ;;
-        *)
-            test_result_record FAIL "config entry '$cfg' is not the image ID $hex (expected $hex.json or blobs/sha256/$hex)"
-            ;;
-    esac
+    if dimg_archive_id_check "$t1" "$hex" "$cfg"; then
+        test_result_record PASS "archive identifies the image: $DIMG_ID_EVIDENCE"
+    else
+        test_result_record FAIL "archive does not identify image ID $hex: $DIMG_ID_EVIDENCE"
+    fi
 
     # 2: a second save names the same layers and config.
     t2="$DIMG_WORK/save2.tar"
