@@ -844,6 +844,216 @@ class PreparationTests(OfflineTest):
         self.assertIn("No LAVA jobs prepared", error)
         self.assertIn(f"SKIP {reason}", output)
 
+    def prepare_upgrade(self, nightly, to_build, capsule=None, distro="qcom-distro-catchall", image_type="overlay",
+                        previous=None, flashed_fallback=None):
+        """Prepare the upgrade fixture suite on fixture-board, flashed from FROM_RUN."""
+        output = self.folder / f"upgrade-{len(list(self.folder.iterdir()))}"
+        output.mkdir()
+        controller.save_json(output / "context.json", self.pins)
+        controller.save_json(output / "target-matrix.json", {"selected": ["fixture-board"], "plans_revision": PLAN})
+        url = f"https://github.com/{controller.REPOSITORY}/archive/{self.merge}.tar.gz"
+        real_catalogue = preparation.catalogue
+        bundle = ostree_bundle(self.folder / f"to-bundle-{output.name}")
+
+        def catalogue(source):
+            owners, documents, by_suite = real_catalogue(source)
+            documents[UPGRADE_YAML] = upgrade_documents()[UPGRADE_YAML]
+            by_suite[UPGRADE_SUITE] = [UPGRADE_YAML]
+            return sorted([*owners, UPGRADE_SUITE], key=len, reverse=True), documents, by_suite
+
+        def render(plans, target, context, config, **kwargs):
+            context.update(expected_device_type=target, excluded_definitions=[])
+            job = template_jobs()["pre-merge-basic"] | {"device_type": target}
+            job["actions"][0]["deploy"]["rootfs_image"] = "image/rootfs.img"
+            job["actions"][3]["test"]["definitions"][0]["repository"] = url
+            return {"pre-merge-basic": job}, []
+
+        requested = []
+
+        def download(artifact, access=None, download_path=None):
+            requested.append(artifact)
+            payload = bundle if artifact.endswith(".ostreecommit.tar.zst") else capsule
+            if artifact.endswith(".cap") and capsule is None:
+                raise preparation.ArtifactUnavailable(
+                    f"Required artifact unavailable: {preparation.urlsplit(artifact).path}, HTTP 404")
+            if download_path is not None and payload is not None:
+                Path(download_path).write_bytes(payload)
+                return dict(sha256sum=hashlib.sha256(payload).hexdigest(), bytes=len(payload))
+            return None
+
+        flashed = dict(id=FROM_RUN, attempt=1, prefix=f"{PRODUCER_ROOT}{FROM_RUN}-1/", url="https://example/from",
+                       created_at="2026-12-20T00:00:00Z", images={"fixture-board": "https://qli-prod-artifacts."
+                       f"qualcomm.com/x/{FROM_RUN}-1/{distro}/fixture-board/i.rootfs.qcomflash.tar.gz"},
+                       image_jobs={"fixture-board": 77})
+        if flashed_fallback:
+            flashed["fallbacks"] = {"fixture-board": flashed_fallback}
+        builds = []
+
+        def select(gh, config, targets, image_distro, override, image_name, before=None, label="images"):
+            builds.append((override, before, label))
+            return deepcopy(flashed if label == "images" else to_build)
+
+        gh = Mock()
+        gh.get.return_value = self.pr | {"base": {"sha": self.merge, "ref": "main"}}
+        lava = Mock()
+        lava.get.return_value = {"token": "fixture-secret"}
+        stdout = io.StringIO()
+        with patch.dict(os.environ, {"PR_REVISION": self.head, "LAVA_PLANS_PATH": "/fixture-plans",
+                                     "IMAGE_DISTRO": "meta-qcom-main" if distro == "qcom-distro" else distro,
+                                     "TEST_NAMES": "Upgrade_Example", "NIGHTLY_RUN_ID": nightly,
+                                     "IMAGE_TYPE": image_type,
+                                     "QLI_S3_TOKEN": "fixture-secret"}), \
+                patch.object(preparation, "github", return_value=gh), \
+                patch.object(preparation, "lava", return_value=lava), \
+                patch.object(preparation, "previous_request", return_value=previous), \
+                patch.object(preparation, "artifact_token_name", return_value="fixture-token-name"), \
+                patch.object(preparation, "validate_target_templates"), \
+                patch.object(preparation, "select_build", side_effect=select), \
+                patch.object(preparation, "producer_run",
+                             return_value=dict(id=TO_RUN, created_at="2026-12-28T00:00:00Z")), \
+                patch.object(preparation, "check_download", side_effect=download), \
+                patch.object(preparation, "resolve_flash_variants", return_value={}), \
+                patch.object(preparation, "catalogue", side_effect=catalogue), \
+                patch.object(preparation, "render_baseline", side_effect=render), \
+                redirect_stdout(stdout):
+            try:
+                preparation.prepare(output)
+                error = None
+            except ValueError as failure:
+                error = str(failure)
+        manifest = json.loads((output / "manifest.json").read_text())
+        jobs = {row["file"]: yaml.safe_load((output / row["file"]).read_text()) for row in manifest["jobs"]}
+        return manifest, jobs, error, requested, stdout.getvalue(), builds
+
+    def test_prepare_stages_the_to_runs_bundle_and_capsule(self):
+        capsule = fmp_capsule()
+        manifest, jobs, error, requested, output, builds = self.prepare_upgrade(
+            f"{FROM_RUN}..{TO_RUN}", upgrade_build(explicit_created="2026-12-28T00:00:00Z"), capsule=capsule)
+        self.assertIsNone(error)
+        self.assertEqual(builds, [(str(FROM_RUN), None, "images"), (str(TO_RUN), None, "upgrade images")])
+        (job,) = jobs.values()
+        overlays = job["actions"][0]["deploy"]["qcomflash"]["overlays"]
+        to_prefix = f"{PRODUCER_ROOT}{TO_RUN}-1/qcom-distro-catchall/fixture-board/"
+        bundle_url = to_prefix + "qcom-multimedia-proprietary-image-fixture-board.rootfs.ostreecommit.tar.zst"
+        self.assertEqual(overlays["testkit-upgrade-ostree-proprietary"]["url"], bundle_url)
+        self.assertEqual(overlays["testkit-upgrade-capsule"], dict(
+            url=to_prefix + "firmware-qcom-capsule.cap", sha256sum=hashlib.sha256(capsule).hexdigest(),
+            format="file", path="/home/testkit-media/upgrade/firmware-qcom-capsule.cap",
+            headers={"QLIAuthorization": "fixture-token-name"}))
+        (definition,) = [item for item in preparation.entries(job) if item["path"] == UPGRADE_YAML]
+        self.assertEqual(definition["params"], {
+            "UPGRADE_OSTREE_PROPRIETARY": "/home/testkit-media/upgrade/"
+                                          "qcom-multimedia-proprietary-image-fixture-board.rootfs.ostreecommit.tar.zst",
+            "UPGRADE_CAPSULE": "/home/testkit-media/upgrade/firmware-qcom-capsule.cap",
+            "UPGRADE_FROM": f"{FROM_RUN}-1", "UPGRADE_TO": f"{TO_RUN}-1"})
+        self.assertEqual(manifest["upgrade_build"]["id"], TO_RUN)
+        self.assertTrue(manifest["upgrade_build"]["explicit"])
+        self.assertIn(f"ostree_commit:fixture-board:proprietary:upgrade", manifest["media_assets"])
+        self.assertIn("upgrade_capsule:fixture-board", manifest["media_assets"])
+        login = job["actions"][2]["boot"]["auto_login"]["login_commands"]
+        self.assertTrue(any("source=/sysroot/home/testkit-media" in command for command in login))
+        self.assertNotIn("fixture-secret", yaml.safe_dump(job) + json.dumps(manifest))
+
+    def test_prepare_stages_the_bundle_of_the_flashed_image(self):
+        manifest, jobs, error, requested, output, _ = self.prepare_upgrade(str(FROM_RUN), upgrade_build(),
+                                                                           image_type="base")
+        self.assertIsNone(error)
+        (job,) = jobs.values()
+        overlays = job["actions"][0]["deploy"]["qcomflash"]["overlays"]
+        self.assertEqual(sorted(key for key in overlays if key.startswith("testkit-upgrade-ostree")),
+                         ["testkit-upgrade-ostree-base"])
+        self.assertTrue(overlays["testkit-upgrade-ostree-base"]["url"].endswith(
+            f"{TO_RUN}-1/qcom-distro-catchall/fixture-board/qcom-multimedia-image-fixture-board"
+            ".rootfs.ostreecommit.tar.zst"))
+        (definition,) = [item for item in preparation.entries(job) if item["path"] == UPGRADE_YAML]
+        self.assertIn("UPGRADE_OSTREE_BASE", definition["params"])
+        self.assertNotIn("UPGRADE_OSTREE_PROPRIETARY", definition["params"])
+        self.assertFalse([url for url in requested if "proprietary-image" in url and "ostreecommit" in url])
+
+    def test_to_only_pair_flashes_the_newest_older_nightly(self):
+        manifest, jobs, error, _, _, builds = self.prepare_upgrade(f"..{TO_RUN}",
+                                                                   upgrade_build(explicit_created="2026-12-28T00:00:00Z"))
+        self.assertIsNone(error)
+        self.assertEqual(builds, [("", ("2026-12-28T00:00:00Z", TO_RUN), "images"),
+                                  (str(TO_RUN), None, "upgrade images")])
+        (job,) = jobs.values()
+        (definition,) = [item for item in preparation.entries(job) if item["path"] == UPGRADE_YAML]
+        self.assertEqual((definition["params"]["UPGRADE_FROM"], definition["params"]["UPGRADE_TO"]),
+                         (f"{FROM_RUN}-1", f"{TO_RUN}-1"))
+
+    def test_a_board_flashed_from_a_fallback_compares_with_its_own_run(self):
+        # The board's images came from an older run; the implicit TO is newer than that run.
+        older = dict(id=FROM_RUN - 1, attempt=1, created_at="2026-12-10T00:00:00Z", url="https://example/older")
+        manifest, jobs, error, *_ = self.prepare_upgrade(str(FROM_RUN), upgrade_build(created="2026-12-15T00:00:00Z"),
+                                                         flashed_fallback=older)
+        self.assertIsNone(error)
+        (job,) = jobs.values()
+        (definition,) = [item for item in preparation.entries(job) if item["path"] == UPGRADE_YAML]
+        self.assertEqual(definition["params"]["UPGRADE_FROM"], f"{FROM_RUN - 1}-1")
+        # A TO fallback older than the flashed run is never an upgrade.
+        to = upgrade_build()
+        to["fallbacks"] = {"fixture-board": dict(id=FROM_RUN - 2, attempt=1, created_at="2026-12-05T00:00:00Z")}
+        manifest, jobs, error, *_ = self.prepare_upgrade(str(FROM_RUN), to)
+        self.assertEqual(jobs, {})
+        self.assertIn(f"fixture-board: {UPGRADE_YAML}: " + preparation.UPGRADE_NO_TO.format(from_ref=f"{FROM_RUN}-1"),
+                      manifest["exclusions"])
+
+    def test_rerun_keeps_the_saved_pair_and_an_unpinned_rerun_excludes(self):
+        first, jobs, error, *_ = self.prepare_upgrade(f"{FROM_RUN}..{TO_RUN}", upgrade_build(), capsule=fmp_capsule())
+        self.assertIsNone(error)
+        previous = dict(first, build=first["build"])
+        manifest, jobs, error, _, _, builds = self.prepare_upgrade("", upgrade_build(to_run=1), previous=previous)
+        self.assertIsNone(error)
+        self.assertEqual(builds, [])
+        (job,) = jobs.values()
+        (definition,) = [item for item in preparation.entries(job) if item["path"] == UPGRADE_YAML]
+        self.assertEqual(definition["params"]["UPGRADE_TO"], f"{TO_RUN}-1")
+        previous.pop("upgrade_build")
+        manifest, jobs, error, *_ = self.prepare_upgrade("", upgrade_build(), previous=previous)
+        self.assertEqual(jobs, {})
+        self.assertTrue(any("the earlier request pinned no upgrade build" in item for item in manifest["exclusions"]))
+
+    def test_prepare_excludes_images_the_suite_cannot_update(self):
+        manifest, jobs, error, requested, output, builds = self.prepare_upgrade(
+            str(FROM_RUN), upgrade_build(), image_type="container-orchestration")
+        self.assertEqual(jobs, {})
+        (line,) = [item for item in manifest["exclusions"] if UPGRADE_YAML in item]
+        self.assertIn("they cover qcom-multimedia-image, qcom-multimedia-proprietary-image, not "
+                      "qcom-container-orchestration-image", line)
+        self.assertEqual([label for _, _, label in builds], ["images"])
+
+    def test_prepare_keeps_the_image_capsule_when_the_to_run_published_none(self):
+        manifest, jobs, error, requested, output, _ = self.prepare_upgrade(str(FROM_RUN), upgrade_build())
+        self.assertIsNone(error)
+        (job,) = jobs.values()
+        overlays = job["actions"][0]["deploy"]["qcomflash"]["overlays"]
+        self.assertNotIn("testkit-upgrade-capsule", overlays)
+        (definition,) = [item for item in preparation.entries(job) if item["path"] == UPGRADE_YAML]
+        self.assertNotIn("UPGRADE_CAPSULE", definition["params"])
+        self.assertEqual(definition["params"]["UPGRADE_TO"], f"{TO_RUN}-1")
+        self.assertIn("uses the flashed image's capsule", output)
+        self.assertIn(f"not published by upgrade producer run {TO_RUN}-1", output)
+        self.assertFalse(manifest["upgrade_build"]["explicit"])
+
+    def test_prepare_excludes_upgrade_suites_without_a_newer_run(self):
+        for nightly, to_build in (("", upgrade_build(to_run=FROM_RUN)),
+                                  (str(FROM_RUN), upgrade_build(created="2026-12-19T00:00:00Z"))):
+            with self.subTest(nightly=nightly):
+                manifest, jobs, error, requested, output, _ = self.prepare_upgrade(nightly, to_build)
+                self.assertEqual(jobs, {})
+                reason = preparation.UPGRADE_NO_TO.format(from_ref=f"{FROM_RUN}-1")
+                self.assertIn(f"fixture-board: {UPGRADE_YAML}: {reason}", manifest["exclusions"])
+                self.assertIn(f"Excluded {UPGRADE_YAML}: {reason}", output)
+                self.assertFalse([url for url in requested if "ostreecommit" in url or url.endswith(".cap")])
+
+    def test_prepare_excludes_ostree_upgrades_on_non_ostree_images(self):
+        manifest, jobs, error, _, output, builds = self.prepare_upgrade(str(FROM_RUN), upgrade_build(),
+                                                                        distro="qcom-distro")
+        self.assertEqual(jobs, {})
+        self.assertIn(f"fixture-board: {UPGRADE_YAML}: {preparation.OSTREE_IMAGE_REQUIRED}", manifest["exclusions"])
+        # No TO run is resolved for a suite that cannot run.
+        self.assertEqual([label for _, _, label in builds], ["images"])
+
 class TargetSelectionTests(OfflineTest):
     def select(self, requested, settings, config_targets=None, excluded=None):
         workflow = {"jobs": {"test-qcom-distro": {"with": dict(distro_name="qcom-distro",
@@ -2293,7 +2503,7 @@ class TestkitDeclaration(unittest.TestCase):
         reboot = {"mode": "warm"}
         self.assertEqual(preparation.testkit_declaration({"testkit": {"reboot": reboot}}, "x.yaml"), {"reboot": reboot})
         for bad in ({}, {"unknown": {}}, {"reboot": "warm"}, ["reboot"]):
-            with self.assertRaisesRegex(ValueError, "testkit may contain only ostree_commit, reboot mappings"):
+            with self.assertRaisesRegex(ValueError, "testkit may contain only ostree_commit, reboot, upgrade mappings"):
                 preparation.testkit_declaration({"testkit": bad}, "x.yaml")
 
     def test_registered_key(self):
@@ -2386,10 +2596,10 @@ class OstreeCommitDeclarationTests(unittest.TestCase):
         cases.append((document, "variants must be a nonempty list"))
         document = deepcopy(base)
         document["testkit"]["install"] = {}
-        cases.append((document, "only ostree_commit, reboot mappings"))
+        cases.append((document, "only ostree_commit, reboot, upgrade mappings"))
         document = deepcopy(base)
         document["testkit"] = {}
-        cases.append((document, "only ostree_commit, reboot mappings"))
+        cases.append((document, "only ostree_commit, reboot, upgrade mappings"))
         cases.append((ostree_documents(params={})[OSTREE_YAML], "declare the OSTREE_COMMIT_PROPRIETARY param"))
         cases.append((ostree_documents(steps=["./run.sh"])[OSTREE_YAML], "pass it in run.steps"))
         for document, message in cases:
@@ -2616,6 +2826,266 @@ class OstreeCommitSelectionTests(unittest.TestCase):
         jobs, manifest, _ = self.append(ostree_documents(), ostree_image=True)
         self.assertEqual(manifest[0]["disposition"], "appended")
         self.assertEqual([item["path"] for item in preparation.entries(jobs["pre-merge-basic"])][-1], OSTREE_YAML)
+
+
+UPGRADE_SUITE = "Runner/suites/System/Upgrade_Example"
+UPGRADE_YAML = f"{UPGRADE_SUITE}/Upgrade_Example.yaml"
+PRODUCER_ROOT = "https://qli-prod-artifacts.qualcomm.com/qcom-prd-gh-artifacts/qualcomm-linux/meta-qcom/"
+FROM_RUN, TO_RUN = 50703221506, 50803221506
+
+
+def upgrade_documents(upgrade=None, params=None, steps=None):
+    """An upgrade suite YAML that passes every UPGRADE_* param it declares."""
+    upgrade = {"ostree": ["base", "proprietary"], "capsule": True} if upgrade is None else upgrade
+    names = [preparation.upgrade_parameter(variant) for variant in upgrade.get("ostree", [])]
+    names += ["UPGRADE_CAPSULE"] if upgrade.get("capsule") else []
+    names += ["UPGRADE_FROM", "UPGRADE_TO"]
+    defaults = {name: None for name in names} | ({"UPGRADE_CAPSULE": "image"} if upgrade.get("capsule") else {})
+    document = {"metadata": {"name": "Upgrade_Example", "format": "Lava-Test Test Definition 1.0"},
+                "testkit": {"upgrade": upgrade},
+                "params": defaults if params is None else params,
+                "run": {"steps": steps or [f"cd {UPGRADE_SUITE}",
+                                           "./run.sh " + " ".join(f'--x "${{{name}}}"' for name in names)]}}
+    return {UPGRADE_YAML: document, DEFINITION: {"metadata": {"name": "Example"}, "run": {"steps": ["./run.sh"]}}}
+
+
+def upgrade_build(to_run=TO_RUN, created="2026-12-28T00:00:00Z", explicit_created=None, unavailable=None):
+    """A select_build result for the TO run."""
+    created = explicit_created or created
+    return dict(id=to_run, attempt=1, prefix=f"{PRODUCER_ROOT}{to_run}-1/", url=f"https://example/{to_run}",
+                created_at=created, prefixes={"fixture-board": f"{PRODUCER_ROOT}{to_run}-1/"}, fallbacks={},
+                image_jobs={"fixture-board": 88}, unavailable_images=unavailable or {})
+
+
+def fmp_capsule(guid=None, image_size=None, header_size=32):
+    """A minimal EFI_CAPSULE_HEADER followed by a payload, as generate_capsule.py lays it out."""
+    payload = b"\x00" * 64
+    size = header_size + len(payload)
+    guid = preparation.EFI_FMP_CAPSULE_GUID if guid is None else guid
+    return (guid + header_size.to_bytes(4, "little") + (0x10000).to_bytes(4, "little") +
+            (size if image_size is None else image_size).to_bytes(4, "little") +
+            b"\x00" * (header_size - 28) + payload)
+
+
+class UpgradeDeclarationTests(unittest.TestCase):
+    def test_valid_declarations(self):
+        self.assertIn("upgrade", preparation.TESTKIT_KEYS)
+        for upgrade, expected in (({"ostree": ["proprietary"], "capsule": True}, (("proprietary",), True)),
+                                  ({"ostree": ["base", "proprietary"]}, (("base", "proprietary"), False)),
+                                  ({"capsule": True}, ((), True))):
+            with self.subTest(upgrade=upgrade):
+                document = upgrade_documents(upgrade)[UPGRADE_YAML]
+                self.assertEqual(preparation.upgrade_declaration(document, UPGRADE_YAML),
+                                 dict(ostree=expected[0], capsule=expected[1]))
+        self.assertEqual(preparation.upgrade_declaration(upgrade_documents()[DEFINITION], DEFINITION), {})
+        self.assertEqual(preparation.upgrade_parameter("proprietary"), "UPGRADE_OSTREE_PROPRIETARY")
+
+    def test_invalid_declarations_are_rejected(self):
+        for upgrade in ({}, {"ostree": []}, {"ostree": ["unknown"]}, {"ostree": ["base", "base"]},
+                        {"capsule": False}, {"capsule": "yes"}, {"ostree": ["base"], "image": "x"},
+                        {"ostree": "base"}):
+            with self.subTest(upgrade=upgrade), self.assertRaisesRegex(ValueError, "testkit.upgrade takes"):
+                document = upgrade_documents({"ostree": ["base"]})[UPGRADE_YAML]
+                document["testkit"]["upgrade"] = upgrade
+                preparation.upgrade_declaration(document, UPGRADE_YAML)
+        with self.assertRaisesRegex(ValueError, "testkit may contain only"):
+            preparation.upgrade_declaration({"testkit": {"upgrade": []}}, UPGRADE_YAML)
+        for missing in ("UPGRADE_CAPSULE", "UPGRADE_TO", "UPGRADE_OSTREE_PROPRIETARY"):
+            with self.subTest(missing=missing):
+                document = upgrade_documents()[UPGRADE_YAML]
+                document["run"]["steps"][-1] = document["run"]["steps"][-1].replace(f"${{{missing}}}", "x")
+                with self.assertRaisesRegex(ValueError, f"must declare the {missing} param and pass it"):
+                    preparation.upgrade_declaration(document, UPGRADE_YAML)
+
+    def test_nightly_run_names_the_flashed_and_upgrade_runs(self):
+        for value, expected in (("", ("", "")), (" 12 ", ("12", "")), ("12-1..34", ("12-1", "34")),
+                                ("..34-2", ("", "34-2"))):
+            with self.subTest(value=value):
+                self.assertEqual(preparation.image_runs(value), expected)
+        with self.assertRaisesRegex(ValueError, "needs the TO run"):
+            preparation.image_runs("12..")
+        with self.assertRaisesRegex(ValueError, "same run twice"):
+            preparation.image_runs("12..12")
+
+
+class CapsuleAssetTests(unittest.TestCase):
+    URL = PRODUCER_ROOT + f"{TO_RUN}-1/nodistro/fixture-board/firmware-qcom-capsule.cap"
+
+    def pin(self, payload, pinned=None):
+        def download(url, access=None, download_path=None):
+            self.assertEqual(url, self.URL)
+            if download_path is None:
+                return None
+            Path(download_path).write_bytes(payload)
+            return dict(sha256sum=hashlib.sha256(payload).hexdigest(), bytes=len(payload))
+
+        with patch.object(preparation, "check_download", side_effect=download), redirect_stdout(io.StringIO()):
+            access = {"qli_token": "a"}
+            return preparation.capsule_asset("upgrade_capsule:fixture-board", self.URL, pinned, access, access)
+
+    def test_fmp_capsule_is_pinned(self):
+        capsule = fmp_capsule()
+        self.assertEqual(self.pin(capsule), dict(sha256sum=hashlib.sha256(capsule).hexdigest(), bytes=len(capsule),
+                                                 url=self.URL))
+
+    def test_other_files_are_refused(self):
+        for payload, message in ((fmp_capsule(guid=b"\x01" * 16), "not a UEFI firmware management capsule"),
+                                 (b"short", "not a UEFI firmware management capsule"),
+                                 (fmp_capsule(image_size=4096), "capsule header gives 4096 bytes"),
+                                 (fmp_capsule(header_size=24), "header 24")):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                self.pin(payload)
+        with self.assertRaisesRegex(ValueError, "changed since the original attempt"):
+            self.pin(fmp_capsule(), pinned={"sha256sum": "0" * 64})
+
+    def test_media_asset_routes_and_caches_capsules(self):
+        cache = {}
+        with patch.object(preparation, "capsule_asset", return_value={"url": self.URL}) as pin:
+            for _ in range(2):
+                preparation.media_asset("upgrade_capsule:fixture-board", {"upgrade_capsule:fixture-board": self.URL},
+                                        None, cache, {}, {})
+        pin.assert_called_once()
+
+
+class UpgradeStagingTests(unittest.TestCase):
+    BUNDLE = dict(url=PRODUCER_ROOT + f"{TO_RUN}-1/qcom-distro-catchall/fixture-board/"
+                  "qcom-multimedia-proprietary-image-fixture-board.rootfs.ostreecommit.tar.zst", sha256sum="b" * 64)
+    CAPSULE = dict(url=PRODUCER_ROOT + f"{TO_RUN}-1/qcom-distro-catchall/fixture-board/firmware-qcom-capsule.cap",
+                   sha256sum="c" * 64)
+
+    def job(self, documents, params=None, reboot=False):
+        jobs = template_jobs()
+        jobs["pre-merge-basic"]["actions"][0]["deploy"]["rootfs_image"] = "image/rootfs.img"
+        selections = {UPGRADE_SUITE: {"path": UPGRADE_YAML, "group": "pre-merge-basic", "params": params}} if params else {}
+        with redirect_stdout(io.StringIO()):
+            preparation.append_tests(jobs, {UPGRADE_SUITE: [UPGRADE_YAML]}, documents, {UPGRADE_SUITE: [UPGRADE_YAML]},
+                                     selections, RebootPreparationTests.config, SOURCE_URL,
+                                     include_meta_qcom=False, ostree_image=True)
+        return next(iter(jobs.values()))
+
+    def stage(self, job, documents, reason="", capsule=True, image="qcom-multimedia-proprietary-image"):
+        def resolve(kind, variant):
+            if kind == "ostree":
+                return self.BUNDLE
+            if not capsule:
+                raise preparation.ArtifactUnavailable("Required artifact unavailable: x.cap, HTTP 404")
+            return self.CAPSULE
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            preparation.stage_upgrade(job, documents, lambda: (f"{FROM_RUN}-1", "" if reason else f"{TO_RUN}-1",
+                                                               reason), resolve, "fixture-token-name", image)
+        self.output = output.getvalue()
+
+    def definition(self, job):
+        (definition,) = [item for item in preparation.entries(job) if item["path"] == UPGRADE_YAML]
+        return definition
+
+    def test_bundle_and_capsule_are_staged_apart_from_the_flashed_bundle(self):
+        documents = upgrade_documents()
+        job = self.job(documents)
+        self.stage(job, documents)
+        overlays = job["actions"][0]["deploy"]["qcomflash"]["overlays"]
+        self.assertEqual(overlays["testkit-upgrade-ostree-proprietary"]["path"],
+                         "/home/testkit-media/upgrade/qcom-multimedia-proprietary-image-fixture-board"
+                         ".rootfs.ostreecommit.tar.zst")
+        self.assertEqual(overlays["testkit-upgrade-capsule"]["headers"], {"QLIAuthorization": "fixture-token-name"})
+        self.assertEqual(self.definition(job)["params"]["UPGRADE_TO"], f"{TO_RUN}-1")
+        self.assertIn("Upgrade staged: pr-Upgrade_Example", self.output)
+
+    def test_capsule_only_suite_without_a_to_run_keeps_the_image_capsule(self):
+        documents = upgrade_documents({"capsule": True})
+        job = self.job(documents)
+        self.stage(job, documents, reason="no producer run newer than the flashed run")
+        self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+        self.assertEqual(self.definition(job)["params"], {"UPGRADE_FROM": f"{FROM_RUN}-1"})
+        self.assertIn("uses the flashed image's capsule, no producer run newer", self.output)
+
+    def test_unpublished_capsule_still_stages_the_bundle(self):
+        documents = upgrade_documents()
+        job = self.job(documents)
+        self.stage(job, documents, capsule=False)
+        params = self.definition(job)["params"]
+        self.assertNotIn("UPGRADE_CAPSULE", params)
+        self.assertIn("UPGRADE_OSTREE_PROPRIETARY", params)
+        self.assertEqual(self.output.count("uses the flashed image's capsule"), 1)
+
+    def test_explicit_paths_and_runs_are_kept(self):
+        documents = upgrade_documents()
+        explicit = {"UPGRADE_OSTREE_PROPRIETARY": "/data/to.tar.zst", "UPGRADE_CAPSULE": "/data/fw.cap",
+                    "UPGRADE_FROM": "1.0", "UPGRADE_TO": "2.0"}
+        job = self.job(documents, params=explicit)
+        self.stage(job, documents)
+        self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+        self.assertEqual(self.definition(job)["params"], explicit)
+        self.assertIn("sets UPGRADE_OSTREE_PROPRIETARY=/data/to.tar.zst", self.output)
+
+    def test_an_image_the_suite_does_not_list_is_refused(self):
+        documents = upgrade_documents({"ostree": ["proprietary"]})
+        job = self.job(documents)
+        with self.assertRaisesRegex(ValueError, "they cover qcom-multimedia-proprietary-image, not qcom-multimedia-image"):
+            self.stage(job, documents, image="qcom-multimedia-image")
+
+    def test_an_ostree_upgrade_without_a_to_run_is_refused(self):
+        documents = upgrade_documents()
+        job = self.job(documents)
+        with self.assertRaisesRegex(ValueError, "no producer run newer"):
+            self.stage(job, documents, reason="no producer run newer than the flashed run")
+
+    def test_selection_names_why_no_to_run_applies(self):
+        documents = upgrade_documents()
+        jobs = template_jobs()
+        with redirect_stdout(io.StringIO()):
+            manifest = preparation.append_tests(jobs, {UPGRADE_SUITE: [UPGRADE_YAML]}, documents,
+                                                {UPGRADE_SUITE: [UPGRADE_YAML]}, {}, RebootPreparationTests.config,
+                                                SOURCE_URL, include_meta_qcom=False, ostree_image=True,
+                                                upgrade_unavailable=lambda path, params: "no newer run")
+        self.assertEqual(jobs, {})
+        self.assertEqual(manifest[0]["disposition"], "excluded: no newer run")
+
+
+class UpgradeRunSelectionTests(ImageSelectionTests):
+    def runs(self, branch="release-2.0"):
+        repository = "example/meta-qcom"
+        config = dict(artifact_repository=repository, target_ref="master", artifact_prefix="https://bucket/",
+                      artifact_workflows=["nightly-build.yml"])
+        steps = [dict(name=name, conclusion="success") for name in
+                 ("Kas build images", "Stage build artifacts for publishing", "Upload artifacts to S3 bucket")]
+
+        def run(number, created, head_branch="master"):
+            return dict(id=number, run_attempt=1, status="completed", conclusion="success", event="schedule",
+                        head_branch=head_branch, path=".github/workflows/nightly-build.yml", created_at=created,
+                        head_sha=HEAD, html_url=f"https://example/{number}", head_repository=dict(full_name=repository))
+
+        runs = [run(3, "2026-12-28T00:00:00Z"), run(2, "2026-12-27T00:00:00Z"), run(1, "2026-12-26T00:00:00Z"),
+                run(9, "2026-12-01T00:00:00Z", branch)]
+        gh = Mock()
+        gh.get.side_effect = lambda url, **_: (dict(workflow_runs=[item for item in runs if item["id"] != 9])
+                                               if "/workflows/" in url else
+                                               next(item for item in runs if item["id"] == int(url.rsplit("/", 1)[-1])))
+        gh.pages.side_effect = lambda url, *_args, **_kw: [
+            dict(name="build / x / board/qcom-distro-catchall", run_attempt=1, status="completed",
+                 conclusion="success", steps=steps, id=int(url.split("/runs/")[1].split("/")[0]),
+                 html_url="https://example/job")]
+        return gh, config
+
+    def test_explicit_release_run_is_accepted_from_another_branch(self):
+        gh, config = self.runs()
+        with redirect_stdout(io.StringIO()) as output:
+            build = preparation.select_build(gh, config, ["board"], "qcom-distro-catchall", "9",
+                                             "qcom-multimedia-image", label="upgrade images")
+        self.assertEqual((build["id"], build["branch"]), (9, "release-2.0"))
+        self.assertIn("Selected upgrade images: example/meta-qcom:release-2.0", output.getvalue())
+
+    def test_before_selects_the_newest_older_nightly(self):
+        gh, config = self.runs()
+        with redirect_stdout(io.StringIO()):
+            build = preparation.select_build(gh, config, ["board"], "qcom-distro-catchall", "",
+                                             "qcom-multimedia-image", before=("2026-12-28T00:00:00Z", 3))
+            self.assertEqual(build["id"], 2)
+            with self.assertRaisesRegex(ValueError, "created before 2026-12-26T00:00:00Z"):
+                preparation.select_build(gh, config, ["board"], "qcom-distro-catchall", "",
+                                         "qcom-multimedia-image", before=("2026-12-26T00:00:00Z", 1))
 
 
 if __name__ == "__main__":
