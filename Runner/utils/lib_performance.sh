@@ -6045,6 +6045,40 @@ cpufreq_policy_cpu() (
     exit 4
 )
 
+# cpufreq_policy_online <policy-path>
+# Tell whether a policy has an online CPU. A policy whose CPUs are all offline
+# stays in sysfs, but the kernel refuses to read its attributes (EBUSY), so it
+# must not be judged. Read-only. Returns: 0 the policy has an online CPU, 4 it has
+# none, 1 the list of online CPUs cannot be read.
+# Membership comes from cpufreq_policy_cpu. When that cannot read the policy,
+# because it is inactive or because its attributes are broken, the cpufreq link of
+# each online CPU decides: a policy an online CPU links to is active, so a real
+# fault still reaches the caller's checks and is not hidden as "offline".
+cpufreq_policy_online() (
+    set -f
+    cpo_policy=$1
+    cpo_cpus=$(cpufreq_online_cpus)
+    [ -n "$cpo_cpus" ] || exit 1
+    cpufreq_policy_cpu "$cpo_policy" >/dev/null 2>&1
+    case $? in
+        0)
+            exit 0
+            ;;
+        4)
+            exit 4
+            ;;
+    esac
+    cpo_real=$(readlink -f "$cpo_policy" 2>/dev/null)
+    [ -n "$cpo_real" ] || exit 4
+    cpo_root=$(cpufreq_cpu_root)
+    for cpo_cpu in $cpo_cpus; do
+        is_unsigned_number "$cpo_cpu" || continue
+        cpo_link=$(readlink -f "$cpo_root/cpu$cpo_cpu/cpufreq" 2>/dev/null)
+        [ "$cpo_link" != "$cpo_real" ] || exit 0
+    done
+    exit 4
+)
+
 # cpufreq_dt_expected_cpu
 # Print the first devicetree CPU node declaring DVFS and the property found:
 # an OPP table, a Qualcomm frequency domain, a performance domain or a "perf"
@@ -6336,23 +6370,38 @@ cpufreq_abi_check_policy() (
         *" $cabi_gov "*) ;;
         *) cabi_note "governor '$cabi_gov' not in available governors" ;;
     esac
-    if [ -r "$cabi_policy/scaling_available_frequencies" ]; then
-        cabi_prev=0
-        cabi_n=0
-        cabi_flist=$(cat "$cabi_policy/scaling_available_frequencies")
-        for cabi_f in $cabi_flist; do
-            cabi_n=$((cabi_n + 1))
-            if ! is_unsigned_number "$cabi_f" || [ "$cabi_f" -eq 0 ]; then
-                cabi_note "frequency table entry '$cabi_f' invalid"
-                continue
-            fi
-            [ -z "$cabi_imin" ] || [ "$cabi_f" -ge "$cabi_imin" ] || cabi_note "table $cabi_f below cpuinfo_min"
-            [ -z "$cabi_imax" ] || [ "$cabi_f" -le "$cabi_imax" ] || cabi_note "table $cabi_f above cpuinfo_max"
-            [ "$cabi_f" -ne "$cabi_prev" ] || cabi_note "duplicate table entry $cabi_f"
-            cabi_prev=$cabi_f
-        done
-        [ "$cabi_n" -gt 0 ] || cabi_note "scaling_available_frequencies empty"
-        echo "frequency table entries=$cabi_n"
+    # The table is optional, many drivers do not expose one, but a table that is
+    # exposed has to be readable: a read error is a failure of its own and must not
+    # pass as an empty table. Tokens are split without glob expansion, and a token
+    # is shown with every character outside [A-Za-z0-9._-] replaced, so a bad value
+    # read from the system cannot reach the log as text such as a LAVA signal.
+    if [ -e "$cabi_policy/scaling_available_frequencies" ]; then
+        if ! cabi_flist=$(cat "$cabi_policy/scaling_available_frequencies" 2>/dev/null); then
+            cabi_note "scaling_available_frequencies cannot be read"
+        else
+            cabi_prev=0
+            cabi_n=0
+            set -f
+            # shellcheck disable=SC2086
+            set -- $cabi_flist
+            set +f
+            for cabi_f in "$@"; do
+                cabi_n=$((cabi_n + 1))
+                # Twelve digits is far above any real kHz value and keeps the
+                # comparisons below inside the shell's integer range.
+                if ! is_unsigned_number "$cabi_f" || [ "${#cabi_f}" -gt 12 ] || [ "$cabi_f" -eq 0 ]; then
+                    cabi_shown=$(printf '%s' "$cabi_f" | tr -c '[:alnum:]._-' '?')
+                    cabi_note "frequency table entry '$cabi_shown' invalid"
+                    continue
+                fi
+                [ -z "$cabi_imin" ] || [ "$cabi_f" -ge "$cabi_imin" ] || cabi_note "table $cabi_f below cpuinfo_min"
+                [ -z "$cabi_imax" ] || [ "$cabi_f" -le "$cabi_imax" ] || cabi_note "table $cabi_f above cpuinfo_max"
+                [ "$cabi_f" -ne "$cabi_prev" ] || cabi_note "duplicate table entry $cabi_f"
+                cabi_prev=$cabi_f
+            done
+            [ "$cabi_n" -gt 0 ] || cabi_note "scaling_available_frequencies empty"
+            echo "frequency table entries=$cabi_n"
+        fi
     fi
     if [ "$cabi_neg" = 1 ] && [ "$cabi_bad" -eq 0 ]; then
         cabi_rc=0

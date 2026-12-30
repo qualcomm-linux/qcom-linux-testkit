@@ -87,6 +87,23 @@ for policy_dir in "$(cpufreq_cpu_root)"/cpufreq/policy*; do
     [ -d "$policy_dir" ] || continue
     policy_count=$((policy_count + 1))
     policy_name=${policy_dir##*/}
+    # A policy whose CPUs are all offline stays in sysfs, but the kernel refuses to
+    # read its attributes, so judging it would report a fault that is not one.
+    cpufreq_policy_online "$policy_dir"
+    online_rc=$?
+    case "$online_rc" in
+        0)
+            ;;
+        4)
+            test_result_record SKIP "$policy_name has no online CPU, its attributes cannot be read, not checked"
+            continue
+            ;;
+        *)
+            # Without the list no policy can be told from an offline one, and
+            # skipping them all would hide the fault as a SKIP.
+            test_result_finish FAIL "The list of online CPUs cannot be read, so the policies cannot be judged"
+            ;;
+    esac
     mkdir "$OUT_DIR/$policy_name" || test_result_finish FAIL "Cannot create evidence for $policy_name"
     cpufreq_abi_check_policy "$policy_dir" "$OUT_DIR/$policy_name" "$NEGATIVE" >"$OUT_DIR/$policy_name/abi.log" 2>&1
     policy_rc=$?
