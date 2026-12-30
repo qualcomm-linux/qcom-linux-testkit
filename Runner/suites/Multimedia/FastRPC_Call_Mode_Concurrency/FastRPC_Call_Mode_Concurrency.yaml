@@ -1,7 +1,7 @@
 metadata:
   name: FastRPC_Call_Mode_Concurrency
   format: "Lava-Test Test Definition 1.0"
-  description: "Config 2/overlay build required (FastRPC/DSP). Overlapping FastRPC clients: WORKERS payload processes per domain x PD, all domains at once, each group; per-client verdicts, clean kernel log, remoteproc running, no leftover process. On the stock image this verifies the shipped fastrpc_test libraries per domain x PD (no call-mode selector; call-mode group coverage needs a staged payload and is an open gap; overlaps FastRPC_Runtime_Validation on the same tool, adding the kernel-log, remoteproc and lifecycle gates); SKIPs naming the missing fastrpc_test or domain"
+  description: "Config 2/overlay build required (FastRPC/DSP). Overlapping FastRPC clients: WORKERS payload processes per domain x PD, at most half the DSP session capacity (enabled compute-cb nodes) per DSP, all domains at once, each group; per-client verdicts, clean kernel log, remoteproc running, no leftover process. On the stock image this verifies the shipped fastrpc_test libraries per domain x PD (no call-mode selector; call-mode group coverage needs a staged payload and is an open gap; overlaps FastRPC_Runtime_Validation on the same tool, adding the kernel-log, remoteproc and lifecycle gates); SKIPs naming the missing fastrpc_test or domain"
   os:
     - linux
   scope:

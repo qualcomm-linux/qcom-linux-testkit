@@ -46,6 +46,7 @@ FCM_KLOG_FASTRPC_ERRORS=warn
 FCM_PIDS=""
 FCM_RESULT_DIR=""
 FCM_TARGETS=""
+FCM_CONC_PLAN=""
 FCM_PARSE_ERROR=""
 
 # Globals consumed by lib_fastrpc.sh helpers.
@@ -664,18 +665,111 @@ fcm_bin_pids() {
 
 # fcm_run_concurrency
 # FCM_WORKERS clients per target, all targets at the same time, same group.
+# fcm_dsp_session_capacity DOMAIN
+# Print the FastRPC session capacity of DOMAIN described by the device tree:
+# the enabled compute-cb nodes below the fastrpc node whose "label" is the
+# domain. The kernel driver makes one session per compute-cb device
+# (fastrpc_cb_probe), gives every open of the domain device one of them and
+# refuses the next open with "No session available" (-EBUSY). DT root:
+# FCM_DT_ROOT, else the runtime device tree. Returns 1, printing nothing, when
+# no enabled compute-cb of the domain is described.
+fcm_dsp_session_capacity() {
+    fdc_label=$(domain_to_endpoint_label "$1")
+    fdc_root=${FCM_DT_ROOT:-}
+    if [ -z "$fdc_root" ]; then
+        for fdc_r in /proc/device-tree /sys/firmware/devicetree/base; do
+            if [ -d "$fdc_r" ]; then
+                fdc_root=$fdc_r
+                break
+            fi
+        done
+    fi
+    if [ -z "$fdc_label" ] || [ ! -d "$fdc_root" ]; then
+        return 1
+    fi
+    # The trailing slash makes find descend into a /proc/device-tree symlink.
+    fdc_cap=$(find "${fdc_root%/}/" -type d -name 'compute-cb*' 2>/dev/null |
+        while IFS= read -r fdc_cb; do
+            fdc_parent=${fdc_cb%/*}
+            [ -r "$fdc_parent/label" ] || continue
+            [ "$(tr -d '\000' <"$fdc_parent/label" 2>/dev/null)" = "$fdc_label" ] || continue
+            fdc_ok=1
+            for fdc_n in "$fdc_cb" "$fdc_parent"; do
+                if [ -r "$fdc_n/status" ]; then
+                    case "$(tr -d '\000' <"$fdc_n/status" 2>/dev/null)" in
+                        okay|ok) ;;
+                        *) fdc_ok=0 ;;
+                    esac
+                fi
+            done
+            [ "$fdc_ok" -eq 1 ] || continue
+            printf '1\n'
+        done | awk '{ s += $1 } END { print s + 0 }')
+    if [ "${fdc_cap:-0}" -lt 1 ]; then
+        return 1
+    fi
+    printf '%s\n' "$fdc_cap"
+}
+
+# fcm_conc_plan
+# Set FCM_CONC_PLAN to "domain:pd:clients" words: FCM_WORKERS clients per
+# target, lowered per DSP so that the clients started at once on one DSP fit
+# its session capacity (fcm_dsp_session_capacity). A starting libadsprpc client
+# can hold two sessions of its DSP, its own and the temporary one of the
+# capability query (quic/fastrpc src/fastrpc_cap.c), so a DSP runs at most half
+# its capacity in clients, at least one. Beyond that the kernel refuses the
+# open and the client fails with 0x72 (AEE_ECONNREFUSED): over-subscription is
+# not what this suite verifies. A target left with no client is logged; its
+# calls stay covered one at a time by the functional suites.
+fcm_conc_plan() {
+    FCM_CONC_PLAN=""
+    fcq_doms=""
+    for fcq_t in $FCM_TARGETS; do
+        fcq_doms=$(append_unique "$fcq_doms" "${fcq_t%%:*}")
+    done
+    for fcq_d in $fcq_doms; do
+        fcq_npd=0
+        for fcq_t in $FCM_TARGETS; do
+            [ "${fcq_t%%:*}" != "$fcq_d" ] || fcq_npd=$((fcq_npd + 1))
+        done
+        fcq_want=$((FCM_WORKERS * fcq_npd))
+        fcq_run=$fcq_want
+        if fcq_cap=$(fcm_dsp_session_capacity "$fcq_d"); then
+            fcq_max=$((fcq_cap / 2))
+            [ "$fcq_max" -ge 1 ] || fcq_max=1
+            [ "$fcq_run" -le "$fcq_max" ] || fcq_run=$fcq_max
+            log_info "[CAP] domain=$(domain_to_name "$fcq_d") sessions=$fcq_cap (enabled compute-cb) clients requested=$fcq_want max=$fcq_max running=$fcq_run"
+        else
+            log_info "[CAP] domain=$(domain_to_name "$fcq_d") session capacity not described in the device tree, running the requested $fcq_want clients"
+        fi
+        fcq_k=0
+        for fcq_t in $FCM_TARGETS; do
+            [ "${fcq_t%%:*}" = "$fcq_d" ] || continue
+            fcq_w=$((fcq_run / fcq_npd))
+            [ "$fcq_k" -ge $((fcq_run % fcq_npd)) ] || fcq_w=$((fcq_w + 1))
+            if [ "$fcq_w" -eq 0 ]; then
+                log_info "[CAP] $(fcm_target_label "$fcq_t"): no overlapping client, the DSP session budget went to its other PD"
+            fi
+            FCM_CONC_PLAN="$FCM_CONC_PLAN $fcq_t:$fcq_w"
+            fcq_k=$((fcq_k + 1))
+        done
+    done
+}
+
 fcm_run_concurrency() {
     fcm_prepare
     fcm_select_targets
+    fcm_conc_plan
     for fcr_g in $FCM_GROUPS; do
         fcr_cdir="$FCM_RESULT_DIR/conc_$fcr_g"
         mkdir -p "$fcr_cdir" || test_result_finish FAIL "cannot create $fcr_cdir"
         fcr_cmark=$(kernel_log_mark) || fcr_cmark=0
         fcr_jobs=""
         fcr_n=0
-        for fcr_t in $FCM_TARGETS; do
+        for fcr_p in $FCM_CONC_PLAN; do
+            fcr_t=${fcr_p%:*}
             fcr_w=1
-            while [ "$fcr_w" -le "$FCM_WORKERS" ]; do
+            while [ "$fcr_w" -le "${fcr_p##*:}" ]; do
                 fcr_n=$((fcr_n + 1))
                 fcr_wdir="$fcr_cdir/w$fcr_n"
                 mkdir -p "$fcr_wdir/tmp" || test_result_finish FAIL "cannot create $fcr_wdir"
