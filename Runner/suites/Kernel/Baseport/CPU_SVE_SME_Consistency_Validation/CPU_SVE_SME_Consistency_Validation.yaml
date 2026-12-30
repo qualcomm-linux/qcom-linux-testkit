@@ -1,0 +1,28 @@
+metadata:
+  name: CPU_SVE_SME_Consistency_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Check SVE, SVE2, SME and SME2 by use (idregs-arm64 el0 and vec): the EL0 ID view, AT_HWCAP and /proc/cpuinfo agree, RDVL and RDSVL run on every online CPU exactly when the feature is present, with one vector length that PR_SVE_GET_VL/PR_SME_GET_VL repeat."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+
+params:
+  # Optional idregs-arm64 path, an installed one is used otherwise.
+  BINARY: null
+  # Optional directory of a staged idregs-arm64, used when none is installed.
+  APP_FALLBACK_DIR: null
+  TIMEOUT: "120"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/CPU_SVE_SME_Consistency_Validation
+    - rm -f CPU_SVE_SME_Consistency_Validation.res
+    - set --
+    - if [ -n "${BINARY:-}" ]; then set -- "$@" --binary "${BINARY}"; fi
+    - if [ -n "${APP_FALLBACK_DIR:-}" ]; then set -- "$@" --binary-dir "${APP_FALLBACK_DIR}"; fi
+    - ./run.sh --timeout "${TIMEOUT}" "$@" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CPU_SVE_SME_Consistency_Validation.res || true
