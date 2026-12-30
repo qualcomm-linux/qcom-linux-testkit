@@ -44,10 +44,11 @@ test_result_init "$TESTNAME" "$RES_FILE" || exit 1
 CHECK_DEPS_RECOVER=0
 
 BINARY=""
+BINARY_DIR=""
 TEE_DEVICE=""
 ROUNDS="20"
 PAGES="1 64 1024"
-MIN_RANGES="0"
+MIN_RANGES="300"
 TRANSPORT="any"
 TIMEOUT="120"
 
@@ -58,13 +59,15 @@ usage() {
 Usage: $0 [options]
 Validate repeated TEE user-memory registration, release and re-registration.
   --binary <value>  External tee-shm-reclaim executable (uses /dev/tee0), otherwise
-                    PATH discovery, then the bundled tee_shm_client.py
+                    PATH discovery, then --binary-dir, then the bundled tee_shm_client.py
+  --binary-dir <value>  Directory holding a staged tee-shm-reclaim, used when none is installed
   --device <value>  TEE device to test with the bundled client, otherwise the
                     first public /dev/teeN advertising TEE_GEN_CAP_REG_MEM
   --rounds <value>  Registration rounds per buffer, at least 2
   --pages <value>  Unique positive decimal buffer sizes in pages
-  --min-ranges <value>  Optional minimum physical ranges for the final size
-  --transport <value>  any or ffa, verified against the tested TEE device
+  --min-ranges <value>  Minimum physical ranges for the final size, 0 disables (default 300:
+                    a fragmented FF-A descriptor)
+  --transport <value>  any, ffa or optee-smc, verified against the tested TEE device
   --timeout <value>  Maximum helper runtime in seconds
 EOF
 }
@@ -88,6 +91,9 @@ parse_args() {
         case "$1" in
             --binary)
                 BINARY="$2"
+                ;;
+            --binary-dir)
+                BINARY_DIR="$2"
                 ;;
             --device)
                 TEE_DEVICE="$2"
@@ -146,10 +152,10 @@ if ! printf '%s\n' "$MIN_RANGES" | grep -Eq '^(0|[1-9][0-9]*)$' ||
     test_result_finish FAIL "--min-ranges must be a nonnegative decimal integer within the client interface"
 fi
 case "$TRANSPORT" in
-    any|ffa)
+    any|ffa|optee-smc)
         ;;
     *)
-        test_result_finish FAIL "--transport must be any or ffa"
+        test_result_finish FAIL "--transport must be any, ffa or optee-smc"
         ;;
 esac
 if ! printf '%s\n' "$PAGES" | awk '
@@ -168,6 +174,16 @@ fi
 engine=""
 binary_status=0
 BINARY=$(test_resolve_executable tee-shm-reclaim "$BINARY") || binary_status=$?
+# A copy the CI controller staged (APP_FALLBACK_DIR) comes after an installed
+# one. Its file overlay has no execute bit, which the explicit-file path adds.
+if [ "$binary_status" -eq 1 ] && [ -n "$BINARY_DIR" ]; then
+    if [ -e "$BINARY_DIR/tee-shm-reclaim" ]; then
+        binary_status=0
+        BINARY=$(test_resolve_executable tee-shm-reclaim "$BINARY_DIR/tee-shm-reclaim") || binary_status=$?
+    else
+        log_info "No staged tee-shm-reclaim in $BINARY_DIR, using the bundled client"
+    fi
+fi
 case "$binary_status" in
     0)
         engine=external
@@ -240,29 +256,40 @@ if [ ! -r "$TEE_DEVICE" ] || [ ! -w "$TEE_DEVICE" ]; then
     test_result_finish SKIP "TEE memory registration requires read/write access to $TEE_DEVICE"
 fi
 tee_class=${TEE_DEVICE##*/}
-if [ "$TRANSPORT" = ffa ]; then
+if [ "$TRANSPORT" != any ]; then
     # OP-TEE registers its TEE class devices without a parent, so the class
     # device has no device link. Require it to report OP-TEE
-    # (TEE_IMPL_ID_OPTEE=1) and the OP-TEE FF-A driver to be bound to a device
-    # on the arm_ffa bus.
-    transport_found=0
-    if [ "$(cat "/sys/class/tee/$tee_class/implementation_id" 2>/dev/null)" = 1 ]; then
-        for device in /sys/bus/arm_ffa/drivers/optee/*; do
+    # (TEE_IMPL_ID_OPTEE=1), then find which OP-TEE driver is bound: the FF-A
+    # one on the arm_ffa bus (optee_ffa_abi.c) or the SMC one on the platform
+    # bus (optee_smc_abi.c, compatible linaro,optee-tz). Both are named optee.
+    impl=$(cat "/sys/class/tee/$tee_class/implementation_id" 2>/dev/null)
+    if [ "$impl" != 1 ]; then
+        test_result_finish SKIP "The tested $TEE_DEVICE is not OP-TEE (implementation_id=${impl:-unreadable}), --transport $TRANSPORT applies to OP-TEE images only"
+    fi
+    bound=""
+    : >"$OUT_DIR/transport.log"
+    for pair in arm_ffa:ffa platform:optee-smc; do
+        bus=${pair%%:*}
+        for device in /sys/bus/"$bus"/drivers/optee/*; do
             if [ ! -L "$device" ] || [ ! -e "$device/driver" ]; then
                 continue
             fi
             subsystem=$(readlink -f "$device/subsystem" 2>/dev/null)
-            if [ "${subsystem##*/}" = arm_ffa ]; then
-                transport_found=1
-                printf 'tee=%s implementation=optee device=%s driver=%s\n' "$TEE_DEVICE" \
-                    "$(readlink -f "$device")" "$(readlink -f "$device/driver")" >"$OUT_DIR/transport.log"
-                break
-            fi
+            [ "${subsystem##*/}" = "$bus" ] || continue
+            bound="$bound ${pair#*:}"
+            printf 'tee=%s implementation=optee bus=%s device=%s driver=%s\n' "$TEE_DEVICE" "$bus" \
+                "$(readlink -f "$device")" "$(readlink -f "$device/driver")" >>"$OUT_DIR/transport.log"
         done
-    fi
-    if [ "$transport_found" -ne 1 ]; then
-        test_result_finish SKIP "The tested $TEE_DEVICE is not OP-TEE bound through FF-A, use an FF-A OP-TEE image for --transport ffa"
-    fi
+    done
+    log_file_with_label TEE-transport "$OUT_DIR/transport.log"
+    case " $bound " in
+        *" $TRANSPORT "*)
+            test_result_record PASS "OP-TEE on $TEE_DEVICE is bound over $TRANSPORT"
+            ;;
+        *)
+            test_result_finish FAIL "--transport $TRANSPORT was requested but OP-TEE on $TEE_DEVICE is bound over:${bound:- no optee driver on arm_ffa or platform}, see $OUT_DIR/transport.log"
+            ;;
+    esac
 fi
 if [ "$MIN_RANGES" -gt 0 ] && [ ! -r /proc/self/pagemap ]; then
     test_result_finish SKIP "Physical-range verification needs /proc/self/pagemap access and CAP_SYS_ADMIN"
