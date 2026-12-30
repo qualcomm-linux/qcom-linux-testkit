@@ -1,0 +1,24 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: Boot_Image_Fingerprint_Validation
+    description: "Check that the board runs the build under test, so results are never attributed to a stale image: /proc/version and uname agree on the running kernel release, the rootfs ships the module tree (modules.dep) of that exact release, and os-release identifies the rootfs. When the job gives build IDs, the kernel ID must be in /proc/version, the rootfs ID in an identity file (os-release, issue, build) and an explicit firmware ID in the SMBIOS BIOS version where the firmware publishes SMBIOS. Prints the kernel release, its source revision suffix, os-release and SMBIOS identity. Read-only, every image and distro."
+    os:
+        - linux
+    scope:
+        - functional
+    level: functional
+    area: System
+
+params:
+    FINGERPRINT: null  # build ID expected in the kernel and the rootfs, empty judges consistency only
+    KERNEL_FINGERPRINT: null  # ID expected in /proc/version, default FINGERPRINT
+    ROOTFS_FINGERPRINT: null  # ID expected in a rootfs identity file, default FINGERPRINT
+    ROOTFS_FILES: null  # space separated identity files, default /etc/os-release /usr/lib/os-release /etc/issue /etc/build /etc/version
+    FIRMWARE_FINGERPRINT: null  # ID expected in the SMBIOS BIOS version, explicit only
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/System/Boot_Image_Fingerprint_Validation
+        - ./run.sh ${FINGERPRINT:+--fingerprint "${FINGERPRINT}"} ${KERNEL_FINGERPRINT:+--kernel-fingerprint "${KERNEL_FINGERPRINT}"} ${ROOTFS_FINGERPRINT:+--rootfs-fingerprint "${ROOTFS_FINGERPRINT}"} ${ROOTFS_FILES:+--rootfs-files "${ROOTFS_FILES}"} ${FIRMWARE_FINGERPRINT:+--firmware-fingerprint "${FIRMWARE_FINGERPRINT}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Boot_Image_Fingerprint_Validation.res
