@@ -1,0 +1,20 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: Early_Memtest_Validation
+    description: "Validate the kernel's early memory test (CONFIG_MEMTEST) on a boot whose kernel command line carries memtest=N (bare memtest runs the whole 17-pattern table): the kernel must announce N tests, run N passes over the free memory in the order of its pattern table ending with the zero pattern, cover the same memory in every pass, report no bad mem addr range and publish EarlyMemtestBad 0 kB in /proc/meminfo. The suite validates the boot the job configured and never changes boot arguments: without memtest= on /proc/cmdline it SKIPs with the image setting that enables it (meta-qcom KERNEL_CMDLINE_EXTRA in the UKI command line). Run it first after that boot."
+    os:
+        - linux
+    scope:
+        - functional
+    level: functional
+    area: Kernel/Baseport
+
+params:
+    PATTERNS: null  # patterns the kernel must have run, default the memtest= value of /proc/cmdline
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Baseport/Early_Memtest_Validation
+        - ./run.sh ${PATTERNS:+--patterns "${PATTERNS}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Early_Memtest_Validation.res
