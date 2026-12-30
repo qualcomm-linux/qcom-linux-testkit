@@ -1,0 +1,32 @@
+metadata:
+  name: imsdk-voverlay-stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Stability test of qtivoverlay. Pipelines run back to back, cycling through rectangle, circle, polygon and inverse polygon masks. Every iteration must finish, keep every frame and hold its mask in the first and last frame; the live dma-buf object count must not grow steadily and the kernel log must stay free of GPU and dma-buf faults. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: stability
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - PR77206
+    - FR62398
+    - FR86479
+
+params:
+  IMSDK_VO_ITERATIONS: "100" # pipelines to run
+  IMSDK_VO_MAX_SECONDS: "900" # stop starting iterations after this time, 0 = no limit
+  IMSDK_VO_LEAK_TOLERANCE: "16" # allowed steady growth of live dma-buf objects
+  IMSDK_VO_WIDTH: "320" # frame width, multiple of 8
+  IMSDK_VO_HEIGHT: "256" # frame height, multiple of 8
+  IMSDK_VO_FRAMES: "30" # frames per pipeline
+  IMSDK_VO_TOLERANCE: "24" # largest channel difference of a checked pixel
+  IMSDK_VO_TIMEOUT: "60" # seconds per pipeline
+  IMSDK_VO_REQUIRE: "0" # 1 = FAIL instead of SKIP when qtivoverlay is not installed
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_VOverlay_Stability
+    - ./run.sh --iterations "${IMSDK_VO_ITERATIONS:-100}" --max-seconds "${IMSDK_VO_MAX_SECONDS:-900}" --leak-tolerance "${IMSDK_VO_LEAK_TOLERANCE:-16}" --width "${IMSDK_VO_WIDTH:-320}" --height "${IMSDK_VO_HEIGHT:-256}" --frames "${IMSDK_VO_FRAMES:-30}" --tolerance "${IMSDK_VO_TOLERANCE:-24}" --timeout "${IMSDK_VO_TIMEOUT:-60}" --require "${IMSDK_VO_REQUIRE:-0}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_VOverlay_Stability.res || true
