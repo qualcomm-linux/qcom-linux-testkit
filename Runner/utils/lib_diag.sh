@@ -1143,6 +1143,13 @@ diag_start_mdlog_session() {
 
     mkdir -p "$diag_sms_output_root" || return 1
     chmod 0777 "$diag_sms_output_root" 2>/dev/null || return 1
+    # diag_mdlog drops privileges before it opens the output directory, so the
+    # parent must be searchable by others: a mktemp -d run directory is mode
+    # 0700 and diag_mdlog then fails with errno 13. Add search permission only;
+    # a parent this user does not own (for example /tmp) is left as it is.
+    diag_sms_parent=$(dirname "$diag_sms_output_root")
+    chmod a+x "$diag_sms_parent" 2>/dev/null ||
+        log_warn "Could not add search permission to $diag_sms_parent; diag_mdlog may fail to open $diag_sms_output_root (errno 13)"
     : >"$diag_sms_log_file" || return 1
 
     set -- "$DIAG_MDLOG_PATH" \
