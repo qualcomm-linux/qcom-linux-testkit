@@ -1,0 +1,31 @@
+metadata:
+  name: imsdk-metamux-detection-roundtrip-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional test of qtimetamux and qtimlmetaextractor. qtimetamux in async mode attaches one line of serialized detection boxes per frame to 640x480 RGBA and 1920x1080 NV12 video, and qtimlmetaextractor serializes them again. Every frame must give back its own boxes (label, including a dotted one, id, confidence, colour, and the rectangle scaled to pixels, clamped to the frame and back) with the frame timestamp, and the frames after the metadata stream ended must carry none. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - PR78224
+    - FR99456
+    - FR100376
+    - PR77198
+    - FR76291
+    - FR107029
+
+params:
+  IMSDK_MM_META: null # optional per-frame LABEL:ID:CONFIDENCE:0xRRGGBBAA:X,Y,W,H boxes, null runs the default frames
+  IMSDK_MM_CASES: "640x480:RGBA 1920x1080:NV12" # WIDTHxHEIGHT:FORMAT video cases
+  IMSDK_MM_EXTRA_FRAMES: "2" # frames after the metadata stream ended
+  IMSDK_MM_TIMEOUT: "60" # seconds per pipeline
+  IMSDK_MM_REQUIRE: "0" # 1 = FAIL instead of SKIP when the elements are not installed
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_MetaMux_Detection_Roundtrip_Validation
+    - ./run.sh ${IMSDK_MM_META:+--meta "$IMSDK_MM_META"} --cases "${IMSDK_MM_CASES:-640x480:RGBA 1920x1080:NV12}" --extra-frames "${IMSDK_MM_EXTRA_FRAMES:-2}" --timeout "${IMSDK_MM_TIMEOUT:-60}" --require "${IMSDK_MM_REQUIRE:-0}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_MetaMux_Detection_Roundtrip_Validation.res || true
