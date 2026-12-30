@@ -509,8 +509,19 @@ else
 fi
 [ -z "$no_overlap" ] || log_warn "$no_overlap"
 
-if grep -q '^PENDING ' "$OUT_DIR/calls.txt"; then
-    test_result_record FAIL "SCM call(s) were issued but never completed: $(awk '/^PENDING / && n < 3 { printf "%s%s", sep, $0; sep = "; "; n++ }' "$OUT_DIR/calls.txt"), see calls.txt"
+# A call left in flight is judged only when this test drove it: the
+# download_mode calls (owner 2, $expected) and the reader's calls. Another
+# kernel client (remoteproc PAS, interconnect, ...) can be mid-call when the
+# trace stops, and its pending call says nothing about these calls.
+own_pending=$(awk -v fns=" $expected " -v o="$reader_owner" '
+    $1 == "PENDING" && (($3 == 2 && index(fns, " " $4 " ")) || (o != "" && $3 == o && (o != 50 || $4 ~ /^06:/)))' "$OUT_DIR/calls.txt")
+other_pending=$(awk -v fns=" $expected " -v o="$reader_owner" '
+    $1 == "PENDING" && !(($3 == 2 && index(fns, " " $4 " ")) || (o != "" && $3 == o && (o != 50 || $4 ~ /^06:/)))' "$OUT_DIR/calls.txt")
+if [ -n "$other_pending" ]; then
+    log_info "SCM call(s) of other kernel clients were still in flight when the trace stopped, not issued by this test: $(printf '%s\n' "$other_pending" | awk 'n < 3 { printf "%s%s", sep, $0; sep = "; "; n++ }')"
+fi
+if [ -n "$own_pending" ]; then
+    test_result_record FAIL "SCM call(s) issued by this test never completed: $(printf '%s\n' "$own_pending" | awk 'n < 3 { printf "%s%s", sep, $0; sep = "; "; n++ }'), see calls.txt"
 fi
 if grep -q '^UNRESUMED ' "$OUT_DIR/calls.txt"; then
     test_result_record FAIL "SCM call(s) slept on the waitqueue and were never resumed: $(awk '/^UNRESUMED / && n < 3 { printf "%s%s", sep, $0; sep = "; "; n++ }' "$OUT_DIR/calls.txt")"

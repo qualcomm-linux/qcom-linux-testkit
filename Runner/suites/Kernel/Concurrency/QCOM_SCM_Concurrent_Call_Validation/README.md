@@ -83,7 +83,11 @@ FAIL is reported when:
 - any download mode call returned a non-zero kernel or firmware status, a
   QSEECOM call a non-zero kernel status, or a QTEE call a non-zero kernel or
   QTEE status;
-- a request never completed or a waitqueue sleep was never resumed;
+- a request the test drove (a download mode call, or a call of the
+  concurrent QSEECOM or QTEE reader) never completed, or a waitqueue sleep
+  was never resumed. Calls of other kernel clients that are still in flight
+  when the trace stops (for example a remoteproc PAS call, owner 2 svc:cmd
+  02:05) are printed with their function but do not fail the test;
 - the calls came from a single CPU although several workers were pinned;
 - the kernel logged an SCM error, or a fault, lockup, RCU stall or hung task
   whose header or call trace is in the SCM, QSEECOM, uefisecapp or QTEE
