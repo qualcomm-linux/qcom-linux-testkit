@@ -100,6 +100,13 @@ vrf_input() {
 vrf_write_cfg() {
     vw_codec=AVC
     if [ "$2" = hevc ]; then vw_codec=HEVC; fi
+    # Level 5.0 covers every size up to 1920x1080 at 30 fps (H.264 needs 4.0,
+    # HEVC 4.1) and is within the encoder level menu of every supported SoC;
+    # the qcm6490 encoder offers H.264 and HEVC levels only up to 5.0, so a
+    # fixed 5.1 is refused there (-ERANGE from the control core). Only
+    # frames above 1920x1088 luma samples (3840x2160) need 5.1.
+    vw_level=5.0
+    if [ $(($4 * $5)) -gt 2228224 ]; then vw_level=5.1; fi
     {
         printf '{\n  "ExecutionMode": "Sequential",\n  "TestCases": [{\n'
         printf '    "Name": "Rotate flip %s",\n    "TestConfigs": {\n' "$vw_codec"
@@ -112,7 +119,7 @@ vrf_write_cfg() {
         printf '      "OperatingRate": 30,\n      "FrameRate": 30,\n'
         printf '      "StaticControls": [\n'
         printf '                    {"Id": "Profile", "Vtype": "String", "Value": "%s"},\n' "$3"
-        printf '                    {"Id": "Level", "Vtype": "String", "Value": "5.1"},\n'
+        printf '                    {"Id": "Level", "Vtype": "String", "Value": "%s"},\n' "$vw_level"
         printf '                    {"Id": "FrameRC", "Vtype": "Int", "Value": 1},\n'
         printf '                    {"Id": "BitRate", "Vtype": "Int", "Value": 20000000},\n'
         printf '                    {"Id": "BitRateMode", "Vtype": "String", "Value": "CBR"},\n'
@@ -256,7 +263,10 @@ vrf_case() {
         log_info "[APP-ERRORS-$vc_tag] skipped $vc_scan absent-node scan lines (Failed to open video device ... No such file or directory)"
         log_file_with_label "APP-ERRORS-$vc_tag" "$OUT_DIR/$vc_tag.errors" 20
         log_file_tail_with_label "ENC-$vc_tag" "$OUT_DIR/$vc_tag.log" 30
-        vrf_verdict "$vc_tag" FAIL "encode failed (rotate=$vc_rot hflip=$vc_hf vflip=$vc_vf ${vc_w}x${vc_h} $vc_codec) on $VRF_NODE, see $OUT_DIR/$vc_tag.log" "$vc_cs"
+        # The tool ORs its setup return codes and still encodes, so a refused
+        # control or parameter is only named by its own line.
+        vc_setup=$(grep -m 1 -E 'setCo[n]?trol failed|setParm failed' "$OUT_DIR/$vc_tag.log" 2>/dev/null | tr '|' '/') || vc_setup=""
+        vrf_verdict "$vc_tag" FAIL "encode failed (rotate=$vc_rot hflip=$vc_hf vflip=$vc_vf ${vc_w}x${vc_h} $vc_codec)${vc_setup:+, tool setup: $vc_setup} on $VRF_NODE, see $OUT_DIR/$vc_tag.log" "$vc_cs"
         return 1
     fi
     if [ ! -s "$vc_bit" ] || ! "$VRF_PY" "$VRF_CLIENT" sps "$vc_bit" "$vc_codec" >"$OUT_DIR/$vc_tag.sps" 2>&1; then
