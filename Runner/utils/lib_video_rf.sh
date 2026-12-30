@@ -9,8 +9,10 @@
 # Needs functestlib.sh and OUT_DIR, TIMEOUT, MIN_PSNR set by the suite.
 
 # iris_v4l2_test failure markers and the hardware decode come from lib_video.sh.
+# TOOLS is set by the suite's init_env; sourced on its own from the
+# repository root (host checks), the library is found next to this one.
 # shellcheck disable=SC1091
-. "$TOOLS/lib_video.sh"
+. "${TOOLS:-./Runner/utils}/lib_video.sh"
 
 VRF_CID_ROTATE=0x980922
 VRF_CID_HFLIP=0x980914
@@ -242,6 +244,10 @@ vrf_case() {
         return 3
     fi
     if [ "$vc_rc" -ne 0 ]; then
+        # The tool's first error is often far above the replayed tail.
+        grep -n -E '\[E\]|[Ee]rror|FAILED|[Ff]ailed|[Uu]nsupported|not supported|[Ii]nvalid|need ' \
+            "$OUT_DIR/$vc_tag.log" 2>/dev/null | head -n 20 >"$OUT_DIR/$vc_tag.errors" || true
+        log_file_with_label "APP-ERRORS-$vc_tag" "$OUT_DIR/$vc_tag.errors" 20
         log_file_tail_with_label "ENC-$vc_tag" "$OUT_DIR/$vc_tag.log" 30
         vrf_verdict "$vc_tag" FAIL "encode failed (rotate=$vc_rot hflip=$vc_hf vflip=$vc_vf ${vc_w}x${vc_h} $vc_codec) on $VRF_NODE, see $OUT_DIR/$vc_tag.log" "$vc_cs"
         return 1
