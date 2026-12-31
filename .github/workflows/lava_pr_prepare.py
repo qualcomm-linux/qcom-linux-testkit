@@ -134,6 +134,25 @@ STAGED_TOOL_SUITES = {
                      "Runner/suites/Virtualization/KVM/KVM_Guest_Pointer_Auth_Validation")},
     "Runner/suites/Kernel/Baseport/TEE_Memory_Reclaim_Validation": dict(
         tool="tee-shm-reclaim", override="BINARY", unset={""}, fallback_unset={""}, optional=True),
+    # The operator hosts vkcube and sysMonApp as standalone ARM64 tools. The
+    # runners prefer the path the job names, then the staged copy, then the
+    # image. override may name several parameters, any of them set keeps the
+    # job's own path.
+    **{suite: dict(tool="vkcube", override="BINARY", unset={""}, fallback_unset={""}, optional=True)
+       for suite in ("Runner/suites/Multimedia/Graphics/Vulkan_Vkcube_Validation",
+                     "Runner/suites/Multimedia/Graphics/Vulkan_Vkcube_Stability",
+                     "Runner/suites/Multimedia/Graphics/Vulkan_Vkcube_KPI")},
+    **{suite: dict(tool="sysMonApp", override=("SYSMON_BIN", "SYSMON_DIR"), unset={""}, fallback_unset={""},
+                   optional=True)
+       for suite in ("Runner/suites/Multimedia/SysMonApp_Stress_Smoke",
+                     "Runner/suites/Multimedia/SysMonApp_Stress_Validation",
+                     "Runner/suites/Multimedia/SysMonApp_Stress_HVX_Validation",
+                     "Runner/suites/Multimedia/SysMonApp_Stress_HMX_Validation",
+                     "Runner/suites/Multimedia/SysMonApp_Stress_VTCM_Validation",
+                     "Runner/suites/Multimedia/SysMonApp_Stress_Negative_Validation",
+                     "Runner/suites/Multimedia/SysMonApp_Stress_Concurrency",
+                     "Runner/suites/Multimedia/SysMonApp_Stress_Stability",
+                     "Runner/suites/Multimedia/SysMonApp_Stress_KPI")},
 }
 STAGED_TOOLS = tuple(sorted({use["tool"] for use in (*STAGED_TOOL_SUITES.values(), VIDEO_TOOL_USE)}))
 # A media_urls entry named after a staged tool is one standalone ARM64 ELF.
@@ -141,6 +160,39 @@ STAGED_TOOLS = tuple(sorted({use["tool"] for use in (*STAGED_TOOL_SUITES.values(
 # file in this directory. Requests saved without such an entry keep using the
 # bundle, so their reruns stage the same binary.
 STANDALONE_TOOLS_DIR = "/home/testkit-media/tools/Kernel"
+# Operator-built payload trees that no image ships, each hosted as one
+# <name>.tar.gz media_urls entry whose members all sit below the top directory
+# <name>/. LAVA extracts the archive once to PAYLOAD_ARCHIVES_DIR/<name>, and
+# each consumer that leaves its own path parameters unset receives the
+# extracted top directory as APP_FALLBACK_DIR. Like the optional staged tools,
+# a consumer is staged only when its YAML declares or consumes APP_FALLBACK_DIR.
+PAYLOAD_ARCHIVES_DIR = "/home/testkit-media"
+PAYLOAD_ARCHIVE_SUITES = {
+    **{suite: dict(archive="vk-gl-cts", override=("CTS_BINARY", "CTS_DIR"))
+       for suite in ("Runner/suites/Multimedia/Graphics/Khronos_CTS_Mustpass",
+                     "Runner/suites/Multimedia/Graphics/Khronos_CTS_Mustpass_Stability",
+                     "Runner/suites/Multimedia/Graphics/Khronos_CTS_Mustpass_KPI")},
+    **{suite: dict(archive="vulkan-examples", override=("EXAMPLES_DIR",))
+       for suite in ("Runner/suites/Multimedia/Graphics/Vulkan_Sample_Benchmark_Functional_Validation",
+                     "Runner/suites/Multimedia/Graphics/Vulkan_Sample_Benchmark_Stability",
+                     "Runner/suites/Multimedia/Graphics/Vulkan_Sample_Benchmark_KPI")},
+    **{suite: dict(archive="hexagon-sdk-examples", override=("SDK_EXAMPLES_DIR",))
+       for suite in ("Runner/suites/Multimedia/Hexagon_SDK_Example_Validation",
+                     "Runner/suites/Multimedia/Hexagon_SDK_Example_Concurrency",
+                     "Runner/suites/Multimedia/Hexagon_SDK_Example_Stability",
+                     "Runner/suites/Multimedia/Hexagon_SDK_Example_KPI",
+                     "Runner/suites/Multimedia/Hexagon_SDK_QPrintf_Validation",
+                     "Runner/suites/Multimedia/Hexagon_SDK_QPrintf_Concurrency",
+                     "Runner/suites/Multimedia/Hexagon_SDK_QPrintf_Stability",
+                     "Runner/suites/Multimedia/Hexagon_SDK_Profiling_Validation",
+                     "Runner/suites/Multimedia/Hexagon_SDK_Profiling_Stability",
+                     "Runner/suites/Multimedia/Hexagon_SDK_Profiling_KPI")},
+    **{suite: dict(archive="fastrpc-cpz", override=("FASTRPC_TEST_BIN", "FASTRPC_TEST_SKEL_DIR"))
+       for suite in ("Runner/suites/Multimedia/FastRPC_CPZ_Validation",
+                     "Runner/suites/Multimedia/FastRPC_CPZ_Stability",
+                     "Runner/suites/Multimedia/FastRPC_CPZ_KPI")},
+}
+PAYLOAD_ARCHIVES = tuple(sorted({use["archive"] for use in PAYLOAD_ARCHIVE_SUITES.values()}))
 IMAGE_DISTROS = {profile: profile for profile in PREMERGE_PROFILES} | {
     "meta-qcom-main": "qcom-distro",
     "meta-qcom-lts-6.18": "qcom-distro_linux-qcom-6.18",
@@ -405,6 +457,7 @@ def standalone_tool(name, url, pinned, access, dispatcher_access):
 def media_asset(name, urls, saved, cache, access, dispatcher_access):
     """Inspect each required bundle once, pin its content and retain only metadata."""
     if name not in cache:
+        url = None
         try:
             pinned = (saved or {}).get(name)
             url = pinned["url"] if pinned else urls.get(name)
@@ -430,7 +483,11 @@ def media_asset(name, urls, saved, cache, access, dispatcher_access):
                 entries_seen = {}
                 tools = defaultdict(list)
                 models = {}
-                deadline = time.monotonic() + 120
+                tops = set()
+                elves = []
+                # Payload trees such as the CTS data are larger than the media packs.
+                inspect_minutes = 5 if name in PAYLOAD_ARCHIVES else 2
+                deadline = time.monotonic() + 60 * inspect_minutes
                 with gzip.open(archive_path, "rb") as payload:
                     with tarfile.open(fileobj=payload, mode="r|") as archive:
                         for count, member in enumerate(archive, start=1):
@@ -446,7 +503,19 @@ def media_asset(name, urls, saved, cache, access, dispatcher_access):
                             entries_seen[entry] = entries_seen.get(entry, False) or member.isfile()
                             expanded += member.size
                             if count > 100000 or expanded > 16 * 1024 ** 3 or time.monotonic() > deadline:
-                                raise ValueError(f"{name} archive exceeds inspection limits (100000 entries, 16 GiB, 2 minutes)")
+                                raise ValueError(f"{name} archive exceeds inspection limits "
+                                                 f"(100000 entries, 16 GiB, {inspect_minutes} minutes)")
+                            if name in PAYLOAD_ARCHIVES:
+                                # Every member sits below the one top directory
+                                # the consumers receive as APP_FALLBACK_DIR.
+                                # A leading "./" directory entry names the root itself.
+                                if len(path.parts) > 1 or (path.parts and member.isdir()):
+                                    tops.add(path.parts[0])
+                                elif path.parts:
+                                    tops.add(f"{entry} (a file at the archive root)")
+                                if (member.isfile() and member.size >= 64 and
+                                        arm64_elf_executable(archive.extractfile(member).read(64))):
+                                    elves.append(entry)
                             if member.isfile() and member.size:
                                 files += 1
                                 if path.suffix.lower() == ".wav":
@@ -489,6 +558,16 @@ def media_asset(name, urls, saved, cache, access, dispatcher_access):
                     if "iris_v4l2_test" in metadata["tools"]:
                         # Earlier requests pinned the video tool directory under this key.
                         metadata["directory"] = metadata["tools"]["iris_v4l2_test"]
+                elif name in PAYLOAD_ARCHIVES:
+                    if tops != {name}:
+                        found = ", ".join(sorted(tops)) or "no entries"
+                        raise ValueError(f"{name} payload archive at {url} must hold every entry below one top "
+                                         f"directory {name}/, found {found}")
+                    if not elves:
+                        raise ValueError(f"{name} payload archive at {url} contains no ARM64 ELF executable")
+                    metadata["directory"] = str(PurePosixPath(PAYLOAD_ARCHIVES_DIR) / name / name)
+                    shown = ", ".join(sorted(elves)[:20]) + (f" and {len(elves) - 20} more" if len(elves) > 20 else "")
+                    print(f"Staged payload: {name} at {metadata['directory']}, ARM64 ELF: {shown}")
                 elif name == "aiml":
                     # Definitions name their graph by file name, so each name
                     # must resolve to exactly one staged path.
@@ -510,6 +589,10 @@ def media_asset(name, urls, saved, cache, access, dispatcher_access):
         except (ValueError, RuntimeError, OSError, tarfile.TarError, EOFError, zlib.error) as error:
             # Avoid retrying a bad bundle for every board or image variant.
             # Keep ArtifactUnavailable, a missing object excludes only its board.
+            if name in PAYLOAD_ARCHIVES and url and url not in str(error):
+                # stage_media fails preparation for the consumers, name the object.
+                wrapped = ArtifactUnavailable if isinstance(error, ArtifactUnavailable) else ValueError
+                error = wrapped(f"Cannot stage the {name} payload from {url}: {error}")
             cache[name] = error if isinstance(error, ArtifactUnavailable) else str(error)
     if isinstance(cache[name], ArtifactUnavailable):
         raise ArtifactUnavailable(str(cache[name]))
@@ -668,6 +751,11 @@ def staged_tool_use(suite, document):
     return use
 
 
+def override_parameters(use):
+    """Return the parameters through which a job names its own copy of a staged tool or payload."""
+    return (use["override"],) if isinstance(use["override"], str) else tuple(use["override"])
+
+
 def staged_clip_parameter(suite, document, params):
     """Return the parameter of an unlisted video suite that receives the staged clips, or ""."""
     opted = [key for key, consumed in video_opt_ins(suite, document).items()
@@ -728,8 +816,20 @@ def stage_media(job, documents, resolve, token_name, standalone_tools=()):
             if not consumed:
                 print(f"Media not staged: {definition['name']} declares {key} with the staged default "
                       f"but run.steps never passes it, pass ${{{key}}} or drop the declaration")
+        archive = PAYLOAD_ARCHIVE_SUITES.get(suite)
+        if archive:
+            declared, consumed = yaml_parameter_use(documents[definition["path"]], "APP_FALLBACK_DIR")
+            explicit = [key for key in (*override_parameters(archive), "APP_FALLBACK_DIR") if params.get(key)]
+            if explicit:
+                print(f"Media not staged: {definition['name']} names its own {archive['archive']} payload "
+                      f"through {', '.join(explicit)}")
+            elif not (declared or consumed):
+                print(f"Media not staged: {definition['name']} does not take APP_FALLBACK_DIR, "
+                      f"it needs the {archive['archive']} payload from the image or a pushed path")
+            else:
+                required.append((definition, archive["archive"], "APP_FALLBACK_DIR"))
         use = staged_tool_use(suite, documents[definition["path"]])
-        if (use and params.get(use["override"], "") in use["unset"] and
+        if (use and all(params.get(key, "") in use["unset"] for key in override_parameters(use)) and
                 params.get("APP_FALLBACK_DIR", "").rstrip("/") in use["fallback_unset"]):
             declared, consumed = yaml_parameter_use(documents[definition["path"]], "APP_FALLBACK_DIR")
             if use["optional"] and not (declared or consumed):
@@ -764,7 +864,9 @@ def stage_media(job, documents, resolve, token_name, standalone_tools=()):
         try:
             bundles[name] = resolve(name)
         except ValueError as error:
-            if name not in STAGED_TOOLS:
+            # An unhosted or unusable tool or payload fails preparation for
+            # its consumers, it is not a board-specific artifact gap.
+            if name not in STAGED_TOOLS and name not in PAYLOAD_ARCHIVES:
                 raise
             consumers = sorted({definition["path"] for definition, source, parameter in required if source == name})
             raise ValueError(f"{error}, required by {', '.join(consumers)}") from None
@@ -800,6 +902,9 @@ def stage_media(job, documents, resolve, token_name, standalone_tools=()):
             overlay.update(format="file", path=f"{STANDALONE_TOOLS_DIR}/{name}")
         elif name == "aiml":
             overlay.update(format="tar", compression="gz", path="/home/testkit-media/aiml")
+        elif name in PAYLOAD_ARCHIVES:
+            # Extracted once, every consumer of the payload shares this tree.
+            overlay.update(format="tar", compression="gz", path=f"{PAYLOAD_ARCHIVES_DIR}/{name}")
         else:
             overlay.update(format="file", path=VIDEO_CLIPS_PATH)
         overlays[key] = overlay
@@ -816,6 +921,8 @@ def stage_media(job, documents, resolve, token_name, standalone_tools=()):
                 continue
         elif name == "test_binaries" or name in STAGED_TOOLS:
             destination = bundles[name]["tools"][staged_tool(definition)]
+        elif name in PAYLOAD_ARCHIVES:
+            destination = bundles[name]["directory"]
         else:
             destination = bundles[name].get("directory", VIDEO_CLIPS_PATH)
         definition.setdefault("params", {})[parameter] = destination
