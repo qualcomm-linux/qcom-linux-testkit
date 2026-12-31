@@ -1,0 +1,36 @@
+metadata:
+  name: SysMonApp_Stress_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: |
+    Warm-up plus repeated samples per test, median/min/max of bandwidth or rate with units. Config 2/overlay build required (FastRPC/DSP).
+    No image ships sysMonApp: SYSMON_BIN (pushed to the target) or APP_FALLBACK_DIR (the CI-staged hosted sysMonApp) provides it, else PATH; SKIP naming both when absent.
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Multimedia
+  requirements:
+    - PR54672
+    - PR54674
+
+params:
+  SYSMON_BIN: null  # optional sysMonApp pushed to the target (binary or its directory), used before APP_FALLBACK_DIR and PATH
+  APP_FALLBACK_DIR: null  # directory the CI controller staged the hosted sysMonApp in
+  TIMEOUT: "300"  # bound of each sysMonApp invocation (s)
+  CMD_FMT: "{bin} stress {test}"  # command template, {bin} and {test}; adapt to the payload CLI
+  PASS_RE: ""  # ERE of a pass status line (empty: built-in)
+  FAIL_RE: ""  # ERE of a fail status line (empty: built-in)
+  KPI_RE: ""  # ERE of a bandwidth or rate (empty: built-in)
+  DOMAIN: "cdsp"  # DSP domain
+  BIN_DIR: "/usr/bin"  # directory of fastrpc_test
+  TESTS: "8 9 14 16"  # test numbers
+  WARMUP: "1"  # unmeasured runs per test
+  SAMPLES: "5"  # measured runs per test
+  GOAL_MIN: ""  # optional minimum median, same unit as the tool reports
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/SysMonApp_Stress_KPI
+    - if ./run.sh ${SYSMON_BIN:+--bin "${SYSMON_BIN}"} ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} --timeout "${TIMEOUT}" --cmd-fmt "${CMD_FMT}" ${PASS_RE:+--pass-re "${PASS_RE}"} ${FAIL_RE:+--fail-re "${FAIL_RE}"} ${KPI_RE:+--kpi-re "${KPI_RE}"} --domain "${DOMAIN}" --bin-dir "${BIN_DIR}" --tests "${TESTS}" --warmup "${WARMUP}" --samples "${SAMPLES}" ${GOAL_MIN:+--goal-min "${GOAL_MIN}"}; then $REPO_PATH/Runner/utils/send-to-lava.sh SysMonApp_Stress_KPI.res || true; else echo "[ERROR] SysMonApp_Stress_KPI aborted before writing a result, nothing published"; fi
