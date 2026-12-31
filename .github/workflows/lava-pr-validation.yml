@@ -64,7 +64,7 @@ on:
         description: Image RUN_ID or RUN_ID-ATTEMPT. Empty uses the latest completed Yocto nightly's board builds, and for a board it did not publish, the newest run from the last 14 days that did, or the latest successful native-distro nightly. Upgrade suites use FROM..TO (or ..TO, or FROM for the newest later run) as the flashed and upgrade builds. Reruns retain the images.
         type: string
       selections:
-        description: Advanced JSON suite selections for params, tags or fresh_boot. Do not repeat suites from test_names.
+        description: 'Advanced JSON suite selections for params, tags or fresh_boot. Do not repeat suites from test_names. The Pre_Suspend_Check/Resume_Check pair also takes cycles, e.g. {"Runner/suites/Kernel/Baseport/Resume_Check": {"cycles": [{"mode": "deep", "wake": "rtc"}]}}.'
         default: '{}'
         type: string
       submit:

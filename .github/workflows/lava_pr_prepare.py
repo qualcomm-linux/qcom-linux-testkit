@@ -1850,6 +1850,14 @@ def render_baseline(plans, target, context, config, native=None, distro_plans=No
     excluded_groups = context.get("native_excluded_groups", getattr(device, "EXCLUDED_TESTPLANS", []))
     if not native or native["image_distro"] != "debian":
         context["EXCLUDED_TESTS"] = getattr(device, "EXCLUDED_TESTS", [])
+    # The device template declares the suspend cycles the board completes as
+    # TESTCASE_VARIABLES SUSPEND_MODES, a mapping of wake source (rtc, or
+    # button for the lab's wake_up and wait_resume commands) to modes. That
+    # contract is proposed in lava-test-plans PR #123; None means the template
+    # declares nothing.
+    variables = getattr(device, "TESTCASE_VARIABLES", None)
+    modes = variables.get("SUSPEND_MODES") if isinstance(variables, dict) else None
+    context["suspend_modes"] = modes if isinstance(modes, dict) else None
     jobs, excluded = {}, []
     context["excluded_definitions"] = []
     for group in config["groups"]:
@@ -2139,17 +2147,397 @@ def group_for(suite):
     return next((group for prefix, group in groups.items() if prefix in suite), "pre-merge-basic")
 
 
+# A suspend/resume pair (config suspend_pairs) records the state before the
+# suspend in one suite and checks the cycle in another. Both halves validate
+# one cycle only when they and the suspend run in one job, on one boot, in the
+# order pre, suspend and wake, resume, with the same state file, mode and
+# result suffix. Run alone, the resume half can only fail on a missing state
+# file. The suspend steps follow lava-test-plans testcases/suspend-resume.yaml,
+# with the RTC wake as proposed in lava-test-plans PR #123.
+SUSPEND_MODES = ("default", "s2idle", "shallow", "deep")
+SUSPEND_WAKES = ("rtc", "button")
+SUSPEND_CYCLES_MAX = 8
+SUSPEND_FIXED_PARAMS = ("STATE_FILE", "SUSPEND_MODE")
+SUSPEND_SUFFIX_PARAM = "SUSPEND_RES_SUFFIX"
+SUSPEND_SELECTION_KEYS = {"path", "group", "params", "cycles", "tags", "minutes", "fresh_boot"}
+SUSPEND_ENTRY_MINUTES = 1
+SUSPEND_BUTTON_COMMAND_MINUTES = 2
+SUSPEND_BUTTON_INHIBIT_SECONDS = "300"
+# The prompt the meta-qcom boot also accepts (include/boot_target/boot_os_prompt.jinja2).
+SHELL_PROMPT_FALLBACK = "root@(.*):[/~]#"
+
+
+def suspend_pairs(config):
+    """Return the validated suspend_pairs declarations of the controller config."""
+    pairs = config.get("suspend_pairs", [])
+    if not isinstance(pairs, list):
+        raise ValueError("suspend_pairs must be a list")
+    for pair in pairs:
+        if (not isinstance(pair, dict) or set(pair) - {"pre", "resume", "group", "cycles", "rtc_wake_seconds", "minutes"} or
+                not all(isinstance(pair.get(key), str) and pair[key] for key in ("pre", "resume", "group")) or
+                pair["pre"] == pair["resume"]):
+            raise ValueError("suspend_pairs entries need distinct pre and resume suites and a group")
+        if pair["group"] not in config["groups"]:
+            raise ValueError(f"suspend_pairs group {pair['group']} is not a configured execution group")
+        seconds = pair.get("rtc_wake_seconds", 30)
+        minutes = pair.get("minutes", 5)
+        if any(isinstance(value, bool) or not isinstance(value, int) for value in (seconds, minutes)) or \
+                not 5 <= seconds <= 600 or not 1 <= minutes <= 120:
+            raise ValueError("suspend_pairs rtc_wake_seconds must be 5..600 and minutes 1..120")
+    return pairs
+
+
+def suspend_cycles(value, suffixed):
+    """Validate a list of suspend cycles, {mode, wake} each; return (mode, wake) tuples."""
+    if not isinstance(value, list) or not 1 <= len(value) <= SUSPEND_CYCLES_MAX:
+        raise ValueError(f"Suspend cycles must be a list of 1..{SUSPEND_CYCLES_MAX} objects")
+    cycles = []
+    for item in value:
+        if not isinstance(item, dict) or set(item) - {"mode", "wake"}:
+            raise ValueError("A suspend cycle is an object with mode and wake only")
+        mode, wake = item.get("mode", "default"), item.get("wake", "rtc")
+        if mode not in SUSPEND_MODES:
+            raise ValueError(f"Suspend cycle mode must be one of {', '.join(SUSPEND_MODES)}, got {mode!r}")
+        if wake not in SUSPEND_WAKES:
+            raise ValueError(f"Suspend cycle wake must be one of {', '.join(SUSPEND_WAKES)}, got {wake!r}")
+        cycles.append((mode, wake))
+    keys = cycles if suffixed else [mode for mode, wake in cycles]
+    if len(set(keys)) != len(keys):
+        raise ValueError("Suspend cycles repeat a " + ("mode and wake source" if suffixed else "mode") +
+                         ": each cycle must publish its own result names" +
+                         ("" if suffixed else f" (the suite YAMLs declare no {SUSPEND_SUFFIX_PARAM})"))
+    return cycles
+
+
+def expand_result_id(word, params):
+    """Expand ${NAME} and ${NAME:+WORD} like the shell does for a result name."""
+    previous = None
+    while previous != word:
+        previous = word
+        word = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", lambda match: params.get(match.group(1), ""), word)
+        word = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*):\+([^${}]*)\}",
+                      lambda match: match.group(2) if params.get(match.group(1), "") else "", word)
+    if "$" in word or not re.fullmatch(r"[A-Za-z0-9_.-]+", word):
+        raise ValueError(f"Cannot derive a result name from {previous!r}")
+    return word
+
+
+def strict_result_id(document, params, path):
+    """The result name a definition publishes through send-to-lava.sh --expected-testcase-id."""
+    for step in document["run"]["steps"]:
+        try:
+            tokens = shlex.split(step)
+        except ValueError:
+            continue
+        if "--expected-testcase-id" in tokens[:-1]:
+            return expand_result_id(tokens[tokens.index("--expected-testcase-id") + 1], params)
+    raise ValueError(f"{path}: a suspend pair definition must publish its result with "
+                     "send-to-lava.sh --expected-testcase-id")
+
+
+def suspend_state_file(value, mode, wake):
+    """A state file per cycle, beside the YAML's own default path."""
+    state = PurePosixPath(value or "/tmp/pre-suspend-state.txt")
+    return str(state.with_name(f"{state.stem}-{wake}-{mode}{state.suffix}"))
+
+
+def suspend_command(mode, wake, rtc_seconds):
+    """The background suspend of one cycle and its markers.
+
+    The suspend starts five seconds later so that the console stays usable.
+    The RTC wake uses the first RTC with a writable wake alarm and prints it.
+    The console loglevel is raised for the cycle so that "PM: suspend entry"
+    reaches it. An explicit mode puts the selected mem_sleep entry back after
+    the cycle, so that a later default cycle runs in the kernel default. The
+    markers are printed once the write to /sys/power/state returns: a failed
+    write prints its status and error, then a second marker, so that the job
+    reaches the shell whether or not the suspend entry was printed and
+    Resume_Check reports the failed cycle. The arithmetic keeps the echoed
+    command from matching the markers."""
+    parts = ["sleep 5"]
+    if mode != "default":
+        parts.append(f'grep -qw {mode} /sys/power/mem_sleep || '
+                     '{ echo "lava-suspend-unsupported-$((2 + 1)): $(cat /sys/power/mem_sleep)"; exit; }')
+        parts.append(r"old=$(sed -n 's/.*\[\([a-z0-9]*\)\].*/\1/p' /sys/power/mem_sleep)")
+    # A long flush must not eat into the RTC alarm.
+    parts.append("sync")
+    if wake == "rtc":
+        parts.append('W=; for A in /sys/class/rtc/rtc*/wakealarm; do [ -w "$A" ] && { W=$A; break; }; done')
+        parts.append(f'[ -n "$W" ] && echo 0 > $W && echo +{rtc_seconds} > $W || '
+                     '{ echo "lava-rtc-unavailable-$((2 + 1)): $(ls /sys/class/rtc)"; exit; }')
+        parts.append('echo "suspend wake alarm: $W ($(cat ${W%/wakealarm}/name)) +' + str(rtc_seconds) + ' s"')
+    parts.append("read level rest < /proc/sys/kernel/printk; echo 7 > /proc/sys/kernel/printk")
+    parts.append((f"echo {mode} > /sys/power/mem_sleep && " if mode != "default" else "") +
+                 "err=$(echo mem 2>&1 > /sys/power/state); ret=$?")
+    parts.append("echo $level > /proc/sys/kernel/printk")
+    if mode != "default":
+        parts.append('[ -n "$old" ] && echo $old > /sys/power/mem_sleep')
+    parts.append('[ $ret = 0 ] && echo "lava-resumed-$((2 + 1))" || '
+                 '{ echo "lava-suspend-failed-$((2 + 1)): status $ret $err"; echo "lava-suspend-ended-$((2 + 1))"; }')
+    return "(" + "; ".join(parts) + ") &"
+
+
+def suspend_cycle_actions(cycle, mode, wake, rtc_seconds, prompts):
+    """Return the suspend, optional button wake and resume actions of one cycle, and their minutes.
+
+    Only a controller precondition (a mode the board does not offer, no
+    settable RTC wake alarm) ends the job. A failed suspend is a result:
+    the steps record it and go on to the shell, so that Resume_Check
+    publishes the FAIL with its suspend_stats evidence and the later cycles
+    still run. The failed write prints two markers. The entry step takes the
+    first when the write fails before the suspend entry, the resume step
+    takes whichever comes next."""
+    failed = {"message": "lava-suspend-failed-3"}
+    ended = {"message": "lava-suspend-ended-3"}
+    failures = []
+    if mode != "default":
+        failures.append({"message": "lava-suspend-unsupported-3", "exception": "TestError",
+                         "error": f"{mode} not in /sys/power/mem_sleep"})
+    if wake == "rtc":
+        failures.append({"message": "lava-rtc-unavailable-3", "exception": "TestError",
+                         "error": "no settable RTC wake alarm in /sys/class/rtc"})
+    failures.append(dict(failed))
+    actions = [{"test": {"timeout": {"minutes": SUSPEND_ENTRY_MINUTES}, "interactive": [
+        {"name": f"suspend-{cycle}", "prompts": ["PM: suspend entry"],
+         "script": [{"name": f"suspend-{cycle}-entry", "command": suspend_command(mode, wake, rtc_seconds),
+                     "failures": failures, "wait_for_prompt": False}]}]}}]
+    minutes = SUSPEND_ENTRY_MINUTES
+    if wake == "button":
+        # wait_resume before wake_up lets the board finish suspending, the one
+        # after it lets the board resume before the next step.
+        for command in ("wait_resume", "wake_up", "wait_resume"):
+            actions.append({"command": {"name": command, "timeout": {"minutes": SUSPEND_BUTTON_COMMAND_MINUTES}}})
+            minutes += SUSPEND_BUTTON_COMMAND_MINUTES
+    resume_minutes = (rtc_seconds + 59) // 60 + 2 if wake == "rtc" else 2
+    # The test shell waits for the last prompts an interactive step set, so
+    # hand it the shell prompt again.
+    actions.append({"test": {"timeout": {"minutes": resume_minutes}, "interactive": [
+        {"name": f"resume-{cycle}", "prompts": ["lava-resumed-3"],
+         "script": [{"name": f"resume-{cycle}-returned", "command": None,
+                     "failures": [dict(failed), dict(ended)], "wait_for_prompt": False}]},
+        {"name": f"shell-{cycle}", "prompts": prompts,
+         "script": [{"name": f"shell-{cycle}-prompt", "command": ""}]}]}})
+    return actions, minutes + resume_minutes
+
+
+def suspend_pair_choice(pair, paths, documents, selections):
+    """Merge the selections of both halves into one pair choice, refusing any that splits them."""
+    merged, params = {}, {"pre": {}, "resume": {}}
+    for role in ("pre", "resume"):
+        suite, path = pair[role], paths[role]
+        if suite not in selections:
+            continue
+        choice = selections[suite]
+        if not isinstance(choice, dict):
+            raise ValueError(f"Selection for {suite} must be one object: the suspend pair runs both halves "
+                             "in one job, list more modes under cycles")
+        unknown = set(choice) - SUSPEND_SELECTION_KEYS
+        if unknown:
+            raise ValueError(f"Selection for {suite} cannot set {', '.join(sorted(unknown))}: "
+                             "the controller names the results of both halves of the suspend pair")
+        if choice.get("path", path) != path:
+            raise ValueError(f"Selection for {suite} must run {path}: {choice['path']} would run one half "
+                             "of the suspend pair without the other")
+        if choice.get("fresh_boot", True) is not True:
+            raise ValueError(f"{suite} is half of a suspend pair and always runs in its own fresh_boot job")
+        values = choice.get("params", {})
+        if not isinstance(values, dict) or set(values) - set(documents[path].get("params") or {}):
+            raise ValueError(f"Unknown YAML parameters for {path}")
+        if any(isinstance(value, (dict, list)) for value in values.values()):
+            raise ValueError(f"YAML parameters must be scalar values for {path}")
+        fixed = sorted(set(values) & {*SUSPEND_FIXED_PARAMS, SUSPEND_SUFFIX_PARAM})
+        if fixed:
+            raise ValueError(f"Selection for {suite} cannot set {', '.join(fixed)}: the controller sets them "
+                             "alike on both halves of each cycle, choose modes with cycles")
+        params[role] = values
+        for key in ("group", "cycles", "tags", "minutes"):
+            if key in choice:
+                if key in merged and merged[key] != choice[key]:
+                    raise ValueError(f"Selections for {pair['pre']} and {pair['resume']} disagree on {key}: "
+                                     "both halves run in one job")
+                merged[key] = choice[key]
+    if merged.get("group", pair["group"]) != pair["group"]:
+        raise ValueError(f"The suspend pair runs in {pair['group']}, not {merged['group']}")
+    tags = merged.get("tags", [])
+    if not isinstance(tags, list) or not all(isinstance(tag, str) and tag.strip() == tag and tag for tag in tags):
+        raise ValueError("tags must be a list of nonempty LAVA tag names")
+    minutes = merged.get("minutes", pair.get("minutes", 5))
+    if isinstance(minutes, bool) or not isinstance(minutes, int) or not 1 <= minutes <= 120:
+        raise ValueError("Addition timeout must be 1..120 minutes")
+    configured = "cycles" not in merged
+    cycles = merged["cycles"] if not configured else pair.get("cycles", [{"mode": "default", "wake": "rtc"}])
+    return cycles, configured, params, tags, minutes
+
+
+def suspend_offered_cycles(cycles, suspend_modes, configured, suffixed):
+    """Keep the cycles the device template offers; return (kept, [((mode, wake), reason)]).
+
+    suspend_modes is the template's SUSPEND_MODES mapping of wake source to
+    the modes a cycle completes in, or None when it declares none. A
+    configured default-mode cycle takes the first mode the template lists for
+    its wake source, then for the other one. A selected cycle runs only where
+    the template lists its wake source and mode. Without SUSPEND_MODES, which
+    no template at the pinned lava-test-plans revision declares yet, the RTC
+    cycles run unchecked and button cycles are not offered."""
+    if suspend_modes is None:
+        return ([(mode, wake) for mode, wake in cycles if wake != "button"],
+                [((mode, wake), f"button-{mode} cycle not offered: the device template declares no button wake "
+                  "(SUSPEND_MODES button entry for the lab wake_up and wait_resume commands)")
+                 for mode, wake in cycles if wake == "button"])
+    listed = {wake: [mode for mode in modes if mode in SUSPEND_MODES]
+              for wake, modes in suspend_modes.items()
+              if wake in SUSPEND_WAKES and isinstance(modes, (list, tuple))}
+    kept, dropped, keys = [], [], set()
+    for mode, wake in cycles:
+        if configured and mode == "default" and "default" not in listed.get(wake, []):
+            for candidate in (wake, *(other for other in SUSPEND_WAKES if other != wake)):
+                if listed.get(candidate):
+                    mode, wake = listed[candidate][0], candidate
+                    break
+        if not listed.get(wake):
+            dropped.append(((mode, wake), f"{wake}-{mode} cycle not offered: the device template declares no "
+                            f"{wake} wake (SUSPEND_MODES)"))
+        elif mode not in listed[wake]:
+            dropped.append(((mode, wake), f"{wake}-{mode} cycle not offered: the device template SUSPEND_MODES "
+                            f"lists {', '.join(listed[wake])} for {wake} wake"))
+        elif ((mode, wake) if suffixed else mode) not in keys:
+            # A configured cycle resolved to one already kept publishes the same results.
+            keys.add((mode, wake) if suffixed else mode)
+            kept.append((mode, wake))
+    return kept, dropped
+
+
+def suspend_pair_tests(jobs, pair, affected, documents, by_suite, selections, source_url,
+                       excluded_definitions, suspend_modes=None):
+    """Render the pair in one fresh-boot job: per cycle pre, suspend and wake, resume.
+
+    Return the manifest rows and the definitions added."""
+    paths = {}
+    for role in ("pre", "resume"):
+        suite = pair[role]
+        path = f"{suite}/{PurePosixPath(suite).name}.yaml"
+        if path not in by_suite.get(suite, []) or path not in documents:
+            raise ValueError(f"Suspend pair definition {path} is missing from the PR revision")
+        # A second YAML of either suite has no partner: it would run one half alone.
+        others = sorted((set(affected.get(suite, ())) & set(by_suite.get(suite, []))) - {path})
+        if others:
+            raise ValueError(f"{', '.join(others)} would run one half of the suspend pair without the other; "
+                             f"only {path} runs, paired with its partner in one job")
+        for parameter in SUSPEND_FIXED_PARAMS:
+            if parameter not in (documents[path].get("params") or {}):
+                raise ValueError(f"{path}: a suspend pair definition must declare the {parameter} param")
+        paths[role] = path
+    declared = [SUSPEND_SUFFIX_PARAM in (documents[paths[role]].get("params") or {}) for role in ("pre", "resume")]
+    if any(declared) and not all(declared):
+        raise ValueError(f"Both halves of the suspend pair must declare {SUSPEND_SUFFIX_PARAM}, or neither: "
+                         "their result names would differ")
+    suffixed = all(declared)
+    for role, partner in (("pre", "resume"), ("resume", "pre")):
+        if pair[role] in affected and pair[partner] not in affected:
+            print(f"{pair[role]} runs with {pair[partner]}: a suspend/resume pair runs in one job", flush=True)
+    reasons = sorted(set(affected.get(pair["pre"], ())) | set(affected.get(pair["resume"], ())))
+    requested, configured, params, tags, minutes = suspend_pair_choice(pair, paths, documents, selections)
+    cycles = suspend_cycles(requested, suffixed)
+    group = pair["group"]
+    rows = []
+
+    def excluded_row(reason):
+        rows.extend(dict(suite=pair[role], path=paths[role], group=group, reasons=reasons,
+                         disposition=f"excluded: {reason}") for role in ("pre", "resume"))
+
+    template_excluded = any(old_group == group and old["path"] in paths.values()
+                            for old_group, old in excluded_definitions)
+    if group not in jobs or template_excluded:
+        rows.extend(dict(suite=pair[role], path=paths[role], group=group, reasons=reasons,
+                         disposition="excluded by target template") for role in ("pre", "resume"))
+        return rows, []
+    cycles, dropped = suspend_offered_cycles(cycles, suspend_modes, configured, suffixed)
+    for _, reason in dropped:
+        print(f"Excluded {paths['pre']} with {paths['resume']}: {reason}", flush=True)
+        excluded_row(reason)
+    if not cycles:
+        return rows, []
+    choice = dict(pre=paths["pre"], resume=paths["resume"], cycles=cycles, params=params)
+    name = "pr-suspend-pair-" + digest(choice)[:8]
+    unique = group + "-" + name
+    if unique in jobs:
+        raise ValueError(f"Duplicate suspend pair selection: {paths['pre']}")
+    destination = deepcopy(jobs[group])
+    destination["actions"] = [action for action in destination["actions"] if "test" not in action]
+    logins = [action["boot"] for action in destination["actions"]
+              if action.get("boot", {}).get("method") == "minimal" and action["boot"].get("auto_login")]
+    if not logins:
+        raise ValueError(f"{paths['pre']}: the suspend pair needs a template login boot")
+    prompts = logins[-1].get("prompts") or []
+    prompts = [prompts] if isinstance(prompts, str) else list(prompts)
+    prompts += [SHELL_PROMPT_FALLBACK] if SHELL_PROMPT_FALLBACK not in prompts else []
+    rtc_seconds = pair.get("rtc_wake_seconds", 30)
+    added_minutes, phases = 0, {"pre": [], "resume": []}
+    state_default = effective_params({"path": paths["pre"]}, documents)["STATE_FILE"]
+    for mode, wake in cycles:
+        cycle = f"{wake}-{mode}"
+        common = dict(STATE_FILE=suspend_state_file(state_default, mode, wake), SUSPEND_MODE=mode)
+        if suffixed:
+            common[SUSPEND_SUFFIX_PARAM] = wake
+        definitions = {}
+        for role in ("pre", "resume"):
+            path = paths[role]
+            values = dict(params[role], **common)
+            if (role == "pre" and wake == "button" and "INHIBIT_POWER_KEY" in (documents[path].get("params") or {})
+                    and "INHIBIT_POWER_KEY" not in params[role]):
+                # logind powers the board off on the power key press that wakes it.
+                values["INHIBIT_POWER_KEY"] = SUSPEND_BUTTON_INHIBIT_SECONDS
+            stem = re.sub(r"[^A-Za-z0-9_-]", "-", Path(path).stem)
+            # Kernel messages after a resume must not split a result line.
+            definition = dict(path=path, params=values, name=f"{name}-{stem}-{cycle}", repository=source_url,
+                              **{"from": "url", "strip-components": 1, "lava-signal": "kmsg"})
+            definition["expected"] = [strict_result_id(documents[path], effective_params(definition, documents), path)]
+            definitions[role] = definition
+            phases[role].append(definition)
+        destination["actions"].append({"test": {"timeout": {"minutes": minutes}, "definitions": [definitions["pre"]]}})
+        actions, cycle_minutes = suspend_cycle_actions(cycle, mode, wake, rtc_seconds, prompts)
+        destination["actions"].extend(actions)
+        destination["actions"].append({"test": {"timeout": {"minutes": minutes},
+                                                "definitions": [definitions["resume"]]}})
+        added_minutes += 2 * minutes + cycle_minutes
+    destination["timeouts"]["job"]["minutes"] += added_minutes
+    if tags:
+        destination["tags"] = sorted(set(destination.get("tags", [])) | set(tags))
+    jobs[unique] = destination
+    print(f"Suspend pair {paths['pre']} + {paths['resume']}: " +
+          ", ".join(f"{wake}-{mode}" for mode, wake in cycles) + f" in {unique}", flush=True)
+    for role in ("pre", "resume"):
+        rows.append(dict(suite=pair[role], path=paths[role], group=group, params=params[role],
+                         execution_group=unique, definitions=[item["name"] for item in phases[role]],
+                         reasons=reasons, disposition="added with suspend cycle"))
+    return rows, phases["pre"] + phases["resume"]
+
+
 def append_tests(jobs, affected, documents, by_suite, selections, config, source_url, source=None,
-                 include_meta_qcom=True, excluded_definitions=(), ostree_image=False, upgrade_unavailable=None):
+                 include_meta_qcom=True, excluded_definitions=(), ostree_image=False, upgrade_unavailable=None,
+                 suspend_modes=None):
     """Append the affected suites to the board's jobs.
 
     upgrade_unavailable(path, params) names why an upgrade suite has no TO
-    build on this board, empty when it has one."""
+    build on this board, empty when it has one. suspend_modes is the board
+    template's SUSPEND_MODES mapping of wake source to suspend modes, None
+    when it declares none."""
     manifest = []
     selected = set()
     baseline = [(group, definition) for group, job in jobs.items() for definition in entries(job)]
     owners = sorted(set(by_suite) | set(affected), key=len, reverse=True)
+    paired = set()
+    for pair in suspend_pairs(config):
+        if pair["pre"] not in affected and pair["resume"] not in affected:
+            continue
+        rows, definitions = suspend_pair_tests(jobs, pair, affected, documents, by_suite, selections, source_url,
+                                               excluded_definitions, suspend_modes)
+        manifest.extend(rows)
+        selected.update(id(item) for item in definitions)
+        paired.update((pair["pre"], pair["resume"]))
     for suite, reasons in sorted(affected.items()):
+        if suite in paired:
+            continue
         candidates = by_suite.get(suite, [])
         explicit = selections.get(suite)
         if suite in selections and (not isinstance(explicit, (dict, list)) or not explicit):
@@ -2658,7 +3046,8 @@ def prepare(folder):
                                  include_meta_qcom=include_meta_qcom,
                                  excluded_definitions=context["excluded_definitions"],
                                  ostree_image=ostree_image,
-                                 upgrade_unavailable=partial(upgrade_unavailable, target, image_name))
+                                 upgrade_unavailable=partial(upgrade_unavailable, target, image_name),
+                                 suspend_modes=context.get("suspend_modes"))
         # One line per board, image variant and suite, prefixed like the template exclusions.
         for row in selection:
             if not row["disposition"].startswith("excluded: "):
