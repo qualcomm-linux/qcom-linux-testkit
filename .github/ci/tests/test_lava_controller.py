@@ -3192,5 +3192,113 @@ class UpgradeRunSelectionTests(ImageSelectionTests):
                                          "qcom-multimedia-image", before=("2026-12-26T00:00:00Z", 1))
 
 
+class UbuntuFlashInventoryTests(unittest.TestCase):
+    """The Ubuntu QDL stages follow the storage directories the producer packaged."""
+
+    LOG = "\n".join([
+        "2026-12-31T02:25:19.1Z ##[group]Flash deploy \u2014 kernel: qcom-next",
+        "2026-12-31T02:25:21.9Z [INFO] Target 0: iq-x7181-evk  (ptool: iq-x7181-evk)",
+        "2026-12-31T02:25:21.9Z [INFO] Supported storages: nvme ufs spinor",
+        "2026-12-31T02:25:28.9Z [INFO] Building iq-x7181-evk/nvme/",
+        "2026-12-31T02:25:43.8Z [INFO] Building iq-x7181-evk/ufs/",
+        "2026-12-31T02:25:44.0Z [INFO] Building iq-x7181-evk/spinor/",
+        "2026-12-31T02:25:46.7Z [INFO] Target 2: iq-9075-evk  (ptool: iq-9075-evk)",
+        "2026-12-31T02:25:46.7Z [INFO] Supported storages: ufs emmc",
+        "2026-12-31T02:25:51.8Z [INFO] Building iq-9075-evk/ufs/",
+        "2026-12-31T02:25:52.0Z [INFO] Building iq-9075-evk/emmc/",
+        "2026-12-31T02:25:52.1Z [INFO] Building iq-9075-evk/ufs/",
+        "2026-12-31T02:29:30.1Z ##[endgroup]",
+        "2026-12-31T02:29:30.1Z ##[group]Flash deploy \u2014 kernel: canonical",
+        "2026-12-31T02:29:55.0Z [INFO] Building iq-9075-evk/spinor/",
+        "2026-12-31T02:29:55.7Z [INFO] Building canonical-only-board/ufs/",
+        "2026-12-31T02:30:00.0Z ##[endgroup]",
+        "2026-12-31T02:31:00.0Z [INFO] Building late-board/ufs/",
+    ])
+    LEMANS = [{"storage": "spinor", "path": "sail_nor", "rawprogram": "rawprogram0.xml", "patch": "patch0.xml"},
+              {"storage": "ufs", "path": "", "rawprogram": "rawprogram0.xml rawprogram1.xml",
+               "patch": "patch0.xml patch1.xml"}]
+
+    def test_reads_only_the_qcom_next_flash_group(self):
+        self.assertEqual(preparation.ubuntu_flash_storages(self.LOG, "qcom-next"),
+                         {"iq-x7181-evk": ["nvme", "ufs", "spinor"], "iq-9075-evk": ["ufs", "emmc"]})
+        self.assertEqual(preparation.ubuntu_flash_storages(self.LOG, "canonical"),
+                         {"iq-9075-evk": ["spinor"], "canonical-only-board": ["ufs"]})
+        self.assertEqual(preparation.ubuntu_flash_storages("[INFO] Building iq-9075-evk/ufs/", "qcom-next"), {})
+
+    def test_drops_a_stage_without_a_packaged_directory(self):
+        with redirect_stdout(io.StringIO()) as output:
+            stages = preparation.ubuntu_qdl_stages("iq-9075-evk", self.LEMANS, ["ufs", "emmc"])
+        self.assertEqual(stages, [dict(self.LEMANS[1], path="ufs")])
+        self.assertIn("skipping the spinor QDL stage", output.getvalue())
+
+    def test_keeps_a_packaged_firmware_stage_in_order(self):
+        stages = preparation.ubuntu_qdl_stages("iq-x7181-evk", self.LEMANS, ["nvme", "ufs", "spinor"])
+        self.assertEqual([(stage["storage"], stage["path"]) for stage in stages], [("spinor", "spinor"), ("ufs", "ufs")])
+        self.assertEqual(stages[1]["rawprogram"], "rawprogram0.xml rawprogram1.xml")
+
+    def test_missing_os_storage_is_unavailable(self):
+        for storages in (["spinor"], [], ["emmc"]):
+            with self.subTest(storages=storages), self.assertRaisesRegex(ValueError, "no ufs directory for the OS flash stage"):
+                preparation.ubuntu_qdl_stages("shikra-evk", self.LEMANS, storages)
+
+    def test_saved_request_without_inventory_keeps_every_stage(self):
+        stages = preparation.ubuntu_qdl_stages("iq-9075-evk", self.LEMANS, None)
+        self.assertEqual([stage["path"] for stage in stages], ["spinor", "ufs"])
+
+    def _response(self, text):
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.iter_content = Mock(return_value=[text.encode()[:100], text.encode()[100:]])
+        return response
+
+    def test_producer_log_is_bounded_and_labelled(self):
+        gh = Mock()
+        gh.request.return_value = self._response(self.LOG)
+        self.assertEqual(preparation.producer_job_log(gh, "/repos/o/r/actions", 7, "Ubuntu"), self.LOG)
+        gh.request.assert_called_once_with("GET", "/repos/o/r/actions/jobs/7/logs", stream=True)
+        gh.request.side_effect = controller.APIError("gone", 410)
+        with self.assertRaisesRegex(ValueError, "Cannot read Ubuntu packaging evidence for job 7 .HTTP 410"):
+            preparation.producer_job_log(gh, "/repos/o/r/actions", 7, "Ubuntu")
+        gh.request.side_effect = None
+        gh.request.return_value = self._response("x" * 100)
+        with patch.object(preparation.time, "monotonic", side_effect=[0, 200, 200]), \
+                self.assertRaisesRegex(ValueError, "Ubuntu packaging inventory exceeds"):
+            preparation.producer_job_log(gh, "/repos/o/r/actions", 7, "Ubuntu")
+
+    def _ubuntu_source(self, log):
+        repository = "qualcomm-linux/qcom-distro-images"
+        run = dict(id=11, run_attempt=1, head_sha="f" * 40, status="completed", conclusion="success",
+                   event="schedule", head_branch="main", path=".github/workflows/build-distro-workflow.yml",
+                   workflow_id=5, created_at="2026-12-31T02:00:00Z", html_url="https://example/run/11",
+                   repository=dict(full_name=repository))
+        steps = [dict(name=name, conclusion="success") for name in (
+            "Build Rootfs", "Deploy image and manifest products (flat-meta path)",
+            "Generate Final Image Tarballs", "Upload Image Tarballs to S3")]
+        gh = Mock()
+        gh.get.side_effect = lambda path, **_: (dict(id=5) if path.endswith("build-distro-workflow.yml")
+                                                else dict(workflow_runs=[run]))
+        gh.pages.return_value = [dict(id=99, name="build (resolute, iot, server)", run_attempt=1,
+                                      conclusion="success", steps=steps)]
+        gh.request.return_value = self._response(log)
+        files = {"config/resolute/iot/qcom-product.conf": "Distro: ubuntu\nkernel_variants: qcom-next canonical\n",
+                 "config/resolute/iot/targets.json": json.dumps([{"name": "iq-x7181-evk"}, {"name": "iq-9075-evk"}])}
+        config = dict(native_images=dict(ubuntu=dict(repository=repository, workflow="build-distro-workflow.yml",
+                                                     bucket="bucket")))
+        with patch.object(preparation, "producer_file", side_effect=lambda _gh, _repo, _rev, path: files[path]):
+            return preparation.native_image_source(gh, config, "ubuntu", ""), gh
+
+    def test_ubuntu_build_records_the_packaged_storages(self):
+        build, gh = self._ubuntu_source(self.LOG)
+        self.assertEqual(build["storages"], {"iq-x7181-evk": ["nvme", "ufs", "spinor"], "iq-9075-evk": ["ufs", "emmc"]})
+        self.assertEqual(build["inventory_job"], 99)
+        gh.request.assert_called_once_with("GET", "/repos/qualcomm-linux/qcom-distro-images/actions/jobs/99/logs",
+                                           stream=True)
+
+    def test_ubuntu_build_without_flash_inventory_fails_closed(self):
+        with self.assertRaisesRegex(ValueError, "No qcom-next flash directories in the Ubuntu packaging log of job 99"):
+            self._ubuntu_source("2026-12-31T02:00:00Z nothing packaged")
+
+
 if __name__ == "__main__":
     unittest.main()
