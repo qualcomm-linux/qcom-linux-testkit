@@ -1,0 +1,31 @@
+metadata:
+  name: Vulkan_Sample_Benchmark_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Repeat the Vulkan example benchmark ITERATIONS times and require each run valid and the mean frame time CV within CV_MAX percent. Config 1/base or 2/overlay image; Vulkan examples tree pushed to the target (EXAMPLES_DIR) or staged by CI from the hosted vulkan-examples.tar.gz (APP_FALLBACK_DIR)."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Multimedia/Graphics
+  requirements:
+    - PR39632
+
+params:
+  # Optional Vulkan examples tree pushed to the target (bin/, assets/, shaders/).
+  EXAMPLES_DIR: null
+  # Tree staged by the CI controller from the hosted vulkan-examples.tar.gz.
+  APP_FALLBACK_DIR: null
+  SAMPLES: "bloom"
+  WARMUP: "2"
+  RUNTIME: "10"
+  RUN_TIMEOUT: ""
+  ITERATIONS: "3"
+  CV_MAX: "15"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/Vulkan_Sample_Benchmark_Stability
+    - ./run.sh ${EXAMPLES_DIR:+--examples-dir "${EXAMPLES_DIR}"} ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} ${SAMPLES:+--samples "${SAMPLES}"} ${WARMUP:+--warmup "${WARMUP}"} ${RUNTIME:+--runtime "${RUNTIME}"} ${RUN_TIMEOUT:+--timeout "${RUN_TIMEOUT}"} ${ITERATIONS:+--iterations "${ITERATIONS}"} ${CV_MAX:+--cv-max "${CV_MAX}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Vulkan_Sample_Benchmark_Stability.res || true
