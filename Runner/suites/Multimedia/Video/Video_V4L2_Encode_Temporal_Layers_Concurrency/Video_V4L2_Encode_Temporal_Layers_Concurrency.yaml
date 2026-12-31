@@ -23,7 +23,9 @@ params:
   SIZES: "1280x720"
   FRAMES: "48"
   TIMEOUT: "300"
+  # Frame rate written into the test stream, not target-dependent.
   FPS: "30"
+  # Sessions the test runs at once (2..4), a chosen load below every encoder session limit, not target-dependent.
   WORKERS: "2"
   BG_LOAD: "1"
 run:
