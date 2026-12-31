@@ -41,6 +41,8 @@ K8S_BUILD_SKIP=0
 # Pull errors that mean the registry could not be reached at all.
 # Lines about the local runtime socket (dial unix) never count.
 K8S_UNREACHABLE_RE='dial tcp|no such host|i/o timeout|network is unreachable|TLS handshake timeout|server misbehaving|Temporary failure in name resolution|no route to host'
+# Last snapshot taken by k8s_restarts_snapshot.
+K8S_RESTARTS=""
 
 # k8s_defaults
 # Set the shared option defaults. YAML params map to the same options.
@@ -908,6 +910,66 @@ k8s_component_running() {
         [ "$kcr_w" = true ] || return 1
     done
     return 0
+}
+
+# k8s_components_restarts
+# One "<component>=<restartCount ...>" token per control plane component
+# ("none" when the pod is absent, "unreadable" when kubectl fails). Compare a
+# snapshot taken before a disturbance with one taken after it: any change means
+# a component container was restarted, even if it is ready again.
+k8s_components_restarts() {
+    kcrs_out=""
+    for kcrs_c in $K8S_COMPONENTS; do
+        if kcrs_v=$(k8s_kc -n kube-system get pods -l "component=$kcrs_c" -o 'jsonpath={.items[*].status.containerStatuses[*].restartCount}' 2>/dev/null); then
+            kcrs_v=$(printf '%s\n' "$kcrs_v" | tr -s ' ' ',')
+            kcrs_out="$kcrs_out $kcrs_c=${kcrs_v:-none}"
+        else
+            kcrs_out="$kcrs_out $kcrs_c=unreadable"
+        fi
+    done
+    printf '%s\n' "${kcrs_out# }"
+}
+
+# k8s_restarts_snapshot
+# Set K8S_RESTARTS to k8s_components_restarts. Returns 1 while a component's
+# count is unreadable or its pod has no container status yet, so a caller
+# polls it with k8s_wait_for and never compares against an unknown baseline.
+k8s_restarts_snapshot() {
+    K8S_RESTARTS=$(k8s_components_restarts)
+    case " $K8S_RESTARTS" in
+        *=unreadable*|*=none*) return 1 ;;
+    esac
+    return 0
+}
+
+# k8s_restarts_changed <before> <after>
+# Print the tokens of <after> that differ from <before> (empty when unchanged).
+k8s_restarts_changed() {
+    krc_out=""
+    for krc_t in $2; do
+        case " $1 " in
+            *" $krc_t "*) ;;
+            *) krc_out="$krc_out $krc_t" ;;
+        esac
+    done
+    printf '%s\n' "${krc_out# }"
+}
+
+# k8s_components_state
+# One "<component>=<phase>/ready=<bool>/started=<bool>/restarts=<n>" token per
+# control plane component pod, for FAIL reasons and logs ("absent" when no pod
+# carries the label, "unreadable" when kubectl fails).
+k8s_components_state() {
+    kcs_out=""
+    for kcs_c in $K8S_COMPONENTS; do
+        if kcs_v=$(k8s_kc -n kube-system get pods -l "component=$kcs_c" -o 'jsonpath={range .items[*]}{.status.phase}/ready={.status.containerStatuses[0].ready}/started={.status.containerStatuses[0].started}/restarts={.status.containerStatuses[0].restartCount}{" "}{end}' 2>/dev/null); then
+            kcs_v=$(printf '%s\n' "$kcs_v" | tr -s ' ' ',' | sed 's/,$//')
+            kcs_out="$kcs_out $kcs_c=${kcs_v:-absent}"
+        else
+            kcs_out="$kcs_out $kcs_c=unreadable"
+        fi
+    done
+    printf '%s\n' "${kcs_out# }"
 }
 
 # k8s_all_components_running

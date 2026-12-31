@@ -177,15 +177,45 @@ else
 fi
 
 if command -v systemctl >/dev/null 2>&1; then
+    # The component kills above cause an API outage that can cost the
+    # scheduler or controller-manager its lease, so the plane must settle
+    # before the baseline; a restart it causes later must not be blamed on
+    # the kubelet restart.
+    kr_restarts_before=""
+    if ! k8s_wait_for "$K8S_WAIT_TIMEOUT" "control plane settled before kubelet restart" k8s_all_components_running; then
+        test_result_record FAIL "control plane not Running and ready within ${K8S_WAIT_TIMEOUT}s after the component restarts: $(k8s_components_state)"
+        k8s_diag
+    elif k8s_wait_for "$K8S_WAIT_TIMEOUT" "restart-count baseline before kubelet restart" k8s_restarts_snapshot; then
+        kr_restarts_before=$K8S_RESTARTS
+    else
+        test_result_record FAIL "control plane restart counts unreadable before the kubelet restart: $K8S_RESTARTS"
+    fi
     api_before=$(k8s_pids_of kube-apiserver)
-    log_info "cmd: systemctl restart kubelet (apiserver pids before: $api_before)"
+    log_info "cmd: systemctl restart kubelet (apiserver pids before: $api_before, restart counts: $kr_restarts_before)"
     if systemctl restart kubelet; then
         if k8s_wait_for "$K8S_WAIT_TIMEOUT" "node Ready after kubelet restart" k8s_node_ready; then
-            api_after=$(k8s_pids_of kube-apiserver)
-            if [ "$api_before" = "$api_after" ] && k8s_all_components_running && k8s_pod_is_running tk-recovered; then
-                test_result_record PASS "kubelet restart: node Ready, static pods and the workload pod untouched (apiserver pids $api_after)"
+            # Readiness is waited for, bounded like the node; a restarted
+            # component container (any restart count change) still fails.
+            components_ok=0
+            k8s_wait_for "$K8S_WAIT_TIMEOUT" "control plane components Running and ready after kubelet restart" k8s_all_components_running || components_ok=1
+            components_state=$(k8s_components_state)
+            kr_changed=""
+            kr_known=0
+            kr_restarts_after=""
+            if [ -z "$kr_restarts_before" ]; then
+                kr_changed="restart counts unknown (baseline not taken: control plane not settled or counts unreadable before the kubelet restart)"
+            elif k8s_wait_for "$K8S_WAIT_TIMEOUT" "restart counts after kubelet restart" k8s_restarts_snapshot; then
+                kr_known=1
+                kr_restarts_after=$K8S_RESTARTS
+                kr_changed=$(k8s_restarts_changed "$kr_restarts_before" "$kr_restarts_after")
             else
-                test_result_record FAIL "after kubelet restart apiserver pids '$api_before' -> '$api_after' or a component or tk-recovered is not Running"
+                kr_changed="restart counts unknown (before '$kr_restarts_before', after unreadable: '$K8S_RESTARTS')"
+            fi
+            api_after=$(k8s_pids_of kube-apiserver)
+            if [ "$api_before" = "$api_after" ] && [ "$kr_known" -eq 1 ] && [ -z "$kr_changed" ] && [ "$components_ok" -eq 0 ] && k8s_pod_is_running tk-recovered; then
+                test_result_record PASS "kubelet restart: node Ready, static pods and the workload pod untouched (apiserver pids $api_after, restart counts $kr_restarts_after)"
+            else
+                test_result_record FAIL "after kubelet restart apiserver pids '$api_before' -> '$api_after', restarted components '${kr_changed:-none}', components '$components_state' (Running and ready within ${K8S_WAIT_TIMEOUT}s: $([ "$components_ok" -eq 0 ] && echo yes || echo no)), tk-recovered phase '$(k8s_pod_phase tk-recovered)'"
                 k8s_diag
             fi
         else

@@ -148,7 +148,13 @@ if [ -z "$CC_PODS" ]; then
     [ "$CC_PODS" -le 8 ] || CC_PODS=8
 fi
 log_info "concurrency: $CC_PODS pods and $CC_READERS API readers at once (nproc=$cpus)"
-apiserver_restarts_before=$(k8s_kc -n kube-system get pods -l component=kube-apiserver -o 'jsonpath={.items[0].status.containerStatuses[0].restartCount}' 2>/dev/null)
+restarts_before=""
+if k8s_wait_for "$K8S_WAIT_TIMEOUT" "restart-count baseline before the load" k8s_restarts_snapshot; then
+    restarts_before=$K8S_RESTARTS
+    log_info "control plane restart counts before the load: $restarts_before"
+else
+    test_result_record FAIL "control plane restart counts unreadable before the load, so restarts cannot be detected: $K8S_RESTARTS"
+fi
 
 reader() {
     r=0
@@ -265,11 +271,37 @@ else
     test_result_record FAIL "$dfailed concurrent deletions failed, pods left: '$left'"
 fi
 
-apiserver_restarts_after=$(k8s_kc -n kube-system get pods -l component=kube-apiserver -o 'jsonpath={.items[0].status.containerStatuses[0].restartCount}' 2>/dev/null)
-if [ "$apiserver_restarts_before" = "$apiserver_restarts_after" ] && k8s_all_components_running; then
-    test_result_record PASS "control plane components Running, kube-apiserver restartCount unchanged ($apiserver_restarts_after)"
+# The kubelet can report a static pod ready before its startup probe has run,
+# so right after bring-up a component may drop to not ready with no restart.
+# Readiness is waited for, bounded; a restart of any component fails the check
+# even when it is ready again by the end of the wait.
+log_info "control plane after the load: $(k8s_components_state)"
+components_ok=0
+k8s_wait_for "$K8S_WAIT_TIMEOUT" "control plane components Running and ready after the load" k8s_all_components_running || components_ok=1
+ready_ms=$K8S_WAIT_MS
+components_state=$(k8s_components_state)
+restarts_changed=""
+restarts_known=0
+restarts_after="not taken (no baseline)"
+if [ -n "$restarts_before" ]; then
+    if k8s_wait_for "$K8S_WAIT_TIMEOUT" "restart counts after the load" k8s_restarts_snapshot; then
+        restarts_known=1
+        restarts_after=$K8S_RESTARTS
+        restarts_changed=$(k8s_restarts_changed "$restarts_before" "$restarts_after")
+    else
+        restarts_after="unreadable: $K8S_RESTARTS"
+    fi
+fi
+if [ -n "$restarts_changed" ]; then
+    test_result_record FAIL "component restarted during the load: $restarts_changed (before: $restarts_before); state: $components_state"
+    k8s_diag
+elif [ "$restarts_known" -eq 0 ]; then
+    test_result_record FAIL "restart counts not readable before and after the load (before: '${restarts_before:-unreadable}', after: '$restarts_after'), so restarts cannot be ruled out; state: $components_state"
+    k8s_diag
+elif [ "$components_ok" -eq 0 ]; then
+    test_result_record PASS "control plane components Running and ready ${ready_ms}ms after the load, no component restarted ($restarts_after)"
 else
-    test_result_record FAIL "kube-apiserver restartCount $apiserver_restarts_before -> $apiserver_restarts_after or a component not Running after the load"
+    test_result_record FAIL "a component not Running and ready within ${K8S_WAIT_TIMEOUT}s after the load: $components_state"
     k8s_diag
 fi
 
