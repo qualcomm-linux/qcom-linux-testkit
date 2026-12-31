@@ -1,0 +1,25 @@
+metadata:
+  name: FastCV_Simple_Deinterleave_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "CLIENTS processes each run fastcv_simple_test64 back to back for DURATION seconds. Every run must report matching deinterleave results within TIMEOUT, every client must run, the client windows must overlap, no run may be left behind and no new FastRPC kernel error may be logged. Needs the packaged fastcv_simple_test64 (CPU path of libfastcvopt): Debian and Ubuntu qcom-fastcv-utils, CentOS qcom-fastcv-binaries-utils, installed by the suite when missing; on Yocto the fastcv-apps package, which the meta-qcom-distro images do not install, so Yocto SKIPs naming the package unless --binary names a pushed copy."
+  os:
+    - linux
+  scope:
+    - functional
+  level: concurrency
+  area: Multimedia/FastCV
+  requirements:
+    - PR32669
+
+params:
+  FASTCV_BINARY: null
+  CLIENTS: "4"
+  DURATION: "10"
+  TIMEOUT: "60"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastCV/FastCV_Simple_Deinterleave_Concurrency
+    - ./run.sh ${FASTCV_BINARY:+--binary "${FASTCV_BINARY}"} --clients "${CLIENTS}" --duration "${DURATION}" --timeout "${TIMEOUT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastCV_Simple_Deinterleave_Concurrency.res
