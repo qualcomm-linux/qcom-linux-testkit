@@ -1004,8 +1004,13 @@ def cmd_concurrency(args):
     dev, rc = open_checked(args)
     if rc:
         return rc
-    ncpu = os.cpu_count() or 1
-    nthreads = args.threads if args.threads > 0 else max(2, min(ncpu, 8))
+    try:
+        ncpu = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        ncpu = os.cpu_count() or 1
+    # 0 = one thread per CPU this process may run on (the runner passes the
+    # count it detected); two is the fewest that can overlap.
+    nthreads = args.threads if args.threads > 0 else max(2, ncpu)
     size = max(args.size_kib * 1024, 4 * dev.page)
     say("INFO concurrency threads=%d loops=%d cpus=%d size=%d" % (nthreads, args.loops, ncpu, size))
 

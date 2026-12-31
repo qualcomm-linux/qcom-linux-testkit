@@ -12,7 +12,8 @@ metadata:
     - PR26260
 
 params:
-  THREADS: "0"
+  # Worker threads; null = one per online CPU, detected on the DUT by run.sh.
+  THREADS: null
   LOOPS: "200"
   SIZE_KIB: "64"
   DEVICE: "/dev/kgsl-3d0"
@@ -22,5 +23,5 @@ run:
   steps:
     - REPO_PATH=$PWD
     - cd Runner/suites/Multimedia/Graphics/KGSL_Cache_Ops_Concurrency
-    - ./run.sh --device "${DEVICE}" --timeout "${TIMEOUT}" --threads "${THREADS}" --loops "${LOOPS}" --size-kib "${SIZE_KIB}" || true
+    - ./run.sh --device "${DEVICE}" --timeout "${TIMEOUT}" ${THREADS:+--threads "${THREADS}"} --loops "${LOOPS}" --size-kib "${SIZE_KIB}" || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh KGSL_Cache_Ops_Concurrency.res || true

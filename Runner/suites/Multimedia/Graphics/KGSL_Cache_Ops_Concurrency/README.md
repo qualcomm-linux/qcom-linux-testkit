@@ -19,7 +19,7 @@ scanned with `gpu_kernel_log_faults` after the run.
 | --- | --- | --- | --- |
 | `--device` | `DEVICE` | `/dev/kgsl-3d0` | KGSL node |
 | `--timeout` | `TIMEOUT` | `900` | client runtime limit (s) |
-| `--threads` | `THREADS` | `0` | Worker threads, 0 = min(nproc,8) and at least 2 |
+| `--threads` | `THREADS` | `auto` (YAML `null`) | Worker threads. `auto` detects one per online CPU from `/sys/devices/system/cpu/online` (at least 2, the fewest that can overlap) and prints the value and its source; a number overrides it |
 | `--loops` | `LOOPS` | `200` | Loops per thread |
 | `--size-kib` | `SIZE_KIB` | `64` | Buffer size in KiB, at least 16 |
 

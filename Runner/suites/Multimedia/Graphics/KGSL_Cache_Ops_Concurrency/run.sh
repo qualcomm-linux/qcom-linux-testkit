@@ -45,7 +45,7 @@ test_result_init "$TESTNAME" "$RES_FILE" || exit 1
 DEVICE="/dev/kgsl-3d0"
 CLIENT="$TOOLS/kgsl_uapi_client.py"
 TIMEOUT="900"
-THREADS="0"
+THREADS="auto"
 LOOPS="200"
 SIZE_KIB="64"
 
@@ -58,7 +58,8 @@ Overlapping KGSL cache maintenance clients on shared and private buffers.
   --device <path>  KGSL device node (default /dev/kgsl-3d0)
   --client <path>  KGSL UAPI python client (default Runner/utils/kgsl_uapi_client.py)
   --timeout <sec>  Maximum client runtime (default 900)
-  --threads <v>  Worker threads, 0 = min(nproc,8) and at least 2 (default 0)
+  --threads <v>  Worker threads, auto = one per online CPU (/sys/devices/system/cpu/online),
+                 at least 2 (default auto)
   --loops <v>  Loops per thread (default 200)
   --size-kib <v>  Buffer size in KiB, at least 16 (default 64)
 EOF2
@@ -102,9 +103,24 @@ parse_args "$@"
 if ! printf '%s\n' "$TIMEOUT" | grep -Eq '^[1-9][0-9]{0,5}$'; then
     test_result_finish FAIL "--timeout must be a positive decimal integer"
 fi
-if ! printf '%s\n' "$THREADS" | grep -Eq '^[0-9]{1,6}$'; then
-    test_result_finish FAIL "--threads must be a non-negative decimal integer"
-fi
+# The thread count is a DUT capacity: one thread per online CPU, detected here
+# unless --threads names it. Two is the least that can overlap, not a target value.
+case "$THREADS" in
+    auto|0)
+        THREADS=$(online_cpu_count)
+        THREADS_SOURCE="detected, online CPUs (/sys/devices/system/cpu/online, else /proc/cpuinfo)"
+        if [ "$THREADS" -lt 2 ]; then
+            THREADS_SOURCE="$THREADS_SOURCE ($THREADS), raised to the overlap minimum 2"
+            THREADS=2
+        fi
+        ;;
+    *)
+        if ! printf '%s\n' "$THREADS" | grep -Eq '^[1-9][0-9]{0,5}$'; then
+            test_result_finish FAIL "--threads must be auto or a positive decimal integer, got $THREADS"
+        fi
+        THREADS_SOURCE="cli --threads"
+        ;;
+esac
 if ! printf '%s\n' "$LOOPS" | grep -Eq '^[1-9][0-9]{0,8}$'; then
     test_result_finish FAIL "--loops must be a positive decimal integer"
 fi
@@ -116,6 +132,7 @@ OUT_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") ||
     test_result_finish FAIL "Cannot create retained evidence under CWD=$PWD"
 
 log_info "Selection: device=$DEVICE client=$CLIENT timeout=${TIMEOUT}s threads=$THREADS loops=$LOOPS size_kib=$SIZE_KIB"
+log_info "[config] threads=$THREADS source=$THREADS_SOURCE"
 log_info "Environment: kernel=$(uname -r 2>/dev/null) machine=$(uname -m 2>/dev/null) cpus=$(nproc 2>/dev/null || echo unknown)"
 
 kgsl_prepare "$DEVICE" "$CLIENT"
