@@ -192,7 +192,11 @@ for codec in $CODECS; do
                     break
                 fi
                 if [ "$rc" -ne 0 ]; then
-                    vl_report_case "$tag" "$rc" "$tagb sample $n invalid measurement"
+                    if [ "$n" -lt "$WARMUP" ]; then
+                        vl_report_case "$tag" "$rc" "$tagb warm-up run $n failed"
+                    else
+                        vl_report_case "$tag" "$rc" "$tagb sample $n invalid measurement"
+                    fi
                     kpi_ok=0
                     break
                 fi

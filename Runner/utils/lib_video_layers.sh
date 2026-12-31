@@ -11,7 +11,12 @@ VL_FAULT_MODULES='iris|venus|vidc|v4l2|videobuf|vb2'
 # Codec kernel lines that name the cause of a session or core failure (msm_vidc
 # and qcom-iris: firmware SFR message, system or session error, Err_Fatal, core
 # state change and deinit, watchdog, failed property set).
-VL_CODEC_ERROR_LINES='SFR|[Ss]ystem error|sys_error|[Ss]ession error|Err_Fatal|state changed to ERROR|force deinit|core not in valid state|[Ww]atchdog|WDOG|Error in SetProperty'
+VL_CODEC_ERROR_LINES='SFR|[Ss]ystem error|sys_error|[Ss]ession error|Err_Fatal|state changed to ERROR|force deinit|core not in valid state|[Ww]atchdog|WDOG|CPU WD error|Error in SetProperty'
+# Codec kernel lines that always mean a firmware fault took the core down
+# (msm_vidc venus_hfi: watchdog interrupt, CPU WD or system error response,
+# core force deinit). vl_kernel_faults reports them as a codec fault even
+# when no oops or warning block names the codec module.
+VL_CODEC_FATAL_LINES='received watchdog interrupt|CPU WD error|system error received|force deinit core'
 
 # vl_is_uint <value> [max]: 0 when <value> is a positive integer up to [max].
 vl_is_uint() {
@@ -313,7 +318,8 @@ vl_case() (
 # fault, 1 when it does (printed), 2 when the log is unreadable.
 vl_kernel_faults() {
     vkf_status=0
-    kernel_log_window_faults "$1" "$VL_OUT/kernel-$2.log" "$VL_FAULT_MODULES" || vkf_status=$?
+    kernel_log_window_faults "$1" "$VL_OUT/kernel-$2.log" "$VL_FAULT_MODULES" \
+        "$VL_CODEC_FATAL_LINES" || vkf_status=$?
     case "$vkf_status" in
         0)
             log_file_with_label_escaped KERNEL-FAULT "$VL_OUT/kernel-$2.log.faults" 20
