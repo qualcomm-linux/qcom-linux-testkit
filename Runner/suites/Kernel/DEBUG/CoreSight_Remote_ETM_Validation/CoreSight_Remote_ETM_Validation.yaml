@@ -1,0 +1,26 @@
+metadata:
+  name: CoreSight_Remote_ETM_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of CoreSight remote ETM trace: every remote ETM (ADSP, CDSP, MPSS) is enabled into a reachable TMC sink while its processor runs and the capture must hold data for the remote trace ID, then source and sink must disable cleanly. SKIP when the remote ETM driver or node is not in the image."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/DEBUG
+  requirements:
+    - PR40252
+    - PR40253
+
+params:
+  DSP_FILTER: null
+  CAPTURE_SECS: "5"
+  ACTIVITY_CMD: null
+  BUFFER_SIZE: "0x40000"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/CoreSight_Remote_ETM_Validation
+    - ./run.sh ${DSP_FILTER:+--dsp "${DSP_FILTER}"} ${CAPTURE_SECS:+--seconds "${CAPTURE_SECS}"} ${ACTIVITY_CMD:+--activity-cmd "${ACTIVITY_CMD}"} ${BUFFER_SIZE:+--buffer-size "${BUFFER_SIZE}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CoreSight_Remote_ETM_Validation.res || true
