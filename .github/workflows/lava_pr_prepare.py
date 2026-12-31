@@ -1185,6 +1185,25 @@ def producer_run(gh, endpoint, reference):
     return run
 
 
+def producer_job_log(gh, endpoint, job_id, label):
+    """Read one producer job log, bounded in size and time, without executing producer code."""
+    payload = bytearray()
+    deadline = time.monotonic() + 120
+    try:
+        response = gh.request("GET", f"{endpoint}/jobs/{job_id}/logs", stream=True)
+    except APIError as error:
+        if error.status in {401, 403, 404, 410}:
+            raise ValueError(f"Cannot read {label} packaging evidence for job {job_id} (HTTP {error.status}). "
+                             "Check META_QCOM_READ_TOKEN/PAT Actions read access and producer log retention.") from None
+        raise
+    with response:
+        for chunk in response.iter_content(chunk_size=65536):
+            payload.extend(chunk)
+            if len(payload) > 64 * 1024 * 1024 or time.monotonic() > deadline:
+                raise ValueError(f"{label} packaging inventory exceeds its log size/time limit")
+    return payload.decode("utf-8", errors="replace")
+
+
 def debian_build_inventory(gh, build):
     """Read actual packaged boards from the successful image job in this attempt."""
     endpoint = f"/repos/{build['repository']}/actions"
@@ -1202,24 +1221,11 @@ def debian_build_inventory(gh, build):
         raise ValueError("Debian flash packaging/upload steps did not complete successfully")
     stage = steps["Stage debos artifacts for publishing"]
     # Read one bounded log, without executing producer code or downloading GBs of images.
-    payload = bytearray()
-    deadline = time.monotonic() + 120
-    try:
-        response = gh.request("GET", f"{endpoint}/jobs/{job['id']}/logs", stream=True)
-    except APIError as error:
-        if error.status in {401, 403, 404, 410}:
-            raise ValueError(f"Cannot read Debian packaging evidence for job {job['id']} (HTTP {error.status}). "
-                             "Check META_QCOM_READ_TOKEN/PAT Actions read access and producer log retention.") from None
-        raise
-    with response:
-        for chunk in response.iter_content(chunk_size=65536):
-            payload.extend(chunk)
-            if len(payload) > 64 * 1024 * 1024 or time.monotonic() > deadline:
-                raise ValueError("Debian packaging inventory exceeds its log size/time limit")
+    log = producer_job_log(gh, endpoint, job["id"], "Debian")
     bundles, files, roots, uploaded = {}, defaultdict(set), set(), set()
     destinations = {storage: " to s3://" + urlsplit(build["prefix"]).path.lstrip("/") +
                     f"{build['release']}-flash-{storage}.tar.gz" for storage in ("emmc", "ufs")}
-    for line in payload.decode("utf-8", errors="replace").splitlines():
+    for line in log.splitlines():
         timestamp, separator, message = line.partition(" ")
         if not separator:
             continue
@@ -1249,6 +1255,50 @@ def debian_build_inventory(gh, build):
     build.update(deployments=dict(deployments), inventory_job=job["id"])
     print(f"Debian image inventory {build['id']}-{build['attempt']}: {', '.join(sorted(deployments))}")
     return list(deployments)
+
+
+def ubuntu_flash_storages(log, kernel):
+    """{board: [storage, ...]} that qcom-build-utils flash/gen-flash-dirs.sh built for one kernel flavour.
+
+    The script creates <board>/<storage>/ only for storages whose qcom-ptool platform has a
+    partitions.conf, and prints "[INFO] Building <board>/<storage>/" as it does. Only the
+    "Flash deploy - kernel: <kernel>" group counts: other kernel flavours build their own package.
+    """
+    storages, inside = defaultdict(list), False
+    for line in log.splitlines():
+        message = line.partition(" ")[2] if re.match(r"\d{4}-\d\d-\d\dT", line) else line
+        group = re.fullmatch(r"##\[group\]Flash deploy \S+ kernel: ([a-z0-9-]+)", message.strip())
+        if group:
+            inside = group[1] == kernel
+            continue
+        if message.startswith(("##[group]", "##[endgroup]")):
+            inside = False
+            continue
+        built = re.fullmatch(r"\[INFO\] Building ([a-z0-9][a-z0-9-]*)/([a-z0-9]+)/", message.strip())
+        if inside and built and built[2] not in storages[built[1]]:
+            storages[built[1]].append(built[2])
+    return dict(storages)
+
+
+def ubuntu_qdl_stages(board, stages, storages):
+    """Keep the QDL stages whose storage directory the Ubuntu package ships, in order.
+
+    The meta-qcom device template can flash firmware storages (for example a SAIL NOR spinor
+    stage) that qcom-build-utils does not package for Ubuntu; qdl would fail on the missing
+    directory before boot. The last stage flashes the OS storage and must be present.
+    """
+    if storages is None:
+        # Saved requests from before the Ubuntu inventory keep every template stage.
+        return [dict(stage, path=stage["storage"]) for stage in stages]
+    kept = [dict(stage, path=stage["storage"]) for stage in stages if stage["storage"] in storages]
+    if not stages or not kept or kept[-1]["storage"] != stages[-1]["storage"]:
+        raise ValueError(f"{board}: the Ubuntu image has no {stages[-1]['storage'] if stages else 'QDL'} "
+                         f"directory for the OS flash stage (packaged: {', '.join(storages) or 'none'})")
+    for stage in stages:
+        if stage["storage"] not in storages:
+            print(f"{board}: skipping the {stage['storage']} QDL stage, the Ubuntu image packages "
+                  f"only {', '.join(storages)}")
+    return kept
 
 
 def native_image_source(gh, config, distro, override):
@@ -1316,6 +1366,11 @@ def native_image_source(gh, config, distro, override):
             raise ValueError(f"Ubuntu {build['id']}-{build['attempt']} did not publish a QDL IoT server image to its run prefix. "
                              "Select a server build with targets.json and successful flat-meta deployment/upload steps.")
         build["inventory_job"] = job["id"]
+        storages = ubuntu_flash_storages(producer_job_log(gh, endpoint, job["id"], "Ubuntu"), "qcom-next")
+        if not storages:
+            raise ValueError(f"No qcom-next flash directories in the Ubuntu packaging log of job {job['id']}. "
+                             "Check the producer's flash deploy step output.")
+        build["storages"] = storages
         product = yaml.safe_load(source(f"config/{release}/iot/qcom-product.conf"))
         if product.get("Distro") != "ubuntu" or "qcom-next" not in product.get("kernel_variants", "qcom-next").split():
             raise ValueError("Ubuntu server nightly no longer provides the qcom-next image")
@@ -1738,9 +1793,10 @@ def native_context(environment, target, context, matrix, distro_plans):
         filename = build["image_name"] + ".tar.gz"
         directory = f"{build['image_name']}/{board}"
         rootfs = f"{build['image_name']}/rootfs.img"
-        # qcom-build-utils places each storage in a sibling directory, including
-        # spinor before the OS storage. The rootfs is shared at the archive root.
-        stages = [dict(stage, path=stage["storage"]) for stage in stages]
+        # qcom-build-utils places each packaged storage in a sibling directory.
+        # The rootfs is shared at the archive root.
+        storages = build["storages"].get(board, []) if "storages" in build else None
+        stages = ubuntu_qdl_stages(board, stages, storages)
         username, hostname = "qcom", "qcom"
     else:
         if len(stages) != 1 or stages[0]["storage"] != "ufs":
