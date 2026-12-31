@@ -1,0 +1,33 @@
+metadata:
+  name: fastrpc-full-suite-stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 1/base and Config 2/overlay builds (both multimedia images ship fastrpc, fastrpc-tests and the DSP firmware). Repeats the full fastrpc_test list ITERATIONS times (or for DURATION seconds) per domain and PD; every iteration must pass with the same per-test outcomes, no leftover client process, no runner descriptor growth and a clean kernel log. Slab series is reported, MAX_SUNRECLAIM_GROWTH_KB is an optional goal."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Multimedia
+  requirements:
+    - PR54674
+
+params:
+  PD: "both" # both|signed|unsigned
+  TIMEOUT: "120" # timeout of one group (s)
+  DEADLINE: "600" # wall-clock budget of the run (s)
+  DOMAINS: "" # comma list (adsp,cdsp,cdsp1,gdsp0), empty = discovered
+  ARCH: "" # v68|v75, empty = client default
+  BIN_DIR: "/usr/bin"
+  BIN: "" # path of fastrpc_test, empty = BIN_DIR/fastrpc_test (FASTRPC_TEST_BIN)
+  SKEL_DIR: "" # DSP skeleton base (FASTRPC_TEST_SKEL_DIR)
+  URL: "" # payload tarball (FASTRPC_TEST_URL)
+  ITERATIONS: "3"
+  DURATION: "0"
+  MAX_SUNRECLAIM_GROWTH_KB: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_Full_Suite_Stability
+    - ./run.sh --pd "${PD}" --timeout "${TIMEOUT}" --deadline "${DEADLINE}" --domains "${DOMAINS}" --arch "${ARCH}" --bin-dir "${BIN_DIR}" --bin "${BIN}" --skel-dir "${SKEL_DIR}" --url "${URL}" --iterations "${ITERATIONS}" --duration "${DURATION}" --max-sunreclaim-growth-kb "${MAX_SUNRECLAIM_GROWTH_KB}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_Full_Suite_Stability.res || true
