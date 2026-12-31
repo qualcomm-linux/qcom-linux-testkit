@@ -225,6 +225,7 @@ The testcase fails when any of the following occurs:
 - `weston-simple-shm` exits before the monitor window completes for a required case
 - a required format is not supported by the compositor
 - a required format is not supported by the client binary
+- the Weston compositor that served the run exits or is restarted during it; the result line names the PIDs that exited, even when a restarted Weston answers the post-run probe
 
 ### SKIP
 The testcase is skipped when:
@@ -263,6 +264,7 @@ The testcase generates:
 - a help snapshot log
 - per-format client logs
 - summary entries in the testcase run log
+- when the compositor exits, `weston-simple-shm_weston_journal.log`, `weston-simple-shm_weston_exit_dmesg.log` and, when systemd-coredump stored a core, `weston-simple-shm_weston_coredump_<pid>.log`, with the weston.service state, the crashing thread's backtrace and DRM connector states in the run log; without a stack in the coredump record, the backtrace comes from gdb when it is installed and is kept in `weston-simple-shm_weston_gdb_bt_<pid>.log`
 
 These logs are useful for debugging:
 

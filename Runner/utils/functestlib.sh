@@ -23505,6 +23505,147 @@ kernel_log_select_lines() {
     fi
 }
 
+# coredump_log_backtrace <pid> <label> [dir] [wait-seconds]
+# Print the systemd-coredump record of a process that exited in the current
+# boot to stdout: its signal, executable, unit and storage, then the stack of
+# the crashing thread. Early-boot PIDs repeat across boots, so only the newest
+# record of <pid> in this boot is used. The stack comes from `coredumpctl info`
+# when systemd-coredump symbolizes it, else from gdb through
+# `coredumpctl debug`. The full record is kept in
+# <dir>/<label>_coredump_<pid>.log, the gdb output in
+# <dir>/<label>_gdb_bt_<pid>.log and its commands in
+# <dir>/<label>_gdb_bt_<pid>.gdb. systemd-coredump stores the record after
+# the crash, so it is awaited for up to <wait-seconds> (default 10); each
+# lookup gets the time left, at least 5 s.
+# Returns 0 when a stack was printed, otherwise 1, after logging which tool or
+# record was missing.
+coredump_log_backtrace() {
+    cdb_pid="$1"
+    cdb_tag=$(printf '%s' "${2:-process}" | tr -c 'A-Za-z0-9_.-' '_')
+    cdb_dir="${3:-$PWD}"
+    cdb_wait="${4:-10}"
+    cdb_frames=0
+    cdb_exe=""
+    cdb_boot=""
+    cdb_deadline=0
+    cdb_left=0
+
+    case "$cdb_pid" in
+        ''|*[!0-9]*)
+            log_warn "[coredump] invalid PID '$cdb_pid', no coredump looked up"
+            return 1
+            ;;
+    esac
+    case "$cdb_wait" in
+        ''|*[!0-9]*) cdb_wait=10 ;;
+    esac
+    if ! command -v coredumpctl >/dev/null 2>&1; then
+        log_warn "[coredump] coredumpctl is unavailable, no backtrace for PID $cdb_pid (kernel.core_pattern: $(cat /proc/sys/kernel/core_pattern 2>/dev/null || echo unknown))"
+        return 1
+    fi
+
+    cdb_boot=$(tr -d '-' </proc/sys/kernel/random/boot_id 2>/dev/null)
+    cdb_info="$cdb_dir/${cdb_tag}_coredump_${cdb_pid}.log"
+    cdb_deadline=$(( $(get_monotonic_seconds) + cdb_wait ))
+    while :; do
+        cdb_left=$(( cdb_deadline - $(get_monotonic_seconds) ))
+        [ "$cdb_left" -ge 5 ] || cdb_left=5
+        [ "$cdb_left" -le 30 ] || cdb_left=30
+        if run_with_timeout "$cdb_left" coredumpctl --no-pager -1 info \
+            ${cdb_boot:+"_BOOT_ID=$cdb_boot"} "$cdb_pid" >"$cdb_info" 2>&1 &&
+            grep -q '^[[:space:]]*Signal:' "$cdb_info"; then
+            break
+        fi
+        if [ "$(get_monotonic_seconds)" -ge "$cdb_deadline" ]; then
+            log_warn "[coredump] no coredump record for PID $cdb_pid in this boot after ${cdb_wait}s: $(tail -n 1 "$cdb_info" 2>/dev/null)"
+            return 1
+        fi
+        sleep 1
+    done
+
+    log_info "----- Coredump of PID $cdb_pid, full record in $cdb_info -----"
+    awk '
+        /^[[:space:]]*(PID|Signal|Command Line|Executable|Unit|Storage|Size on Disk):/ {
+            sub(/^[[:space:]]+/, ""); print "[coredump] " $0; next
+        }
+        /Stack trace of thread/ {
+            threads++
+            if (threads == 1) { stack = 1; sub(/^[[:space:]]+/, ""); print "[backtrace] " $0 }
+            else stack = 0
+            next
+        }
+        stack && /^[[:space:]]*#[0-9]+/ {
+            if (frames < 64) { sub(/^[[:space:]]+/, ""); print "[backtrace] " $0 }
+            frames++
+            next
+        }
+        stack && /^[[:space:]]*$/ { stack = 0 }
+        END {
+            if (frames > 64) print "[backtrace] ... " frames - 64 " more frames in the record"
+            if (threads > 1) print "[backtrace] " threads - 1 " other thread stack(s) in the record"
+        }
+    ' "$cdb_info" | while IFS= read -r line; do
+        log_info "$line"
+    done
+    cdb_frames=$(grep -c '^[[:space:]]*#[0-9]' "$cdb_info" 2>/dev/null) || cdb_frames=0
+    if [ "$cdb_frames" -gt 0 ]; then
+        log_info "----- End coredump -----"
+        return 0
+    fi
+
+    cdb_exe=$(sed -n 's/^[[:space:]]*Executable:[[:space:]]*//p' "$cdb_info" | head -n 1)
+    if ! command -v gdb >/dev/null 2>&1; then
+        log_warn "[backtrace] the coredump record has no stack trace (systemd-coredump without elfutils) and gdb is unavailable, run 'coredumpctl debug $cdb_pid' on the target"
+        log_info "----- End coredump -----"
+        return 1
+    fi
+    # External storage reads "(present)"; Storage=journal keeps the core in the journal.
+    if ! grep -Eq '^[[:space:]]*Storage:.*([(]present[)]|journal)' "$cdb_info"; then
+        log_warn "[backtrace] the core file of PID $cdb_pid is not stored, gdb cannot produce a stack"
+        log_info "----- End coredump -----"
+        return 1
+    fi
+
+    cdb_gdb="$cdb_dir/${cdb_tag}_gdb_bt_${cdb_pid}.log"
+    cdb_cmds="$cdb_dir/${cdb_tag}_gdb_bt_${cdb_pid}.gdb"
+    # coredumpctl re-splits -A and drops backslashes and quotes, so the gdb
+    # commands go in a file whose path needs neither.
+    case "$cdb_cmds" in
+        *[!A-Za-z0-9_./-]*)
+            log_warn "[backtrace] artifact path $cdb_cmds needs quoting, gdb was not run; run 'coredumpctl debug $cdb_pid' on the target"
+            log_info "----- End coredump -----"
+            return 1
+            ;;
+    esac
+    if ! printf '%s\n' 'set pagination off' 'echo @@BT\n' 'bt 64' 'echo @@PC\n' \
+        'info registers pc' 'echo @@ALL\n' 'thread apply all bt 16' >"$cdb_cmds" 2>/dev/null; then
+        log_warn "[backtrace] cannot write $cdb_cmds, gdb was not run"
+        log_info "----- End coredump -----"
+        return 1
+    fi
+    run_with_timeout 120 coredumpctl --no-pager -1 debug --debugger=gdb \
+        -A "-batch -nx -x $cdb_cmds" \
+        ${cdb_boot:+"_BOOT_ID=$cdb_boot"} "$cdb_pid" </dev/null >"$cdb_gdb" 2>&1
+    log_info "[backtrace] gdb stack of ${cdb_exe:-PID $cdb_pid}, full output in $cdb_gdb"
+    awk '
+        /^@@BT$/ { part = "bt"; next }
+        /^@@PC$/ { part = "pc"; next }
+        /^@@ALL$/ { exit }
+        /^Program terminated/ { print "[backtrace] " $0; next }
+        part == "bt" && /^#[0-9]+[[:space:]]/ { print "[backtrace] " $0; next }
+        part == "pc" && /^pc[[:space:]]/ { print "[backtrace] " $0 }
+    ' "$cdb_gdb" | while IFS= read -r line; do
+        log_info "$line"
+    done
+    cdb_frames=$(awk '/^@@BT$/ { on = 1; next } /^@@(PC|ALL)$/ { on = 0 } on && /^#[0-9]+[[:space:]]/ { n++ } END { print n + 0 }' "$cdb_gdb")
+    log_info "----- End coredump -----"
+    if [ "$cdb_frames" -gt 0 ]; then
+        return 0
+    fi
+    log_warn "[backtrace] gdb printed no stack frames for PID $cdb_pid: $(tail -n 1 "$cdb_gdb" 2>/dev/null)"
+    return 1
+}
+
 # kernel_dynamic_debug_control
 # Print the writable dynamic debug control file: /proc/dynamic_debug/control
 # or <debugfs>/dynamic_debug/control. Returns 1 when neither is usable.
