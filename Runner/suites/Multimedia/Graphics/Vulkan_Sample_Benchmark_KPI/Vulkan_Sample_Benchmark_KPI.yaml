@@ -1,0 +1,32 @@
+metadata:
+  name: Vulkan_Sample_Benchmark_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Measure mean fps and p99 frame time of the Vulkan example benchmark over REPEATS runs (median, min, max in a table). Optional goals MIN_FPS and MAX_P99_MS. Config 1/base or 2/overlay image; Vulkan examples tree pushed to the target (EXAMPLES_DIR) or staged by CI from the hosted vulkan-examples.tar.gz (APP_FALLBACK_DIR)."
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Multimedia/Graphics
+  requirements:
+    - PR39632
+
+params:
+  # Optional Vulkan examples tree pushed to the target (bin/, assets/, shaders/).
+  EXAMPLES_DIR: null
+  # Tree staged by the CI controller from the hosted vulkan-examples.tar.gz.
+  APP_FALLBACK_DIR: null
+  SAMPLES: "bloom"
+  WARMUP: "2"
+  RUNTIME: "10"
+  RUN_TIMEOUT: ""
+  REPEATS: "5"
+  MIN_FPS: ""
+  MAX_P99_MS: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/Vulkan_Sample_Benchmark_KPI
+    - ./run.sh ${EXAMPLES_DIR:+--examples-dir "${EXAMPLES_DIR}"} ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} ${SAMPLES:+--samples "${SAMPLES}"} ${WARMUP:+--warmup "${WARMUP}"} ${RUNTIME:+--runtime "${RUNTIME}"} ${RUN_TIMEOUT:+--timeout "${RUN_TIMEOUT}"} ${REPEATS:+--repeats "${REPEATS}"} ${MIN_FPS:+--min-fps "${MIN_FPS}"} ${MAX_P99_MS:+--max-p99-ms "${MAX_P99_MS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Vulkan_Sample_Benchmark_KPI.res || true
