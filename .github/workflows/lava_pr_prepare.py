@@ -78,6 +78,13 @@ OSTREE_WORKSPACE = "/var/lib/lava-testkit"
 # next reset, so its timeout may be skipped like the arm phase's.
 REBOOT_CYCLES_MAX = 20
 REBOOT_MODES = ("warm", "power-cycle", "crashdump")
+# Debian and CentOS native images ship an expired password. The template's
+# first login answers the forced change (lava-test-plans
+# include/boot_target/auto_login_commands.jinja2) with the current password and
+# then the new one twice, ahead of the root command, so every login after a
+# reset uses the new password (see reset_login).
+NATIVE_NEW_PASSWORD = "Testkit-validation-42"
+NATIVE_PASSWORD_CHANGE_PROMPTS = ("[Cc]urrent.*password", "[Nn]ew password", "Retype new password")
 # For a suite that declares testkit.ostree_commit (see ostree_commit_variants),
 # the controller pins the <image>-<machine>.rootfs.ostreecommit.tar.zst bundle
 # that the flashed image's producer run published for the same distro and
@@ -1925,8 +1932,8 @@ def native_context(environment, target, context, matrix, distro_plans):
                    BOOT_OS_PROMPT=[f"{username}@{hostname}", f"root@{hostname}"],
                    user_pre_boot_commands=["network_turn_on"])
     if distro in {"debian", "centos"}:
-        context["AUTO_LOGIN_NEW_PASSWORD"] = "Testkit-validation-42"
-        context["AUTO_LOGIN_PASSWORD_CHANGE_PROMPTS"] = ["[Cc]urrent.*password", "[Nn]ew password", "Retype new password"]
+        context["AUTO_LOGIN_NEW_PASSWORD"] = NATIVE_NEW_PASSWORD
+        context["AUTO_LOGIN_PASSWORD_CHANGE_PROMPTS"] = list(NATIVE_PASSWORD_CHANGE_PROMPTS)
     else:
         context["BOOT_OS_PROMPT"].append(r"password for qcom:")
 
@@ -2205,6 +2212,34 @@ def reboot_state_dir(job, name):
     return str(PurePosixPath(results).parent / "testkit-state" / name)
 
 
+def reset_login(boot):
+    """Return the login boot after a reset: the first login's, without its forced password change.
+
+    The change is done once, so a later login sends the new password and only
+    the commands that follow the change exchange, and no longer waits for its
+    prompts. A boot without the change exchange is returned unchanged.
+    """
+    boot = deepcopy(boot)
+    prompts = boot.get("prompts") or []
+    prompts = [prompts] if isinstance(prompts, str) else list(prompts)
+    login = boot["auto_login"]
+    commands = list(login.get("login_commands") or [])
+    if not any(prompt in NATIVE_PASSWORD_CHANGE_PROMPTS for prompt in prompts):
+        return boot
+    password = login.get("password")
+    if (len(commands) < 3 or commands[0] != password or commands[1] != commands[2] or
+            not commands[1] or commands[1] == password):
+        raise ValueError("the template login answers a password change, but its login commands do not start "
+                         "with the current password and the new password twice")
+    login["password"] = commands[1]
+    if commands[3:]:
+        login["login_commands"] = commands[3:]
+    else:
+        login.pop("login_commands", None)
+    boot["prompts"] = [prompt for prompt in prompts if prompt not in NATIVE_PASSWORD_CHANGE_PROMPTS]
+    return boot
+
+
 def reboot_layout(destination, definition, reboot, arm_minutes, verify_minutes, cycles=1):
     """Append the arm action, then cycles reboot and verify actions; return the definitions and added minutes."""
     mode = reboot["mode"]
@@ -2232,7 +2267,11 @@ def reboot_layout(destination, definition, reboot, arm_minutes, verify_minutes, 
               if action.get("boot", {}).get("method") == "minimal" and action["boot"].get("auto_login")]
     if not logins:
         raise ValueError(f"{definition['path']}: {mode} reboot suites need a template login boot")
-    boot = deepcopy(logins[-1])
+    # The first login already changed an expired password.
+    try:
+        boot = reset_login(logins[-1])
+    except ValueError as error:
+        raise ValueError(f"{definition['path']}: {error}") from None
     # warm: the arm phase reboots the board, LAVA waits for it to log in again.
     # power-cycle: LAVA resets the board power before waiting for the login.
     boot["reset"] = mode == "power-cycle"

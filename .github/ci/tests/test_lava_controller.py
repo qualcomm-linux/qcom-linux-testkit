@@ -10,6 +10,7 @@ import io
 from pathlib import Path, PurePosixPath
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -1396,6 +1397,28 @@ def template_jobs():
             {"name": "Baseline", "path": DEFINITION, "repository": SOURCE_URL, "from": "url"}]}}]}}
 
 
+def native_jobs(distro):
+    """A rendered native job: the template's first login as lava-test-plans renders it for the distro."""
+    user, host = {"debian": ("debian", "debian"), "centos": ("qcom", "centos"), "ubuntu": ("qcom", "qcom")}[distro]
+    prompts = [f"{user}@{host}", f"root@{host}"]
+    if distro == "ubuntu":
+        # No forced change; sudo asks for the user's password.
+        commands = ["sudo -i", user]
+        prompts.append(f"password for {user}:")
+    else:
+        new = preparation.NATIVE_NEW_PASSWORD
+        commands = [user, new, new, "sudo -i"]
+        prompts += list(preparation.NATIVE_PASSWORD_CHANGE_PROMPTS)
+    prompts.append("root@(.*):[/~]#")
+    jobs = template_jobs()
+    jobs["pre-merge-basic"]["context"] = {"lava_test_results_dir": "/home/lava-%s"}
+    jobs["pre-merge-basic"]["actions"][2] = {"boot": {
+        "method": "minimal", "prompts": prompts, "timeout": {"minutes": 15},
+        "auto_login": {"login_prompt": "login:", "username": user, "password_prompt": "Password",
+                       "password": user, "login_commands": commands}}}
+    return jobs
+
+
 def suite_documents(mode=None, params=("PHASE", "STATE_DIR")):
     document = {"metadata": {"name": "Reboot", "format": "Lava-Test Test Definition 1.0"},
                 "params": {name: None for name in params} | {"PHASE": "arm"},
@@ -1546,6 +1569,65 @@ class RebootPreparationTests(unittest.TestCase):
         fresh = next(iter(jobs.values()))
         self.assertEqual([next(iter(action)) for action in fresh["actions"]], ["deploy", "boot", "boot", "test"])
         self.assertNotIn("skip", fresh["actions"][3]["test"]["timeout"])
+
+    def test_native_login_after_a_reset_uses_the_changed_password(self):
+        new = preparation.NATIVE_NEW_PASSWORD
+        expected = {
+            # The first login changed the expired password; later logins send the new one.
+            "debian": ("debian", new, ["sudo -i"], ["debian@debian", "root@debian", "root@(.*):[/~]#"]),
+            "centos": ("qcom", new, ["sudo -i"], ["qcom@centos", "root@centos", "root@(.*):[/~]#"]),
+            # Ubuntu forces no change, so every login matches the first.
+            "ubuntu": ("qcom", "qcom", ["sudo -i", "qcom"],
+                       ["qcom@qcom", "root@qcom", "password for qcom:", "root@(.*):[/~]#"]),
+        }
+        documents = suite_documents("power-cycle", params=("PHASE", "STATE_DIR", "CYCLES"))
+        documents[REBOOT_YAML]["params"]["CYCLES"] = "2"
+        documents[REBOOT_YAML]["testkit"]["reboot"]["cycles"] = "CYCLES"
+        for distro, (user, password, commands, prompts) in expected.items():
+            for mode, document in (("warm", suite_documents("warm")), ("power-cycle", documents)):
+                with self.subTest(distro=distro, mode=mode):
+                    jobs = native_jobs(distro)
+                    first = deepcopy(jobs["pre-merge-basic"]["actions"][2]["boot"])
+                    preparation.append_tests(jobs, {REBOOT_SUITE: [f"{REBOOT_SUITE}/run.sh", REBOOT_YAML]},
+                                             document, {REBOOT_SUITE: [REBOOT_YAML]}, {}, self.config,
+                                             SOURCE_URL, include_meta_qcom=False)
+                    job = next(iter(jobs.values()))
+                    boots = [action["boot"] for action in job["actions"]
+                             if action.get("boot", {}).get("method") == "minimal"]
+                    # The first login is the template's, change exchange included.
+                    self.assertEqual(boots[0], first)
+                    self.assertEqual(len(boots), 1 + (2 if mode == "power-cycle" else 1))
+                    for boot in boots[1:]:
+                        self.assertEqual(boot["reset"], mode == "power-cycle")
+                        self.assertEqual(boot["auto_login"], {
+                            "login_prompt": "login:", "username": user, "password_prompt": "Password",
+                            "password": password, "login_commands": commands})
+                        self.assertEqual(boot["prompts"], prompts)
+                        self.assertEqual(boot["timeout"], first["timeout"])
+
+    def test_reset_login_refuses_an_unknown_change_exchange(self):
+        boot = native_jobs("debian")["pre-merge-basic"]["actions"][2]["boot"]
+        for commands in (["sudo -i"], ["debian", "a", "b", "sudo -i"], ["other", "x", "x"],
+                         ["debian", "debian", "debian"]):
+            changed = deepcopy(boot)
+            changed["auto_login"]["login_commands"] = commands
+            with self.subTest(commands=commands), self.assertRaisesRegex(ValueError, "password change"):
+                preparation.reset_login(changed)
+        # The reboot layout names the suite it was preparing.
+        jobs = native_jobs("debian")
+        jobs["pre-merge-basic"]["actions"][2]["boot"]["auto_login"]["login_commands"] = ["sudo -i"]
+        with self.assertRaisesRegex(ValueError, "^" + re.escape(REBOOT_YAML) + ": the template login"):
+            preparation.append_tests(jobs, {REBOOT_SUITE: [f"{REBOOT_SUITE}/run.sh", REBOOT_YAML]},
+                                     suite_documents("warm"), {REBOOT_SUITE: [REBOOT_YAML]}, {}, self.config,
+                                     SOURCE_URL, include_meta_qcom=False)
+        # A change exchange with nothing after it leaves no login commands.
+        bare = deepcopy(boot)
+        bare["auto_login"]["login_commands"] = bare["auto_login"]["login_commands"][:3]
+        self.assertNotIn("login_commands", preparation.reset_login(bare)["auto_login"])
+        # Yocto's template login has no change prompts and is kept as is.
+        yocto = template_jobs()["pre-merge-basic"]["actions"][2]["boot"]
+        self.assertEqual(preparation.reset_login(yocto), yocto)
+        self.assertIsNot(preparation.reset_login(yocto), yocto)
 
     def test_state_directory_follows_the_job_workspace(self):
         job = template_jobs()["pre-merge-basic"]
