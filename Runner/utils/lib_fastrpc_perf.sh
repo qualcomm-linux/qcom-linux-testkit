@@ -182,9 +182,61 @@ fpp_rproc_state() {
     printf '%s\n' "${frs_rec%%|*}"
 }
 
+# fpp_print_packages
+# Print the installed fastrpc* packages, when a package database is queryable.
+fpp_print_packages() {
+    if command -v dpkg-query >/dev/null 2>&1; then
+        dpkg-query -W 'fastrpc*' 2>/dev/null | sed 's/^/[FASTRPC-PKG] /'
+    elif command -v rpm >/dev/null 2>&1; then
+        rpm -qa 'fastrpc*' 2>/dev/null | sed 's/^/[FASTRPC-PKG] /'
+    fi
+    return 0
+}
+
+# fpp_recover_payload
+# The default test binary is missing: install the mapped "fastrpc" package set
+# (lib_pkg_provider.sh, Runner/config/pkg_command_map.conf) on a distro whose
+# image does not ship it, as CDSP/fastrpc_test does. Sets FPP_MISSING and
+# returns 0 when the binary is now usable, 1 when the recovery failed, 2 when
+# no recovery applies (image-managed OS such as Yocto, or no mapping).
+fpp_recover_payload() {
+    if ! command -v pkg_ensure_host_distro_package_set_present >/dev/null 2>&1 &&
+       [ -n "${TOOLS:-}" ] && [ -f "$TOOLS/lib_pkg_provider.sh" ]; then
+        # shellcheck disable=SC1091
+        . "$TOOLS/lib_pkg_provider.sh"
+    fi
+    if ! command -v pkg_ensure_host_distro_package_set_present >/dev/null 2>&1; then
+        FPP_MISSING="FASTRPC_TEST_BIN $FASTRPC_TEST_BIN not found or not executable, and the package provider library is unavailable"
+        return 2
+    fi
+    log_info "FASTRPC_TEST_BIN $FASTRPC_TEST_BIN is unavailable, attempting the mapped fastrpc package set recovery"
+    pkg_ensure_host_distro_package_set_present fastrpc
+    frp_rc=$?
+    fpp_print_packages
+    case "$frp_rc" in
+        0)
+            if [ -f "$FASTRPC_TEST_BIN" ] && [ -x "$FASTRPC_TEST_BIN" ]; then
+                log_info "FastRPC package set recovered, using $FASTRPC_TEST_BIN"
+                FPP_MISSING=""
+                return 0
+            fi
+            FPP_MISSING="the fastrpc package set was installed but $FASTRPC_TEST_BIN is still unavailable"
+            return 1
+            ;;
+        2)
+            FPP_MISSING="FASTRPC_TEST_BIN $FASTRPC_TEST_BIN not found or not executable, and no package recovery applies to this OS (image-managed or unmapped): the image packaging must ship fastrpc_test"
+            return 2
+            ;;
+    esac
+    FPP_MISSING="failed to recover the mapped fastrpc package set (fastrpc-support fastrpc-tests) for $FASTRPC_TEST_BIN"
+    return 1
+}
+
 # fpp_resolve_payload
 # Locate the test binary and skeleton directory. Sets FPP_BIN and FPP_BIN_DIR.
-# Returns 0 when usable, 2 with FPP_MISSING naming the missing item.
+# A missing default binary is recovered through fpp_recover_payload.
+# Returns 0 when usable, 1 when a recovery failed, 2 with FPP_MISSING naming
+# the missing item.
 fpp_resolve_payload() {
     FPP_MISSING=""
     if [ -n "${FASTRPC_TEST_URL:-}" ] && [ ! -x "${FASTRPC_TEST_BIN:-}" ]; then
@@ -198,7 +250,10 @@ fpp_resolve_payload() {
     fi
     if [ ! -f "${FASTRPC_TEST_BIN:-}" ] || [ ! -x "$FASTRPC_TEST_BIN" ]; then
         FPP_MISSING="FASTRPC_TEST_BIN ${FASTRPC_TEST_BIN:-<unset>} not found or not executable"
-        return 2
+        if [ "${FASTRPC_TEST_BIN:-}" != "$FPP_DEFAULT_BIN" ] || [ -n "${FASTRPC_TEST_URL:-}" ]; then
+            return 2
+        fi
+        fpp_recover_payload || return $?
     fi
     FPP_BIN="$FASTRPC_TEST_BIN"
     FPP_BIN_DIR="$(dirname "$FPP_BIN")"
@@ -480,9 +535,22 @@ fpp_execute() {
     if ! fpp_msg="$(fpp_validate_config)"; then
         test_result_finish FAIL "Invalid option: $fpp_msg"
     fi
-    if ! fpp_resolve_payload; then
-        test_result_finish SKIP "$FPP_MISSING (provide FASTRPC_TEST_BIN, FASTRPC_TEST_SKEL_DIR or FASTRPC_TEST_URL)"
+    # Seed the wall clock (RTC, then the kernel build time) and give time
+    # synchronization a bounded chance before a package recovery (TLS) and the
+    # first run, so console timestamps are real. Durations stay monotonic: NTP
+    # can still step the clock after it was seeded.
+    ensure_reasonable_clock || :
+    wait_for_time_sync || log_warn "System clock is not synchronized; run times are still measured monotonically"
+    if fpp_resolve_payload; then
+        fpp_prc=0
+    else
+        fpp_prc=$?
     fi
+    case "$fpp_prc" in
+        0) ;;
+        1) test_result_finish FAIL "$FPP_MISSING" ;;
+        *) test_result_finish SKIP "$FPP_MISSING (provide FASTRPC_TEST_BIN, FASTRPC_TEST_SKEL_DIR or FASTRPC_TEST_URL)" ;;
+    esac
     if ! fpp_doms="$(fpp_select_domains "$FPP_DOMAINS")"; then
         test_result_finish FAIL "Unknown domain in --domains '$FPP_DOMAINS'"
     fi
@@ -491,15 +559,8 @@ fpp_execute() {
     fi
     fpp_grps="$(printf '%s' "$FPP_GROUPS" | tr ',' ' ')"
     log_info "Selection: mode=$FPP_MODE bin=$FPP_BIN skel=${FASTRPC_TEST_SKEL_DIR:-<unset>} domains=$fpp_doms pds=$FPP_PDS groups=$fpp_grps timeout=${FPP_TIMEOUT}s goal_file=${FPP_GOAL_FILE:-<none>}"
-    log_info "Build: image overlay with the FastRPC payload (Config 2/overlay)"
+    log_info "Payload: $FPP_BIN (Yocto: overlay image; native distros: the fastrpc-tests package)"
     : >"$FPP_RESULT_DIR/kpi-table.txt"
-
-    # Seed the wall clock (RTC, then the kernel build time) and give time
-    # synchronization a bounded chance before the first run, so console
-    # timestamps are real. Durations stay monotonic: NTP can still step the
-    # clock after it was seeded.
-    ensure_reasonable_clock || :
-    wait_for_time_sync || log_warn "System clock is not synchronized; run times are still measured monotonically"
 
     fpp_iter=1
     fpp_fds0="$(fpp_open_fds)"

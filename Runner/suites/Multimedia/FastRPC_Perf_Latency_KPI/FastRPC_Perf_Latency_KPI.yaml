@@ -13,7 +13,7 @@ metadata:
     - PR54674
 
 params:
-  FASTRPC_TEST_BIN: "/usr/bin/fastrpc_test"  # FastRPC test binary (stock fastrpc_test of the overlay image)
+  FASTRPC_TEST_BIN: "/usr/bin/fastrpc_test"  # FastRPC test binary (stock fastrpc_test of the overlay image or the fastrpc-tests package)
   FASTRPC_TEST_SKEL_DIR: ""  # directory with the DSP test skeletons
   FASTRPC_TEST_URL: ""  # tarball with the payload, fetched via extract_tar_from_url
   FASTRPC_TEST_ARGS: "-d {DOMAIN} -t {GROUP} -U {PD}"  # binary arguments, tokens {DOMAIN} {PD} {GROUP}

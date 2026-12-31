@@ -4,6 +4,8 @@ Config 2/overlay build required (FastRPC/DSP payload). Repeat every selected Fas
 
 Level: stability. Engine: `Runner/utils/lib_fastrpc_perf.sh`. Build: image overlay (Config 2/overlay) carrying the Qualcomm FastRPC performance test payload.
 
+Native distros: the Debian console image ships `/usr/bin/fastrpc_test` in its `fastrpc-tests` package. The Ubuntu IoT server image does not ([package-manifest-server.json](https://github.com/qualcomm-linux/qcom-distro-images/blob/507a873b4426808ee64be6e492863f0d7d295e68/config/resolute/iot/package-manifest-server.json)). When the default binary is missing, the engine installs the mapped `fastrpc` package set (`fastrpc-support fastrpc-tests`, `Runner/config/pkg_command_map.conf`) through `lib_pkg_provider.sh`, as `CDSP/fastrpc_test` does. This needs the board to reach the image's package source; a failed recovery is a FAIL. Yocto is image-managed: an image without the payload is a SKIP naming the missing binary.
+
 ## What is verified
 For every selected domain (ADSP, CDSP, CDSP1, GDSP0 with a registered `/dev/fastrpc-*` endpoint), every protection domain the domain supports (signed `-U 0`, unsigned `-U 1`; ADSP is signed only) and every group, the binary is run under a timeout. A cell PASSes only when the binary exits 0, no `[FAIL]` line is printed, at least one `[PASS]` test is reported, the kernel-log delta of the run holds no fault block attributed to FastRPC/remoteproc/SMMU (`kernel_fault_report`), no DSP crash/recovery line and no FastRPC error, and the domain remoteproc is still running.
 
@@ -17,7 +19,7 @@ Run as root. The verdict is written to `FastRPC_Perf_Latency_Stability.res`, evi
 ## Parameters (YAML env / option / default)
 | Env | Option | Default | Meaning |
 |---|---|---|---|
-| FASTRPC_TEST_BIN | --bin | `/usr/bin/fastrpc_test` | FastRPC test binary (stock fastrpc_test of the overlay image) |
+| FASTRPC_TEST_BIN | --bin | `/usr/bin/fastrpc_test` | FastRPC test binary (stock fastrpc_test of the overlay image or the fastrpc-tests package) |
 | FASTRPC_TEST_SKEL_DIR | --skel-dir | `` | directory with the DSP test skeletons |
 | FASTRPC_TEST_URL | --url | `` | tarball with the payload, fetched via extract_tar_from_url |
 | FASTRPC_TEST_ARGS | --args | `-d {DOMAIN} -t {GROUP} -U {PD}` | binary arguments, tokens {DOMAIN} {PD} {GROUP} |
