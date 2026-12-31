@@ -4014,6 +4014,17 @@ run_with_timeout() (
 #   session on timeout/completion. Default 0 preserves existing callers.
 #   MANAGED_TIMEOUT_PRE_EXEC_HOOK - function/command invoked in the child command
 #                                   and watcher before they do work.
+#   MANAGED_TIMEOUT_PID_FILE - when set, the PID of the launched child is
+#                              written to this file once it starts, so a caller
+#                              behind the run_with_timeout subshell can match the
+#                              process (for example its coredump). For an
+#                              executable this is the app PID: the child execs a
+#                              path directly, and run_with_timeout passes it as
+#                              "command PATH ...", the last command of the
+#                              child, which dash, BusyBox ash and bash 5.1+
+#                              exec in place. A shell function runs in the
+#                              child itself. Nothing is written when no timeout
+#                              is enforced.
 #
 # State exposed while the command is running, for caller cleanup traps:
 #   MANAGED_TIMEOUT_CMD_PID
@@ -4082,6 +4093,10 @@ run_with_managed_timeout() {
         ) <&3 3<&- &
         mt_cmd_pid=$!
     } 3<&0
+    if [ -n "${MANAGED_TIMEOUT_PID_FILE:-}" ]; then
+        printf '%s\n' "$mt_cmd_pid" >"$MANAGED_TIMEOUT_PID_FILE" 2>/dev/null ||
+            echo "[WARN] cannot write the command PID to $MANAGED_TIMEOUT_PID_FILE" >&2
+    fi
     # shellcheck disable=SC2034  # Exposed for caller cleanup traps while command is running.
     MANAGED_TIMEOUT_CMD_PID="$mt_cmd_pid"
 
@@ -23433,6 +23448,81 @@ kernel_log_select_lines() {
     else
         grep -E -- "$2" "$1"
     fi
+}
+
+# shell_quote_args <arg>...
+# Print the arguments as one shell command line that can be copied and run
+# again: an argument with characters outside [A-Za-z0-9_./:=,+%@-] is put in
+# single quotes, and an empty one prints as ''.
+shell_quote_args() {
+    sqa_sep=""
+    for sqa_arg in "$@"; do
+        case "$sqa_arg" in
+            "")
+                printf "%s''" "$sqa_sep"
+                ;;
+            *[!A-Za-z0-9_./:=,+%@-]*)
+                # The trailing x keeps the newlines that $() would strip.
+                sqa_q=$(printf '%sx' "$sqa_arg" | sed "s/'/'\\\\''/g")
+                printf "%s'%s'" "$sqa_sep" "${sqa_q%x}"
+                ;;
+            *)
+                printf '%s%s' "$sqa_sep" "$sqa_arg"
+                ;;
+        esac
+        sqa_sep=" "
+    done
+    printf '\n'
+}
+
+# exit_status_signal_name <status>
+# Print the signal name (without SIG) of a shell exit status 128+N, N 1 to 64,
+# for example SEGV for 139. Returns 1 for any other status.
+exit_status_signal_name() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$1" -gt 128 ] && [ "$1" -le 192 ] || return 1
+    essn_name=$(kill -l "$(($1 - 128))" 2>/dev/null) || essn_name=""
+    essn_name=${essn_name#SIG}
+    printf '%s\n' "${essn_name:-$(($1 - 128))}"
+}
+
+# signal_dumps_core <signal-name>
+# Return 0 when the default action of the signal is a core dump (QUIT, ILL,
+# TRAP, ABRT, IOT, BUS, FPE, SEGV, XCPU, XFSZ, SYS), so a coredump record can exist.
+signal_dumps_core() {
+    case "${1#SIG}" in
+        QUIT|ILL|TRAP|ABRT|IOT|BUS|FPE|SEGV|XCPU|XFSZ|SYS) return 0 ;;
+    esac
+    return 1
+}
+
+# coredump_log_exit <status> <pid> <label> [dir] [log-file]
+# Report how a launched process ended when it died from a signal: for a
+# core-dumping signal, or when <log-file> says "core dumped", print its stack
+# with coredump_log_backtrace <pid> <label> <dir>; for any other signal print
+# that no core is dumped. Nothing is printed for a normal exit. Returns 0 when
+# a stack was printed, otherwise 1.
+coredump_log_exit() {
+    cle_sig=$(exit_status_signal_name "$1") || cle_sig=""
+    cle_core=0
+    if [ -n "$cle_sig" ] && signal_dumps_core "$cle_sig"; then
+        cle_core=1
+    elif [ -n "${5:-}" ] && grep -qi 'core dumped' "$5" 2>/dev/null; then
+        cle_core=1
+    fi
+    if [ "$cle_core" -eq 0 ]; then
+        [ -n "$cle_sig" ] && log_info "[coredump] $3 PID ${2:-unknown} ended by SIG$cle_sig, which dumps no core, no backtrace"
+        return 1
+    fi
+    case "$2" in
+        ''|*[!0-9]*)
+            log_warn "[coredump] $3 died from ${cle_sig:+SIG$cle_sig}${cle_sig:-a core dump} but its PID is unknown, no backtrace (kernel.core_pattern: $(cat /proc/sys/kernel/core_pattern 2>/dev/null || echo unknown))"
+            return 1
+            ;;
+    esac
+    coredump_log_backtrace "$2" "$3" "${4:-$PWD}"
 }
 
 # coredump_log_backtrace <pid> <label> [dir] [wait-seconds]
