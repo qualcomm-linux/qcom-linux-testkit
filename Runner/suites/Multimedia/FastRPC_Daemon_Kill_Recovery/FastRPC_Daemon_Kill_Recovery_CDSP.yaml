@@ -1,0 +1,33 @@
+metadata:
+  name: fastrpc-daemon-kill-recovery-cdsp
+  format: "Lava-Test Test Definition 1.0"
+  description: |
+    Config 2/overlay build required (FastRPC/DSP image with systemd daemon
+    units). Kills the FastRPC domain daemon with SIGKILL repeatedly and checks that systemd respawns it, that it reopens its /dev/fastrpc-* endpoint, that a signed-PD fastrpc_test transaction succeeds again and that the DSP and kernel log stay clean.
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia
+  requirements:
+    - PR54670
+    - PR54672
+
+params:
+  DOMAIN_NAME: cdsp # adsp, cdsp, cdsp1 or gdsp0
+  KILL_TO: 5
+  RESPAWN_TO: 15
+  RECOVERY_TO: 30
+  TIMEOUT: 60
+  BOOT_TO: 30
+  SETTLE: 2
+  RESPAWN_POLICY: auto # auto or manual
+  BIN_DIR: /usr/bin
+  ITERATIONS: 30
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_Daemon_Kill_Recovery
+    - if ./run.sh --result-name FastRPC_Daemon_Kill_Recovery_CDSP --domain-name "${DOMAIN_NAME}" --kill-to "${KILL_TO}" --respawn-to "${RESPAWN_TO}" --recovery-to "${RECOVERY_TO}" --timeout "${TIMEOUT}" --boot-to "${BOOT_TO}" --settle "${SETTLE}" --respawn-policy "${RESPAWN_POLICY}" --bin-dir "${BIN_DIR}" --iterations "${ITERATIONS}"; then $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_Daemon_Kill_Recovery_CDSP.res || true; else echo "[ERROR] FastRPC_Daemon_Kill_Recovery_CDSP aborted before writing a result, nothing published"; fi

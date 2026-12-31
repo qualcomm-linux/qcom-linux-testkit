@@ -1,0 +1,37 @@
+metadata:
+  name: fastrpc-daemon-kill-recovery-stability-cdsp
+  format: "Lava-Test Test Definition 1.0"
+  description: |
+    Config 2/overlay build required (FastRPC/DSP image with systemd daemon
+    units). Repeats the daemon SIGKILL cycle and checks on every iteration respawn, endpoint reattach, a transaction, the daemon fd and task counts against the first respawned daemon, the unit restart counter and the kernel log.
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Multimedia
+  requirements:
+    - PR54670
+    - PR54672
+
+params:
+  DOMAIN_NAME: cdsp # adsp, cdsp, cdsp1 or gdsp0
+  KILL_TO: 5
+  RESPAWN_TO: 15
+  RECOVERY_TO: 30
+  TIMEOUT: 60
+  BOOT_TO: 30
+  SETTLE: 2
+  RESPAWN_POLICY: auto # auto or manual
+  BIN_DIR: /usr/bin
+  ITERATIONS: 20
+  DURATION: 480
+  FD_SLACK: 2
+  TASK_SLACK: 2
+  SLAB_SLACK_KB: 32768
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_Daemon_Kill_Recovery_Stability
+    - if ./run.sh --result-name FastRPC_Daemon_Kill_Recovery_Stability_CDSP --domain-name "${DOMAIN_NAME}" --kill-to "${KILL_TO}" --respawn-to "${RESPAWN_TO}" --recovery-to "${RECOVERY_TO}" --timeout "${TIMEOUT}" --boot-to "${BOOT_TO}" --settle "${SETTLE}" --respawn-policy "${RESPAWN_POLICY}" --bin-dir "${BIN_DIR}" --iterations "${ITERATIONS}" --duration "${DURATION}" --fd-slack "${FD_SLACK}" --task-slack "${TASK_SLACK}" --slab-slack "${SLAB_SLACK_KB}"; then $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_Daemon_Kill_Recovery_Stability_CDSP.res || true; else echo "[ERROR] FastRPC_Daemon_Kill_Recovery_Stability_CDSP aborted before writing a result, nothing published"; fi
