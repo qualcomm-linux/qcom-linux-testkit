@@ -19032,21 +19032,30 @@ cpu_hotplug_bringup_failure() {
 # <error-text> is the error of the online write and [kernel-log] the kernel
 # log of the attempt. Known: the boot CPU0 does not come back online, the
 # write fails with EIO and PSCI CPU_ON returns -22 (INVALID_PARAMETERS),
-# qualcomm-linux/kernel#1744, reported on glymur.
+# qualcomm-linux/kernel#1744, reported on glymur. On the first attempt the
+# core never reaches the kernel ("CPU0: failed in unknown state : 0x0") and
+# PSCI returns no error; -22 follows only on a retry.
 # shellcheck disable=SC2317
 cpu_hotplug_known_issue() {
     [ "$1" = 0 ] || return 1
     chki_psci=0
-    if [ -n "${3:-}" ] &&
-       grep -qE 'psci: failed to boot CPU0 \(-22\)|CPU0: failed to boot: -22' "$3" 2>/dev/null; then
-        chki_psci=1
+    chki_first=0
+    if [ -n "${3:-}" ]; then
+        if grep -qE 'psci: failed to boot CPU0 \(-22\)|CPU0: failed to boot: -22' "$3" 2>/dev/null; then
+            chki_psci=1
+        elif grep -q 'CPU0: failed in unknown state' "$3" 2>/dev/null; then
+            chki_first=1
+        fi
     fi
+    # GNU tools print "Input/output error", dash and busybox "I/O error".
     case "$2" in
-        *'Input/output error'*) chki_eio=1 ;;
+        *'Input/output error'*|*'I/O error'*) chki_eio=1 ;;
         *) chki_eio=0 ;;
     esac
     if [ "$chki_psci" -eq 1 ]; then
         printf 'qualcomm-linux/kernel#1744 (CPU0 does not come back online, PSCI CPU_ON returns -22)\n'
+    elif [ "$chki_first" -eq 1 ]; then
+        printf 'qualcomm-linux/kernel#1744 (CPU0 does not come back online: "CPU0: failed in unknown state : 0x0", the first-attempt signature, no retry so no PSCI -22)\n'
     elif [ "$chki_eio" -eq 1 ]; then
         printf 'possibly qualcomm-linux/kernel#1744 (CPU0 online returned EIO, but the kernel log of the attempt has no PSCI -22 line)\n'
     else
