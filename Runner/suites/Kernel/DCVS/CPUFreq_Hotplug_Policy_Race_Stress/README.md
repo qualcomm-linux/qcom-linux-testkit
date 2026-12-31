@@ -59,7 +59,10 @@ firmware cap, so that cap is not restored as the user limit.
 - afterwards every CPU is online, every policy has the governor and limits
   it had before and a valid governor, a policy back on schedutil has its
   `rate_limit_us` again and reads the saved value back once written, and
-  `stats/total_trans` equals the sum of `stats/trans_table`. A policy inactive at the start (EBUSY) is
+  `stats/total_trans` equals the sum of `stats/trans_table`. Both are
+  read again up to five times when the governor changed the frequency
+  between the two reads; if it did so on every reading, the sum must lie
+  between `total_trans` read before and after the table. A policy inactive at the start (EBUSY) is
   not compared; a lower `scaling_max_freq` held by an active cpufreq
   cooling device (the busy race can heat the SoC) or a driver cap is
   logged with the caps, not failed, and so is a higher one when a cap held
