@@ -8,6 +8,10 @@
 
 VL_PY_SCRIPT="${TOOLS:-$(dirname "$0")}/video_layers.py"
 VL_FAULT_MODULES='iris|venus|vidc|v4l2|videobuf|vb2'
+# Codec kernel lines that name the cause of a session or core failure (msm_vidc
+# and qcom-iris: firmware SFR message, system or session error, Err_Fatal, core
+# state change and deinit, watchdog, failed property set).
+VL_CODEC_ERROR_LINES='SFR|[Ss]ystem error|sys_error|[Ss]ession error|Err_Fatal|state changed to ERROR|force deinit|core not in valid state|[Ww]atchdog|WDOG|Error in SetProperty'
 
 # vl_is_uint <value> [max]: 0 when <value> is a positive integer up to [max].
 vl_is_uint() {
@@ -145,8 +149,16 @@ vl_case() (
         printf '%s\n' "$*" >"$vc_msg"
         # The codec drivers log session errors at KERN_INFO/KERN_ERR, which the
         # console may drop: print the codec lines of this case's kernel log window.
+        # The firmware and core error lines (SFR message, system error, Err_Fatal,
+        # core state change) come first: the teardown that follows them logs one
+        # "removing input_timer" line per buffer and would push them out of a tail.
         if [ -n "$vc_kmark" ] && kernel_log_since "$vc_kmark" "$VL_OUT/$vc_tag.kernel.log"; then
-            grep -i -E "$VL_FAULT_MODULES" "$VL_OUT/$vc_tag.kernel.log" | tail -n 30 >"$VL_OUT/$vc_tag.kernel-codec.log" || true
+            {
+                grep -i -E "$VL_FAULT_MODULES" "$VL_OUT/$vc_tag.kernel.log" |
+                    grep -E "$VL_CODEC_ERROR_LINES" | head -n 10
+                grep -i -E "$VL_FAULT_MODULES" "$VL_OUT/$vc_tag.kernel.log" |
+                    grep -v -E "removing input_timer|$VL_CODEC_ERROR_LINES" | tail -n 20
+            } >"$VL_OUT/$vc_tag.kernel-codec.log" || true
             if [ -s "$VL_OUT/$vc_tag.kernel-codec.log" ]; then
                 log_file_with_label_escaped "KERNEL-$vc_tag" "$VL_OUT/$vc_tag.kernel-codec.log" 30
             else
