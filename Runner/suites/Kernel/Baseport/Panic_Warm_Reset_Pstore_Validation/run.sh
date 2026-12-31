@@ -248,6 +248,14 @@ marker=$(reboot_state_get marker || true)
 backend=$(reboot_state_get pstore_backend || true)
 dmesg_frontend=$(reboot_state_get pstore_dmesg || printf 'unknown\n')
 reboot_pstore_list "$OUT_DIR/pstore-after.txt"
+if [ -s "$OUT_DIR/pstore-after.txt" ]; then
+    log_info "pstore files after the reset (bytes path), from $REBOOT_PSTORE_DIRS:"
+    while IFS= read -r pstore_line; do
+        log_info "  $pstore_line"
+    done <"$OUT_DIR/pstore-after.txt"
+else
+    log_info "No pstore files after the reset in $REBOOT_PSTORE_DIRS"
+fi
 armed_log=""
 if [ -n "$marker" ] && reboot_previous_boot_log "$OUT_DIR/previous-boot-kernel.log" &&
    grep -qF -- "$marker" "$OUT_DIR/previous-boot-kernel.log"; then
@@ -307,7 +315,7 @@ elif [ "$backend" = efi_pstore ] && [ "$probe_rc" -eq 2 ]; then
 else
     kept=""
     [ "$probe_rc" -ne 0 ] || kept=", although the UEFI variable persistence probe survived the reset"
-    test_result_record FAIL "The $backend pstore backend kept no record of the panic (looked in $REBOOT_PSTORE_DIRS, see pstore-after.txt)$kept"
+    test_result_record FAIL "The $backend pstore backend kept no record of the panic (looked in $REBOOT_PSTORE_DIRS, listed above)$kept"
 fi
 
 test_result_finish
