@@ -40,6 +40,12 @@ PREMERGE_PROFILES = {
     "debug": "qcom-distro",
     "debug_linux-qcom-6.18": "qcom-distro_linux-qcom-6.18",
     "debug_linux-qcom-7.3-es": "qcom-distro_linux-qcom-7.3-es",
+    # meta-qcom renamed the debug profile to kernel-debug when it stopped
+    # setting DEBUG_BUILD (only the kernel debug fragments remain). The debug
+    # names stay selectable while their earlier builds are still published.
+    "kernel-debug": "qcom-distro",
+    "kernel-debug_linux-qcom-6.18": "qcom-distro_linux-qcom-6.18",
+    "kernel-debug_linux-qcom-7.3-es": "qcom-distro_linux-qcom-7.3-es",
     "qcom-distro-catchall": "qcom-distro",
     "qcom-distro-catchall_linux-qcom-rt-6.18": "qcom-distro_linux-qcom-6.18",
     "qcom-distro-catchall_linux-qcom-6.18_u-boot-qcom": "qcom-distro_linux-qcom-6.18",
@@ -53,7 +59,7 @@ PREMERGE_PROFILES = {
 }
 # meta-qcom builds these profiles (profile: extended) only in its Extended
 # Build, never in the nightly, so automatic selection must not pin a nightly.
-EXTENDED_ONLY_PROFILES = ("debug",)
+EXTENDED_ONLY_PROFILES = ("debug", "kernel-debug")
 # Writable test workspace on OSTree and other QDL-flashed root filesystems.
 OSTREE_WORKSPACE = "/var/lib/lava-testkit"
 # Suite YAMLs whose test resets, reboots or crashes the board declare
