@@ -2175,6 +2175,37 @@ video_log_launch() {
     fi
 }
 
+# video_log_app_errors <tag> <app log> [max lines]
+# Print to stdout the decisive error lines of an iris_v4l2_test log: every
+# [E], ERROR, FAIL or failed line, except the node scan of the app ("this
+# device is not for video(...)" for every /dev/video node that is not the
+# codec), which can fill the first lines of the log and hide the error that
+# stopped the session, and the harness lines of video_run_once. At most
+# [max lines] (default 40) are printed, and the count of node-scan lines and
+# of omitted error lines is printed too.
+video_log_app_errors() {
+    vlae_tag=$1 vlae_log=$2 vlae_max=${3:-40}
+    [ -r "$vlae_log" ] || return 0
+    vlae_out="$vlae_log.errors"
+    vlae_scan=$(grep -c 'this device is not for video' "$vlae_log" 2>/dev/null) || vlae_scan=0
+    # The harness lines video_run_once writes into the same log (BEGIN-RUN,
+    # APP=, CFG=, LOGLEVEL=, CMD=, END-RUN, VALIDATION=FAIL reason=...) are
+    # not app errors.
+    grep -Ei '\[E\]|error|fail' "$vlae_log" 2>/dev/null |
+        grep -Ev '^(BEGIN-RUN|APP=|CFG=|LOGLEVEL=|CMD=|END-RUN|VALIDATION=)' |
+        grep -v 'this device is not for video' >"$vlae_out" 2>/dev/null || true
+    vlae_total=$(wc -l <"$vlae_out" 2>/dev/null | tr -d ' ')
+    log_info "[app-errors] [$vlae_tag] ${vlae_total:-0} error lines, ${vlae_scan} node-scan lines (\"this device is not for video\") left out, log=$vlae_log"
+    [ "${vlae_total:-0}" -gt 0 ] || return 0
+    head -n "$vlae_max" "$vlae_out" | while IFS= read -r vlae_line; do
+        log_info "[app-errors] [$vlae_tag] $vlae_line"
+    done
+    if [ "$vlae_total" -gt "$vlae_max" ]; then
+        log_info "[app-errors] [$vlae_tag] omitted=$((vlae_total - vlae_max)) more error lines, see $vlae_out"
+    fi
+    return 0
+}
+
 # video_run_once <cfg> <log> <timeout> <success-regex> <loglevel> [backtrace 1|0]
 # Run VIDEO_APP once on <cfg> and judge its log. The launch and its end (rc,
 # signal, duration, PID) are printed to stdout. When the app died from a
@@ -2183,7 +2214,8 @@ video_log_launch() {
 # coredump_log_exit itself later with the outputs below.
 # Outputs: VIDEO_RUN_RC, VIDEO_RUN_PID (empty when unknown), VIDEO_RUN_START_MS
 # (get_monotonic_ms just before the launch) and VIDEO_RUN_MS (launch duration).
-# The app PID is also left in <log>.pid.
+# The app PID is also left in <log>.pid. A failed run also prints the
+# decisive error lines of the app log (video_log_app_errors).
 video_run_once() {
     cfg="$1"
     logf="$2"
@@ -2240,7 +2272,7 @@ video_run_once() {
             rc=$?
         fi
         unset MANAGED_TIMEOUT_PID_FILE
-        read -r vro_pid <"$vro_pidf" 2>/dev/null || vro_pid=""
+        read -r vro_pid 2>/dev/null <"$vro_pidf" || vro_pid=""
     else
         if "$VIDEO_APP" --config "$cfg" --loglevel "$lvl" >>"$logf" 2>&1; then
             :
@@ -2268,18 +2300,21 @@ video_run_once() {
             log_fail "[run] $VIDEO_APP exited rc=$rc (no timeout enforced)"
         fi
         printf 'VALIDATION=FAIL reason=nonzero-exit\n' >>"$logf"
+        video_log_app_errors "$vro_tag" "$logf"
         return "$rc"
     fi
 
     if video_iris_output_has_failure "$logf"; then
         log_fail "[run] $VIDEO_APP reported an explicit ERROR or FAIL marker"
         printf 'VALIDATION=FAIL reason=explicit-failure-marker\n' >>"$logf"
+        video_log_app_errors "$vro_tag" "$logf"
         return 1
     fi
 
     if ! grep -Eq "$suc" "$logf"; then
         log_fail "[run] $VIDEO_APP did not report the required success marker"
         printf 'VALIDATION=FAIL reason=success-marker-missing\n' >>"$logf"
+        video_log_app_errors "$vro_tag" "$logf"
         return 1
     fi
 
