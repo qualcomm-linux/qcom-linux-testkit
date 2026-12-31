@@ -1424,7 +1424,6 @@ while IFS= read -r cfg; do
         fi
 
         video_step "$id" "Execute app"
-        log_info "[$id] CMD: $VIDEO_APP --config \"$effective_cfg\" --loglevel $LOGLEVEL"
 
         case "$APP_LAUNCH_SLEEP" in
             ''|*[!0-9]* )
