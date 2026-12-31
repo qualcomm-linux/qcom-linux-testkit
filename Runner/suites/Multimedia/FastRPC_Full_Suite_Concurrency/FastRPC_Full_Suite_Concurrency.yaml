@@ -1,0 +1,31 @@
+metadata:
+  name: fastrpc-full-suite-concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 1/base and Config 2/overlay builds (both multimedia images ship fastrpc, fastrpc-tests and the DSP firmware). Starts simultaneous fastrpc_test full-list clients per discovered domain and PD, sized from the free FastRPC sessions of each domain (CLIENTS=auto) or CLIENTS per group (domains in parallel, signed and unsigned PD of one domain in parallel), waits for each, and checks per-client verdicts, equal per-test outcomes within a group, the kernel log and remoteproc state."
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: Multimedia
+  requirements:
+    - PR54674
+
+params:
+  PD: "both" # both|signed|unsigned
+  TIMEOUT: "120" # timeout of one group (s)
+  DEADLINE: "600" # wall-clock budget of the run (s)
+  DOMAINS: "" # comma list (adsp,cdsp,cdsp1,gdsp0), empty = discovered
+  ARCH: "" # v68|v75, empty = client default
+  BIN_DIR: "/usr/bin"
+  BIN: "" # path of fastrpc_test, empty = BIN_DIR/fastrpc_test (FASTRPC_TEST_BIN)
+  SKEL_DIR: "" # DSP skeleton base (FASTRPC_TEST_SKEL_DIR)
+  URL: "" # payload tarball (FASTRPC_TEST_URL)
+  CLIENTS: "auto" # clients per domain and PD, auto = from the free FastRPC sessions of each domain, or a number
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_Full_Suite_Concurrency
+    - ./run.sh --pd "${PD}" --timeout "${TIMEOUT}" --deadline "${DEADLINE}" --domains "${DOMAINS}" --arch "${ARCH}" --bin-dir "${BIN_DIR}" --bin "${BIN}" --skel-dir "${SKEL_DIR}" --url "${URL}" --clients "${CLIENTS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_Full_Suite_Concurrency.res || true
