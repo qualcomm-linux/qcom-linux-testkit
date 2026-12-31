@@ -157,7 +157,8 @@ def cmd_mkcfg(args):
         {"Id": "GOPSize", "Vtype": "Int", "Value": total + 1},
     ]
     if not avc:
-        static.append({"Id": "Tier", "Vtype": "String", "Value": "MAIN"})
+        # The shipped HEVC encoder config of Video_V4L2_Runner sets HIGH.
+        static.append({"Id": "Tier", "Vtype": "String", "Value": "HIGH"})
     if args.layers_enabled:
         if avc:
             static.append({"Id": "HierarchicalCoding", "Vtype": "Int", "Value": 1})
@@ -177,7 +178,11 @@ def cmd_mkcfg(args):
         "Domain": "Encoder", "InputPath": args.input, "NumFrames": total,
         "CodecName": name, "PixelFormat": "NV12", "Width": args.width,
         "Height": args.height, "Outputpath": args.output,
-        "InputBufferCount": 8, "OutputBufferCount": 8,
+        "InputBufferCount": 8, "OutputBufferCount": 32,
+        # Same buffer settings as the shipped Video_V4L2_Runner encoder
+        # configs. With 8 bitstream buffers and the min-buffer query enabled,
+        # the query failed and VIDIOC_QUERYBUF failed before the first frame.
+        "UseMinBufferCtrl": False,
         "OperatingRate": args.fps, "FrameRate": args.fps,
         "StaticControls": static, "DynamicControls": dynamic,
         "MemoryType": "MMAP",
