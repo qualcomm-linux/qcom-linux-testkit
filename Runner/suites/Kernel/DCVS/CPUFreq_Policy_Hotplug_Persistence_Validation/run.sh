@@ -180,9 +180,15 @@ for pol in $SELECTED; do
     p="$ROOT/cpufreq/$pol"
     hp_rc=0
     cpus=$(cpufreq_policy_hotplug_cpus "$p") || hp_rc=$?
-    related=$(cat "$p/related_cpus" 2>/dev/null)
+    related_rc=0
+    related=$(cat "$p/related_cpus" 2>&1) || related_rc=$?
     if [ "$hp_rc" -ne 0 ]; then
         msg="$pol [CPUs $related] cannot go wholly offline (it holds CPU0, which this test never takes offline, or a CPU without an online control), it never becomes inactive"
+        if [ "$related_rc" -ne 0 ]; then
+            # cpufreq's show() answers EBUSY for every attribute of an
+            # inactive policy: all of its CPUs were already offline.
+            msg="$pol is inactive at the start (related_cpus: ${related:-unreadable}): every CPU of it was offline before this run, which did not take them offline (online CPUs: $(get_online_cpus | tr '\n' ' ')); bring them online to check it"
+        fi
         if [ -n "$POLICIES" ]; then
             test_result_record SKIP "$msg"
         else
@@ -472,7 +478,7 @@ if [ "$checked" -gt 0 ] && kernel_log_since "$mark" "$OUT_DIR/kernel.log" 2>/dev
     esac
 fi
 if [ "$checked" -eq 0 ]; then
-    test_result_finish_skip_unless_failed "$TESTNAME SKIP: no selected CPUFreq policy was cycled (each holds CPU0 or a CPU without an online control, is capped by cooling, or cannot move off its defaults; online CPUs $INITIAL_ONLINE), the inactive-policy path was not reached"
+    test_result_finish_skip_unless_failed "$TESTNAME SKIP: no selected CPUFreq policy was cycled (each holds CPU0 or a CPU without an online control, was already inactive at the start, is capped by cooling, or cannot move off its defaults; online CPUs $INITIAL_ONLINE), the inactive-policy path was not reached"
 fi
 log_info "Run time $(($(get_monotonic_seconds) - START_S)) s of the --time-budget $TIME_BUDGET s"
 test_result_finish
