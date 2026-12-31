@@ -956,13 +956,15 @@ k8s_restarts_changed() {
 }
 
 # k8s_components_state
-# One "<component>=<phase>/ready=<bool>/started=<bool>/restarts=<n>" token per
-# control plane component pod, for FAIL reasons and logs ("absent" when no pod
-# carries the label, "unreadable" when kubectl fails).
+# One "<component>=<phase>/ready=<bool>/started=<bool>/restarts=<n>/
+# startedAt=<t>/readySince=<t>" token per control plane component pod, for FAIL
+# reasons and logs ("absent" when no pod carries the label, "unreadable" when
+# kubectl fails). startedAt is the container start, readySince the pod Ready
+# condition's last transition, both kubelet-reported DUT wall-clock times.
 k8s_components_state() {
     kcs_out=""
     for kcs_c in $K8S_COMPONENTS; do
-        if kcs_v=$(k8s_kc -n kube-system get pods -l "component=$kcs_c" -o 'jsonpath={range .items[*]}{.status.phase}/ready={.status.containerStatuses[0].ready}/started={.status.containerStatuses[0].started}/restarts={.status.containerStatuses[0].restartCount}{" "}{end}' 2>/dev/null); then
+        if kcs_v=$(k8s_kc -n kube-system get pods -l "component=$kcs_c" -o 'jsonpath={range .items[*]}{.status.phase}/ready={.status.containerStatuses[0].ready}/started={.status.containerStatuses[0].started}/restarts={.status.containerStatuses[0].restartCount}/startedAt={.status.containerStatuses[0].state.running.startedAt}/readySince={.status.conditions[?(@.type=="Ready")].lastTransitionTime}{" "}{end}' 2>/dev/null); then
             kcs_v=$(printf '%s\n' "$kcs_v" | tr -s ' ' ',' | sed 's/,$//')
             kcs_out="$kcs_out $kcs_c=${kcs_v:-absent}"
         else
@@ -970,6 +972,89 @@ k8s_components_state() {
         fi
     done
     printf '%s\n' "${kcs_out# }"
+}
+
+# k8s_settle_hold_s
+# Seconds the components must stay Running and ready to count as stable: the
+# longest startup or readiness probe period of the control plane pods, 10 when
+# none is set. A kubelet that has just (re)started reports an already running
+# container started and ready until its probe workers exist. The startup
+# worker's first run, after a random delay of up to one period, marks it not
+# started, and it stays so until the probe one period later. A dip therefore
+# begins within one period of the kubelet's first pod sync; any not-ready
+# sample restarts the hold, so a hold of one period catches it.
+k8s_settle_hold_s() {
+    ksh_p=$(k8s_kc -n kube-system get pods -l tier=control-plane -o 'jsonpath={range .items[*]}{.spec.containers[0].startupProbe.periodSeconds} {.spec.containers[0].readinessProbe.periodSeconds} {end}' 2>/dev/null)
+    ksh_max=0
+    for ksh_v in $ksh_p; do
+        case $ksh_v in
+            ''|*[!0-9]*) continue ;;
+        esac
+        [ "$ksh_v" -le "$ksh_max" ] || ksh_max=$ksh_v
+    done
+    [ "$ksh_max" -gt 0 ] || ksh_max=10
+    printf '%s\n' "$ksh_max"
+}
+
+# k8s_wait_components_stable <timeout-s> <label> <hold-s>
+# Wait until every component is Running and ready on every sample across
+# <hold-s> seconds (monotonic clock); a sample that is not restarts the hold.
+# Sets K8S_WAIT_MS to the first sample of the stable run (the stable point),
+# or to the time waited on timeout.
+k8s_wait_components_stable() {
+    kws_to=$1
+    kws_label=$2
+    kws_hold=$3
+    kws_t0=$(get_monotonic_ms)
+    kws_since=""
+    while :; do
+        if k8s_all_components_running; then
+            kws_now=$(get_monotonic_ms)
+            [ -n "$kws_since" ] || kws_since=$kws_now
+            if [ $((kws_now - kws_since)) -ge $((kws_hold * 1000)) ]; then
+                K8S_WAIT_MS=$((kws_since - kws_t0))
+                log_info "$kws_label: stable after ${K8S_WAIT_MS}ms, held $((kws_now - kws_since))ms (hold ${kws_hold}s)"
+                return 0
+            fi
+        else
+            kws_now=$(get_monotonic_ms)
+            [ -z "$kws_since" ] || log_info "$kws_label: readiness lost after $((kws_now - kws_since))ms: $(k8s_components_state)"
+            kws_since=""
+        fi
+        if [ $((kws_now - kws_t0)) -ge $((kws_to * 1000)) ]; then
+            K8S_WAIT_MS=$((kws_now - kws_t0))
+            log_info "$kws_label: not stable for ${kws_hold}s within ${kws_to}s"
+            return 1
+        fi
+        sleep "${K8S_POLL_S:-2}"
+    done
+}
+
+# k8s_components_pids
+# One "<component>=<pid,pid>" token per component from the host process table.
+k8s_components_pids() {
+    kcp_out=""
+    for kcp_c in $K8S_COMPONENTS; do
+        kcp_v=$(k8s_pids_of "$kcp_c" | tr '\n' ',')
+        kcp_out="$kcp_out $kcp_c=${kcp_v%,}"
+    done
+    printf '%s\n' "${kcp_out# }"
+}
+
+# k8s_node_heartbeat
+# The node Ready condition's lastHeartbeatTime, as posted by the kubelet.
+k8s_node_heartbeat() {
+    k8s_kc get nodes -o 'jsonpath={.items[0].status.conditions[?(@.type=="Ready")].lastHeartbeatTime}' 2>/dev/null
+}
+
+# k8s_node_reported_since <heartbeat>
+# The node is Ready with a heartbeat other than <heartbeat>: a kubelet posted
+# node status after it was read. Compared for change, not order, so a wall
+# clock step on the DUT cannot hold it back.
+k8s_node_reported_since() {
+    k8s_node_ready || return 1
+    knrs_hb=$(k8s_node_heartbeat) || return 1
+    [ -n "$knrs_hb" ] && [ "$knrs_hb" != "$1" ]
 }
 
 # k8s_all_components_running
@@ -1173,15 +1258,29 @@ k8s_bringup_verified() {
         return 1
     fi
     test_result_record PASS "kubeadm init OK in ${K8S_INIT_MS}ms (pod CIDR $K8S_POD_CIDR, runtime $K8S_SOCK), node $K8S_NODE untainted"
+    # kubeadm init restarts the kubelet at its end (kubelet-finalize), so the
+    # first ready sample of a static pod can be the new kubelet's default
+    # before its first probe. Each component is waited for, then all of them
+    # must stay Running and ready for one probe period; K8S_COMPONENTS_MS runs
+    # to the start of that stable period.
+    kbv_t0=$(get_monotonic_ms)
     for kbv_c in $K8S_COMPONENTS; do
-        if k8s_wait_for "$K8S_WAIT_TIMEOUT" "$kbv_c pod" k8s_component_running "$kbv_c"; then
-            K8S_COMPONENTS_MS=$((K8S_COMPONENTS_MS + K8S_WAIT_MS))
-            test_result_record PASS "$kbv_c pod Running and ready"
-        else
+        if ! k8s_wait_for "$K8S_WAIT_TIMEOUT" "$kbv_c pod" k8s_component_running "$kbv_c"; then
             test_result_record FAIL "$kbv_c pod not Running and ready within ${K8S_WAIT_TIMEOUT}s"
             k8s_diag
             return 1
         fi
+    done
+    kbv_hold=$(k8s_settle_hold_s)
+    kbv_t1=$(get_monotonic_ms)
+    if ! k8s_wait_components_stable "$K8S_WAIT_TIMEOUT" "control plane after init" "$kbv_hold"; then
+        test_result_record FAIL "control plane components not Running and ready on every sample for ${kbv_hold}s within ${K8S_WAIT_TIMEOUT}s after init: $(k8s_components_state)"
+        k8s_diag
+        return 1
+    fi
+    K8S_COMPONENTS_MS=$((kbv_t1 - kbv_t0 + K8S_WAIT_MS))
+    for kbv_c in $K8S_COMPONENTS; do
+        test_result_record PASS "$kbv_c pod Running and ready, stable for ${kbv_hold}s ($(K8S_COMPONENTS=$kbv_c k8s_components_state))"
     done
     if k8s_wait_for "$K8S_WAIT_TIMEOUT" "node $K8S_NODE Ready" k8s_node_ready; then
         K8S_NODE_READY_MS=$K8S_WAIT_MS

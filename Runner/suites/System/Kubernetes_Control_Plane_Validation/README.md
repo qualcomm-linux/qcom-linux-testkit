@@ -23,7 +23,7 @@ The verdict, the steps and the evidence print on stdout; `results/` keeps the
 
 1. Preflight (SKIP conditions below), clock check, kernel log baseline.
 2. `kubeadm init --kubernetes-version=<upstream release> --pod-network-cidr=<CIDR> --cri-socket=unix://<socket>` (plus `--image-repository` when given), untaint the node.
-3. Wait, bounded by `--wait-timeout`, for the `component=` pods of kube-apiserver, etcd, kube-scheduler and kube-controller-manager to be Running and ready, then the node Ready and the `default` ServiceAccount.
+3. Wait, bounded by `--wait-timeout`, for the `component=` pods of kube-apiserver, etcd, kube-scheduler and kube-controller-manager to be Running and ready and to stay so for one probe period, then the node Ready and the `default` ServiceAccount.
 4. `/readyz`, node count, `kubectl run` a pod from the local image with `imagePullPolicy=Never`, require Running on the node and its logs.
 5. `kubeadm reset -f`, host restore, verify nothing is left and the API is gone. Kernel fault scan limited to veth, bridge, netfilter, overlay and cgroup.
 

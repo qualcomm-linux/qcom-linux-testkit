@@ -25,7 +25,7 @@ The verdict, the steps and the evidence print on stdout; `results/` keeps the
 2. Start `--pods` `kubectl run` clients and `--readers` `kubectl get pods -A` loops together, `wait` each PID.
 3. Require all pods Running, each log equal to its own marker, distinct pod IPs.
 4. Delete all pods concurrently (`--wait`), none left.
-5. No control plane component restarted (the `restartCount` of every component unchanged), and every component Running and ready again within `--wait-timeout`; a FAIL names each component's phase, ready, started and restart count.
+5. No control plane component restarted (the `restartCount` of every component unchanged), and every component Running and ready on every sample for one probe period (the longest startup or readiness `periodSeconds`, 10 s for kubeadm) within `--wait-timeout`; a FAIL names each component's phase, ready, started and restart count.
 
 ## Cases
 

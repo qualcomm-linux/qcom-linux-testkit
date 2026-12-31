@@ -271,13 +271,14 @@ else
     test_result_record FAIL "$dfailed concurrent deletions failed, pods left: '$left'"
 fi
 
-# The kubelet can report a static pod ready before its startup probe has run,
-# so right after bring-up a component may drop to not ready with no restart.
-# Readiness is waited for, bounded; a restart of any component fails the check
-# even when it is ready again by the end of the wait.
+# A single sample can fall in a readiness dip with no restart, so the
+# components must stay Running and ready for one probe period, bounded; a
+# restart of any component fails the check even when it is ready again by the
+# end of the wait.
 log_info "control plane after the load: $(k8s_components_state)"
+hold_s=$(k8s_settle_hold_s)
 components_ok=0
-k8s_wait_for "$K8S_WAIT_TIMEOUT" "control plane components Running and ready after the load" k8s_all_components_running || components_ok=1
+k8s_wait_components_stable "$K8S_WAIT_TIMEOUT" "control plane after the load" "$hold_s" || components_ok=1
 ready_ms=$K8S_WAIT_MS
 components_state=$(k8s_components_state)
 restarts_changed=""
@@ -299,9 +300,9 @@ elif [ "$restarts_known" -eq 0 ]; then
     test_result_record FAIL "restart counts not readable before and after the load (before: '${restarts_before:-unreadable}', after: '$restarts_after'), so restarts cannot be ruled out; state: $components_state"
     k8s_diag
 elif [ "$components_ok" -eq 0 ]; then
-    test_result_record PASS "control plane components Running and ready ${ready_ms}ms after the load, no component restarted ($restarts_after)"
+    test_result_record PASS "control plane components Running and ready ${ready_ms}ms after the load and stable for ${hold_s}s, no component restarted ($restarts_after)"
 else
-    test_result_record FAIL "a component not Running and ready within ${K8S_WAIT_TIMEOUT}s after the load: $components_state"
+    test_result_record FAIL "components not Running and ready on every sample for ${hold_s}s within ${K8S_WAIT_TIMEOUT}s after the load, no restart: $components_state"
     k8s_diag
 fi
 

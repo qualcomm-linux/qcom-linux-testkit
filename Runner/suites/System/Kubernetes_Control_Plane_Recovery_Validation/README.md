@@ -24,7 +24,7 @@ The verdict, the steps and the evidence print on stdout; `results/` keeps the
 1. Bring the control plane up and verify it.
 2. For each component: record `restartCount` and the process, `kill -9` it, wait for the count to increase and the pod Running and ready, then the node Ready.
 3. Schedule a pod and require Running and its log (scheduler, controller-manager and API server healthy again).
-4. `systemctl restart kubelet`: node Ready again, API server PIDs and every component's `restartCount` unchanged, workload Running, and every component Running and ready within `--wait-timeout`.
+4. `systemctl restart kubelet`: node Ready with a heartbeat posted after the restart (the API keeps the old kubelet's status until then), every component Running and ready on every sample for one probe period within `--wait-timeout` (the new kubelet re-probes the running static pods), every component's PIDs and `restartCount` unchanged, workload Running.
 5. `kubeadm reset -f` and restore.
 
 ## Cases

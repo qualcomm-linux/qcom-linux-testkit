@@ -21,7 +21,7 @@ The verdict, the steps and the evidence print on stdout; `results/` keeps the
 
 ## Sequence
 
-One warm-up cycle (images and caches), then `--samples` measured cycles of: `kubeadm init`, wait for the four components, wait for node Ready, `kubectl run` to Running with its log (1 s polling), ten `kubectl get nodes` calls averaged, `kubeadm reset -f`.
+One warm-up cycle (images and caches), then `--samples` measured cycles of: `kubeadm init`, wait for the four components to be Running and ready and to stay so for one probe period (kubeadm init restarts the kubelet at its end, and its first ready report for an already running container comes before any probe; the components time runs to the start of that stable period, so each cycle takes about 10 s longer than the time reported), wait for node Ready, `kubectl run` to Running with its log (1 s polling), ten `kubectl get nodes` calls averaged, `kubeadm reset -f`.
 Median, min and max per metric print to the console and go to `results/Kubernetes_Control_Plane_KPI.csv`.
 PASS when every measurement completed with verified data; FAIL when a supplied goal is exceeded or a cycle failed.
 

@@ -190,14 +190,22 @@ if command -v systemctl >/dev/null 2>&1; then
     else
         test_result_record FAIL "control plane restart counts unreadable before the kubelet restart: $K8S_RESTARTS"
     fi
-    api_before=$(k8s_pids_of kube-apiserver)
-    log_info "cmd: systemctl restart kubelet (apiserver pids before: $api_before, restart counts: $kr_restarts_before)"
-    if systemctl restart kubelet; then
-        if k8s_wait_for "$K8S_WAIT_TIMEOUT" "node Ready after kubelet restart" k8s_node_ready; then
-            # Readiness is waited for, bounded like the node; a restarted
-            # component container (any restart count change) still fails.
+    # Until the new kubelet posts status the API still shows the old one's, so
+    # the node Ready check waits for a heartbeat other than this one. The new
+    # kubelet then re-probes the running static pods, so readiness must hold
+    # for one probe period. No static pod may restart: every component's PIDs
+    # and restart count are compared.
+    hb_before=$(k8s_node_heartbeat)
+    api_before=$(k8s_components_pids)
+    log_info "cmd: systemctl restart kubelet (node heartbeat '$hb_before', pids before: $api_before, restart counts: $kr_restarts_before)"
+    if [ -z "$hb_before" ]; then
+        test_result_record FAIL "node Ready heartbeat unreadable before the kubelet restart, so the new kubelet's status cannot be told from the old one; kubelet restart case not run"
+        k8s_diag
+    elif systemctl restart kubelet; then
+        if k8s_wait_for "$K8S_WAIT_TIMEOUT" "node Ready with a heartbeat from the restarted kubelet" k8s_node_reported_since "$hb_before"; then
+            hold_s=$(k8s_settle_hold_s)
             components_ok=0
-            k8s_wait_for "$K8S_WAIT_TIMEOUT" "control plane components Running and ready after kubelet restart" k8s_all_components_running || components_ok=1
+            k8s_wait_components_stable "$K8S_WAIT_TIMEOUT" "control plane after kubelet restart" "$hold_s" || components_ok=1
             components_state=$(k8s_components_state)
             kr_changed=""
             kr_known=0
@@ -211,15 +219,15 @@ if command -v systemctl >/dev/null 2>&1; then
             else
                 kr_changed="restart counts unknown (before '$kr_restarts_before', after unreadable: '$K8S_RESTARTS')"
             fi
-            api_after=$(k8s_pids_of kube-apiserver)
+            api_after=$(k8s_components_pids)
             if [ "$api_before" = "$api_after" ] && [ "$kr_known" -eq 1 ] && [ -z "$kr_changed" ] && [ "$components_ok" -eq 0 ] && k8s_pod_is_running tk-recovered; then
-                test_result_record PASS "kubelet restart: node Ready, static pods and the workload pod untouched (apiserver pids $api_after, restart counts $kr_restarts_after)"
+                test_result_record PASS "kubelet restart: node Ready with a new heartbeat, components stable for ${hold_s}s, static pods and the workload pod untouched (pids $api_after, restart counts $kr_restarts_after)"
             else
-                test_result_record FAIL "after kubelet restart apiserver pids '$api_before' -> '$api_after', restarted components '${kr_changed:-none}', components '$components_state' (Running and ready within ${K8S_WAIT_TIMEOUT}s: $([ "$components_ok" -eq 0 ] && echo yes || echo no)), tk-recovered phase '$(k8s_pod_phase tk-recovered)'"
+                test_result_record FAIL "after kubelet restart component pids '$api_before' -> '$api_after', restarted components '${kr_changed:-none}', components '$components_state' (stable for ${hold_s}s within ${K8S_WAIT_TIMEOUT}s: $([ "$components_ok" -eq 0 ] && echo yes || echo no)), tk-recovered phase '$(k8s_pod_phase tk-recovered)'"
                 k8s_diag
             fi
         else
-            test_result_record FAIL "node not Ready ${K8S_WAIT_TIMEOUT}s after systemctl restart kubelet"
+            test_result_record FAIL "node not Ready with a heartbeat other than '$hb_before' ${K8S_WAIT_TIMEOUT}s after systemctl restart kubelet"
             k8s_diag
         fi
     else
