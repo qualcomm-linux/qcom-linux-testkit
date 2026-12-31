@@ -123,6 +123,17 @@ STAGED_TOOL_SUITES = {
     **{suite: dict(tool="stressapptest", override="BINARY", unset={""}, fallback_unset={""}, optional=True)
        for suite in ("Runner/suites/Kernel/Stress/Stressapptest",
                      "Runner/suites/Kernel/Stress/Cache_Coherency_Stress")},
+    # No image ships idregs-arm64 or tee-shm-reclaim, the operator builds them.
+    # The runners prefer an explicit BINARY, then an installed copy, then the
+    # staged one, and SKIP naming all three when none is found.
+    **{suite: dict(tool="idregs-arm64", override="BINARY", unset={""}, fallback_unset={""}, optional=True)
+       for suite in ("Runner/suites/Kernel/Baseport/CPU_ID_Register_Views_Validation",
+                     "Runner/suites/Kernel/Baseport/CPU_Feature_Expectations_Validation",
+                     "Runner/suites/Kernel/Baseport/CPU_Pointer_Auth_Keys_Validation",
+                     "Runner/suites/Kernel/Baseport/CPU_SVE_SME_Consistency_Validation",
+                     "Runner/suites/Virtualization/KVM/KVM_Guest_Pointer_Auth_Validation")},
+    "Runner/suites/Kernel/Baseport/TEE_Memory_Reclaim_Validation": dict(
+        tool="tee-shm-reclaim", override="BINARY", unset={""}, fallback_unset={""}, optional=True),
 }
 STAGED_TOOLS = tuple(sorted({use["tool"] for use in (*STAGED_TOOL_SUITES.values(), VIDEO_TOOL_USE)}))
 # A media_urls entry named after a staged tool is one standalone ARM64 ELF.
