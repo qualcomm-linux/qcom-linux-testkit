@@ -1,0 +1,24 @@
+metadata:
+  name: SSH_Server_Loopback_Smoke
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base build. L0 check of the on-device sshd: binary present, sshd -t accepts the configuration, the ssh unit or socket is active, the TCP port listens and every host key has mode 600. SKIP when sshd is not installed (REQUIRE_SSHD=true makes that a FAIL); FAIL when it is installed but not listening."
+  os:
+    - linux
+  scope:
+    - smoke
+  level: smoke
+  area: System
+  requirements:
+    - PR78572
+
+params:
+  REQUIRE_SSHD: "false"  # FAIL instead of SKIP when sshd is not installed
+  SSH_PORT: ""  # sshd TCP port, empty = from sshd -T else 22
+  SSHLB_TIMEOUT: "30"  # bound in seconds of every ssh/scp command
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/SSH_Server_Loopback_Smoke
+    - ./run.sh ${REQUIRE_SSHD:+--require-sshd "${REQUIRE_SSHD}"} ${SSH_PORT:+--port "${SSH_PORT}"} ${SSHLB_TIMEOUT:+--timeout "${SSHLB_TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh SSH_Server_Loopback_Smoke.res || true
