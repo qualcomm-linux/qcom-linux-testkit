@@ -2276,6 +2276,30 @@ monotonic_time_runs() {
     [ "$mtr_bad" -eq 0 ]
 }
 
+# journal_boot_index <boot-id>
+# Read "journalctl --list-boots" output on stdin and print the boot index
+# (0 = current boot, -1 = previous boot, ...) of <boot-id>. The id may be
+# given as in /proc/sys/kernel/random/boot_id (with dashes) or as journalctl
+# prints it (32 hex digits). Return 1 when the listing does not hold that boot,
+# for example with a volatile journal. Lets a test spanning reboots tell how
+# many boots ago a recorded boot was without comparing wall-clock times, which
+# step at NTP sync.
+journal_boot_index() {
+    jbi_id=$(printf '%s' "$1" | tr -d '-' | tr 'A-F' 'a-f')
+    case "$jbi_id" in
+        ''|*[!0-9a-f]*) return 1 ;;
+    esac
+    [ "${#jbi_id}" -eq 32 ] || return 1
+    jbi_idx=$(awk -v id="$jbi_id" '
+        {
+            for (i = 1; i < NF; i++) {
+                if ($i ~ /^-?[0-9]+$/ && tolower($(i + 1)) == id) { print $i; exit }
+            }
+        }')
+    [ -n "$jbi_idx" ] || return 1
+    printf '%s\n' "$jbi_idx"
+}
+
 # get_clock_ns
 # Print the current time in nanoseconds for short throughput measurements.
 # Uses date +%s%N when it gives nanoseconds, otherwise /proc/uptime with
