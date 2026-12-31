@@ -7628,7 +7628,10 @@ EOF
 # "trans <from-kHz> <to-kHz> <count>" for every trans_table cell, or
 # "trans_table unavailable" when it cannot be read (it fails with EFBIG
 # once the table exceeds a page), and "time <kHz> <1/100 s>" for every
-# time_in_state line, or "time_in_state unavailable". Returns 2 when the
+# time_in_state line, or "time_in_state unavailable". The last line,
+# "total_after <n>", is total_trans read again right after trans_table, so
+# a reader can tell the transitions made while the table was read
+# (omitted when that second read fails). Returns 2 when the
 # policy has no stats directory (CONFIG_CPU_FREQ_STAT unset), 1 when
 # total_trans is unreadable or the output cannot be written.
 cpufreq_stats_snapshot() {
@@ -7637,6 +7640,8 @@ cpufreq_stats_snapshot() {
     css_total=$(cat "$1/stats/total_trans" 2>/dev/null) || return 1
     is_unsigned_number "$css_total" || return 1
     css_table=$(cat "$1/stats/trans_table" 2>/dev/null) || css_table=""
+    css_total_after=$(cat "$1/stats/total_trans" 2>/dev/null) || css_total_after=""
+    is_unsigned_number "$css_total_after" || css_total_after=""
     css_time=$(cat "$1/stats/time_in_state" 2>/dev/null) || css_time=""
     printf 'uptime_cs %s\ntotal %s\n' "${css_up:-unknown}" "$css_total" >"$2" || return 1
     if [ -n "$css_table" ]; then
@@ -7663,6 +7668,7 @@ cpufreq_stats_snapshot() {
     else
         printf 'time_in_state unavailable\n' >>"$2" || return 1
     fi
+    [ -z "$css_total_after" ] || printf 'total_after %s\n' "$css_total_after" >>"$2" || return 1
 }
 
 # cpufreq_stats_transition_check <before> <after> <expected-file>
@@ -8287,18 +8293,28 @@ cpufreq_policy_hotplug_cpus() {
 # cpufreq_stats_table_total <snapshot>
 # Check a cpufreq_stats_snapshot: total_trans must equal the sum of the
 # trans_table cells, since cpufreq_stats_record_transition() counts every
-# transition in both. Print "total=<n> table_sum=<n> cells=<n>". Returns 0
-# when they are equal, 1 when they differ and 2 when the snapshot has no
-# total or no trans_table (it fails with EFBIG beyond a page).
+# transition in both. The two are separate sysfs reads, so a governor that
+# keeps changing the frequency (schedutil on a busy system) moves the
+# counters between them; the snapshot's total_after, read right after the
+# table, bounds that. Print "total=<n> table_sum=<n> total_after=<n|none>
+# cells=<n>". Returns 0 when total_trans did not move during the read and
+# equals the sum, 3 when it moved and the sum lies between the two reads
+# (consistent, but only to within the transitions made meanwhile), 1 when
+# the sum is outside them (or differs from an unmoved total) and 2 when the
+# snapshot has no total or no trans_table (it fails with EFBIG beyond a
+# page).
 cpufreq_stats_table_total() {
     awk '
         $1 == "total" { total = $2; have = 1 }
+        $1 == "total_after" { after = $2; moved = 1 }
         $1 == "trans" && NF == 4 { sum += $4; cells++ }
         $1 == "trans_table" && $2 == "unavailable" { gone = 1 }
         END {
-            printf "total=%s table_sum=%d cells=%d\n", (have ? total : "none"), sum, cells
+            printf "total=%s table_sum=%d total_after=%s cells=%d\n", (have ? total : "none"), sum, (moved ? after : "none"), cells
             if (!have || gone || cells == 0) exit 2
-            exit (total + 0 != sum)
+            if (!moved || after + 0 == total + 0) exit (total + 0 != sum)
+            if (after + 0 < total + 0) exit 1
+            exit ((sum < total + 0 || sum > after + 0) ? 1 : 3)
         }' "$1" 2>/dev/null
 }
 
