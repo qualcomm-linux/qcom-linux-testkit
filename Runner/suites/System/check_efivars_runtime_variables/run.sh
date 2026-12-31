@@ -83,6 +83,12 @@ EFIVARS_LISTING=$(ls -1 "$EFIVARS_DIR" 2>&1) || {
 log_info "EFI variable listing:"
 log_info "$EFIVARS_LISTING"
 
+# Some firmware exposes EFI runtime variables without boot-manager entries.
+# In that case BootCurrent is not applicable, so do not fail a healthy image.
+if ! printf '%s\n' "$EFIVARS_LISTING" | grep -Eq '^Boot(Current|[[:xdigit:]]{4})-[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$'; then
+    test_result_finish SKIP "No BootCurrent or Boot#### EFI variables found in $EFIVARS_DIR; firmware did not expose a boot-manager option"
+fi
+
 check_variable() {
     variable="$1"
     required="$2"
