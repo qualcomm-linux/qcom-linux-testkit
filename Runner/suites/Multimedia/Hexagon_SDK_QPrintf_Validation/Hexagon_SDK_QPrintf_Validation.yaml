@@ -1,0 +1,28 @@
+metadata:
+  name: Hexagon_SDK_QPrintf_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional check of the Hexagon SDK qprintf example on each runnable FastRPC domain in signed and unsigned PD with runtime FARF logging: exit 0, success line and DSP-relayed qprintf lines of the run, kernel log window and remoteproc state. Config 2/overlay build required; needs the Hexagon SDK example tree from SDK_DIR or the CI-staged hexagon-sdk-examples.tar.gz (APP_FALLBACK_DIR); no image ships it, SKIP naming both when absent."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia
+  requirements:
+    - PR54670
+
+params:
+  SDK_DIR: null   # optional Hexagon SDK example tree pushed to the target (<dir>/<example>/<example>), used before APP_FALLBACK_DIR
+  APP_FALLBACK_DIR: null   # top directory of the CI-staged hexagon-sdk-examples.tar.gz
+  SDK_EXAMPLE: "qprintf"
+  DOMAIN_NAME: ""
+  PD_MODE: "both"
+  FARF_MASK: "0x1f"
+  TIMEOUT: "60"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Hexagon_SDK_QPrintf_Validation
+    - ./run.sh ${SDK_DIR:+--sdk-dir "$SDK_DIR"} ${APP_FALLBACK_DIR:+--app-dir "$APP_FALLBACK_DIR"} --example "${SDK_EXAMPLE}" ${DOMAIN_NAME:+--domain-name "$DOMAIN_NAME"} --pd-mode "${PD_MODE}" --farf-mask "${FARF_MASK}" --timeout "${TIMEOUT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Hexagon_SDK_QPrintf_Validation.res
