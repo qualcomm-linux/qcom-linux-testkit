@@ -45,8 +45,9 @@ fi
 TESTNAME="Cfs_Snapshotter"
 RES_FILE="./$TESTNAME.res"
 
-# busybox 1.38.0, multi-arch index.
-DEFAULT_IMAGE="docker.io/library/busybox@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4"
+# busybox 1.38.0, multi-arch index. This copy of the Docker official image is
+# used because some lab networks block Docker Hub.
+DEFAULT_IMAGE="public.ecr.aws/docker/library/busybox@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4"
 IMAGE="$DEFAULT_IMAGE"
 SERVICE_NAME="cfs-snapshotter"
 CTR_CONTAINER="cfs-test"
@@ -193,6 +194,30 @@ ref_listed() {
 # Succeed when dir is a mount point in this mount namespace.
 is_mounted() {
     awk -v dir="$1" '$5 == dir { found = 1 } END { exit !found }' /proc/self/mountinfo
+}
+
+# wait_for_uplink <seconds>
+# Wait until an interface has a usable IPv4 address, without changing the
+# network configuration. Returns 1 if none has one by the deadline.
+wait_for_uplink() {
+    wu_waited=0
+    while :; do
+        check_network_status_rc
+        if [ "$?" -ne 1 ]; then
+            if [ "$wu_waited" -gt 0 ]; then
+                log_info "Network uplink appeared after ${wu_waited}s"
+            fi
+            return 0
+        fi
+        if [ "$wu_waited" -ge "$1" ]; then
+            return 1
+        fi
+        if [ "$wu_waited" -eq 0 ]; then
+            log_info "Waiting up to ${1}s for a network uplink with IPv4"
+        fi
+        sleep 1
+        wu_waited=$((wu_waited + 1))
+    done
 }
 
 # replay_log <label> <file>
@@ -359,8 +384,11 @@ for tool in ocicfs mkcomposefs ctr; do
     fi
 done
 
-check_network_status_rc
-if [ "$?" -eq 1 ]; then
+# The test can start before an interface gets its address.
+if ! wait_for_uplink 60; then
+    for net_iface in $(get_ethernet_interfaces) $(get_wifi_interface); do
+        net_log_iface_snapshot "$net_iface"
+    done
     test_result_finish SKIP "No network uplink with IPv4; the test pulls $IMAGE from its registry"
 fi
 
@@ -512,6 +540,14 @@ else
     fi
     test_result_record PASS "The container's root overlay is mounted with verity=require"
 fi
+
+# ---------- 8. Container root is writable ----------
+if ! run_logged ctr-write 30 ctr --address "$CTR_ADDRESS" -n "$CTR_NAMESPACE" task exec --exec-id cfs-write "$CTR_CONTAINER" \
+        /bin/sh -c 'echo cfs-write-ok >/cfs-write-test && cat /cfs-write-test' ||
+   ! grep -qx 'cfs-write-ok' "$PWD/ctr-write.log"; then
+    fail_check "Could not write a file in the container's root and read it back"
+fi
+test_result_record PASS "The container wrote a file in its root and read it back"
 
 log_info "Completed $TESTNAME test"
 test_result_finish

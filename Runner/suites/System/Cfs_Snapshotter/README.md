@@ -14,7 +14,7 @@ The test decides SKIP before running any check:
 | PID 1 is not systemd | SKIP |
 | `systemctl is-enabled cfs-snapshotter` does not report `enabled` | SKIP: the service is disabled on this image, as on SELinux builds |
 | enabled, but `ocicfs`, `mkcomposefs` or `ctr` is missing | FAIL: broken install |
-| enabled, but no network interface has an IPv4 address | SKIP: the image registry is an external fixture |
+| enabled, but no network interface has an IPv4 address within 60 seconds | SKIP: the image registry is an external fixture; the log shows the state of each interface |
 
 ## What this test checks
 
@@ -37,6 +37,7 @@ The checks run in order and the test stops at the first failure:
 7. The container's own root mount, read from `/proc/<task pid>/mountinfo`,
    is an overlay mounted with `verity=require`. This check is skipped when
    `ocicfs version` reports a verity state other than `enabled`.
+8. The container writes a file in its root and reads it back.
 
 Because check 4 already stored the image, the `ctr` pull in check 6 takes the
 snapshotter's fast path. Layer conversion through the cfs differ is not
@@ -48,8 +49,9 @@ covered.
 - `containerd-cfs-grpc`, `ocicfs`, `mkcomposefs`, `ctr`, `chroot`, `awk`,
   `sed`, `grep` and `tail` on the DUT, with systemd as init.
 - Network access to the image registry, with a correct system clock for TLS.
-  The suite waits up to 60 seconds for time synchronization and continues
-  with a warning if the clock is still unsynchronized.
+  The suite waits up to 60 seconds for an IPv4 uplink, then up to 60 seconds
+  for time synchronization, and continues with a warning if the clock is
+  still unsynchronized.
 - The testkit `Runner` directory, including `init_env` and shared utilities,
   must be kept together.
 - The working directory must be writable for the result file, logs and the
@@ -59,7 +61,7 @@ covered.
 
 | Option | LAVA parameter | Default |
 |---|---|---|
-| `--image REF` | `IMAGE` | `docker.io/library/busybox@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4` (busybox 1.38.0) |
+| `--image REF` | `IMAGE` | `public.ecr.aws/docker/library/busybox@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4` (busybox 1.38.0) |
 
 An override must be a fully qualified reference, pinned by a sha256 digest,
 to a multi-arch or native image that provides `/bin/sh` and `sleep`, for
