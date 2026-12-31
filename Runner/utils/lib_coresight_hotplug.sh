@@ -151,6 +151,12 @@ TOG_STOP=""
 TOG_HUNG=0
 CYCLE_FAIL=""
 LOST_CPUS=""
+CAP_ITER=10000
+# Sources that stay enabled whatever is written to them (on kernels before
+# the v7.2 CoreSight hotplug rework a disable written while the CPU is
+# offline leaves them so, qualcomm-linux/kernel#1839): each is failed once,
+# then left alone, and its CPU is not cycled.
+WEDGED_SRC=""
 rc_tog_cpu=""
 cpu_hotplug_reset_registry
 
@@ -200,8 +206,14 @@ restore_all() {
         cpu_hotplug_record_offlined_cpu "$ra_cpu"
     done
     cpu_hotplug_cleanup_registered || ra_rc=1
+    for ra_src in $WEDGED_SRC; do
+        log_warn "Cleanup: ${ra_src##*/} stays enabled, no sysfs write disables it on this kernel (failed above); reboot the board to clear it"
+    done
     for ra_src in $OWNED_SRC; do
         [ -e "$ra_src/enable_source" ] || continue
+        case "$WEDGED_SRC " in
+            *" $ra_src "*) continue ;;
+        esac
         if [ "$(cat "$ra_src/enable_source" 2>/dev/null)" != 0 ]; then
             if ! coresight_write "$ra_src/enable_source" 0; then
                 log_warn "Cleanup could not disable ${ra_src##*/}"
@@ -246,11 +258,23 @@ if [ ! -d "$CS_ROOT" ]; then
     esac
 fi
 
-# Another trace session would be disturbed by this test and would corrupt it.
-for flag in "$CS_ROOT"/*/enable_source "$CS_ROOT"/*/enable_sink; do
+# Another trace session would be disturbed by this test and would corrupt
+# it. A session needs an enabled sink; a source left enabled while no sink
+# is enabled is residue that no session owns (on kernels before the v7.2
+# CoreSight hotplug rework, a source wedged by a disable written while its
+# CPU was offline, qualcomm-linux/kernel#1839). Its CPU is failed and left
+# out, the other CPUs still run.
+for flag in "$CS_ROOT"/*/enable_sink; do
     [ -e "$flag" ] || continue
     if [ "$(cat "$flag" 2>/dev/null)" != 0 ]; then
-        finish SKIP "Trace component already active: $flag is not 0, leaving the existing tracing untouched"
+        finish SKIP "Trace component already active: $flag is not 0, another trace session owns a sink, leaving the existing tracing untouched"
+    fi
+done
+for flag in "$CS_ROOT"/*/enable_source; do
+    [ -e "$flag" ] || continue
+    if [ "$(cat "$flag" 2>/dev/null)" != 0 ]; then
+        log_warn "${flag%/enable_source} is enabled while no sink is: residue of an earlier session or run, not another session; it is left as it is (a further disable can wedge it, qualcomm-linux/kernel#1839) and its CPU is not cycled"
+        WEDGED_SRC="$WEDGED_SRC ${flag%/enable_source}"
     fi
 done
 
@@ -313,6 +337,12 @@ while read -r name cpu; do
         all|policy) ;;
         *) cpu_in_list "$cpu" "$CPUS" || continue ;;
     esac
+    case "$WEDGED_SRC " in
+        *"/$name "*)
+            test_result_record FAIL "CPU$cpu ($name): $name was already enabled with no sink enabled when the run started, residue that no sysfs write clears (on kernels before the v7.2 CoreSight hotplug rework: qualcomm-linux/kernel#1839); CPU$cpu is not cycled, the other CPUs are"
+            continue
+            ;;
+    esac
     if [ -w "$CPU_ONLINE_ROOT/cpu$cpu/online" ]; then
         # One CPUFreq policy per core type, even where the DT cpu-map puts
         # every core in one cluster (DynamIQ); without CPUFreq the cluster.
@@ -345,6 +375,11 @@ case "$CPUS" in
     all|policy) ;;
     *)
         for want in $(printf '%s\n' "$CPUS" | tr ',' ' '); do
+            # A CPU with a wedged source is already failed above.
+            want_src=$(awk -v c="$want" '$2 == c { print $1; exit }' "$OUT_DIR/cpu-sources.txt")
+            case "$WEDGED_SRC " in
+                *"/${want_src:-none} "*) continue ;;
+            esac
             awk -v c="$want" '$2 == c { f = 1 } END { exit !f }' "$OUT_DIR/candidates.txt" ||
                 finish FAIL "--cpus names CPU $want, which has no hot-pluggable CPU trace source (candidates: $(tr '\n' ';' <"$OUT_DIR/candidates.txt"))"
         done
@@ -354,6 +389,8 @@ if [ ! -s "$OUT_DIR/candidates.txt" ]; then
     if [ ! -s "$OUT_DIR/cpu-sources.txt" ]; then
         finish FAIL "The CoreSight bus has no CPU trace source on a schedulable CPU (no ete or etm device with a cpu attribute), see $CS_ROOT"
     fi
+    # Every candidate left out for a wedged source keeps its FAIL above.
+    [ "${TEST_RESULT_FAIL_COUNT:-0}" -eq 0 ] || finish FAIL
     finish SKIP "No hot-pluggable CPU has a CoreSight trace source: $CPU_ONLINE_ROOT/cpuN/online is absent or read-only for $(tr '\n' ' ' <"$OUT_DIR/cpu-sources.txt")"
 fi
 if [ -n "$SINK" ] && [ ! -d "$CS_ROOT/$SINK" ]; then
@@ -413,11 +450,67 @@ bounded_write() {
     run_with_bounded_timeout 6 sh -c 'printf "%s\n" "$2" >"$1"' sh "$1" "$2" 2>"$3"
 }
 
+# wrap_iterations <sink>: workload rounds for a capture that should not fill
+# <sink>. The 10000-round default put about 6 bytes a round into a 64 KiB
+# ETF; a sixteenth of the capacity in rounds stays well below it. 100 when
+# the capacity is unknown, at most 10000.
+wrap_iterations() {
+    wi_cap=$(coresight_sink_capacity "$1") || wi_cap=0
+    [ "$wi_cap" -gt 0 ] || { printf '100\n'; return 0; }
+    wi_n=$((wi_cap / 16))
+    [ "$wi_n" -ge 32 ] || wi_n=32
+    [ "$wi_n" -le 10000 ] || wi_n=10000
+    printf '%s\n' "$wi_n"
+}
+
+# wrap_repeat <cpu> <source> <sink> <dir> <stream-check message>
+# Run after coresight_source_stream_check failed on the capture in <dir>.
+# When that capture wrapped while the source's trace ID has data, the window
+# holds only the newest trace, without the synchronization packet the trace
+# unit emits at enable: that is a full buffer, not lost trace. The source is
+# enabled once more into the still enabled sink and captured into
+# <dir>/repeat with wrap_iterations rounds, and that capture keeps the
+# synchronization check. Prints the result. Returns 0 when the repeat holds
+# the trace with a synchronization packet, 1 when it does not, 2 when the
+# first capture did not wrap or holds no data for the ID (no repeat made).
+wrap_repeat() {
+    case "$5" in
+        [0-9]*" bytes for the source trace ID "*) ;;
+        *) return 2 ;;
+    esac
+    coresight_capture_wrapped "$4" || return 2
+    wr_cap=$(coresight_sink_capacity "$3") || wr_cap=unknown
+    wr_iter=$(wrap_iterations "$3")
+    wr_desc="wrapped $wr_cap-byte window, no sync packet in ${5%% bytes for*} bytes for the source trace ID"
+    if ! mkdir -p "$4/repeat"; then
+        printf '%s; cannot create %s for the repeat capture\n' "$wr_desc" "$4/repeat"
+        return 1
+    fi
+    if ! coresight_write "$3/enable_sink" 1 || ! coresight_write "$2/enable_source" 1; then
+        printf '%s; enabling %s into %s again for the repeat capture failed\n' "$wr_desc" "${2##*/}" "${3##*/}"
+        return 1
+    fi
+    if ! wr_msg=$(coresight_trace_enabled_source "$2" "$3" "$1" "$CS_DEV_ROOT" "$4/repeat" "$wr_iter"); then
+        printf '%s; the repeat capture with %s workload rounds failed: %s\n' "$wr_desc" "$wr_iter" "$wr_msg"
+        return 1
+    fi
+    if wr_msg=$(coresight_source_stream_check "$4/repeat"); then
+        printf '%s; repeated with %s workload rounds, below the sink capacity: %s\n' "$wr_desc" "$wr_iter" "$wr_msg"
+        return 0
+    fi
+    wr_again=""
+    ! coresight_capture_wrapped "$4/repeat" || wr_again=", the repeat wrapped too"
+    printf '%s; repeated with %s workload rounds: %s%s\n' "$wr_desc" "$wr_iter" "$wr_msg" "$wr_again"
+    return 1
+}
+
 # run_baseline <cpu> <source> <sink> <dir>
 # One capture before any hotplug, with the same idle hold, sink and source
 # enables and capture as a cycle, so a CPU whose trace never reaches the
 # sink is told apart from trace lost after a hotplug. Sets BASE_MSG to the
-# capture result and BASE_MARK to the kernel log mark of the capture.
+# capture result and BASE_MARK to the kernel log mark of the capture. A
+# capture that wrapped is repeated below the sink capacity (wrap_repeat);
+# when that repeat holds, CAP_ITER is set to its rounds for the cycles.
 # Return 0 when the capture holds data for the source's trace ID with a
 # synchronization packet, 1 when the capture ran without that, 3 when the
 # sink or the source could not be enabled, 4 when the CPUs could not be
@@ -449,7 +542,11 @@ run_baseline() {
         return 1
     fi
     if ! BASE_MSG=$(coresight_source_stream_check "$rb_dir"); then
-        return 1
+        rb_wr=0
+        rb_msg=$(wrap_repeat "$1" "$rb_src" "$rb_sink" "$rb_dir" "$BASE_MSG") || rb_wr=$?
+        [ "$rb_wr" -eq 2 ] || BASE_MSG=$rb_msg
+        [ "$rb_wr" -eq 0 ] || return 1
+        CAP_ITER=$(wrap_iterations "$rb_sink")
     fi
     return 0
 }
@@ -543,6 +640,13 @@ run_cycle() {
     fi
     rc_off_after=$(cat "$rc_src/enable_source" 2>/dev/null || printf 'unreadable')
     log_info "CPU$rc_cpu cycle $rc_i offline: enable_source=$rc_off_state, after disable write (rc=$rc_rc) $rc_off_after"
+    if [ "$rc_off_state" = 1 ]; then
+        # The per-driver hotplug model of kernels before the v7.2 CoreSight
+        # rework keeps the sysfs mode across the offline; the disable just
+        # written cannot reach the offline CPU and is known to wedge the
+        # source once the CPU is back (qualcomm-linux/kernel#1839).
+        log_info "CPU$rc_cpu cycle $rc_i offline: ${rc_src##*/} still read enable_source=1 with its CPU offline (per-driver hotplug, kernels before v7.2); the disable written now is known to wedge the source on such kernels, qualcomm-linux/kernel#1839"
+    fi
     if [ "$rc_off_after" = 0 ]; then
         bounded_write "$rc_src/enable_source" 1 "$rc_dir/offline-enable.err"
         rc_rc=$?
@@ -628,6 +732,10 @@ run_cycle() {
     if [ "$rc_after" != 0 ]; then
         if ! coresight_write "$rc_src/enable_source" 0; then
             CYCLE_FAIL="${rc_src##*/} cannot be disabled after CPU$rc_cpu came online (enable_source=$rc_after)"
+            if [ "$rc_off_state" = 1 ]; then
+                CYCLE_FAIL="$CYCLE_FAIL after the disable written while the CPU was offline, known product defect: qualcomm-linux/kernel#1839 (the source stays enabled until reboot; it is left alone and the other CPUs are still cycled)"
+            fi
+            WEDGED_SRC="$WEDGED_SRC $rc_src"
             return 1
         fi
     fi
@@ -651,7 +759,7 @@ run_cycle() {
         return 1
     fi
     t0=$(get_monotonic_ms)
-    if ! rc_msg=$(coresight_trace_enabled_source "$rc_src" "$rc_sink" "$rc_cpu" "$CS_DEV_ROOT" "$rc_dir"); then
+    if ! rc_msg=$(coresight_trace_enabled_source "$rc_src" "$rc_sink" "$rc_cpu" "$CS_DEV_ROOT" "$rc_dir" "$CAP_ITER"); then
         CYCLE_FAIL="capture from ${rc_src##*/} after the hotplug failed: $rc_msg"
         return 1
     fi
@@ -659,8 +767,25 @@ run_cycle() {
     T_CAP=$((t1 - t0))
     if ! rc_msg=$(coresight_source_stream_check "$rc_dir"); then
         coresight_log_hex "CPU$rc_cpu cycle $rc_i capture" "$rc_dir/trace.bin" 64
-        CYCLE_FAIL="capture after the hotplug of CPU$rc_cpu: $rc_msg, while the baseline capture before the first hotplug into the same sink held $BASE_DESC: the trace is lost after the hotplug (see $rc_dir/trace.bin)"
-        return 1
+        rc_wr=0
+        rc_rmsg=$(wrap_repeat "$rc_cpu" "$rc_src" "$rc_sink" "$rc_dir" "$rc_msg") || rc_wr=$?
+        case "$rc_wr:$rc_msg" in
+            0:*)
+                rc_msg=$rc_rmsg
+                ;;
+            1:*)
+                CYCLE_FAIL="capture after the hotplug of CPU$rc_cpu: $rc_rmsg, while the baseline capture before the first hotplug into the same sink held $BASE_DESC: the source's trace reaches the sink after the hotplug, but not with a synchronization packet (see $rc_dir/repeat/trace.bin)"
+                return 1
+                ;;
+            *:[0-9]*" bytes for the source trace ID "*)
+                CYCLE_FAIL="capture after the hotplug of CPU$rc_cpu: $rc_msg, while the baseline capture before the first hotplug into the same sink held $BASE_DESC: the source's trace reaches the sink after the hotplug, but without the synchronization packet the trace unit emits at enable (see $rc_dir/trace.bin)"
+                return 1
+                ;;
+            *)
+                CYCLE_FAIL="capture after the hotplug of CPU$rc_cpu: $rc_msg, while the baseline capture before the first hotplug into the same sink held $BASE_DESC: the trace is lost after the hotplug (see $rc_dir/trace.bin)"
+                return 1
+                ;;
+        esac
     fi
     log_info "CPU$rc_cpu cycle $rc_i: trace ID before=$rc_id_before after=$rc_id, $rc_msg"
     RC_KERNEL_CHECKED=1
@@ -709,12 +834,24 @@ cycle_teardown() {
         done
         CPU_HOTPLUG_OFFLINED_CPUS=$ct_keep
     fi
+    # A source that cannot be disabled is failed once and dropped from the
+    # sources this run owns: every later write only drives it further from
+    # recovery, and failing every later cycle for it would hide the CPUs
+    # that still work.
+    ct_keep=""
     for ct_src in $OWNED_SRC; do
-        if [ "$(cat "$ct_src/enable_source" 2>/dev/null)" != 0 ]; then
-            coresight_write "$ct_src/enable_source" 0 ||
-                CYCLE_FAIL="${CYCLE_FAIL:+$CYCLE_FAIL; }could not disable ${ct_src##*/}"
+        case "$WEDGED_SRC " in
+            *" $ct_src "*) continue ;;
+        esac
+        if [ "$(cat "$ct_src/enable_source" 2>/dev/null)" != 0 ] &&
+           ! coresight_write "$ct_src/enable_source" 0; then
+            CYCLE_FAIL="${CYCLE_FAIL:+$CYCLE_FAIL; }could not disable ${ct_src##*/}, it is left alone from now on"
+            WEDGED_SRC="$WEDGED_SRC $ct_src"
+            continue
         fi
+        ct_keep="$ct_keep $ct_src"
     done
+    OWNED_SRC=$ct_keep
     if [ "$(cat "$1/enable_sink" 2>/dev/null)" != 0 ]; then
         coresight_write "$1/enable_sink" 0 ||
             CYCLE_FAIL="${CYCLE_FAIL:+$CYCLE_FAIL; }could not disable ${1##*/}"
@@ -816,6 +953,13 @@ while read -r name cpu policy; do
         fi
         continue
     fi
+    case "$WEDGED_SRC " in
+        *" $src "*)
+            test_result_record FAIL "CPU$cpu ($name): not cycled, $name was wedged earlier in this run (see the FAIL above that names it) and no sysfs write clears it"
+            untraced="$untraced $cpu"
+            continue
+            ;;
+    esac
     coresight_log_device "$CS_ROOT" "$name"
     if ! pair=$(coresight_find_pair "$CS_ROOT" "$CS_DEV_ROOT" "$name" "$SINK_ARG" 2>"$OUT_DIR/route-$name.err"); then
         # Output connections exist only between available, registered
@@ -845,6 +989,7 @@ while read -r name cpu policy; do
         done
     fi
     OWNED_SRC="$OWNED_SRC $src"
+    CAP_ITER=10000
     base_sink=""
     base_tried=""
     base_captured=0
@@ -893,7 +1038,7 @@ while read -r name cpu policy; do
     fi
     if [ -z "$base_sink" ]; then
         if [ "$base_captured" -eq 1 ]; then
-            test_result_record FAIL "CPU$cpu ($name): no trace for $name before any hotplug in any sink it reaches ($base_tried; routes logged above). The device tree enables $name and every component of its routes (output connections exist only between available, registered device-tree nodes) and the kernel built and enabled the route on each enable it accepted ($name config $bconf), so the trace is missing without any hotplug: an ETM, route or firmware defect, or a filter left in that config by an earlier session. The hotplug cycles of CPU$cpu were not run, see $OUT_DIR/cpu$cpu"
+            test_result_record FAIL "CPU$cpu ($name): no trace for $name with an alignment synchronization packet before any hotplug in any sink it reaches ($base_tried; routes logged above). The device tree enables $name and every component of its routes (output connections exist only between available, registered device-tree nodes) and the kernel built and enabled the route on each enable it accepted ($name config $bconf), so the trace is missing without any hotplug: an ETM, route or firmware defect, or a filter left in that config by an earlier session. The hotplug cycles of CPU$cpu were not run, see $OUT_DIR/cpu$cpu"
         else
             test_result_record FAIL "CPU$cpu ($name): $name could not be enabled into any sink it reaches before any hotplug ($base_tried), the hotplug cycles of CPU$cpu were not run, see $OUT_DIR/cpu$cpu"
         fi
@@ -904,6 +1049,13 @@ while read -r name cpu policy; do
     # while another sink holds the trace: the trace is lost on that route
     # without any hotplug.
     while IFS="$(printf '\t')" read -r e_sink e_route e_msg; do
+        case "$e_msg" in
+            wrapped*|[0-9]*" bytes for the source trace ID "*)
+                # The ID has data in that sink: the route carries the trace.
+                test_result_record FAIL "CPU$cpu ($name): the capture of $name in $e_sink before any hotplug holds data for its trace ID but no alignment synchronization packet ($e_msg) through the route $e_route ($name config $bconf), while $base_sink holds the trace with one: the route carries the trace, the synchronization packet is missing from what $e_sink returned. The hotplug cycles of CPU$cpu use $base_sink, see $OUT_DIR/cpu$cpu/baseline-$e_sink"
+                continue
+                ;;
+        esac
         test_result_record FAIL "CPU$cpu ($name): no trace for $name in $e_sink before any hotplug ($e_msg) although the kernel built and enabled the route $e_route ($name config $bconf), while $base_sink holds it: the trace is lost on the route into $e_sink without any hotplug, an ETM, route or firmware defect. The hotplug cycles of CPU$cpu use $base_sink, see $OUT_DIR/cpu$cpu/baseline-$e_sink"
     done <"$base_empty"
     if [ "$base_sink" != "${sink##*/}" ]; then
@@ -918,6 +1070,9 @@ while read -r name cpu policy; do
             # A peer on an offline CPU, for example one lost earlier, cannot
             # be enabled and would fail this CPU for it.
             [ "$(cpu_hotplug_read_state "$tcpu")" != 0 ] || continue
+            case "$WEDGED_SRC " in
+                *" $CS_ROOT/$tname "*) continue ;;
+            esac
             if coresight_find_pair "$CS_ROOT" "$CS_DEV_ROOT" "$tname" "$sink" >/dev/null 2>&1; then
                 tog="$CS_ROOT/$tname"
                 rc_tog_cpu=$tcpu
@@ -938,7 +1093,7 @@ while read -r name cpu policy; do
         log_warn "CPU$cpu: no other CPU source shares ${sink##*/}, the concurrent enable/disable is not exercised for this CPU"
     fi
     if [ "$cpu" = 0 ]; then
-        log_warn "CPU0: the boot CPU is about to be cycled. On a board with qualcomm-linux/kernel#1744 (glymur, CPU0 online fails with PSCI -22) the online can panic or reset the SoC and no result file is then published: a reset here is that known defect, the verdicts of the other CPUs are above"
+        log_warn "CPU0: the boot CPU is about to be cycled. On a board with qualcomm-linux/kernel#1744 (glymur, CPU0 does not come back online: "CPU0: failed in unknown state", or PSCI -22 on a retry) the online can panic or reset the SoC and no result file is then published: a reset here is that known defect, the verdicts of the other CPUs are above"
     fi
     cpu_failed=0
     cpu_done=0

@@ -2055,18 +2055,22 @@ coresight_toggle_source() {
     printf '%s %s %s\n' "$cts_n" "$cts_ef" "$cts_df" >"$cts_res"
 }
 
-# coresight_trace_enabled_source <source-dir> <sink-dir> <cpu> <dev-root> <outdir>
+# coresight_trace_enabled_source <source-dir> <sink-dir> <cpu> <dev-root> <outdir> [iterations]
 # For a source and sink the caller has already enabled: save the source trace
 # ID to <outdir>/traceid.txt, run a bounded instruction workload pinned to
-# <cpu>, disable the source and read the sink into <outdir>/trace.bin. The
-# caller checks the capture with coresight_source_stream_check and restores
-# the sink. Prints the failing step and returns 1 on failure.
+# <cpu> ([iterations] shell loop rounds, default 10000), disable the source,
+# save whether the TMC buffer wrapped (coresight_tmc_full status, 0 full,
+# 1 not, 2 unknown) to <outdir>/sink-full.txt and read the sink into
+# <outdir>/trace.bin. The caller checks the capture with
+# coresight_source_stream_check and restores the sink. Prints the failing
+# step and returns 1 on failure.
 coresight_trace_enabled_source() {
     ctes_src=$1
     ctes_sink=$2
     ctes_cpu=$3
     ctes_devs=$4
     ctes_out=$5
+    ctes_iter=${6:-10000}
     if [ -r "$ctes_src/mgmt/trctraceid" ]; then
         cat "$ctes_src/mgmt/trctraceid" >"$ctes_out/traceid.txt" 2>/dev/null || : >"$ctes_out/traceid.txt"
     else
@@ -2075,10 +2079,10 @@ coresight_trace_enabled_source() {
     # shellcheck disable=SC2016
     if ! run_with_managed_timeout 10 "$ctes_out" coresight-workload taskset -c "$ctes_cpu" sh -c '
         n=0
-        while [ "$n" -lt 10000 ]; do
+        while [ "$n" -lt "$1" ]; do
             n=$((n + 1))
         done
-    ' >/dev/null 2>&1; then
+    ' sh "$ctes_iter" >/dev/null 2>&1; then
         printf 'the workload pinned to CPU %s failed or timed out\n' "$ctes_cpu"
         return 1
     fi
@@ -2086,6 +2090,9 @@ coresight_trace_enabled_source() {
         printf 'disabling %s after the workload failed\n' "${ctes_src##*/}"
         return 1
     fi
+    ctes_full=0
+    coresight_tmc_full "$ctes_sink" || ctes_full=$?
+    printf '%s\n' "$ctes_full" >"$ctes_out/sink-full.txt" 2>/dev/null || :
     if ! run_with_managed_timeout 10 "$ctes_out" coresight-read cat "$ctes_devs/${ctes_sink##*/}" >"$ctes_out/trace.bin" 2>/dev/null; then
         printf 'reading %s failed or timed out\n' "$ctes_devs/${ctes_sink##*/}"
         return 1
@@ -2094,6 +2101,19 @@ coresight_trace_enabled_source() {
         printf '%s returned no data\n' "${ctes_sink##*/}"
         return 1
     fi
+}
+
+# coresight_capture_wrapped <capture-dir>
+# Return 0 when the TMC buffer of a coresight_trace_enabled_source capture
+# wrapped: its status register reported full before the read, or the data
+# starts with the barrier packet (four 0x7fffffff words) the TMC driver
+# inserts when the buffer was full. A wrapped window holds only the newest
+# trace, so it may lack a synchronization packet. Return 1 otherwise.
+coresight_capture_wrapped() {
+    ccw_full=""
+    read -r ccw_full 2>/dev/null <"$1/sink-full.txt" || ccw_full=""
+    [ "$ccw_full" != 0 ] || return 0
+    [ "$(od -An -tx1 -N16 "$1/trace.bin" 2>/dev/null | tr -d ' \n')" = ffffff7fffffff7fffffff7fffffff7f ]
 }
 
 # coresight_stm_reachable_sinks <sysfs-root> <dev-root> <stm>

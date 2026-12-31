@@ -52,6 +52,14 @@ a readable sink (or `--sink`) and a baseline trace, each cycle:
 A capture after a hotplug without trace for the ID, after a baseline with
 trace through the same sink, means the trace was lost by the hotplug.
 
+A capture whose TMC buffer wrapped (the status register reported it full, or
+the data starts with the four 0x7fffffff barrier words the TMC driver
+inserts) holds only the newest trace and can lack the synchronization packet
+the source emits at enable. It is reported as a wrapped window, not as lost
+trace, and repeated once with a workload sized below the sink capacity; that
+repeat must hold the synchronization packet. When a baseline needed the
+repeat, the cycles of that CPU use the smaller workload.
+
 The cpuidle states are restored after each cycle. The boot CPU0 is cycled
 last, after every other CPU, because its online can fail or reset the SoC
 (qualcomm-linux/kernel#1744). The other CPUs' results are then logged
@@ -84,11 +92,23 @@ action.
 ## Known issue: boot CPU0
 
 The boot CPU0 is cycled last. On a board with qualcomm-linux/kernel#1744
-(glymur, CPU0 online fails with PSCI -22) its online can panic or reset the
+(glymur, CPU0 does not come back online: `CPU0: failed in unknown state`
+on the first attempt, PSCI -22 on a retry) its online can panic or reset the
 SoC, and no result file is then published. The suite prints a warning before
 CPU0 is cycled; a reset at that point is the known defect, and the verdicts of
 the other CPUs are already in the log. Use `--cpus policy` or a CPU list
 without 0 to avoid it.
+
+## Known issue: a source that stays enabled
+
+On kernels before the v7.2 CoreSight hotplug rework (qualcomm-linux/kernel#1839,
+seen on qcom-6.18.y), the source still reads `enable_source` 1 while its CPU
+is offline, and the disable written then leaves it enabled once the CPU is
+back: no later sysfs write disables it until reboot. That CPU fails once,
+naming the issue; the source is left alone from then on and the other CPUs
+are still cycled. A source found enabled at the start while no sink is
+enabled is such residue, not another trace session: its CPU fails and is
+not cycled, the other CPUs are.
 
 ## Standalone usage
 
@@ -125,13 +145,15 @@ sysfs, device and CPU roots for host fixtures only.
   invalid trace ID, no framed trace for the ID or no synchronization packet,
   the concurrent source never enables or is left enabled, a kernel fault, a
   CPU that could not be held out of power-down idle, or a control (cpuidle
-  states included) that could not be restored.
+  states included) that could not be restored, a source found enabled with
+  no sink enabled at the start or one that cannot be disabled after its CPU
+  came online (that CPU only, the others are still cycled).
 - `SKIP`: SoC without CoreSight, no CPU trace source is hot-pluggable
   (`cpuN/online` absent or read-only), no output-connection route from the
   source to a readable sink (the device tree enables no route; a SKIP
   subresult per CPU), CPUs left after a lost CPU (subresult), offline
   refused with EBUSY on every CPU, no concurrent peer (concurrency suite), or
-  another trace session is active.
+  a sink is already enabled (another trace session is active).
 
 The `timeout while waiting for TMC to be Ready` message of an ETF
 (qualcomm-linux/kernel#1726) is a warning, not a failure.
