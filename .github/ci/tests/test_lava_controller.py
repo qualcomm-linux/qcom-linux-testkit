@@ -1553,6 +1553,375 @@ class RebootPreparationTests(unittest.TestCase):
         self.assertEqual(preparation.reboot_state_dir(job, "x"), "/testkit-state/x")
 
 
+PRE_SUITE = "Runner/suites/Kernel/Baseport/Pre_Suspend_Check"
+PRE_YAML = f"{PRE_SUITE}/Pre_Suspend_Check.yaml"
+RESUME_SUITE = "Runner/suites/Kernel/Baseport/Resume_Check"
+RESUME_YAML = f"{RESUME_SUITE}/Resume_Check.yaml"
+
+
+def suspend_documents(suffix=(True, True)):
+    """The pair's YAMLs from this revision, optionally declaring the result suffix param."""
+    documents = {path: yaml.safe_load((ROOT / path).read_text(encoding="utf-8")) for path in (PRE_YAML, RESUME_YAML)}
+    for path, declare in zip((PRE_YAML, RESUME_YAML), suffix):
+        document, stem = documents[path], Path(path).stem
+        if declare:
+            document["params"]["SUSPEND_RES_SUFFIX"] = ""
+            document["run"]["steps"][-1] = (
+                f"$REPO_PATH/Runner/utils/send-to-lava.sh {stem}.res --strict --expected-testcase-id "
+                f"\"{stem}${{SUSPEND_MODE:+_${{SUSPEND_MODE}}}}${{SUSPEND_RES_SUFFIX:+_${{SUSPEND_RES_SUFFIX}}}}\"")
+        else:
+            document["params"].pop("SUSPEND_RES_SUFFIX", None)
+    return documents | {DEFINITION: {"metadata": {"name": "Example"}, "run": {"steps": ["./run.sh"]}}}
+
+
+class SuspendPairTests(unittest.TestCase):
+    def setUp(self):
+        config = json.loads((ROOT / ".github/ci/lava-pr-validation.json").read_text(encoding="utf-8"))
+        self.config = {"groups": ["pre-merge-basic", "pre-merge-audio"], "addition_minutes": 20,
+                       "passive_definitions": [], "suspend_pairs": config["suspend_pairs"],
+                       "associations": config["associations"]}
+        self.by_suite = {PRE_SUITE: [PRE_YAML], RESUME_SUITE: [RESUME_YAML], SUITE: [DEFINITION]}
+
+    def append(self, affected, documents=None, selections=None, suspend_modes=None, jobs=None, excluded=()):
+        jobs = template_jobs() if jobs is None else jobs
+        manifest = preparation.append_tests(jobs, affected, documents or suspend_documents(), self.by_suite,
+                                            selections or {}, self.config, SOURCE_URL, include_meta_qcom=False,
+                                            excluded_definitions=excluded, suspend_modes=suspend_modes)
+        return jobs, manifest
+
+    @staticmethod
+    def layout(job):
+        """One label per action: the action kind, the definition or interactive step, or the command."""
+        labels = []
+        for action in job["actions"]:
+            kind, body = next(iter(action.items()))
+            if kind == "test" and "definitions" in body:
+                labels.append("definition " + Path(body["definitions"][0]["path"]).stem)
+            elif kind == "test":
+                labels.append("interactive " + "+".join(step["name"] for step in body["interactive"]))
+            elif kind == "command":
+                labels.append("command " + body["name"])
+            else:
+                labels.append(kind)
+        return labels
+
+    def assert_cycle(self, job, mode, wake, suffix):
+        definitions = [item for action in job["actions"] for item in action.get("test", {}).get("definitions", [])]
+        pre = next(item for item in definitions if item["path"] == PRE_YAML and item["params"]["SUSPEND_MODE"] == mode
+                   and item["params"].get("SUSPEND_RES_SUFFIX", wake) == wake)
+        resume = next(item for item in definitions if item["path"] == RESUME_YAML and
+                      item["params"]["SUSPEND_MODE"] == mode and item["params"].get("SUSPEND_RES_SUFFIX", wake) == wake)
+        # Both halves read and write one state file and name their results alike.
+        self.assertEqual(pre["params"]["STATE_FILE"], f"/tmp/pre-suspend-state-{wake}-{mode}.txt")
+        self.assertEqual(resume["params"]["STATE_FILE"], pre["params"]["STATE_FILE"])
+        tail = f"_{mode}" + (f"_{wake}" if suffix else "")
+        self.assertEqual(pre["expected"], ["Pre_Suspend_Check" + tail])
+        self.assertEqual(resume["expected"], ["Resume_Check" + tail])
+        self.assertEqual(pre["params"].get("SUSPEND_RES_SUFFIX"), wake if suffix else None)
+        self.assertEqual(resume["params"].get("SUSPEND_RES_SUFFIX"), wake if suffix else None)
+        return pre, resume
+
+    def test_a_pre_only_change_runs_the_whole_pair_in_one_fresh_job(self):
+        jobs, manifest = self.append({PRE_SUITE: {f"{PRE_SUITE}/run.sh"}})
+        self.assertEqual(len(jobs), 1)
+        (group, job), = jobs.items()
+        self.assertTrue(group.startswith("pre-merge-basic-pr-suspend-pair-"))
+        self.assertEqual(self.layout(job), [
+            "deploy", "boot", "boot", "definition Pre_Suspend_Check",
+            "interactive suspend-rtc-default", "interactive resume-rtc-default+shell-rtc-default",
+            "definition Resume_Check"])
+        pre, resume = self.assert_cycle(job, "default", "rtc", True)
+        self.assertEqual(set(pre["params"]), {"STATE_FILE", "SUSPEND_MODE", "SUSPEND_RES_SUFFIX"})
+        self.assertEqual(set(resume["params"]), {"STATE_FILE", "SUSPEND_MODE", "SUSPEND_RES_SUFFIX"})
+        self.assertEqual(pre["repository"], SOURCE_URL)
+        suspend, resumed = job["actions"][4]["test"], job["actions"][5]["test"]
+        (step,) = suspend["interactive"]
+        self.assertEqual(step["prompts"], ["PM: suspend entry"])
+        (entry,) = step["script"]
+        command = entry["command"]
+        for fragment in ("sleep 5", "sync", "for A in /sys/class/rtc/rtc*/wakealarm", "echo 0 > $W",
+                         "echo +30 > $W", "echo 7 > /proc/sys/kernel/printk", "echo mem 2>&1 > /sys/power/state",
+                         "echo $level > /proc/sys/kernel/printk"):
+            self.assertIn(fragment, command)
+        # The kernel default mode keeps mem_sleep as it is.
+        self.assertNotIn("mem_sleep", command)
+        self.assertTrue(command.index("sync") < command.index("wakealarm") < command.index("/sys/power/state"))
+        self.assertEqual(command[-1], "&")
+        # The markers cannot match the echoed command.
+        for marker in ("lava-resumed-3", "lava-suspend-failed-3", "lava-suspend-ended-3", "lava-rtc-unavailable-3",
+                       "PM: suspend entry"):
+            self.assertNotIn(marker, command)
+        subprocess.run(["sh", "-n", "-c", command], check=True)
+        # Only the RTC precondition ends the job; a failed suspend is recorded
+        # and the job goes on to Resume_Check, which reports it.
+        self.assertEqual([(failure["message"], failure.get("exception")) for failure in entry["failures"]],
+                         [("lava-rtc-unavailable-3", "TestError"), ("lava-suspend-failed-3", None)])
+        self.assertEqual(entry["failures"][0]["error"], "no settable RTC wake alarm in /sys/class/rtc")
+        self.assertIs(entry["wait_for_prompt"], False)
+        returned, shell = resumed["interactive"]
+        self.assertEqual(returned["prompts"], ["lava-resumed-3"])
+        self.assertIsNone(returned["script"][0]["command"])
+        self.assertEqual(returned["script"][0]["failures"],
+                         [{"message": "lava-suspend-failed-3"}, {"message": "lava-suspend-ended-3"}])
+        self.assertIs(returned["script"][0]["wait_for_prompt"], False)
+        self.assertEqual([pre["lava-signal"], resume["lava-signal"]], ["kmsg", "kmsg"])
+        self.assertEqual(shell["prompts"], ["root@fixture", preparation.SHELL_PROMPT_FALLBACK])
+        self.assertEqual(shell["script"][0]["command"], "")
+        self.assertEqual([suspend["timeout"], resumed["timeout"]], [{"minutes": 1}, {"minutes": 3}])
+        self.assertEqual(job["actions"][3]["test"]["timeout"], {"minutes": 5})
+        # Template 60, two definitions of 5, entry 1 and the 30 s alarm with the resume 3.
+        self.assertEqual(job["timeouts"]["job"]["minutes"], 60 + 5 + 1 + 3 + 5)
+        self.assertEqual([(row["suite"], row["disposition"]) for row in manifest],
+                         [(PRE_SUITE, "added with suspend cycle"), (RESUME_SUITE, "added with suspend cycle")])
+        self.assertEqual(manifest[0]["definitions"], [pre["name"]])
+        self.assertEqual(manifest[1]["definitions"], [resume["name"]])
+        self.assertEqual({row["execution_group"] for row in manifest}, {group})
+
+    def test_a_resume_only_change_or_selection_runs_the_same_pair(self):
+        reference, _ = self.append({PRE_SUITE: {f"{PRE_SUITE}/run.sh"}})
+        for affected in ({RESUME_SUITE: {f"{RESUME_SUITE}/run.sh"}}, {RESUME_SUITE: {RESUME_YAML}},
+                         {PRE_SUITE: {PRE_YAML}, RESUME_SUITE: {RESUME_YAML}}):
+            with self.subTest(affected=affected):
+                jobs, manifest = self.append(affected)
+                self.assertEqual(jobs, reference)
+                self.assertEqual([row["suite"] for row in manifest], [PRE_SUITE, RESUME_SUITE])
+
+    def test_the_shared_helper_selects_both_halves(self):
+        owners = sorted([PRE_SUITE, RESUME_SUITE, SUITE], key=len, reverse=True)
+        selected = preparation.affected_suites([{"path": "Runner/utils/lib_suspend.sh"}], owners, self.config)
+        self.assertEqual(set(selected), {PRE_SUITE, RESUME_SUITE})
+
+    def test_without_the_suffix_param_the_results_carry_the_mode_only(self):
+        jobs, _ = self.append({PRE_SUITE: {PRE_YAML}}, documents=suspend_documents((False, False)))
+        self.assert_cycle(next(iter(jobs.values())), "default", "rtc", False)
+        for suffix in ((True, False), (False, True)):
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(ValueError, "must declare SUSPEND_RES_SUFFIX"):
+                self.append({PRE_SUITE: {PRE_YAML}}, documents=suspend_documents(suffix))
+
+    def test_explicit_modes_run_one_cycle_each_in_order(self):
+        selection = {RESUME_SUITE: {"cycles": [{"mode": "s2idle"}, {"mode": "deep", "wake": "rtc"}],
+                                    "params": {"BASELINE_FAIL": "0"}},
+                     PRE_SUITE: {"params": {"SLEEP_MODE": "mem"}, "tags": ["rtc-wake"]}}
+        jobs, manifest = self.append({PRE_SUITE: {PRE_YAML}, RESUME_SUITE: {"explicit maintainer selection"}},
+                                     selections=selection)
+        (job,) = jobs.values()
+        self.assertEqual(self.layout(job)[3:], [
+            "definition Pre_Suspend_Check", "interactive suspend-rtc-s2idle",
+            "interactive resume-rtc-s2idle+shell-rtc-s2idle", "definition Resume_Check",
+            "definition Pre_Suspend_Check", "interactive suspend-rtc-deep",
+            "interactive resume-rtc-deep+shell-rtc-deep", "definition Resume_Check"])
+        for mode in ("s2idle", "deep"):
+            pre, resume = self.assert_cycle(job, mode, "rtc", True)
+            self.assertEqual(pre["params"]["SLEEP_MODE"], "mem")
+            self.assertEqual(resume["params"]["BASELINE_FAIL"], "0")
+            self.assertNotIn("SLEEP_MODE", resume["params"])
+        entry = job["actions"][4]["test"]["interactive"][0]["script"][0]
+        self.assertIn("grep -qw s2idle /sys/power/mem_sleep", entry["command"])
+        self.assertIn("echo s2idle > /sys/power/mem_sleep && err=$(echo mem 2>&1 > /sys/power/state)", entry["command"])
+        self.assertEqual(entry["failures"][0], {"message": "lava-suspend-unsupported-3", "exception": "TestError",
+                                                "error": "s2idle not in /sys/power/mem_sleep"})
+        subprocess.run(["sh", "-n", "-c", entry["command"]], check=True)
+        self.assertEqual(job["tags"], ["rtc-wake"])
+        self.assertEqual(job["timeouts"]["job"]["minutes"], 60 + 2 * (5 + 1 + 3 + 5))
+        self.assertEqual([len(row["definitions"]) for row in manifest], [2, 2])
+        names = [item["name"] for action in job["actions"] for item in action.get("test", {}).get("definitions", [])]
+        self.assertEqual(len(set(names)), 4)
+
+    def test_button_wake_only_where_the_template_offers_it(self):
+        selection = {PRE_SUITE: {"cycles": [{"mode": "s2idle", "wake": "button"}, {"mode": "deep"}]}}
+        output = io.StringIO()
+        with redirect_stdout(output):
+            jobs, manifest = self.append({PRE_SUITE: {PRE_YAML}}, selections=selection)
+        self.assertIn("button-s2idle cycle not offered", output.getvalue())
+        (job,) = jobs.values()
+        self.assertEqual([label for label in self.layout(job) if label.startswith("interactive suspend")],
+                         ["interactive suspend-rtc-deep"])
+        self.assertEqual([row["disposition"].split(":")[0] for row in manifest],
+                         ["excluded", "excluded", "added with suspend cycle", "added with suspend cycle"])
+        with redirect_stdout(io.StringIO()):
+            jobs, manifest = self.append({PRE_SUITE: {PRE_YAML}},
+                                         selections={PRE_SUITE: {"cycles": [{"wake": "button"}]}})
+        self.assertEqual(jobs, {})
+        self.assertTrue(all(row["disposition"].startswith("excluded: button-default") for row in manifest))
+        jobs, _ = self.append({PRE_SUITE: {PRE_YAML}}, selections=selection,
+                              suspend_modes={"button": ["s2idle"], "rtc": ["deep"]})
+        (job,) = jobs.values()
+        self.assertEqual(self.layout(job)[3:9], [
+            "definition Pre_Suspend_Check", "interactive suspend-button-s2idle",
+            "command wait_resume", "command wake_up", "command wait_resume",
+            "interactive resume-button-s2idle+shell-button-s2idle"])
+        pre, _ = self.assert_cycle(job, "s2idle", "button", True)
+        self.assertEqual(pre["params"]["INHIBIT_POWER_KEY"], "300")
+        rtc_pre, _ = self.assert_cycle(job, "deep", "rtc", True)
+        self.assertNotIn("INHIBIT_POWER_KEY", rtc_pre["params"])
+        command = job["actions"][4]["test"]["interactive"][0]["script"][0]
+        self.assertNotIn("wakealarm", command["command"])
+        self.assertNotIn("lava-rtc-unavailable-3", [failure["message"] for failure in command["failures"]])
+        self.assertEqual(job["actions"][8]["test"]["timeout"], {"minutes": 2})
+        self.assertEqual(job["timeouts"]["job"]["minutes"], 60 + (5 + 1 + 6 + 2 + 5) + (5 + 1 + 3 + 5))
+
+    def test_the_template_suspend_modes_decide_each_cycle(self):
+        # No RTC wake (iq-x7181-evk in lava-test-plans PR #123): the configured
+        # default cycle takes the first button mode, a selected RTC cycle is excluded.
+        no_rtc = {"button": ["s2idle", "deep"]}
+        jobs, manifest = self.append({PRE_SUITE: {PRE_YAML}}, suspend_modes=no_rtc)
+        (job,) = jobs.values()
+        self.assertEqual([label for label in self.layout(job) if label.startswith(("interactive suspend", "command"))],
+                         ["interactive suspend-button-s2idle", "command wait_resume", "command wake_up",
+                          "command wait_resume"])
+        self.assert_cycle(job, "s2idle", "button", True)
+        self.assertEqual([row["disposition"] for row in manifest], ["added with suspend cycle"] * 2)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            jobs, manifest = self.append({PRE_SUITE: {PRE_YAML}}, suspend_modes=no_rtc,
+                                         selections={PRE_SUITE: {"cycles": [{"mode": "deep", "wake": "rtc"}]}})
+        self.assertEqual(jobs, {})
+        self.assertIn("rtc-deep cycle not offered: the device template declares no rtc wake", output.getvalue())
+        self.assertTrue(all(row["disposition"].startswith("excluded: rtc-deep") for row in manifest))
+        # An RTC list without the mode (rb3gen2-core-kit): s2idle is excluded,
+        # the configured default cycle runs in the first listed mode.
+        deep_only = {"button": ["s2idle", "deep"], "rtc": ["deep"]}
+        jobs, _ = self.append({PRE_SUITE: {PRE_YAML}}, suspend_modes=deep_only)
+        self.assert_cycle(next(iter(jobs.values())), "deep", "rtc", True)
+        with redirect_stdout(io.StringIO()) as output:
+            jobs, manifest = self.append({PRE_SUITE: {PRE_YAML}}, suspend_modes=deep_only, selections={
+                PRE_SUITE: {"cycles": [{"mode": "s2idle"}, {"mode": "deep"}, {"mode": "default"}]}})
+        self.assertIn("rtc-s2idle cycle not offered: the device template SUSPEND_MODES lists deep for rtc wake",
+                      output.getvalue())
+        self.assertIn("rtc-default cycle not offered", output.getvalue())
+        (job,) = jobs.values()
+        self.assertEqual([label for label in self.layout(job) if label.startswith("interactive suspend")],
+                         ["interactive suspend-rtc-deep"])
+        self.assertEqual([row["disposition"].split(":")[0] for row in manifest],
+                         ["excluded"] * 4 + ["added with suspend cycle"] * 2)
+        # No usable wake source at all: the pair is excluded with the reason.
+        with redirect_stdout(io.StringIO()):
+            jobs, manifest = self.append({PRE_SUITE: {PRE_YAML}}, suspend_modes={})
+        self.assertEqual(jobs, {})
+        self.assertTrue(all(row["disposition"].startswith("excluded: rtc-default cycle not offered")
+                            for row in manifest))
+        # Without SUSPEND_MODES the configured RTC cycle runs in the kernel default.
+        jobs, _ = self.append({PRE_SUITE: {PRE_YAML}}, suspend_modes=None)
+        self.assert_cycle(next(iter(jobs.values())), "default", "rtc", True)
+
+    def test_a_failed_suspend_reaches_the_shell_with_its_markers(self):
+        # Run the cycle's tail with a write that fails, as the target shell would.
+        command = preparation.suspend_command("default", "rtc", 30)
+        self.assertTrue(command.endswith(") &"))
+        tail = command[command.index("err=$("):-len(") &")].replace("echo $level > /proc/sys/kernel/printk; ", "")
+        self.assertNotIn("printk", tail)
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder) / "missing" / "state"
+            result = subprocess.run(["sh", "-c", tail.replace("/sys/power/state", str(state))],
+                                    capture_output=True, text=True)
+        lines = result.stdout.splitlines()
+        self.assertEqual(len(lines), 2, result.stdout)
+        self.assertTrue(lines[0].startswith("lava-suspend-failed-3: status "), lines[0])
+        self.assertIn(str(state), lines[0])
+        self.assertEqual(lines[1], "lava-suspend-ended-3")
+        # A successful write prints the resume marker only.
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder) / "state"
+            result = subprocess.run(["sh", "-c", tail.replace("/sys/power/state", str(state))],
+                                    check=True, capture_output=True, text=True)
+            self.assertEqual(state.read_text(encoding="utf-8"), "mem\n")
+        self.assertEqual(result.stdout, "lava-resumed-3\n")
+
+    def test_the_rtc_wake_takes_the_first_writable_alarm(self):
+        command = preparation.suspend_command("default", "rtc", 30)
+        select = command[command.index("W=;"):command.index("; read level")]
+        with tempfile.TemporaryDirectory() as folder:
+            for rtc, name, alarm in (("rtc0", "rtc-efi", False), ("rtc1", "pm8xxx_rtc", True)):
+                (Path(folder) / rtc).mkdir()
+                (Path(folder) / rtc / "name").write_text(name + "\n", encoding="utf-8")
+                if alarm:
+                    (Path(folder) / rtc / "wakealarm").write_text("", encoding="utf-8")
+            script = select.replace("/sys/class/rtc", folder)
+            result = subprocess.run(["sh", "-c", script], check=True, capture_output=True, text=True)
+            self.assertEqual((Path(folder) / "rtc1" / "wakealarm").read_text(encoding="utf-8"), "+30\n")
+        self.assertEqual(result.stdout, f"suspend wake alarm: {folder}/rtc1/wakealarm (pm8xxx_rtc) +30 s\n")
+
+    def test_an_explicit_mode_restores_the_selected_mem_sleep(self):
+        command = preparation.suspend_command("deep", "rtc", 30)
+        self.assertTrue(command.index("old=$(sed") < command.index("echo deep > /sys/power/mem_sleep") <
+                        command.index("echo mem 2>&1 > /sys/power/state") <
+                        command.index('[ -n "$old" ] && echo $old > /sys/power/mem_sleep') <
+                        command.index("lava-resumed-"))
+        subprocess.run(["sh", "-n", "-c", command], check=True)
+        save = next(part for part in command.strip("() &").split("; ") if part.startswith("old=$(sed"))
+        with tempfile.TemporaryDirectory() as folder:
+            sleep = Path(folder) / "mem_sleep"
+            sleep.write_text("[s2idle] deep\n", encoding="utf-8")
+            script = save.replace("/sys/power/mem_sleep", str(sleep)) + '; printf %s "$old"'
+            result = subprocess.run(["sh", "-c", script], check=True, capture_output=True, text=True)
+        self.assertEqual(result.stdout, "s2idle")
+        self.assertNotIn("old=", preparation.suspend_command("default", "rtc", 30))
+
+    def test_a_selection_that_splits_the_pair_is_refused(self):
+        other = f"{RESUME_SUITE}/Resume_Check_Only.yaml"
+        documents = suspend_documents()
+        documents[other] = deepcopy(documents[RESUME_YAML])
+        self.by_suite[RESUME_SUITE] = [RESUME_YAML, other]
+        for selections, affected, message in (
+                ({RESUME_SUITE: [{"path": RESUME_YAML, "group": "pre-merge-basic"}]}, {}, "must be one object"),
+                ({RESUME_SUITE: {"path": other, "group": "pre-merge-basic"}}, {}, "would run one half"),
+                ({}, {RESUME_SUITE: {other}}, "would run one half"),
+                ({RESUME_SUITE: {"fresh_boot": False}}, {}, "always runs in its own fresh_boot job"),
+                ({RESUME_SUITE: {"params": {"STATE_FILE": "/tmp/x"}}}, {}, "cannot set STATE_FILE"),
+                ({PRE_SUITE: {"params": {"SUSPEND_MODE": "deep"}}}, {}, "cannot set SUSPEND_MODE"),
+                ({PRE_SUITE: {"expected": ["Pre_Suspend_Check"]}}, {}, "cannot set expected"),
+                ({PRE_SUITE: {"group": "pre-merge-audio"}}, {}, "runs in pre-merge-basic"),
+                ({PRE_SUITE: {"cycles": [{"mode": "deep"}]}, RESUME_SUITE: {"cycles": [{"mode": "s2idle"}]}}, {},
+                 "disagree on cycles"),
+                ({PRE_SUITE: {"cycles": [{"mode": "deep"}, {"mode": "deep"}]}}, {}, "repeat a mode and wake"),
+                ({PRE_SUITE: {"cycles": [{"mode": "mem"}]}}, {}, "mode must be one of"),
+                ({PRE_SUITE: {"cycles": [{"wake": "usb"}]}}, {}, "wake must be one of"),
+                ({PRE_SUITE: {"cycles": []}}, {}, "list of 1..8"),
+                ({PRE_SUITE: {"params": {"UNKNOWN": "1"}}}, {}, "Unknown YAML parameters"),
+        ):
+            with self.subTest(message=message, selections=selections), self.assertRaisesRegex(ValueError, message):
+                self.append(affected or {suite: {"explicit maintainer selection"} for suite in selections},
+                            documents=documents, selections=selections)
+        with self.assertRaisesRegex(ValueError, r"repeat a mode: .*\(the suite YAMLs declare no SUSPEND_RES_SUFFIX\)"):
+            self.append({PRE_SUITE: {PRE_YAML}}, documents=suspend_documents((False, False)),
+                        selections={PRE_SUITE: {"cycles": [{"mode": "deep"}, {"mode": "deep", "wake": "button"}]}},
+                        suspend_modes={"button": ["deep"], "rtc": ["deep"]})
+
+    def test_a_template_exclusion_or_missing_half_is_reported(self):
+        jobs, manifest = self.append({PRE_SUITE: {PRE_YAML}}, jobs={})
+        self.assertEqual([row["disposition"] for row in manifest], ["excluded by target template"] * 2)
+        documents = suspend_documents()
+        del documents[RESUME_YAML]
+        with self.assertRaisesRegex(ValueError, "Resume_Check.yaml is missing"):
+            self.append({PRE_SUITE: {PRE_YAML}}, documents=documents)
+
+    def test_other_suites_keep_their_layout_next_to_the_pair(self):
+        jobs, manifest = self.append({PRE_SUITE: {PRE_YAML}, SUITE: {f"{SUITE}/run.sh"}})
+        self.assertEqual(sorted(jobs)[0], "pre-merge-basic")
+        self.assertEqual(self.layout(jobs["pre-merge-basic"]), ["deploy", "boot", "boot", "definition Example"])
+        self.assertEqual(manifest[-1]["disposition"], "selected from baseline")
+
+    def test_result_ids_follow_the_shell_expansion(self):
+        word = "Resume_Check${SUSPEND_MODE:+_${SUSPEND_MODE}}${SUSPEND_RES_SUFFIX:+_${SUSPEND_RES_SUFFIX}}"
+        for params, expected in (({}, "Resume_Check"), ({"SUSPEND_MODE": "deep"}, "Resume_Check_deep"),
+                                 ({"SUSPEND_MODE": "deep", "SUSPEND_RES_SUFFIX": "rtc"}, "Resume_Check_deep_rtc"),
+                                 ({"SUSPEND_RES_SUFFIX": "rtc"}, "Resume_Check_rtc")):
+            self.assertEqual(preparation.expand_result_id(word, params), expected)
+        for word in ("X${A:-b}", "X$(id)"):
+            with self.subTest(word=word), self.assertRaisesRegex(ValueError, "Cannot derive"):
+                preparation.expand_result_id(word, {"A": "1"})
+        with self.assertRaisesRegex(ValueError, "expected-testcase-id"):
+            preparation.strict_result_id({"run": {"steps": ["./run.sh"]}}, {}, "x.yaml")
+
+    def test_invalid_pair_declarations_are_refused(self):
+        for pair, message in (({"pre": PRE_SUITE, "resume": PRE_SUITE, "group": "pre-merge-basic"}, "distinct"),
+                              ({"pre": PRE_SUITE, "resume": RESUME_SUITE, "group": "unknown"}, "not a configured"),
+                              ({"pre": PRE_SUITE, "resume": RESUME_SUITE, "group": "pre-merge-basic",
+                                "rtc_wake_seconds": 1}, "rtc_wake_seconds")):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                preparation.suspend_pairs(self.config | {"suspend_pairs": [pair]})
+
+
 def lava_case(name, result, **metadata):
     return {"name": name, "result": result, "metadata": yaml.safe_dump(metadata)}
 

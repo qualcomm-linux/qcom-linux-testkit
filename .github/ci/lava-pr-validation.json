@@ -71,6 +71,12 @@
   "addition_minutes": 20,
   "baseline_helpers": ["Runner/utils/send-to-lava.sh"],
   "passive_definitions": ["Runner/suites/Kernel/Baseport/Reboot_health_check/Reboot_health_check.yaml"],
-  "associations": {},
+  "associations": {
+    "Runner/utils/lib_suspend.sh": ["Runner/suites/Kernel/Baseport/Pre_Suspend_Check", "Runner/suites/Kernel/Baseport/Resume_Check"]
+  },
+  "suspend_pairs": [
+    {"pre": "Runner/suites/Kernel/Baseport/Pre_Suspend_Check", "resume": "Runner/suites/Kernel/Baseport/Resume_Check",
+     "group": "pre-merge-basic", "cycles": [{"mode": "default", "wake": "rtc"}], "rtc_wake_seconds": 30, "minutes": 5}
+  ],
   "selections": {}
 }
