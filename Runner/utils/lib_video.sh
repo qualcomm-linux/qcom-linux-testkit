@@ -2156,13 +2156,46 @@ video_verify_iris_output() {
     return 0
 }
 
+# video_log_launch <tag> <cfg> <loglevel> <timeout>
+# Print to stdout, before a launch, what video_run_once runs: the resolved app
+# path, the rerunnable command line, the config path with its first 80 lines,
+# the log level and the timeout.
+video_log_launch() {
+    vll_app=$(command -v "$VIDEO_APP" 2>/dev/null) || vll_app="$VIDEO_APP (not found in PATH)"
+    log_info "[run] [$1] app=$vll_app"
+    log_info "[run] [$1] cmd: $(shell_quote_args "$VIDEO_APP" --config "$2" --loglevel "$3")"
+    vll_tmo=none
+    [ -z "$4" ] || vll_tmo="${4}s"
+    log_info "[run] [$1] loglevel=$3 timeout=$vll_tmo cwd=$PWD"
+    if [ -r "$2" ]; then
+        log_info "[run] [$1] config $2 ($(wc -l <"$2" | tr -d ' ') lines):"
+        log_file_with_label "cfg:$1" "$2" 80
+    else
+        log_warn "[run] [$1] config $2 is not readable"
+    fi
+}
+
+# video_run_once <cfg> <log> <timeout> <success-regex> <loglevel> [backtrace 1|0]
+# Run VIDEO_APP once on <cfg> and judge its log. The launch and its end (rc,
+# signal, duration, PID) are printed to stdout. When the app died from a
+# core-dumping signal its stack is printed too, unless [backtrace] is 0: a
+# caller that must record the exit at once (a background session) then calls
+# coredump_log_exit itself later with the outputs below.
+# Outputs: VIDEO_RUN_RC, VIDEO_RUN_PID (empty when unknown), VIDEO_RUN_START_MS
+# (get_monotonic_ms just before the launch) and VIDEO_RUN_MS (launch duration).
+# The app PID is also left in <log>.pid.
 video_run_once() {
     cfg="$1"
     logf="$2"
     tmo="$3"
     suc="$4"
     lvl="$5"
+    vro_bt="${6:-1}"
     rc=0
+    vro_tag=$(basename "${logf%.log}")
+    vro_pidf="$logf.pid"
+    vro_pid=""
+    vro_sig=""
 
     video_prepare_app || true
 
@@ -2193,12 +2226,21 @@ video_run_once() {
         printf 'CMD=%s %s %s %s\n' "$VIDEO_APP" "--config" "$cfg" "--loglevel $lvl"
     } >>"$logf" 2>&1
 
+    video_log_launch "$vro_tag" "$cfg" "$lvl" "$tmo"
+    rm -f "$vro_pidf"
+    vro_t0=$(get_monotonic_ms)
     if video_have_run_with_timeout; then
+        # The app runs behind the run_with_timeout subshell, so its PID comes
+        # back through a file, for the coredump lookup of a crash.
+        # shellcheck disable=SC2034  # Read by run_with_managed_timeout.
+        MANAGED_TIMEOUT_PID_FILE="$vro_pidf"
         if run_with_timeout "$tmo" "$VIDEO_APP" --config "$cfg" --loglevel "$lvl" >>"$logf" 2>&1; then
             :
         else
             rc=$?
         fi
+        unset MANAGED_TIMEOUT_PID_FILE
+        read -r vro_pid <"$vro_pidf" 2>/dev/null || vro_pid=""
     else
         if "$VIDEO_APP" --config "$cfg" --loglevel "$lvl" >>"$logf" 2>&1; then
             :
@@ -2206,8 +2248,16 @@ video_run_once() {
             rc=$?
         fi
     fi
+    vro_ms=$(( $(get_monotonic_ms) - vro_t0 ))
+    # shellcheck disable=SC2034  # Documented outputs for the caller.
+    VIDEO_RUN_RC=$rc VIDEO_RUN_PID=$vro_pid VIDEO_RUN_START_MS=$vro_t0 VIDEO_RUN_MS=$vro_ms
 
     printf 'END-RUN rc=%s\n' "$rc" >>"$logf"
+    vro_sig=$(exit_status_signal_name "$rc") || vro_sig=""
+    log_info "[run] [$vro_tag] end: rc=$rc signal=${vro_sig:-none} duration=${vro_ms}ms pid=${vro_pid:-unknown} log=$logf"
+    if [ "$vro_bt" != 0 ]; then
+        coredump_log_exit "$rc" "$vro_pid" "$vro_tag" "$(dirname "$logf")" "$logf" || true
+    fi
 
     if [ "$rc" -ne 0 ]; then
         if [ "$rc" -eq 124 ] 2>/dev/null; then
