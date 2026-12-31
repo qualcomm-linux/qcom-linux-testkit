@@ -1,0 +1,33 @@
+metadata:
+  name: CoreSight_Remote_ETM_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of remote ETM stability: repeated enable, capture and disable rotating over every remote ETM for ITERATIONS or DURATION, each capture checked for remote trace data, release of source and sink and processor state, with file handle, slab, task and kernel log health checks."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Kernel/DEBUG
+  requirements:
+    - PR40252
+    - PR40253
+
+params:
+  DSP_FILTER: null
+  ACTIVITY_CMD: null
+  BUFFER_SIZE: "0x40000"
+  CAPTURE_SECS: "2"
+  ITERATIONS: "0"
+  DURATION: "120"
+  HEALTH_EVERY: "10"
+  MAX_FILE_GROWTH: "256"
+  MAX_SLAB_GROWTH_KB: "16384"
+  MAX_KERNEL_GROWTH_KB: "65536"
+  MAX_TASK_GROWTH: "32"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/CoreSight_Remote_ETM_Stability
+    - ./run.sh ${DSP_FILTER:+--dsp "${DSP_FILTER}"} ${ACTIVITY_CMD:+--activity-cmd "${ACTIVITY_CMD}"} ${BUFFER_SIZE:+--buffer-size "${BUFFER_SIZE}"} ${CAPTURE_SECS:+--seconds "${CAPTURE_SECS}"} ${ITERATIONS:+--iterations "${ITERATIONS}"} ${DURATION:+--duration "${DURATION}"} ${HEALTH_EVERY:+--health-every "${HEALTH_EVERY}"} ${MAX_FILE_GROWTH:+--max-file-growth "${MAX_FILE_GROWTH}"} ${MAX_SLAB_GROWTH_KB:+--max-slab-growth-kb "${MAX_SLAB_GROWTH_KB}"} ${MAX_KERNEL_GROWTH_KB:+--max-kernel-growth-kb "${MAX_KERNEL_GROWTH_KB}"} ${MAX_TASK_GROWTH:+--max-task-growth "${MAX_TASK_GROWTH}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CoreSight_Remote_ETM_Stability.res || true
