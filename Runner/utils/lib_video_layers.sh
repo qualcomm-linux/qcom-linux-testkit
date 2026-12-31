@@ -65,10 +65,11 @@ vl_prepare() {
 
 # vl_find_node <avc|hevc>
 # Select the codec V4L2 node that exposes the hierarchical coding controls.
-# Sets VL_NODE VL_LMIN VL_LMAX VL_MAXW VL_MAXH. Returns 0, or 3 when no node
+# Sets VL_NODE VL_LMIN VL_LMAX VL_LEVEL_MAX VL_MAXW VL_MAXH. Returns 0, or 3 when no node
 # of the device exposes them (the message is in VL_NODE_MSG).
 vl_find_node() {
     VL_NODE=""
+    VL_LEVEL_MAX=""
     # shellcheck disable=SC2034 # read by the suites that call vl_find_node
     VL_NODE_MSG="no node of $VL_DEVICE exposes the $1 hierarchical coding type and layer controls"
     for vfn_node in $(video_device_nodes "$VL_DEVICE"); do
@@ -79,6 +80,7 @@ vl_find_node() {
         VL_NODE=$vfn_node
         VL_LMIN=$(printf '%s\n' "$vfn_out" | sed -n 's/.*layers_min=\([0-9-]*\).*/\1/p' | head -n 1)
         VL_LMAX=$(printf '%s\n' "$vfn_out" | sed -n 's/.*layers_max=\([0-9-]*\).*/\1/p' | head -n 1)
+        VL_LEVEL_MAX=$(printf '%s\n' "$vfn_out" | sed -n 's/.*level_max=\([0-9-]*\).*/\1/p' | head -n 1)
         VL_MAXW=$(printf '%s\n' "$vfn_out" | sed -n 's/^max_width=\([0-9]*\).*/\1/p' | head -n 1)
         VL_MAXH=$(printf '%s\n' "$vfn_out" | sed -n 's/^max_height=\([0-9]*\).*/\1/p' | head -n 1)
         return 0
@@ -101,12 +103,15 @@ vl_yuv() {
     printf '%s\n' "$vy_file"
 }
 
-# vl_level <codec> <width>: the level string for the size.
+# vl_level <codec> <width> <height>: print the lowest level that carries the
+# size at ${VL_FPS:-30} fps and the default bitrate, capped by the driver's
+# level control range (VL_LEVEL_MAX from vl_find_node). Returns 3 with the
+# reason on stdout when the driver maximum is below the needed level.
 vl_level() {
-    if [ "$1" = avc ] && [ "$2" -ge 3840 ]; then
-        printf '5.1\n'
+    if [ -n "${VL_LEVEL_MAX:-}" ]; then
+        $VL_PY level --codec "$1" --width "$2" --height "$3" --fps "${VL_FPS:-30}" --max "$VL_LEVEL_MAX"
     else
-        printf '5.0\n'
+        $VL_PY level --codec "$1" --width "$2" --height "$3" --fps "${VL_FPS:-30}"
     fi
 }
 
@@ -135,8 +140,19 @@ vl_case() (
     vc_refresh=$6
     vc_flat=${7:-}
     vc_msg="$VL_OUT/$vc_tag.msg"
+    vc_kmark=$(kernel_log_mark 2>/dev/null) || vc_kmark=""
     vc_fail() {
         printf '%s\n' "$*" >"$vc_msg"
+        # The codec drivers log session errors at KERN_INFO/KERN_ERR, which the
+        # console may drop: print the codec lines of this case's kernel log window.
+        if [ -n "$vc_kmark" ] && kernel_log_since "$vc_kmark" "$VL_OUT/$vc_tag.kernel.log"; then
+            grep -i -E "$VL_FAULT_MODULES" "$VL_OUT/$vc_tag.kernel.log" | tail -n 30 >"$VL_OUT/$vc_tag.kernel-codec.log" || true
+            if [ -s "$VL_OUT/$vc_tag.kernel-codec.log" ]; then
+                log_file_with_label_escaped "KERNEL-$vc_tag" "$VL_OUT/$vc_tag.kernel-codec.log" 30
+            else
+                log_info "[$vc_tag] no codec kernel line since the case started (window ${KERNEL_LOG_SINCE_STATUS:-unknown})"
+            fi
+        fi
         log_fail "[$vc_tag] $*"
         exit 1
     }
@@ -163,6 +179,14 @@ vl_case() (
         log_skip "[$vc_tag] ${vc_w}x${vc_h} exceeds the encoder maximum ${VL_MAXW}x${VL_MAXH}"
         exit 3
     fi
+    vc_level=$(vl_level "$vc_codec" "$vc_w" "$vc_h") && vc_lrc=0 || vc_lrc=$?
+    if [ "$vc_lrc" -eq 3 ]; then
+        printf '%s\n' "$vc_level" >"$vc_msg"
+        log_skip "[$vc_tag] $vc_level"
+        exit 3
+    fi
+    [ "$vc_lrc" -eq 0 ] || vc_fail "cannot choose the $vc_codec level for ${vc_w}x${vc_h} (video_layers.py level rc=$vc_lrc)"
+    log_info "[$vc_tag] level $vc_level for ${vc_w}x${vc_h}@${VL_FPS:-30} (driver level maximum index ${VL_LEVEL_MAX:-not reported})"
     vc_in=$(vl_yuv "$vc_w" "$vc_h" "$vc_total") || vc_fail "cannot generate ${vc_w}x${vc_h} NV12 input, check free space under $VL_OUT"
     vc_cfg="$VL_OUT/$vc_tag.json"
     vc_bit="$VL_OUT/$vc_tag.$vc_ext"
@@ -171,7 +195,7 @@ vl_case() (
     [ -z "$vc_flat" ] || vc_args="--no-layers"
     # shellcheck disable=SC2086 # vc_args is empty or one fixed flag.
     $VL_PY mkcfg --codec "$vc_codec" --width "$vc_w" --height "$vc_h" --plan "$vc_plan" \
-        --input "$vc_in" --output "$vc_bit" --level "$(vl_level "$vc_codec" "$vc_w")" \
+        --input "$vc_in" --output "$vc_bit" --level "$vc_level" \
         --fps "${VL_FPS:-30}" --refresh "$vc_refresh" $vc_args --out "$vc_cfg" >/dev/null ||
         vc_fail "cannot write encoder config $vc_cfg"
     rm -f "$vc_bit"

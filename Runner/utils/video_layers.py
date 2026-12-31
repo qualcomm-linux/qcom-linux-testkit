@@ -4,7 +4,7 @@
 
 """Helpers for the V4L2 encoder temporal-layer (hierarchical-P) suites.
 
-Sub-commands: gen-yuv, caps, mkcfg, nals, timed.  See each --help.
+Sub-commands: gen-yuv, caps, level, mkcfg, nals, timed.  See each --help.
 Exit codes: 0 ok, 1 verdict failure, 2 usage or input error, 3 unsupported.
 """
 
@@ -22,9 +22,38 @@ CTRL = {
     "avc": {"enable": CID_BASE + 379, "type": CID_BASE + 380, "layers": CID_BASE + 381},
     "hevc": {"type": CID_BASE + 606, "layers": CID_BASE + 607},
 }
+# Level controls: V4L2_CID_MPEG_VIDEO_H264_LEVEL and V4L2_CID_MPEG_VIDEO_HEVC_LEVEL.
+LEVEL_CID = {"avc": CID_BASE + 359, "hevc": CID_BASE + 616}
 VIDIOC_QUERYCTRL = 0xC0445624
 VIDIOC_ENUM_FRAMESIZES = 0xC02C564A
+V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE = 9
 FOURCC = {"avc": b"H264", "hevc": b"HEVC"}
+
+# Levels in V4L2 menu order (enum v4l2_mpeg_video_h264_level / _hevc_level), with
+# the limits of ITU-T H.264 Table A-1 (MaxMBPS, MaxFS in macroblocks, MaxBR in
+# kbit/s for Baseline/Main; High allows 1.25x) and H.265 Table A.8 (MaxLumaPs,
+# MaxLumaSr in samples, Main tier MaxBR in kbit/s). Level 1b (AVC index 1) is
+# never selected.
+AVC_LEVELS = [
+    ("1.0", 0, 1485, 99, 64), ("1.1", 2, 3000, 396, 192), ("1.2", 3, 6000, 396, 384),
+    ("1.3", 4, 11880, 396, 768), ("2.0", 5, 11880, 396, 2000), ("2.1", 6, 19800, 792, 4000),
+    ("2.2", 7, 20250, 1620, 4000), ("3.0", 8, 40500, 1620, 10000),
+    ("3.1", 9, 108000, 3600, 14000), ("3.2", 10, 216000, 5120, 20000),
+    ("4.0", 11, 245760, 8192, 20000), ("4.1", 12, 245760, 8192, 50000),
+    ("4.2", 13, 522240, 8704, 50000), ("5.0", 14, 589824, 22080, 135000),
+    ("5.1", 15, 983040, 36864, 240000), ("5.2", 16, 2073600, 36864, 240000),
+    ("6.0", 17, 4177920, 139264, 240000), ("6.1", 18, 8355840, 139264, 480000),
+    ("6.2", 19, 16711680, 139264, 800000),
+]
+HEVC_LEVELS = [
+    ("1.0", 0, 36864, 552960, 128), ("2.0", 1, 122880, 3686400, 1500),
+    ("2.1", 2, 245760, 7372800, 3000), ("3.0", 3, 552960, 16588800, 6000),
+    ("3.1", 4, 983040, 33177600, 10000), ("4.0", 5, 2228224, 66846720, 12000),
+    ("4.1", 6, 2228224, 133693440, 20000), ("5.0", 7, 8912896, 267386880, 25000),
+    ("5.1", 8, 8912896, 534773760, 40000), ("5.2", 9, 8912896, 1069547520, 60000),
+    ("6.0", 10, 35651584, 1069547520, 60000), ("6.1", 11, 35651584, 2139095040, 120000),
+    ("6.2", 12, 35651584, 4278190080, 240000),
+]
 
 
 def ctz(value):
@@ -118,6 +147,27 @@ def max_size(fd, codec):
     return best
 
 
+def set_capture_codec(fd, codec):
+    """VIDIOC_S_FMT of the encoder bitstream (capture) queue to <codec>.
+
+    msm_vidc opens every encoder instance as H.264 and creates the controls of
+    another codec only when S_FMT changes it (msm_venc.c msm_venc_codec_change),
+    so the HEVC controls do not exist before this call. Returns 0 or the errno.
+    """
+    union_off = 8 if struct.calcsize("P") == 8 else 4
+    size = union_off + 200
+    request = 0xC0005605 | (size << 16)
+    buf = bytearray(size)
+    struct.pack_into("=I", buf, 0, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+    struct.pack_into("=III", buf, union_off, 1280, 720, struct.unpack("<I", FOURCC[codec])[0])
+    buf[union_off + 180] = 1  # num_planes, after 8 plane_fmt entries of 20 bytes
+    try:
+        fcntl.ioctl(fd, request, buf)
+    except OSError as err:
+        return err.errno or 1
+    return 0
+
+
 def cmd_caps(args):
     try:
         fd = os.open(args.dev, os.O_RDWR | os.O_NONBLOCK)
@@ -125,20 +175,57 @@ def cmd_caps(args):
         print("caps: cannot open %s: %s" % (args.dev, err))
         return 2
     try:
+        fmt_rc = set_capture_codec(fd, args.codec)
         ids = CTRL[args.codec]
         layers = query_ctrl(fd, ids["layers"])
         hier_type = query_ctrl(fd, ids["type"])
         enable = query_ctrl(fd, ids["enable"]) if "enable" in ids else None
+        level = query_ctrl(fd, LEVEL_CID[args.codec])
         size = max_size(fd, args.codec)
     finally:
         os.close(fd)
-    print("caps dev=%s codec=%s layers=%s type=%s enable=%s max_size=%s" % (
-        args.dev, args.codec, layers, hier_type, enable, size))
+    print("caps dev=%s codec=%s s_fmt_errno=%d layers=%s type=%s enable=%s level=%s max_size=%s" % (
+        args.dev, args.codec, fmt_rc, layers, hier_type, enable, level, size))
     if layers is None or hier_type is None:
         return 3
     print("layers_min=%d layers_max=%d" % (layers[0], layers[1]))
+    if level:
+        print("level_min=%d level_max=%d" % (level[0], level[1]))
     if size:
         print("max_width=%d max_height=%d" % size)
+    return 0
+
+
+def required_level(codec, width, height, fps, bitrate):
+    """(name, menu index) of the lowest level that carries the stream, or None."""
+    kbps = (bitrate + 999) // 1000
+    if codec == "avc":
+        mbs = ((width + 15) // 16) * ((height + 15) // 16)
+        for name, index, max_mbps, max_fs, max_br in AVC_LEVELS:
+            # High profile: MaxBR x 1.25 (H.264 Table A-2, cpbBrVclFactor 1250).
+            if mbs <= max_fs and mbs * fps <= max_mbps and kbps * 4 <= max_br * 5:
+                return name, index
+        return None
+    samples = width * height
+    for name, index, max_ps, max_sr, max_br in HEVC_LEVELS:
+        if samples <= max_ps and samples * fps <= max_sr and kbps <= max_br:
+            return name, index
+    return None
+
+
+def cmd_level(args):
+    need = required_level(args.codec, args.width, args.height, args.fps, args.bitrate)
+    if need is None:
+        print("level: no %s level carries %dx%d@%d at %d bit/s" % (
+            args.codec, args.width, args.height, args.fps, args.bitrate))
+        return 3
+    name, index = need
+    if args.max is not None and index > args.max:
+        print("level: %dx%d@%d at %d bit/s needs %s level %s (menu index %d), the driver maximum is "
+              "index %d" % (args.width, args.height, args.fps, args.bitrate, args.codec, name, index,
+                            args.max))
+        return 3
+    print(name)
     return 0
 
 
@@ -409,6 +496,14 @@ def main():
     p.add_argument("--dev", required=True)
     p.add_argument("--codec", choices=("avc", "hevc"), required=True)
     p.set_defaults(func=cmd_caps)
+    p = sub.add_parser("level")
+    p.add_argument("--codec", choices=("avc", "hevc"), required=True)
+    p.add_argument("--width", type=int, required=True)
+    p.add_argument("--height", type=int, required=True)
+    p.add_argument("--fps", type=int, default=30)
+    p.add_argument("--bitrate", type=int, default=8000000)
+    p.add_argument("--max", type=int, help="driver maximum level menu index (QUERYCTRL)")
+    p.set_defaults(func=cmd_level)
     p = sub.add_parser("mkcfg")
     p.add_argument("--codec", choices=("avc", "hevc"), required=True)
     p.add_argument("--width", type=int, required=True)
