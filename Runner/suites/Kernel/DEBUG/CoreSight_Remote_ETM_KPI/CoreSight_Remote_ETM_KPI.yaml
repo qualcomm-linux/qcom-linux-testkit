@@ -1,0 +1,30 @@
+metadata:
+  name: CoreSight_Remote_ETM_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build KPI of remote ETM: enable and disable write latency (QMI round trip) and remote trace rate per traced window, median, minimum and maximum over SAMPLES captures with optional goals."
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Kernel/DEBUG
+  requirements:
+    - PR40252
+    - PR40253
+
+params:
+  DSP_FILTER: null
+  ACTIVITY_CMD: null
+  BUFFER_SIZE: "0x40000"
+  CAPTURE_SECS: "3"
+  SAMPLES: "5"
+  WARMUP: "1"
+  MIN_KBPS: "0"
+  MAX_ENABLE_MS: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/CoreSight_Remote_ETM_KPI
+    - ./run.sh ${DSP_FILTER:+--dsp "${DSP_FILTER}"} ${ACTIVITY_CMD:+--activity-cmd "${ACTIVITY_CMD}"} ${BUFFER_SIZE:+--buffer-size "${BUFFER_SIZE}"} ${CAPTURE_SECS:+--seconds "${CAPTURE_SECS}"} ${SAMPLES:+--samples "${SAMPLES}"} ${WARMUP:+--warmup "${WARMUP}"} ${MIN_KBPS:+--min-kbps "${MIN_KBPS}"} ${MAX_ENABLE_MS:+--max-enable-ms "${MAX_ENABLE_MS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CoreSight_Remote_ETM_KPI.res || true
