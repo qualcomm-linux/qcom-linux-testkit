@@ -1787,7 +1787,8 @@ class MediaStagingTests(unittest.TestCase):
         self.assertEqual(preparation.staged_tool_use(VIDEO_SUITES[0], {})["override"], "APP")
         self.assertEqual(preparation.staged_tool_use(
             "Runner/suites/Multimedia/Video/Video_V4L2_Runner", {})["override"], "APP_PATH")
-        self.assertEqual(preparation.STAGED_TOOLS, ("idregs-arm64", "iris_v4l2_test", "stressapptest", "tee-shm-reclaim"))
+        self.assertEqual(preparation.STAGED_TOOLS, ("idregs-arm64", "iris_v4l2_test", "stressapptest", "sysMonApp",
+                                                    "tee-shm-reclaim", "vkcube"))
 
     def test_declared_video_suite_stages_the_tool_bundle(self):
         job, params, resolve = self.stage(video_suite_documents())
@@ -2169,7 +2170,7 @@ STAGED_TOOLS_DIR = "/home/testkit-media/tools/Lava_binaries"
 STANDALONE_URL = QLI_MEDIA + "Kernel/stressapptest"
 STANDALONE_DIR = "/home/testkit-media/tools/Kernel"
 # Every staged tool with its own media URL in lava-pr-validation.json.
-STANDALONE_TOOLS = ("idregs-arm64", "stressapptest", "tee-shm-reclaim")
+STANDALONE_TOOLS = ("idregs-arm64", "stressapptest", "sysMonApp", "tee-shm-reclaim", "vkcube")
 
 
 def stress_documents(steps=None):
@@ -2431,6 +2432,254 @@ class OperatorToolStagingTests(unittest.TestCase):
         consumers = ", ".join(sorted(f"{suite}/{PurePosixPath(suite).name}.yaml" for suite in CPU_TOOL_SUITES[:2]))
         self.assertEqual(str(raised.exception), f"{reason}, required by {consumers}")
 
+
+# Consumers of the operator-hosted graphics and DSP payloads, by media_urls key.
+PAYLOAD_URLS = {"vk-gl-cts": QLI_MEDIA + "Graphics/vk-gl-cts.tar.gz",
+                "vulkan-examples": QLI_MEDIA + "Graphics/vulkan-examples.tar.gz",
+                "hexagon-sdk-examples": QLI_MEDIA + "DSP/hexagon-sdk-examples.tar.gz",
+                "fastrpc-cpz": QLI_MEDIA + "DSP/fastrpc-cpz.tar.gz"}
+CTS_SUITES = ("Runner/suites/Multimedia/Graphics/Khronos_CTS_Mustpass",
+              "Runner/suites/Multimedia/Graphics/Khronos_CTS_Mustpass_Stability",
+              "Runner/suites/Multimedia/Graphics/Khronos_CTS_Mustpass_KPI")
+HEXAGON_SUITES = tuple(f"Runner/suites/Multimedia/Hexagon_SDK_{name}" for name in (
+    "Example_Validation", "Example_Concurrency", "Example_Stability", "Example_KPI", "QPrintf_Validation",
+    "QPrintf_Concurrency", "QPrintf_Stability", "Profiling_Validation", "Profiling_Stability", "Profiling_KPI"))
+VKCUBE_SUITES = tuple(f"Runner/suites/Multimedia/Graphics/Vulkan_Vkcube_{name}"
+                      for name in ("Validation", "Stability", "KPI"))
+SYSMON_SUITES = tuple(f"Runner/suites/Multimedia/SysMonApp_Stress_{name}" for name in (
+    "Smoke", "Validation", "HVX_Validation", "HMX_Validation", "VTCM_Validation", "Negative_Validation",
+    "Concurrency", "Stability", "KPI"))
+
+
+def payload_documents(suites, paths=("CTS_DIR",), steps=None):
+    """Consumer YAMLs with their own path parameters and APP_FALLBACK_DIR, all null by default."""
+    documents = {}
+    for suite in suites:
+        documents[f"{suite}/{PurePosixPath(suite).name}.yaml"] = {
+            "metadata": {"name": PurePosixPath(suite).name, "format": "Lava-Test Test Definition 1.0"},
+            "params": {**{key: None for key in paths}, "APP_FALLBACK_DIR": None},
+            "run": {"steps": steps or [
+                f"cd {suite}",
+                './run.sh ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} || true']}}
+    return documents
+
+
+class PayloadArchiveStagingTests(unittest.TestCase):
+    """Operator payload trees are extracted once and their top directory is the consumers' APP_FALLBACK_DIR."""
+
+    def stage(self, documents, params=None, resolve=None, standalone=()):
+        job = template_jobs()["pre-merge-basic"]
+        job["actions"][0]["deploy"]["rootfs_image"] = "image/rootfs.img"
+        definitions = job["actions"][-1]["test"]["definitions"]
+        for path in documents:
+            definitions.append({"name": PurePosixPath(path).stem, "path": path, "repository": SOURCE_URL,
+                                "from": "url", "params": dict(params or {})})
+        bundles = {name: dict(url=url, sha256sum=str(index) * 64, bytes=4096,
+                              directory=f"/home/testkit-media/{name}/{name}")
+                   for index, (name, url) in enumerate(PAYLOAD_URLS.items(), start=6)}
+        bundles |= {tool: dict(url=QLI_MEDIA + folder + tool, sha256sum="5" * 64, bytes=4096,
+                               tools={tool: STANDALONE_DIR})
+                    for tool, folder in (("vkcube", "Graphics/"), ("sysMonApp", "DSP/"))}
+        resolve = resolve or Mock(side_effect=bundles.__getitem__)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            preparation.stage_media(job, documents | {DEFINITION: {"metadata": {"name": "Example"},
+                                                                   "run": {"steps": ["./run.sh"]}}},
+                                    resolve, "fixture-token-name", standalone)
+        return job, {item["name"]: item.get("params", {}) for item in definitions}, resolve, output.getvalue()
+
+    def test_every_payload_has_a_media_url_and_its_consumers(self):
+        config = json.loads((ROOT / ".github/ci/lava-pr-validation.json").read_text(encoding="utf-8"))
+        self.assertEqual(preparation.PAYLOAD_ARCHIVES, tuple(sorted(PAYLOAD_URLS)))
+        for name, url in PAYLOAD_URLS.items():
+            self.assertEqual(config["media_urls"][name], url)
+        # Payload consumers and staged tool consumers are separate tables.
+        self.assertFalse(set(preparation.PAYLOAD_ARCHIVE_SUITES) & set(preparation.STAGED_TOOL_SUITES))
+        self.assertFalse(set(preparation.PAYLOAD_ARCHIVES) & set(preparation.STAGED_TOOLS))
+        for suite in CTS_SUITES:
+            self.assertEqual(preparation.PAYLOAD_ARCHIVE_SUITES[suite]["archive"], "vk-gl-cts")
+        for suite in HEXAGON_SUITES:
+            self.assertEqual(preparation.PAYLOAD_ARCHIVE_SUITES[suite]["archive"], "hexagon-sdk-examples")
+        for suite in VKCUBE_SUITES:
+            self.assertEqual(preparation.staged_tool_use(suite, {})["tool"], "vkcube")
+        for suite in SYSMON_SUITES:
+            self.assertEqual(preparation.staged_tool_use(suite, {})["tool"], "sysMonApp")
+            self.assertEqual(preparation.override_parameters(preparation.staged_tool_use(suite, {})),
+                             ("SYSMON_BIN", "SYSMON_DIR"))
+        self.assertNotIn(SUITE, preparation.PAYLOAD_ARCHIVE_SUITES)
+
+    def test_consumers_share_one_extracted_tree(self):
+        documents = payload_documents(CTS_SUITES) | payload_documents(HEXAGON_SUITES[:3], paths=("SDK_EXAMPLES_DIR",))
+        job, params, resolve, output = self.stage(documents)
+        self.assertEqual(sorted(call.args[0] for call in resolve.call_args_list),
+                         ["hexagon-sdk-examples", "vk-gl-cts"])
+        overlays = job["actions"][0]["deploy"]["qcomflash"]["overlays"]
+        for index, name in enumerate(PAYLOAD_URLS, start=6):
+            if name not in {"vk-gl-cts", "hexagon-sdk-examples"}:
+                self.assertNotIn(f"testkit-{name}", overlays)
+                continue
+            self.assertEqual(overlays[f"testkit-{name}"], dict(
+                url=PAYLOAD_URLS[name], sha256sum=str(index) * 64, headers={"QLIAuthorization": "fixture-token-name"},
+                format="tar", compression="gz", path=f"/home/testkit-media/{name}"))
+        for suites, name in ((CTS_SUITES, "vk-gl-cts"), (HEXAGON_SUITES[:3], "hexagon-sdk-examples")):
+            for suite in suites:
+                destination = f"/home/testkit-media/{name}/{name}"
+                self.assertEqual(params[PurePosixPath(suite).name], {"APP_FALLBACK_DIR": destination})
+                self.assertIn(f"Media staged: {PurePosixPath(suite).name} uses APP_FALLBACK_DIR={destination}", output)
+        self.assertEqual(params["Baseline"], {})
+
+    def test_a_path_the_job_names_is_kept(self):
+        for override in ({"CTS_BINARY": "/opt/cts/deqp-vk"}, {"CTS_DIR": "/opt/cts"},
+                         {"APP_FALLBACK_DIR": "/opt/payloads"}):
+            with self.subTest(override=override):
+                job, params, resolve, output = self.stage(payload_documents(CTS_SUITES[:1]), override)
+                resolve.assert_not_called()
+                self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+                self.assertEqual(params["Khronos_CTS_Mustpass"], override)
+                self.assertIn(f"Media not staged: Khronos_CTS_Mustpass names its own vk-gl-cts payload through "
+                              f"{next(iter(override))}", output)
+
+    def test_definition_without_the_fallback_parameter_is_not_staged(self):
+        documents = payload_documents(CTS_SUITES[:1], steps=['./run.sh ${CTS_DIR:+--cts-dir "${CTS_DIR}"}'])
+        for document in documents.values():
+            del document["params"]["APP_FALLBACK_DIR"]
+        job, params, resolve, output = self.stage(documents)
+        resolve.assert_not_called()
+        self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+        self.assertIn("Media not staged: Khronos_CTS_Mustpass does not take APP_FALLBACK_DIR, "
+                      "it needs the vk-gl-cts payload from the image or a pushed path", output)
+
+    def test_declared_but_unused_fallback_parameter_fails_preparation(self):
+        with self.assertRaisesRegex(ValueError, "does not consume APP_FALLBACK_DIR"):
+            self.stage(payload_documents(CTS_SUITES[:1], steps=["./run.sh"]))
+
+    def test_unhosted_payload_fails_preparation_with_its_url_and_consumers(self):
+        job = template_jobs()["pre-merge-basic"]
+        job["actions"][0]["deploy"]["rootfs_image"] = "image/rootfs.img"
+        documents = payload_documents(HEXAGON_SUITES[:2], paths=("SDK_EXAMPLES_DIR",))
+        reason = (f"Cannot stage the hexagon-sdk-examples payload from {PAYLOAD_URLS['hexagon-sdk-examples']}: "
+                  "Artifact not found")
+        for error in (ValueError(reason), preparation.ArtifactUnavailable(reason)):
+            with self.subTest(error=type(error).__name__), self.assertRaises(ValueError) as raised:
+                self.stage(documents, resolve=Mock(side_effect=error))
+            consumers = ", ".join(sorted(documents))
+            self.assertEqual(str(raised.exception), f"{reason}, required by {consumers}")
+            # A missing payload is not a board gap, the request fails for its consumers.
+            self.assertNotIsInstance(raised.exception, preparation.ArtifactUnavailable)
+        for path in documents:
+            job["actions"][-1]["test"]["definitions"].append(
+                {"name": PurePosixPath(path).stem, "path": path, "repository": SOURCE_URL, "from": "url"})
+        before = deepcopy(job)
+        with self.assertRaises(ValueError), redirect_stdout(io.StringIO()):
+            preparation.stage_media(job, documents | {DEFINITION: {"metadata": {"name": "Example"},
+                                                                   "run": {"steps": ["./run.sh"]}}},
+                                    Mock(side_effect=ValueError(reason)), "fixture-token-name")
+        self.assertEqual(job, before)
+
+    def test_vkcube_and_sysmonapp_are_standalone_tools(self):
+        documents = operator_tool_documents(VKCUBE_SUITES[:1]) | payload_documents(
+            SYSMON_SUITES[:2], paths=("SYSMON_BIN", "SYSMON_DIR"))
+        job, params, resolve, output = self.stage(documents, standalone=("sysMonApp", "vkcube"))
+        self.assertEqual(sorted(call.args[0] for call in resolve.call_args_list), ["sysMonApp", "vkcube"])
+        overlays = job["actions"][0]["deploy"]["qcomflash"]["overlays"]
+        for tool, folder in (("vkcube", "Graphics/"), ("sysMonApp", "DSP/")):
+            self.assertEqual(overlays[f"testkit-{tool}"], dict(
+                url=QLI_MEDIA + folder + tool, sha256sum="5" * 64, headers={"QLIAuthorization": "fixture-token-name"},
+                format="file", path=f"{STANDALONE_DIR}/{tool}"))
+        for suite in (*VKCUBE_SUITES[:1], *SYSMON_SUITES[:2]):
+            self.assertEqual(params[PurePosixPath(suite).name], {"APP_FALLBACK_DIR": STANDALONE_DIR})
+        # Either sysMonApp path parameter keeps the job's own payload.
+        for override in ({"SYSMON_BIN": "/opt/sysMonApp"}, {"SYSMON_DIR": "/opt/sysmon"}):
+            with self.subTest(override=override):
+                job, params, resolve, output = self.stage(
+                    payload_documents(SYSMON_SUITES[:1], paths=("SYSMON_BIN", "SYSMON_DIR")), override,
+                    standalone=("sysMonApp",))
+                resolve.assert_not_called()
+                self.assertEqual(params["SysMonApp_Stress_Smoke"], override)
+
+
+class PayloadArchiveTests(unittest.TestCase):
+    def inspect(self, members, name="vk-gl-cts", saved=None, urls=None):
+        def download(url, access, download_path=None):
+            with tarfile.open(download_path, "w:gz") as archive:
+                for member, payload in members:
+                    info = tarfile.TarInfo(member)
+                    if payload is None:
+                        info.type = tarfile.DIRTYPE
+                        info.mode = 0o755
+                        archive.addfile(info)
+                    elif isinstance(payload, str):
+                        info.type = tarfile.SYMTYPE
+                        info.linkname = payload
+                        archive.addfile(info)
+                    else:
+                        info.size = len(payload)
+                        info.mode = 0o755
+                        archive.addfile(info, io.BytesIO(payload))
+            return dict(sha256sum="6" * 64, bytes=Path(download_path).stat().st_size)
+        access = {}
+        output = io.StringIO()
+        with patch.object(preparation, "check_download", side_effect=download), redirect_stdout(output):
+            metadata = preparation.media_asset(name, PAYLOAD_URLS if urls is None else urls, saved, {}, access, access)
+        return metadata, output.getvalue()
+
+    def test_top_directory_is_the_fallback_directory(self):
+        for prefix in ("", "./"):
+            with self.subTest(prefix=prefix):
+                members = [(f"{prefix}vk-gl-cts", None), (f"{prefix}vk-gl-cts/deqp-vk", elf_header() + b"code"),
+                           (f"{prefix}vk-gl-cts/mustpass/vk-default.txt", b"dEQP-VK.api.smoke.triangle\n")]
+                if prefix:
+                    members.insert(0, (".", None))
+                metadata, output = self.inspect(members)
+                self.assertEqual(metadata["directory"], "/home/testkit-media/vk-gl-cts/vk-gl-cts")
+                self.assertEqual(metadata["url"], PAYLOAD_URLS["vk-gl-cts"])
+                self.assertEqual(metadata["sha256sum"], "6" * 64)
+                self.assertIn("Staged payload: vk-gl-cts at /home/testkit-media/vk-gl-cts/vk-gl-cts, "
+                              "ARM64 ELF: vk-gl-cts/deqp-vk", output)
+
+    def test_rejects_unsafe_or_misplaced_entries(self):
+        elf = elf_header() + b"code"
+        url = PAYLOAD_URLS["fastrpc-cpz"]
+        for members, message in (
+                ([("fastrpc-cpz/migrate_to_cpz", elf), ("other/libx.so", elf)],
+                 "below one top directory fastrpc-cpz/, found fastrpc-cpz, other"),
+                ([("cpz/migrate_to_cpz", elf)], "found cpz$"),
+                ([("fastrpc-cpz/migrate_to_cpz", elf), ("README", b"text")], "README \\(a file at the archive root\\)"),
+                ([("fastrpc-cpz", elf)], "fastrpc-cpz \\(a file at the archive root\\)"),
+                ([("fastrpc-cpz/../../etc/passwd", b"x")], "Unsafe entry"),
+                ([("/fastrpc-cpz/migrate_to_cpz", elf)], "Unsafe entry"),
+                ([("fastrpc-cpz/migrate_to_cpz", elf), ("fastrpc-cpz/link", "/etc/passwd")], "Unsafe entry"),
+                ([("fastrpc-cpz/README", b"text"), ("fastrpc-cpz/x86", elf_header(machine=b"\x3e\x00"))],
+                 "contains no ARM64 ELF executable")):
+            with self.subTest(members=[member for member, _ in members]):
+                with self.assertRaisesRegex(ValueError, message) as raised:
+                    self.inspect(members, name="fastrpc-cpz")
+                self.assertIn(url, str(raised.exception))
+
+    def test_missing_payload_names_its_url_once(self):
+        cache = {}
+        download = Mock(side_effect=preparation.ArtifactUnavailable("Artifact not found: /test/Graphics/x"))
+        url = PAYLOAD_URLS["vulkan-examples"]
+        with patch.object(preparation, "check_download", download), redirect_stdout(io.StringIO()):
+            for _ in range(2):
+                with self.assertRaises(preparation.ArtifactUnavailable) as raised:
+                    preparation.media_asset("vulkan-examples", PAYLOAD_URLS, None, cache, {}, {})
+                self.assertEqual(str(raised.exception), f"Cannot stage the vulkan-examples payload from {url}: "
+                                                        "Artifact not found: /test/Graphics/x")
+        download.assert_called_once()
+
+    def test_reruns_keep_the_pinned_payload(self):
+        members = [("hexagon-sdk-examples/calculator_plus/calculator_plus", elf_header() + b"code")]
+        pinned = dict(url=PAYLOAD_URLS["hexagon-sdk-examples"], sha256sum="6" * 64)
+        metadata, output = self.inspect(members, name="hexagon-sdk-examples", saved={"hexagon-sdk-examples": pinned})
+        self.assertEqual(metadata["directory"], "/home/testkit-media/hexagon-sdk-examples/hexagon-sdk-examples")
+        with self.assertRaisesRegex(ValueError, "media changed since the original attempt"):
+            self.inspect(members, name="hexagon-sdk-examples",
+                         saved={"hexagon-sdk-examples": pinned | {"sha256sum": "7" * 64}})
+        with self.assertRaisesRegex(ValueError, "No vulkan-examples media bundle is pinned"):
+            self.inspect(members, name="vulkan-examples", urls={})
+
+
 def elf_header(machine=b"\xb7\x00", kind=b"\x02\x00"):
     """A 64-byte little-endian ELF64 header for the given e_type and e_machine."""
     return (b"\x7fELF\x02\x01\x01" + bytes(9) + kind + machine).ljust(64, b"\0")
@@ -2589,13 +2838,16 @@ class StandaloneToolTests(unittest.TestCase):
         self.assertEqual(config["media_urls"]["stressapptest"], STANDALONE_URL)
         for tool in ("idregs-arm64", "tee-shm-reclaim"):
             self.assertEqual(config["media_urls"][tool], QLI_MEDIA + "Kernel/" + tool)
+        self.assertEqual(config["media_urls"]["vkcube"], QLI_MEDIA + "Graphics/vkcube")
+        self.assertEqual(config["media_urls"]["sysMonApp"], QLI_MEDIA + "DSP/sysMonApp")
         self.assertEqual(preparation.standalone_tool_names(config["media_urls"]), STANDALONE_TOOLS)
         # tflite-run has a URL but no consumer suite yet, so it is not a staged tool.
         self.assertEqual(config["media_urls"]["tflite-run"], QLI_MEDIA + "AI_ML/tflite-run")
         self.assertNotIn("tflite-run", preparation.STAGED_TOOLS)
         # Requests saved before the standalone URL keep the test_binaries lookup.
         legacy = {key: value for key, value in config["media_urls"].items() if key != "stressapptest"}
-        self.assertEqual(preparation.standalone_tool_names(legacy), ("idregs-arm64", "tee-shm-reclaim"))
+        self.assertEqual(preparation.standalone_tool_names(legacy), ("idregs-arm64", "sysMonApp", "tee-shm-reclaim",
+                                                                     "vkcube"))
         legacy = {key: value for key, value in legacy.items() if key not in STANDALONE_TOOLS}
         self.assertEqual(preparation.standalone_tool_names(legacy), ())
         self.assertEqual(preparation.standalone_tool_names({}), ())
