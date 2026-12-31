@@ -1,0 +1,27 @@
+metadata:
+  name: Systemctl_Enable_Disable_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Concurrency: WORKERS test units are enabled, disabled and mixed through overlapping systemctl clients (plus a daemon-reload storm) released together; per-client results, per-unit isolation of is-enabled/ActiveState/link are checked. Base image, root."
+  maintainer:
+    - "Qualcomm Linux Testkit"
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: System
+  requirements:
+    - PR69536
+
+params:
+  WORKERS: 4 # overlapping systemctl clients, one unit each (2-32)
+  CTL_TIMEOUT: 20 # deadline of every systemctl call in seconds
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/Systemctl_Enable_Disable_Concurrency"
+    - ./run.sh --workers "${WORKERS}" --ctl-timeout "${CTL_TIMEOUT}" || true
+    - grep -Eq '^Systemctl_Enable_Disable_Concurrency (PASS|FAIL|SKIP)$' Systemctl_Enable_Disable_Concurrency.res
+    - cat Systemctl_Enable_Disable_Concurrency.res
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" Systemctl_Enable_Disable_Concurrency.res --expected-testcase-id Systemctl_Enable_Disable_Concurrency'

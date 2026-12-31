@@ -1,0 +1,29 @@
+metadata:
+  name: Systemctl_Enable_Disable_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Stability: repeated enable, disable, enable --now, disable --now and --runtime cycles of one test unit for ITERATIONS rounds or DURATION seconds. Every step is verified, PID 1 descriptors and MemAvailable are tracked and the end state must be clean. Base image, root."
+  maintainer:
+    - "Qualcomm Linux Testkit"
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: System
+  requirements:
+    - PR69536
+
+params:
+  ITERATIONS: 20 # cycles to run
+  DURATION: 0 # seconds to run, 0 = use ITERATIONS
+  MAX_FD_GROWTH: 0 # goal for PID 1 descriptor growth, 0 = report only
+  CTL_TIMEOUT: 20 # deadline of every systemctl call in seconds
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/Systemctl_Enable_Disable_Stability"
+    - ./run.sh --iterations "${ITERATIONS}" --duration "${DURATION}" --max-fd-growth "${MAX_FD_GROWTH}" --ctl-timeout "${CTL_TIMEOUT}" || true
+    - grep -Eq '^Systemctl_Enable_Disable_Stability (PASS|FAIL|SKIP)$' Systemctl_Enable_Disable_Stability.res
+    - cat Systemctl_Enable_Disable_Stability.res
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" Systemctl_Enable_Disable_Stability.res --expected-testcase-id Systemctl_Enable_Disable_Stability'

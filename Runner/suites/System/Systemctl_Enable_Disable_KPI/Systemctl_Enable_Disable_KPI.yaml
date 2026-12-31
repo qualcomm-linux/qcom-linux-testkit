@@ -1,0 +1,29 @@
+metadata:
+  name: Systemctl_Enable_Disable_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "KPI: latency in ms (min/median/max over SAMPLES after WARMUP rounds) of systemctl enable, disable, enable --now, disable --now and daemon-reload for one test unit, each verified. MAX_MEDIAN_MS is an optional goal, 0 reports only. Base image, root."
+  maintainer:
+    - "Qualcomm Linux Testkit"
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: System
+  requirements:
+    - PR69536
+
+params:
+  WARMUP: 2 # rounds not recorded
+  SAMPLES: 10 # recorded rounds
+  MAX_MEDIAN_MS: 0 # optional goal for each median in ms, 0 = report only
+  CTL_TIMEOUT: 20 # deadline of every systemctl call in seconds
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/Systemctl_Enable_Disable_KPI"
+    - ./run.sh --warmup "${WARMUP}" --samples "${SAMPLES}" --max-median-ms "${MAX_MEDIAN_MS}" --ctl-timeout "${CTL_TIMEOUT}" || true
+    - grep -Eq '^Systemctl_Enable_Disable_KPI (PASS|FAIL|SKIP)$' Systemctl_Enable_Disable_KPI.res
+    - cat Systemctl_Enable_Disable_KPI.res
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" Systemctl_Enable_Disable_KPI.res --expected-testcase-id Systemctl_Enable_Disable_KPI'
