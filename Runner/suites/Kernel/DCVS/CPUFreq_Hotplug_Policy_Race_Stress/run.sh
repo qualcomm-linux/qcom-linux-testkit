@@ -293,25 +293,34 @@ while read -r pol gov0 min0 max0; do
     if ! is_unsigned_number "$min" || ! is_unsigned_number "$max" || [ "$min" -gt "$max" ] || [ "$min" -lt "$imin" ] || [ "$max" -gt "$imax" ]; then
         end_bad="$end_bad $pol limits $min..$max kHz outside $imin..$imax;"
     fi
+    # total_trans and trans_table are separate reads; the snapshot reads
+    # total_trans again after the table. A reading during which no
+    # transition happened is judged exactly. When the governor kept moving
+    # the frequency on every try, the sum must lie between the two reads.
+    # Any reading outside them is an accounting defect.
     tries=0
     snap_rc=""
     tt_rc=""
     tt=""
-    while [ "$tries" -lt 3 ]; do
+    tt_moved=""
+    while [ "$tries" -lt 5 ]; do
         tries=$((tries + 1))
         snap_rc=0
         cpufreq_stats_snapshot "$p" "$OUT_DIR/$pol-stats.txt" || snap_rc=$?
         [ "$snap_rc" -eq 0 ] || break
         tt_rc=0
         tt=$(cpufreq_stats_table_total "$OUT_DIR/$pol-stats.txt") || tt_rc=$?
-        [ "$tt_rc" -eq 1 ] || break
+        log_info "[$pol] cpufreq_stats reading $tries: $tt (rc=$tt_rc)"
+        [ "$tt_rc" -eq 3 ] || break
+        tt_moved="$tt"
         sleep 0.2 2>/dev/null || sleep 1
     done
     case "$snap_rc:$tt_rc" in
         2:*) log_info "[$pol] no cpufreq_stats (CONFIG_CPU_FREQ_STAT), the accounting check does not apply" ;;
         1:*) stats_bad="$stats_bad $pol stats/total_trans unreadable after the race;" ;;
         0:0) stats_ok="$stats_ok $pol($tt)" ;;
-        0:1) stats_bad="$stats_bad $pol $tt on 3 readings;" ;;
+        0:3) stats_ok="$stats_ok $pol($tt_moved, within the transitions made during each of $tries readings)" ;;
+        0:1) stats_bad="$stats_bad $pol $tt on reading $tries;" ;;
         *) log_info "[$pol] trans_table not readable ($tt), total_trans not cross-checked" ;;
     esac
 done <"$OUT_DIR/before.txt"
