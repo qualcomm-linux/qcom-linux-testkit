@@ -52,8 +52,13 @@ iris emits prefix NALs is confirmed on the first hardware run.
 
 - python3 or `iris_v4l2_test` absent, no driver-bound codec device.
 - No node of the codec device exposes the hierarchical type and layer controls
-  for the codec (VIDIOC_QUERYCTRL), or the layer count or size exceeds the
-  reported range.
+  for the codec (VIDIOC_QUERYCTRL, after VIDIOC_S_FMT of the bitstream queue to
+  that codec, because msm_vidc creates the HEVC controls only on that format
+  change), or the layer count or size exceeds the reported range.
+- The encoder's level control maximum is below the level the case needs. The
+  level is the lowest one whose H.264 Table A-1 / H.265 Table A.8 limits carry
+  the size at the frame rate and bitrate (720p30: 3.1, 1080p30: 4.0); the
+  console prints the chosen level and the driver maximum.
 
 The dynamic cases change the layer control mid-stream: 3 to 2 layers, and 4
 to 2 and back to 4. A session can only go back up to the count it started
