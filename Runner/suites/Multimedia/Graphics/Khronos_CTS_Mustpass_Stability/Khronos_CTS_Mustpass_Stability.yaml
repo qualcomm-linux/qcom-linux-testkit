@@ -1,0 +1,40 @@
+metadata:
+  name: Khronos_CTS_Mustpass_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Repeat a bounded CTS caselist and require identical per-case results, no stray CTS process, a still-present hardware device and no GPU fault. Base (Turnip/freedreno) or overlay (Adreno, /dev/kgsl-3d0) image with the VK-GL-CTS tree pushed to the target (CTS_DIR) or staged by CI from the hosted vk-gl-cts.tar.gz (APP_FALLBACK_DIR); mustpass lists from that tree."
+  os:
+    - linux
+  scope:
+    - stability
+    - external-fixture
+  level: stability
+  area: Multimedia/Graphics
+  requirements:
+    - PR02836
+    - PR39632
+
+params:
+  CTS_API: "vulkan"
+  CTS_ITERATIONS: "3"
+  # Optional deqp-vk/glcts path, else the binary of the CTS tree.
+  CTS_BINARY: ""
+  # Optional VK-GL-CTS tree pushed to the target (holds deqp-vk, glcts, mustpass/).
+  CTS_DIR: null
+  # Tree staged by the CI controller from the hosted vk-gl-cts.tar.gz.
+  APP_FALLBACK_DIR: null
+  # A path, or a list below the tree's mustpass/ (vk-default.txt indexes vk-default/*.txt).
+  CTS_CASELIST: "vk-default.txt"
+  # Bounded selection of the mustpass list (comma separated globs).
+  CTS_CASES: "dEQP-VK.api.smoke.*,dEQP-VK.api.command_buffers.*,dEQP-VK.synchronization.smoke.*,dEQP-VK.synchronization.basic.*"
+  CTS_SURFACE_TYPE: "auto"
+  CTS_WSI: ""
+  CTS_TIMEOUT: "840"
+  CTS_BUDGET_S: "840"
+  CTS_REQUIRED: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/Khronos_CTS_Mustpass_Stability
+    - ./run.sh --api "${CTS_API}" --iterations "${CTS_ITERATIONS}" --deqp-bin "${CTS_BINARY}" ${CTS_DIR:+--cts-dir "${CTS_DIR}"} ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} --caselist "${CTS_CASELIST}" --cases "${CTS_CASES}" --surface-type "${CTS_SURFACE_TYPE}" --wsi "${CTS_WSI}" --timeout "${CTS_TIMEOUT}" --budget-s "${CTS_BUDGET_S}" --required "${CTS_REQUIRED}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Khronos_CTS_Mustpass_Stability.res
