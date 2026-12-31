@@ -1,0 +1,25 @@
+metadata:
+  name: FastCV_Simple_Deinterleave_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Run fastcv_simple_test64 back to back ITERATIONS times. Every run must exit 0 within TIMEOUT and report matching deinterleave results, no run may be left behind, MemAvailable is reported (and bounded by MAX_MEM_DROP_KB when set) and no new FastRPC kernel error may be logged. Needs the packaged fastcv_simple_test64 (CPU path of libfastcvopt): Debian and Ubuntu qcom-fastcv-utils, CentOS qcom-fastcv-binaries-utils, installed by the suite when missing; on Yocto the fastcv-apps package, which the meta-qcom-distro images do not install, so Yocto SKIPs naming the package unless --binary names a pushed copy."
+  os:
+    - linux
+  scope:
+    - functional
+  level: stability
+  area: Multimedia/FastCV
+  requirements:
+    - PR32669
+
+params:
+  FASTCV_BINARY: null
+  ITERATIONS: "50"
+  TIMEOUT: "60"
+  MAX_MEM_DROP_KB: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastCV/FastCV_Simple_Deinterleave_Stability
+    - ./run.sh ${FASTCV_BINARY:+--binary "${FASTCV_BINARY}"} --iterations "${ITERATIONS}" --timeout "${TIMEOUT}" ${MAX_MEM_DROP_KB:+--max-mem-drop-kb "${MAX_MEM_DROP_KB}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastCV_Simple_Deinterleave_Stability.res
