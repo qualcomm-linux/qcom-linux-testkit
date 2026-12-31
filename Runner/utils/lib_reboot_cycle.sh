@@ -623,7 +623,7 @@ reboot_efi_probe_arm() {
     repa_rc=$?
     case "$repa_rc" in
         0) reboot_state_set efi_probe written || true ;;
-        2) reboot_state_set efi_probe "rejected: the probe variable did not read back" || true ;;
+        2) reboot_state_set efi_probe "rejected: the probe variable did not read back: $(cat "$1/efi-probe-write.err" 2>/dev/null)" || true ;;
         *) reboot_state_set efi_probe "rejected: $(cat "$1/efi-probe-write.err" 2>/dev/null)" || true ;;
     esac
     efi_restore_efivarfs_ro || true
@@ -656,7 +656,7 @@ reboot_efi_probe_remove() {
 # kept, 1 when it is gone or holds another value, and 2 when it cannot be
 # told: the arm phase wrote no probe (rejected or unavailable), efivarfs is
 # not mounted now, or the variable is there but cannot be read as text
-# (efi_read_text_variable, which needs dd and od). REBOOT_REASON explains 1
+# (efi_read_text_variable, which needs cat, head and od). REBOOT_REASON explains 1
 # and 2.
 reboot_efi_probe_verify() {
     repv_state=$(reboot_state_get efi_probe || true)
