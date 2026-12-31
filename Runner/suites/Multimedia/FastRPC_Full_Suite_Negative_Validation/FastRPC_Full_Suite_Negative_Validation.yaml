@@ -1,0 +1,24 @@
+metadata:
+  name: fastrpc-full-suite-negative-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 1/base and Config 2/overlay builds (both multimedia images ship fastrpc, fastrpc-tests and the DSP firmware). Rejected fastrpc_test options (bad target, bad architecture, unknown option, missing value) exit non-zero with usage, run no test and leave every remoteproc and the kernel log untouched."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia
+  requirements:
+    - PR54672
+
+params:
+  BIN_DIR: "/usr/bin"
+  BIN: "" # path of fastrpc_test, empty = BIN_DIR/fastrpc_test (FASTRPC_TEST_BIN)
+  URL: "" # payload tarball (FASTRPC_TEST_URL)
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_Full_Suite_Negative_Validation
+    - ./run.sh --bin-dir "${BIN_DIR}" --bin "${BIN}" --url "${URL}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_Full_Suite_Negative_Validation.res || true
