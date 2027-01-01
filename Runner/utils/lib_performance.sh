@@ -7532,20 +7532,38 @@ cpufreq_measurement_cleanup() {
 
 # cpufreq_kernel_log_errors <mark> <evidence-directory>
 # Save the kernel log since <mark> (kernel_log_mark) in
-# <dir>/kernel-during-test.log, and the cpufreq faults and driver error lines
-# in it in <dir>/kernel-cpufreq-errors.log, through kernel_log_window_faults.
-# Print the first of them. Returns 0 when there is none, 1 when there are
+# <dir>/kernel-during-test.log and judge it: the fault blocks attributed to
+# cpufreq (kernel_log_split_faults) and the cpufreq driver error lines are
+# counted and saved in <dir>/kernel-cpufreq-errors.log; every other fault
+# block is benign, saved in <dir>/kernel-cpufreq-other-faults.log and not counted.
+# On stderr, so a caller that captures the result still shows it, the scan
+# prints its parameters, each benign and counted line under a label naming
+# its rule, and the collected/benign/counted summary. Prints the first
+# counted line on stdout. Returns 0 when there is none, 1 when there are
 # errors and 2 when the kernel log is unreadable.
 cpufreq_kernel_log_errors() {
+    ckle_mod='cpufreq|sugov|qcom_cpufreq|scmi_cpufreq|cpufreq_'
+    ckle_err='(qcom-cpufreq-hw|cpufreq|scmi-cpufreq|cpufreq-dt)[^:]*: .*([Ff]ail|[Ee]rror|[Tt]imeout|[Ii]nvalid)'
+    ckle_log="$2/kernel-during-test.log"
+    if ! kernel_log_since "$1" "$ckle_log" 2>/dev/null; then
+        log_warn "[CPUFREQ-KLOG] the kernel log since mark $1 could not be read, a clean window cannot be claimed" >&2
+        return 2
+    fi
     ckle_rc=0
-    kernel_log_window_faults "$1" "$2/kernel-during-test.log" \
-        'cpufreq|sugov|qcom_cpufreq|scmi_cpufreq|cpufreq_' \
-        '(qcom-cpufreq-hw|cpufreq|scmi-cpufreq|cpufreq-dt)[^:]*: .*([Ff]ail|[Ee]rror|[Tt]imeout|[Ii]nvalid)' ||
-        ckle_rc=$?
+    kernel_log_split_faults "$ckle_log" "$ckle_mod" "$2/kernel-cpufreq-fault-blocks.log" \
+        "$2/kernel-cpufreq-other-faults.log" || ckle_rc=$?
     [ "$ckle_rc" -ne 2 ] || return 2
-    mv -f "$2/kernel-during-test.log.faults" "$2/kernel-cpufreq-errors.log" 2>/dev/null || return 2
-    # kernel_log_window_faults returns 1 for a clean window.
-    [ "$ckle_rc" -ne 1 ] || return 0
+    grep -E -- "$ckle_err" "$ckle_log" >"$2/kernel-cpufreq-error-lines.log" 2>/dev/null || true
+    cat "$2/kernel-cpufreq-fault-blocks.log" "$2/kernel-cpufreq-error-lines.log" \
+        >"$2/kernel-cpufreq-errors.log" 2>/dev/null || return 2
+    {
+        kernel_log_scan_params CPUFREQ-KLOG "$ckle_log" "window: since mark $1 (${KERNEL_LOG_SINCE_STATUS:-unknown}); counted: fault blocks attributed to /$ckle_mod/ (CPUFREQ-KLOG-COUNTED-FAULT) and lines matching /$ckle_err/ (CPUFREQ-KLOG-COUNTED-ERROR); benign: every other fault block (CPUFREQ-KLOG-BENIGN)"
+        log_file_with_label_escaped CPUFREQ-KLOG-BENIGN "$2/kernel-cpufreq-other-faults.log" 20
+        log_file_with_label_escaped CPUFREQ-KLOG-COUNTED-FAULT "$2/kernel-cpufreq-fault-blocks.log" 40
+        log_file_with_label_escaped CPUFREQ-KLOG-COUNTED-ERROR "$2/kernel-cpufreq-error-lines.log" 40
+        kernel_log_scan_summary CPUFREQ-KLOG "$ckle_log" "$2/kernel-cpufreq-other-faults.log" "$2/kernel-cpufreq-errors.log"
+    } >&2
+    [ -s "$2/kernel-cpufreq-errors.log" ] || return 0
     head -n 1 "$2/kernel-cpufreq-errors.log"
     return 1
 }

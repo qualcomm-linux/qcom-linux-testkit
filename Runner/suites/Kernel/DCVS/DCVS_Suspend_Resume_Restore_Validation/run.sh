@@ -361,7 +361,7 @@ for mode in $MODES; do
         done
         klog_rc=0
         mkdir -p "$OUT_DIR/$tag"
-        klog=$(cpufreq_kernel_log_errors "$SUSPEND_CYCLE_MARK" "$OUT_DIR/$tag" 2>/dev/null) || klog_rc=$?
+        klog=$(cpufreq_kernel_log_errors "$SUSPEND_CYCLE_MARK" "$OUT_DIR/$tag") || klog_rc=$?
         # Only cpufreq and the CPU hotplug callbacks (deep suspend takes
         # the non-boot CPUs offline) attribute a fault; a resume fault of
         # another driver is logged as another fault, not counted.
