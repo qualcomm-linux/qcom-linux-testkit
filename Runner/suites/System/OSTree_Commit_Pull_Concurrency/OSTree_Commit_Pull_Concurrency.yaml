@@ -18,7 +18,7 @@ testkit:
 params:
   OSTREE_COMMIT_PROPRIETARY: ""
   REF: ""
-  WORKERS: "0"
+  WORKERS: "auto"
   ROUNDS: "3"
   TIMEOUT_S: "900"
   IO_LOAD: "1"

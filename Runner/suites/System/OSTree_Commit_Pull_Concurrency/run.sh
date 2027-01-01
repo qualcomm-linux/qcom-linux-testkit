@@ -23,7 +23,7 @@ BUNDLE=""
 REF=""
 WORK_BASE="$SCRIPT_DIR/work"
 WORK_DIR=""
-WORKERS=0
+WORKERS=auto
 ROUNDS=3
 TIMEOUT_S=900
 IO_LOAD=1
@@ -38,7 +38,8 @@ Usage: $0 --bundle FILE [--ref NAME] [--workers N] [--rounds N] [--timeout S]
           [--io-load 0|1] [--work-dir DIR]
   --bundle    <image>-<machine>.rootfs.ostreecommit.tar.zst of the same build
   --ref       ref to pull when the bundle holds several (default: its only ref)
-  --workers   concurrent pull-local clients, 0 = nproc capped to 2..4 (default $WORKERS)
+  --workers   concurrent pull-local clients; auto (or 0) = online CPUs (nproc)
+              capped to 2..4 (default $WORKERS)
   --rounds    rounds, each in a fresh scratch repository (default $ROUNDS)
   --timeout   deadline in seconds for unpacking, for each round's pulls and for fsck (default $TIMEOUT_S)
   --io-load   1 runs an fsync'd dd writer on the same filesystem during the pulls (default $IO_LOAD)
@@ -76,6 +77,9 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+case "$WORKERS" in
+    ''|auto) WORKERS=0 ;;
+esac
 for value in "workers:$WORKERS" "rounds:$ROUNDS" "timeout:$TIMEOUT_S"; do
     case "${value#*:}" in
         ''|*[!0-9]*) test_result_finish FAIL "--${value%%:*} must be an unsigned integer, got '${value#*:}'" ;;
@@ -88,8 +92,10 @@ case "$IO_LOAD" in
     0|1) ;;
     *) test_result_finish FAIL "--io-load must be 0 or 1, got '$IO_LOAD'" ;;
 esac
+WORKERS_SOURCE="--workers $WORKERS"
 if [ "$WORKERS" -eq 0 ]; then
     WORKERS=$(nproc 2>/dev/null || echo 2)
+    WORKERS_SOURCE="auto: nproc=$WORKERS, capped to 2..4"
     [ "$WORKERS" -gt 4 ] && WORKERS=4
 fi
 [ "$WORKERS" -lt 2 ] && WORKERS=2
@@ -130,7 +136,7 @@ TEST_RESULT_CLEANUP=cleanup
 
 log_info "Starting $TEST_NAME"
 log_info "Host: $(uname -a 2>/dev/null)"
-log_info "bundle=$BUNDLE ref=${REF:-<only ref>} workers=$WORKERS rounds=$ROUNDS timeout=${TIMEOUT_S}s io_load=$IO_LOAD work_dir=$WORK_BASE"
+log_info "bundle=$BUNDLE ref=${REF:-<only ref>} workers=$WORKERS ($WORKERS_SOURCE) rounds=$ROUNDS timeout=${TIMEOUT_S}s io_load=$IO_LOAD work_dir=$WORK_BASE"
 if ! mkdir -p "$RESULTS_DIR"; then
     test_result_finish FAIL "cannot create results directory $RESULTS_DIR"
 fi

@@ -46,7 +46,7 @@ cat OSTree_Commit_Pull_Concurrency.res
 |---|---|---|---|
 | `--bundle FILE` | `OSTREE_COMMIT_PROPRIETARY` | staged by the controller | commit bundle of the same build |
 | `--ref NAME` | `REF` | the bundle's only ref | ref to pull when the bundle holds several |
-| `--workers N` | `WORKERS` | `0` = `nproc` capped to 2..4 | concurrent clients |
+| `--workers N` | `WORKERS` | `auto` (or `0`) = online CPUs (`nproc`) capped to 2..4 | concurrent clients |
 | `--rounds N` | `ROUNDS` | `3` | rounds, each in a fresh repository |
 | `--timeout S` | `TIMEOUT_S` | `900` | deadline of the unpack, of each round's pulls and of each fsck |
 | `--io-load 0\|1` | `IO_LOAD` | `1` | fsync'd 64 MiB `dd` passes on the same filesystem during the pulls |
