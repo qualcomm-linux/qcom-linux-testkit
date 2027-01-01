@@ -407,6 +407,78 @@ perf_disk_budget_bytes() {
         END {if (!found) exit 1}'
 }
 
+# perf_cpu_part_representatives CPUS
+# Print "<cpu> <part>" for the first CPU of each distinct "CPU part" value of
+# /proc/cpuinfo within the comma list CPUS, in CPU order. Prints nothing when
+# /proc/cpuinfo has no CPU part field (for example on x86).
+perf_cpu_part_representatives() {
+    awk -v cpus=",$1," '
+        /^processor[[:space:]]*:/ {cpu = $NF}
+        /^CPU part[[:space:]]*:/ {
+            if (index(cpus, "," cpu ",") && !(($NF) in seen)) {seen[$NF] = 1; print cpu, $NF}
+        }' /proc/cpuinfo 2>/dev/null
+}
+
+# perf_tool_help_probe DIRECTORY BINARY [CPUS]
+# Run "BINARY --help" for at most 10 s into DIRECTORY/help.log, so a caller can
+# check the options the tool offers. With CPUS (a comma list) on a CPU with
+# more than one core type, the probe runs pinned once on one CPU of each
+# "CPU part" in CPUS, so a tool built for instructions only some cores
+# implement fails here, naming that CPU. With one core type it runs pinned
+# to CPUS, where the load runs. On failure, print the log and the
+# coredump stack of a crash, set PERF_TOOL_PROBE_REASON to the status and its
+# cause (a timeout, the signal that killed the tool, or a likely
+# architecture, loader or permission problem) and return 1.
+# shellcheck disable=SC2034 # PERF_TOOL_PROBE_REASON is read by callers.
+perf_tool_help_probe() {
+    PERF_TOOL_PROBE_REASON=""
+    pthp_parts=""
+    pthp_pin=""
+    if [ -n "${3:-}" ] && command -v taskset >/dev/null 2>&1; then
+        pthp_pin=$3
+        pthp_parts=$(perf_cpu_part_representatives "$3")
+        [ "$(printf '%s\n' "$pthp_parts" | awk 'NF {n++} END {print n + 0}')" -gt 1 ] || pthp_parts=""
+    fi
+    [ -z "$pthp_parts" ] || log_info "Probing $2 --help on one CPU of each core type: $(printf '%s\n' "$pthp_parts" |
+        awk 'NF {printf "%s%s (CPU part %s)", (n++ ? ", " : ""), $1, $2}')"
+    pthp_since=$(date '+%Y-%m-%d %H:%M:%S')
+    pthp_where=""
+    if [ -z "$pthp_parts" ] && [ -n "$pthp_pin" ]; then
+        run_with_managed_timeout 10 "$1" tool-help taskset -c "$pthp_pin" "$2" --help \
+            >"$1/help.log" 2>&1 </dev/null
+        pthp_rc=$?
+        [ "$pthp_rc" -eq 0 ] || pthp_where=" on CPUs $pthp_pin"
+    elif [ -z "$pthp_parts" ]; then
+        run_with_managed_timeout 10 "$1" tool-help "$2" --help >"$1/help.log" 2>&1
+        pthp_rc=$?
+    else
+        pthp_rc=0
+        while read -r pthp_cpu pthp_part; do
+            [ -n "$pthp_cpu" ] || continue
+            run_with_managed_timeout 10 "$1" tool-help taskset -c "$pthp_cpu" "$2" --help \
+                >"$1/help.log" 2>&1 </dev/null
+            pthp_rc=$?
+            if [ "$pthp_rc" -ne 0 ]; then
+                pthp_where=" on CPU $pthp_cpu (CPU part $pthp_part)"
+                break
+            fi
+        done <<PTHP_PARTS
+$pthp_parts
+PTHP_PARTS
+    fi
+    [ "$pthp_rc" -ne 0 ] || return 0
+    cat "$1/help.log"
+    if [ "$pthp_rc" -eq 124 ]; then
+        PERF_TOOL_PROBE_REASON="rc=124: --help did not finish within 10 s$pthp_where"
+    elif pthp_why=$(exit_status_signal_reason "$pthp_rc"); then
+        PERF_TOOL_PROBE_REASON="rc=$pthp_rc$pthp_where: $pthp_why"
+        coredump_log_backtrace_exe "$pthp_rc" "$2" "$pthp_since" tool-help "$1" || true
+    else
+        PERF_TOOL_PROBE_REASON="rc=$pthp_rc$pthp_where: check architecture, loader and permissions"
+    fi
+    return 1
+}
+
 # perf_run_stress_load DEADLINE DIRECTORY LOG COMMAND [ARG...]
 # Combine the existing live-log/heartbeat runner with managed process-group
 # cancellation. Callers retain the shared timeout cleanup callback ownership.
