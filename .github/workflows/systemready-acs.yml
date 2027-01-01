@@ -1,0 +1,89 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+name: SystemReady ACS
+run-name: 'SystemReady ACS - ${{ inputs.board }}'
+
+# Runs the Arm SystemReady DT ACS on one board in a dedicated LAVA job, apart
+# from LAVA PR validation: the ACS boots an image of its own, not the image
+# under test. The job flashes the board's ACS bundle (media_urls key
+# acs_<board>, acs_smoke_<board> for the trimmed SCT sequence), checks the
+# firmware fingerprint on every boot of the ACS run, runs the SystemReady_ACS
+# suites of Runner/plans/systemready-acs.yaml in the ACS Linux, then restores
+# the board with the lab's health-check bundle.
+on:
+  workflow_dispatch:
+    inputs:
+      board:
+        description: Board in .github/ci/systemready-acs.json, for example rb3gen2-core-kit
+        required: true
+        type: string
+      fingerprint:
+        description: Build fingerprint of the bundle's firmware, carried by its boot banners and SMBIOS BIOS version
+        required: true
+        type: string
+      revision:
+        description: Full Testkit commit SHA whose SystemReady_ACS suites run (any commit GitHub serves for this repository, including pull request heads), empty uses this workflow's commit
+        type: string
+      smoke:
+        description: Use the trimmed SCT bundle (acs_smoke_<board>), a pipeline check of about an hour
+        default: false
+        type: boolean
+      submit:
+        description: Submit the job after LAVA validates it
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: systemready-acs-${{ inputs.board }}
+  cancel-in-progress: false
+
+jobs:
+  acs:
+    if: github.repository == 'qualcomm-linux/qcom-linux-testkit' && github.ref == 'refs/heads/main'
+    environment: lava-foundries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Checkout trusted controller
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.11'
+
+      - name: Install controller dependencies
+        run: python -m pip install -r .github/ci/lava-pr-requirements.txt
+
+      - name: Build, validate and submit the ACS job
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QLI_S3_TOKEN: ${{ secrets.QLI_S3_TOKEN }}
+          LAVATOKEN: ${{ secrets.LAVATOKEN }}
+          LAVA_ARTIFACT_TOKEN_NAME: ${{ vars.FOUNDRIES_ARTIFACT_TOKEN_NAME || 'Q_QLI_S3_TOKEN' }}
+          BOARD: ${{ inputs.board }}
+          FINGERPRINT: ${{ inputs.fingerprint }}
+          REVISION: ${{ inputs.revision }}
+          SMOKE: ${{ inputs.smoke }}
+          SUBMIT: ${{ inputs.submit }}
+        run: |
+          set -- --board "$BOARD" --fingerprint "$FINGERPRINT" --revision "$REVISION" --output systemready-acs
+          if [ "$SMOKE" = true ]; then set -- "$@" --smoke; fi
+          if [ "$SUBMIT" = true ]; then set -- "$@" --submit; fi
+          python .github/ci/systemready_acs_job.py "$@"
+
+      - name: Upload the ACS job definition
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: systemready-acs-${{ github.run_id }}
+          path: systemready-acs/
+          if-no-files-found: ignore
+          retention-days: 30
