@@ -128,7 +128,7 @@ dimg_id_of() {
     dio_f=$(mktemp "$DIMG_WORK/id.XXXXXX") || return 2
     if ! run_with_bounded_timeout 30 docker image inspect --format '{{.Id}}' "$1" >"$dio_f" 2>"$dio_f.err"; then
         dio_rc=2
-        if [ "${BOUNDED_TIMEOUT_EXPIRED:-0}" -eq 0 ] && grep -Eiq 'no such image|not found' "$dio_f.err"; then
+        if [ "${BOUNDED_TIMEOUT_EXPIRED:-0}" -eq 0 ] && grep -Eiq 'no such image' "$dio_f.err"; then
             dio_rc=1
         fi
         rm -f "$dio_f" "$dio_f.err"
