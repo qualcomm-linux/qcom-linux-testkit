@@ -120,7 +120,7 @@ suite_usage() {
         "  --iterations N       lifecycle cycles, 1-1000 (default: $ITERATIONS)" \
         "  --duration SEC       keep cycling until SEC seconds passed, 0 = ITERATIONS only (default: $DURATION)" \
         "  --fd-growth-max N    allowed growth of dockerd open files after the first cycle (default: $FD_GROWTH_MAX)" \
-        "  --space-growth-kb N  allowed growth of used space in the docker root, kB (default: $SPACE_GROWTH_KB)" \
+        "  --space-growth-kb N  allowed growth of the image store size after cycle 1, kB (default: $SPACE_GROWTH_KB)" \
         "  --mem-growth-kb N    allowed dockerd+containerd VmRSS growth after cycle 1, kB (default: $MEM_GROWTH_KB)"
 }
 
@@ -175,8 +175,14 @@ mem_avail_kb() {
     awk '/^MemAvailable:/ { print $2 }' /proc/meminfo 2>/dev/null
 }
 
-root_used_kb() {
-    du -skx "$1" 2>/dev/null | awk 'NR == 1 { print $1 }'
+store_used_kb() {
+    # Print the summed size in kB of the image store directories, nothing when
+    # one of them cannot be measured; store.kb keeps the per-directory sizes.
+    [ "$STORE_OK" -eq 1 ] || return 0
+    if dimg_store_kb "$DIMG_WORK/store.dirs" "$DIMG_WORK/store.kb"; then
+        sk_total=$(head -n 1 "$DIMG_WORK/store.kb")
+        echo "${sk_total%% *}"
+    fi
 }
 
 suite_main() {
@@ -184,12 +190,15 @@ suite_main() {
     tag=$DIMG_NEW_TAG
     id=$DIMG_NEW_ID
     tarf="$DIMG_WORK/cycle.tar"
-    dimg_run docker info --format '{{.DockerRootDir}}'
-    root=$(head -n 1 "$DIMG_OUT" | tr -d '\r')
-    [ -d "$root" ] || root=/var/lib/docker
+    STORE_OK=1
+    if ! dimg_store_dirs "$DIMG_WORK/store.dirs"; then
+        STORE_OK=0
+        log_info "no image store directory found, the store size check is not part of the verdict"
+    fi
+    root=$(tr '\n' ' ' <"$DIMG_WORK/store.dirs")
     dpid=$(dockerd_pid)
-    log_info "dockerd pid=${dpid:-unknown} root=$root, ITERATIONS=$ITERATIONS DURATION=$DURATION"
-    printf '%s\n' "iter save_ms rmi_ms load_ms run_ms dockerd_fds mem_avail_kb root_used_kb labelled_images" >"$OUT_DIR/$TESTNAME.table"
+    log_info "dockerd pid=${dpid:-unknown} image store: ${root:-none}, ITERATIONS=$ITERATIONS DURATION=$DURATION"
+    printf '%s\n' "iter save_ms rmi_ms load_ms run_ms dockerd_fds mem_avail_kb store_used_kb labelled_images" >"$OUT_DIR/$TESTNAME.table"
     log_info "iter save_ms rmi_ms load_ms run_ms fds memavail_kb used_kb images"
 
     start=$(get_monotonic_seconds)
@@ -225,9 +234,11 @@ suite_main() {
         fds=$(fd_count "$dpid")
         mem=$(mem_avail_kb)
         rss=$(daemon_rss_kb)
-        used=$(root_used_kb "$root")
-        [ -n "$used0" ] || used0=$used
-        log_info "$it $save_ms $rmi_ms $load_ms $run_ms ${fds:-na} ${mem:-na} ${used:-na} $nimg rss=${rss:-na}"
+        store_used_kb >"$DIMG_WORK/store.now"
+        used=$(head -n 1 "$DIMG_WORK/store.now")
+        sk_line=$(head -n 1 "$DIMG_WORK/store.kb" 2>/dev/null)
+        [ "$it" -gt 1 ] || used0=$used
+        log_info "$it $save_ms $rmi_ms $load_ms $run_ms ${fds:-na} ${mem:-na} ${used:-na} $nimg rss=${rss:-na} store:${sk_line#* }"
         printf '%s\n' "$it $save_ms $rmi_ms $load_ms $run_ms ${fds:-na} ${mem:-na} ${used:-na} $nimg rss=${rss:-na}" >>"$OUT_DIR/$TESTNAME.table"
         why=""
         [ "$save_rc" -eq 0 ] || why="$why save rc=$save_rc;"
@@ -286,10 +297,12 @@ suite_main() {
     if [ -n "$used0" ] && [ -n "$used" ]; then
         grow=$((used - used0))
         if [ "$grow" -le "$SPACE_GROWTH_KB" ]; then
-            test_result_record PASS "size of docker root $root went from $used0 kB to $used kB (growth $grow kB, limit $SPACE_GROWTH_KB kB)"
+            test_result_record PASS "size of the image store ($root) went from $used0 kB after cycle 1 to $used kB after cycle $it (growth $grow kB, limit $SPACE_GROWTH_KB kB; $(head -n 1 "$DIMG_WORK/store.kb" | cut -d' ' -f2-))"
         else
-            test_result_record FAIL "size of docker root $root grew by $grow kB over $it cycles, limit $SPACE_GROWTH_KB kB (layers not freed)"
+            test_result_record FAIL "size of the image store ($root) grew by $grow kB from cycle 1 to cycle $it, limit $SPACE_GROWTH_KB kB (layers or content not freed; $(head -n 1 "$DIMG_WORK/store.kb" | cut -d' ' -f2-))"
         fi
+    else
+        log_info "image store size unavailable (after cycle 1: '${used0:-none}', last: '${used:-none}'), the store size check is not part of the verdict"
     fi
     dimg_run docker version --format '{{.Server.Version}}'
     if [ "$DIMG_RC" -eq 0 ]; then

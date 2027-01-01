@@ -387,6 +387,75 @@ dimg_init_run() {
     log_info "Run id $DIMG_RUN_ID, work directory $DIMG_WORK, per-command deadline ${DIMG_TIMEOUT}s"
 }
 
+# dimg_store_dirs <out-file>
+# Write the directories that hold the image store, one per line: the docker
+# root (DockerRootDir, else /var/lib/docker) and, when the daemon uses the
+# containerd image store (driver overlayfs or cfs, or a DriverStatus naming an
+# io.containerd.snapshotter), the containerd root ('root' of containerd
+# config dump, else /var/lib/containerd). Return 1 when none exists.
+dimg_store_dirs() {
+    dsd_out=$1
+    : >"$dsd_out"
+    dsd_root=""
+    if run_with_bounded_timeout 30 docker info --format '{{.DockerRootDir}}' >"$dsd_out.r" 2>/dev/null; then
+        dsd_root=$(head -n 1 "$dsd_out.r" | tr -d '\r')
+    fi
+    [ -n "$dsd_root" ] && [ -d "$dsd_root" ] || dsd_root=/var/lib/docker
+    if [ -d "$dsd_root" ]; then
+        printf '%s\n' "$dsd_root" >>"$dsd_out"
+    fi
+    dsd_drv=""
+    if run_with_bounded_timeout 30 docker info --format '{{.Driver}} {{json .DriverStatus}}' >"$dsd_out.d" 2>/dev/null; then
+        dsd_drv=$(head -n 1 "$dsd_out.d" | tr -d '\r')
+    fi
+    case "$dsd_drv" in
+        overlayfs|overlayfs\ *|cfs|cfs\ *|*io.containerd.snapshotter*)
+            dsd_croot=""
+            if command -v containerd >/dev/null 2>&1 &&
+               run_with_bounded_timeout 30 containerd config dump >"$dsd_out.c" 2>/dev/null; then
+                dsd_croot=$(awk -F'"' '/^root[ \t]*=/ { print $2; exit }' "$dsd_out.c")
+            fi
+            [ -n "$dsd_croot" ] && [ -d "$dsd_croot" ] || dsd_croot=/var/lib/containerd
+            if [ -d "$dsd_croot" ] && [ "$dsd_croot" != "$dsd_root" ]; then
+                printf '%s\n' "$dsd_croot" >>"$dsd_out"
+            fi
+            ;;
+    esac
+    log_info "image store: driver '${dsd_drv:-unknown}', directories: $(tr '\n' ' ' <"$dsd_out")"
+    rm -f "$dsd_out.r" "$dsd_out.d" "$dsd_out.c"
+    [ -s "$dsd_out" ]
+}
+
+# dimg_store_kb <dirs-file> <out-file>
+# Write "<total kB> <dir>=<kB> ..." for the directories of <dirs-file>, each
+# measured with a bounded du -skx. Return 1, with the unreadable directories
+# in <out-file>, when any size cannot be read.
+dimg_store_kb() {
+    dsk_total=0
+    dsk_parts=""
+    dsk_rc=0
+    while IFS= read -r dsk_d; do
+        [ -n "$dsk_d" ] || continue
+        dsk_v=""
+        if run_with_bounded_timeout 60 du -skx "$dsk_d" >"$2.du" 2>/dev/null; then
+            dsk_v=$(awk 'NR == 1 { print $1 }' "$2.du")
+        fi
+        case "$dsk_v" in
+            ''|*[!0-9]*)
+                dsk_parts="$dsk_parts $dsk_d=unreadable"
+                dsk_rc=1
+                ;;
+            *)
+                dsk_total=$((dsk_total + dsk_v))
+                dsk_parts="$dsk_parts $dsk_d=$dsk_v"
+                ;;
+        esac
+    done <"$1"
+    rm -f "$2.du"
+    printf '%s%s\n' "$dsk_total" "$dsk_parts" >"$2"
+    return "$dsk_rc"
+}
+
 # dimg_require_docker
 # SKIP when the CLI or the daemon is missing, print versions and storage setup.
 dimg_require_docker() {
