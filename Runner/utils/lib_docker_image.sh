@@ -617,7 +617,11 @@ dimg_build_offline_source() {
 # dimg_build_offline_source). Sets DIMG_SRC, DIMG_SRC_ID, DIMG_RUN_ARGS.
 dimg_select_source() {
     dss_before="$DIMG_WORK/ids.before"
-    dimg_all_ids "$dss_before" || : >"$dss_before"
+    dss_before_ok=1
+    if ! dimg_all_ids "$dss_before"; then
+        dss_before_ok=0
+        : >"$dss_before"
+    fi
     if [ -n "$DIMG_OPT_TAR" ]; then
         if [ ! -s "$DIMG_OPT_TAR" ]; then
             test_result_finish SKIP "image source --image-tar $DIMG_OPT_TAR is missing or empty"
@@ -634,16 +638,28 @@ dimg_select_source() {
             test_result_finish FAIL "docker load -i $DIMG_OPT_TAR printed no 'Loaded image' line"
         fi
         dss_id=$(dimg_id_of "$dss_ref") || dss_id=""
-        if [ -n "$dss_id" ] && ! grep -Fxq "$dss_id" "$dss_before"; then
+        if [ "$dss_before_ok" -ne 1 ]; then
+            log_warn "docker images -q failed before the load, $dss_ref is kept at exit because it may have been on the board already"
+        elif [ -n "$dss_id" ] && ! grep -Fxq "$dss_id" "$dss_before"; then
             DIMG_LOADED_SRC=$dss_ref
         fi
         DIMG_OPT_IMAGE=$dss_ref
     fi
     if [ -n "$DIMG_OPT_IMAGE" ]; then
-        dss_id=$(dimg_id_of "$DIMG_OPT_IMAGE") || dss_id=""
-        if [ -z "$dss_id" ]; then
-            test_result_finish SKIP "image source $DIMG_OPT_IMAGE is not present locally and the board has no network to pull it"
-        fi
+        dss_id=""
+        dimg_id_of "$DIMG_OPT_IMAGE" >"$DIMG_WORK/src.id"
+        case $? in
+            0)
+                dss_id=$(cat "$DIMG_WORK/src.id")
+                ;;
+            1)
+                test_result_finish SKIP "image source $DIMG_OPT_IMAGE is not present locally and the board has no network to pull it"
+                ;;
+            *)
+                test_result_finish FAIL "docker image inspect $DIMG_OPT_IMAGE failed or timed out, see the output above"
+                ;;
+        esac
+        rm -f "$DIMG_WORK/src.id"
         if ! dimg_probe_run "$DIMG_OPT_IMAGE"; then
             test_result_finish SKIP "no container command of $DIMG_OPT_IMAGE exits 0 (tried the default, true, /bin/true, sh -c true)"
         fi
