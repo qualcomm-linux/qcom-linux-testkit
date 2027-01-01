@@ -101,6 +101,10 @@ fi
 
 log_info "--------------------------------------------------------------------------"
 log_info "Starting $TESTNAME"
+# Seed an implausible clock (RTC, then kernel build time) and wait, bounded,
+# for NTP once, so the log timestamps can be matched with the kernel log.
+ensure_reasonable_clock || log_warn "System clock is still implausible, timestamps in this log may be wrong"
+wait_for_time_sync || true
 log_info "Validation areas: $DTRHC_AREAS"
 
 if ! dt_validate_runtime_hardware_capabilities "$DT_ROOT" "$RESULT_DIR"; then
