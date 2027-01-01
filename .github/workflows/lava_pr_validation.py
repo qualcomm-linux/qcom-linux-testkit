@@ -10,7 +10,7 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import signal
@@ -425,6 +425,66 @@ def test_revision(gh, pr, sha):
                             base_sha=parent, source_mode="base-plus-pr")
     raise ValueError("The exact base-plus-PR merge is not available yet. Retry after GitHub finishes "
                      "updating the PR, no hardware jobs were submitted")
+
+
+# Paths every PR test run depends on besides its own suites and the PR's changes:
+# the shared Runner code (everything below Runner except the suites) and the
+# controller that built and judged the jobs.
+SHARED_TEST_PREFIXES = ("Runner/", ".github/workflows/", ".github/ci/")
+SUITES_PREFIX = "Runner/suites/"
+# GitHub's compare lists at most this many files; a full list may be truncated.
+COMPARE_FILES_MAX = 300
+BASE_NOTICE_FILES = 10
+
+
+def tested_paths(manifest):
+    """Return the exact files and the directories the run's tests use.
+
+    The directories are each definition's suite directory and the other suite
+    paths its files name (recorded by the preparation as uses).
+    """
+    files = {change["path"] for change in manifest.get("changes", [])}
+    directories = set()
+    for entry in manifest.get("jobs", []):
+        for definition in entry.get("definitions", []):
+            parent = PurePosixPath(definition["path"]).parent
+            if str(parent) not in {".", ""}:
+                directories.add(str(parent))
+            directories.update(path for path in definition.get("uses", []) if isinstance(path, str) and path)
+    return files, directories
+
+
+def uses_path(name, files, directories):
+    """Whether a changed repository path is one the run's tests use."""
+    if name in files or (name.startswith(SHARED_TEST_PREFIXES) and not name.startswith(SUITES_PREFIX)):
+        return True
+    return name in directories or any(name.startswith(directory + "/") for directory in directories)
+
+
+def base_change_notice(gh, manifest, current_base):
+    """Explain whether the commits main gained after the pinned base touch what these tests use."""
+    review = ("These results apply to the pinned base-plus-PR revision above, review affected changes "
+              "before requesting another hardware run.")
+    try:
+        comparison = gh.get(f"/repos/{REPOSITORY}/compare/{manifest['base_sha']}...{current_base}")
+    except (requests.RequestException, RuntimeError, ValueError):
+        return "The base branch has changed and the change could not be compared. " + review
+    commits, changed = comparison.get("ahead_by"), comparison.get("files")
+    if (comparison.get("status") != "ahead" or isinstance(commits, bool) or not isinstance(commits, int) or
+            commits < 1 or not isinstance(changed, list) or len(changed) >= COMPARE_FILES_MAX):
+        # A rewritten base or a possibly truncated file list cannot clear the results.
+        return "The base branch has changed and its changes could not be listed in full. " + review
+    files, directories = tested_paths(manifest)
+    names = {name for item in changed for name in (item.get("filename"), item.get("previous_filename"))
+             if isinstance(name, str) and name}
+    touched = sorted(name for name in names if uses_path(name, files, directories))
+    count = f"{commits} commit" + ("" if commits == 1 else "s")
+    if not touched:
+        return f"Base moved by {count}; none touch the files these tests use, so the results stand."
+    listed = ", ".join(f"`{name}`" for name in touched[:BASE_NOTICE_FILES])
+    more = len(touched) - BASE_NOTICE_FILES
+    listed += f" and {more} more" if more > 0 else ""
+    return f"The base branch has changed by {count}, touching files these tests use: {listed}. " + review
 
 
 VALIDATION_SLOTS = 3
@@ -1711,8 +1771,7 @@ def finish_jobs(folder, manifest, lifecycle=True):
             notices.append("The current base revision could not be checked. Results apply only to the pinned revisions above.")
         else:
             if current_base != manifest["base_sha"]:
-                notices.append("The base branch has changed. These results apply to the pinned base-plus-PR "
-                               "revision above, review affected changes before requesting another hardware run.")
+                notices.append(base_change_notice(gh, manifest, current_base))
     lines += notices
     workflow_url = f"https://github.com/{REPOSITORY}/actions/runs/{os.environ.get('GITHUB_RUN_ID', manifest['run_id'])}"
     targets = sorted({result_target(entry) for entry in manifest.get("jobs", [])})
