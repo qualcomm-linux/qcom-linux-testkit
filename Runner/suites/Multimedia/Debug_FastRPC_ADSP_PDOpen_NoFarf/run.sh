@@ -14,6 +14,9 @@
 #   AF  ADSP signed PD (-d 0 -U 0), fastrpc_test.farf 0x1f prepended to the
 #       DSP search paths (the earlier with-file path)
 #   CN  CDSP signed PD (-d 3 -U 0), no .farf file (domain control)
+#   LN  ADSP signed PD, no .farf file, run right after a burst of BURST
+#       concurrent no-file ADSP signed clients (LB), the load the PD session
+#       suites put on the ADSP before the Stability iteration that failed
 # Every run prints one [DBG-RUN] line. A failed run also prints its client
 # error lines, every host-library journal line of the process (file:line) and
 # the FastRPC/remoteproc kernel lines of its window.
@@ -50,7 +53,8 @@ fi
 
 TESTNAME="Debug_FastRPC_ADSP_PDOpen_NoFarf"
 ROUNDS="${ROUNDS:-80}"
-ARMS="${ARMS:-AN AF AN CN AN}"
+ARMS="${ARMS:-LN LN AN}"
+BURST="${BURST:-4}"
 BIN_DIR="${BIN_DIR:-/usr/bin}"
 TIMEOUT="${TIMEOUT:-30}"
 SETTLE="${SETTLE:-1}"
@@ -60,12 +64,13 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --rounds) ROUNDS="$2"; shift 2 ;;
         --arms) ARMS="$2"; shift 2 ;;
+        --burst) BURST="$2"; shift 2 ;;
         --bin-dir) BIN_DIR="$2"; shift 2 ;;
         --timeout) TIMEOUT="$2"; shift 2 ;;
         --settle) SETTLE="$2"; shift 2 ;;
         --deadline) DEADLINE="$2"; shift 2 ;;
         -h|--help)
-            echo "Usage: $0 [--rounds N] [--arms 'AN AF AN CN AN'] [--bin-dir DIR] [--timeout S] [--settle S] [--deadline S]"
+            echo "Usage: $0 [--rounds N] [--arms 'LN LN AN'] [--burst K] [--bin-dir DIR] [--timeout S] [--settle S] [--deadline S]"
             exit 0 ;;
         *) echo "[ERROR] Unknown argument: $1" >&2; exit 1 ;;
     esac
@@ -74,7 +79,7 @@ done
 RES_FILE="$INVOCATION_CWD/$TESTNAME.res"
 test_result_init "$TESTNAME" "$RES_FILE" || exit 1
 log_info "------------------- Starting $TESTNAME (temporary debug experiment; PASS = diagnosis confirmed) -------------------"
-log_info "Tunables: ROUNDS=$ROUNDS ARMS='$ARMS' BIN_DIR=$BIN_DIR TIMEOUT=$TIMEOUT SETTLE=$SETTLE DEADLINE=$DEADLINE"
+log_info "Tunables: ROUNDS=$ROUNDS ARMS='$ARMS' BURST=$BURST BIN_DIR=$BIN_DIR TIMEOUT=$TIMEOUT SETTLE=$SETTLE DEADLINE=$DEADLINE"
 ensure_reasonable_clock || log_warn "System clock is still implausible: $(date 2>/dev/null)"
 wait_for_time_sync || log_info "Clock not synchronized, durations use the monotonic clock"
 
@@ -134,9 +139,11 @@ log_info "[DBG-BOOT] uptime_s=$(awk '{print $1}' /proc/uptime) fastrpc_debug_src
 ndpu=$(dmesg 2>/dev/null | grep -c -E 'dpu error|vblank timeout')
 log_info "[DBG-BOOT] dpu_error_lines_in_ring=$ndpu"
 
-# arm_params ARM: sets ARM_DOM, ARM_PD, ARM_FILE (yes/no)
+# arm_params ARM: sets ARM_DOM, ARM_PD, ARM_FILE (yes/no), ARM_BURST
 arm_params() {
+    ARM_BURST=0
     case "$1" in
+        LN) ARM_DOM=0; ARM_PD=0; ARM_FILE=no; ARM_BURST=$BURST ;;
         AN) ARM_DOM=0; ARM_PD=0; ARM_FILE=no ;;
         AF) ARM_DOM=0; ARM_PD=0; ARM_FILE=yes ;;
         CN) ARM_DOM=3; ARM_PD=0; ARM_FILE=no ;;
@@ -146,9 +153,17 @@ arm_params() {
 }
 
 for a in $ARMS; do
-    arm_params "$a" || test_result_finish FAIL "Unknown arm $a (use AN AF CN)"
+    arm_params "$a" || test_result_finish FAIL "Unknown arm $a (use AN AF CN LN)"
     eval "RUNS_$a=0; FAILS_$a=0; HANGS_$a=0; E406_$a=0; FOUND_$a=0"
 done
+LB_RUNS=0; LB_FAILS=0; LB_406=0
+case "$BURST" in ''|*[!0-9]*) test_result_finish FAIL "invalid --burst: $BURST" ;; esac
+
+# run_client DIR: one no-file ADSP signed fastrpc_test, client.log and rc in DIR
+run_client() {
+    fastrpc_run_transaction "$BIN_DIR" "$TIMEOUT" "$1/client.log" -d 0 -t linux -U 0
+    echo "$FASTRPC_TRANSACTION_RC" >"$1/rc"
+}
 
 log_info "[DBG-SCAN] source=journalctl _COMM=fastrpc_test after a per-run cursor, all lines kept; host lines printed on a failed run='/src/<file>.c:<line>:' or 'adsprpc:.*(error|fail)' (cap 400); farf evidence='Found .*\\.farf'; kernel window=dmesg since a per-run mark, lines matching 'fastrpc|remoteproc|adsp|smmu|glink|rpmsg' (dpu lines dropped, rule: display flood, not FastRPC)"
 
@@ -177,6 +192,32 @@ while [ "$r" -le "$ROUNDS" ]; do
         else
             log_info "[DBG-CMD] round=$r arm=$a: (cd $BIN_DIR && ./fastrpc_test -d $ARM_DOM -t linux -U $ARM_PD) bound ${TIMEOUT}s"
         fi
+        burst_fail=""
+        if [ "$ARM_BURST" -gt 0 ]; then
+            log_info "[DBG-CMD] round=$r arm=$a: burst of $ARM_BURST concurrent (cd $BIN_DIR && ./fastrpc_test -d 0 -t linux -U 0), then the serial run"
+            bpids=""
+            k=1
+            while [ "$k" -le "$ARM_BURST" ]; do
+                mkdir -p "$run_dir/b$k"
+                run_client "$run_dir/b$k" &
+                bpids="$bpids $!"
+                k=$((k + 1))
+            done
+            for bp in $bpids; do
+                wait "$bp" 2>/dev/null || :
+            done
+            k=1
+            while [ "$k" -le "$ARM_BURST" ]; do
+                brc=$(cat "$run_dir/b$k/rc" 2>/dev/null || echo 255)
+                LB_RUNS=$((LB_RUNS + 1))
+                if [ "$brc" -ne 0 ] || ! fastrpc_log_reports_success "$run_dir/b$k/client.log"; then
+                    LB_FAILS=$((LB_FAILS + 1))
+                    grep -q '0x80000406' "$run_dir/b$k/client.log" && LB_406=$((LB_406 + 1))
+                    burst_fail="$burst_fail b$k"
+                fi
+                k=$((k + 1))
+            done
+        fi
         t_ms=$(get_monotonic_ms)
         (
             if [ "$ARM_FILE" = yes ]; then
@@ -198,9 +239,9 @@ while [ "$r" -le "$ROUNDS" ]; do
         t_ms=$(($(get_monotonic_ms) - t_ms))
         sleep "$SETTLE"
         if [ -n "$cursor" ]; then
-            journalctl --no-pager -o cat --after-cursor="$cursor" _COMM=fastrpc_test >"$run_dir/journal.log" 2>/dev/null || :
+            journalctl --no-pager -o short-monotonic --after-cursor="$cursor" _COMM=fastrpc_test >"$run_dir/journal.log" 2>/dev/null || :
         else
-            journalctl --no-pager -o cat -b _COMM=fastrpc_test 2>/dev/null | tail -n 2000 >"$run_dir/journal.log"
+            journalctl --no-pager -o short-monotonic -b _COMM=fastrpc_test 2>/dev/null | tail -n 2000 >"$run_dir/journal.log"
         fi
         if [ "$rc" -eq 0 ] && fastrpc_log_reports_success "$run_dir/client.log"; then
             res=PASS
@@ -214,17 +255,27 @@ while [ "$r" -le "$ROUNDS" ]; do
         fails=$(grep -o -E '\[FAIL\] [^ ]+ \(error code: 0x[0-9a-fA-F]+\)' "$run_dir/client.log" | sed 's/\[FAIL\] //; s/ (error code: /(/' | tr '\n' ' ')
         selerr=$(grep -o -E 'Error occurred with selector [A-Z_]+ \(id: [0-9]+\)' "$run_dir/client.log" | sed 's/Error occurred with selector //; s/ (id: /#/; s/)//' | tr '\n' ',')
         n406=$(grep -c '0x80000406' "$run_dir/client.log")
-        log_info "[DBG-RUN] round=$r arm=$a dom=$ARM_DOM pd=$ARM_PD file=$ARM_FILE rc=$rc result=$res ms=$t_ms fails='${fails:-none}' failed_selectors='${selerr:-none}' e406_lines=$n406 journal_lines=$njl farf_found_lines=$nfound"
+        log_info "[DBG-RUN] round=$r arm=$a dom=$ARM_DOM pd=$ARM_PD file=$ARM_FILE rc=$rc result=$res ms=$t_ms fails='${fails:-none}' failed_selectors='${selerr:-none}' e406_lines=$n406 journal_lines=$njl farf_found_lines=$nfound burst=$ARM_BURST burst_failed='${burst_fail:-none}'"
         eval "RUNS_$a=\$((RUNS_$a + 1))"
         [ "$nfound" -gt 0 ] && eval "FOUND_$a=\$((FOUND_$a + 1))"
+        for bk in $burst_fail; do
+            log_info "[DBG-FAILRUN] round=$r arm=$a burst client $bk failed: client lines follow"
+            log_file_with_label_escaped "DBG-CLIENT r$r-$a-$bk" "$run_dir/$bk/client.log" 200
+        done
+        if [ "$res" != PASS ] || [ -n "$burst_fail" ]; then
+            [ "$res" != PASS ] || res=PASS_BURST_FAILED
+        fi
+        if [ "$res" = PASS_BURST_FAILED ]; then
+            log_info "[DBG-FAILRUN] round=$r arm=$a serial run passed after a failed burst client"
+        fi
         if [ "$res" != PASS ]; then
-            eval "FAILS_$a=\$((FAILS_$a + 1))"
+            [ "$res" = PASS_BURST_FAILED ] || eval "FAILS_$a=\$((FAILS_$a + 1))"
             [ "$res" = HANG ] && eval "HANGS_$a=\$((HANGS_$a + 1))"
-            [ "$n406" -gt 0 ] && eval "E406_$a=\$((E406_$a + 1))"
-            log_info "[DBG-FAILRUN] round=$r arm=$a result=$res: client lines, host journal and kernel window follow"
+            [ "$res" != PASS_BURST_FAILED ] && [ "$n406" -gt 0 ] && eval "E406_$a=\$((E406_$a + 1))"
+            log_info "[DBG-FAILRUN] round=$r arm=$a result=$res: client lines, host journal (with pids) and kernel window follow"
             log_file_with_label_escaped "DBG-CLIENT r$r-$a" "$run_dir/client.log" 200
             grep -E '/src/[a-z_0-9]+\.c:[0-9]+:|adsprpc:.*([Ee]rror|ERROR|fail)' "$run_dir/journal.log" |
-                sed 's#^.*/src/#src/#' >"$run_dir/journal.host"
+                sed -E 's#^.*fastrpc_test\[([0-9]+)\]: .*/src/#[\1] src/#; s#^.*fastrpc_test\[([0-9]+)\]: #[\1] #' >"$run_dir/journal.host"
             log_info "[DBG-JOURNAL r$r-$a] $(awk 'END { print NR }' "$run_dir/journal.host") host lines of $njl fastrpc_test journal lines (all printed, cap 400)"
             log_file_with_label_escaped "DBG-JOURNAL r$r-$a" "$run_dir/journal.host" 400
             if [ -n "$kmark" ] && kernel_log_since "$kmark" "$run_dir/kernel-window.log"; then
@@ -248,6 +299,7 @@ log_info "[DBG-END] uptime_s=$(awk '{print $1}' /proc/uptime) runs=$total"
 # Refuted: 0 of the AN runs fail while AF fails (the file is needed).
 # Not tested: no run failed in any arm.
 an_runs=0; an_fails=0; an_406=0; an_found=0; af_runs=0; af_fails=0; af_406=0; all_fails=0
+ln_runs=0; ln_fails=0; ln_406=0; ln_found=0
 seen_arms=""
 for a in $ARMS; do
     case " $seen_arms " in *" $a "*) continue ;; esac
@@ -261,17 +313,32 @@ for a in $ARMS; do
     case "$a" in
         AN) an_runs=$n; an_fails=$f; an_406=$e; an_found=$fd ;;
         AF) af_runs=$n; af_fails=$f; af_406=$e ;;
+        LN) ln_runs=$n; ln_fails=$f; ln_406=$e; ln_found=$fd ;;
     esac
 done
+log_info "[DBG-ARM] arm=LB (burst clients, dom=0 pd=0 file=no) runs=$LB_RUNS failed=$LB_FAILS failed_0x80000406=$LB_406"
+log_info "[DIAG] control arm LB (concurrent no-file ADSP signed burst clients): $LB_FAILS of $LB_RUNS runs failed ($LB_406 with 0x80000406)"
+all_fails=$((all_fails + LB_FAILS))
+load_406=$((ln_406 + LB_406))
+load_runs=$((ln_runs + LB_RUNS))
 
 if [ "$all_fails" -gt 0 ]; then
-    log_info "[DIAG] code under test (as built): FAILS — $all_fails fastrpc_test runs failed; ADSP signed no-file $an_fails of $an_runs ($an_406 with 0x80000406), ADSP signed with fastrpc_test.farf $af_fails of $af_runs ($af_406 with 0x80000406)"
+    log_info "[DIAG] code under test (as built): FAILS — $all_fails fastrpc_test runs failed; no-file after load $ln_fails of $ln_runs serial ($ln_406 with 0x80000406) and $LB_FAILS of $LB_RUNS burst clients ($LB_406), no-file idle $an_fails of $an_runs ($an_406), with fastrpc_test.farf $af_fails of $af_runs ($af_406)"
 else
     log_info "[DIAG] code under test (as built): no failure reproduced in $total runs"
 fi
 
-if [ "$an_found" -gt 0 ]; then
-    test_result_record FAIL "diagnosis not testable: $an_found no-file ADSP runs logged 'Found ... .farf', so the no-file arm was not no-file"
+if [ "$an_found" -gt 0 ] || [ "$ln_found" -gt 0 ]; then
+    test_result_record FAIL "diagnosis not testable: $((an_found + ln_found)) no-file ADSP runs logged 'Found ... .farf', so the no-file arms were not no-file"
+elif [ "$ln_runs" -gt 0 ]; then
+    # Hypothesis of this round: the no-file 0x80000406 needs concurrent ADSP load.
+    if [ "$load_406" -gt 0 ] && [ "$an_406" -eq 0 ]; then
+        test_result_record PASS "diagnosis confirmed: no-file ADSP signed PD opens failed with 0x80000406 under concurrent load ($ln_406 of $ln_runs serial runs after a burst, $LB_406 of $LB_RUNS burst clients) and 0 of $an_runs idle runs"
+    elif [ "$load_406" -gt 0 ]; then
+        test_result_record FAIL "diagnosis refuted: no-file 0x80000406 also without load ($an_406 of $an_runs idle runs; $load_406 of $load_runs under load)"
+    else
+        test_result_record FAIL "diagnosis refuted: 0 of $load_runs no-file ADSP signed runs under concurrent load and 0 of $an_runs idle runs failed with 0x80000406"
+    fi
 elif [ "$an_406" -gt 0 ]; then
     test_result_record PASS "diagnosis confirmed: the ADSP signed PD open failed with 0x80000406 without any .farf file in $an_406 of $an_runs runs (with the file: $af_406 of $af_runs), so the failure does not need the runtime FARF path"
 elif [ "$af_406" -gt 0 ]; then
