@@ -169,61 +169,93 @@ fi
 rm -f "$OUT_DIR/.write_test"
 
 added_seconds=$((HOLD - STARTUP_SECONDS))
-run_seconds=$((WARMUP + CYCLES * HOLD * 2 + CYCLES * stream_count))
 log_info "=== $TESTNAME ==="
 log_info "Camera $CAMERA, format $FORMAT, base stream $BASE_STREAM ($BASE_MODE) for the whole run, added and removed while PLAYING: $STREAMS ($STREAMS_MODE)"
-log_info "$CYCLES cycles of ${HOLD}s with the added streams and ${HOLD}s without, about ${run_seconds}s in all"
 log_info "Checks: rate within ${FPS_TOLERANCE}% of the request, gaps <= ${MAX_GAP_MS} ms, at least half the frames (${STARTUP_SECONDS}s start-up allowed per stream)"
 log_info "Evidence: $OUT_DIR"
 
 gstreamer_qmmf_need_camera "$REQUIRE" "$INSTALL" "$OUT_DIR/qtiqmmfsrc.inspect.txt" "$SERVER_SOCKET" "$SERVER_WAIT" "$FORMAT"
 gstreamer_need_elements "install the GStreamer core plugins" queue identity fakesink
-# The base stream and the added streams are fitted as one list, so each keeps
-# its own size. A stream given explicitly must fit the range as it is.
-fit_mode=explicit
-if [ "$BASE_MODE" = auto ] || [ "$STREAMS_MODE" = auto ]; then
-  fit_mode=auto
-fi
-# With --streams auto, a camera too small for that many distinct sizes runs
-# fewer added streams (at least one) instead of none.
-while ! gstreamer_qmmf_fit_streams "$fit_mode" 1 "$BASE_STREAM $STREAMS"; do
-  kept=""
-  last=""
-  for spec in $STREAMS; do
-    [ -n "$last" ] && kept="${kept:+$kept }$last"
-    last=$spec
-  done
-  if [ "$STREAMS_MODE" != auto ] || [ -z "$kept" ]; then
-    test_result_finish_unavailable "$REQUIRE" "--base-stream/--streams: $GSTREAMER_QMMF_FIT_REASON"
-  fi
-  log_info "the qtiqmmfsrc video range has no distinct size for $last next to $BASE_STREAM $kept, leaving it out"
-  STREAMS=$kept
-done
-fitted_base=""
-fitted_streams=""
-for spec in $GSTREAMER_QMMF_STREAMS; do
-  if [ -z "$fitted_base" ]; then
-    fitted_base=$spec
-  else
-    fitted_streams="${fitted_streams:+$fitted_streams }$spec"
-  fi
-done
-if [ "$BASE_MODE" = explicit ] && [ "$fitted_base" != "$BASE_STREAM" ]; then
-  test_result_finish_unavailable "$REQUIRE" "--base-stream: the camera service offers no $BASE_STREAM stream next to $STREAMS (it fits as $fitted_base)"
-fi
-if [ "$STREAMS_MODE" = explicit ] && [ "$fitted_streams" != "$STREAMS" ]; then
-  test_result_finish_unavailable "$REQUIRE" "--streams: the camera service offers no $STREAMS next to $BASE_STREAM (they fit as $fitted_streams)"
-fi
-if [ "$fitted_base $fitted_streams" != "$BASE_STREAM $STREAMS" ]; then
-  log_info "streams fitted to the qtiqmmfsrc video range: base $BASE_STREAM -> $fitted_base, added $STREAMS -> $fitted_streams"
-  BASE_STREAM=$fitted_base
-  STREAMS=$fitted_streams
-fi
+# Streams given explicitly are checked as they are (they may share a size).
+# Streams on auto are fitted around them, each with its own size.
+case "$BASE_MODE:$STREAMS_MODE" in
+  explicit:explicit)
+    if ! gstreamer_qmmf_fit_streams explicit 0 "$BASE_STREAM $STREAMS"; then
+      test_result_finish_unavailable "$REQUIRE" "--base-stream/--streams: $GSTREAMER_QMMF_FIT_REASON"
+    fi
+    ;;
+  auto:explicit)
+    if ! gstreamer_qmmf_fit_streams explicit 0 "$STREAMS"; then
+      test_result_finish_unavailable "$REQUIRE" "--streams: $GSTREAMER_QMMF_FIT_REASON"
+    fi
+    # The explicit streams claim their sizes first, the base takes a free one.
+    fitted_base=""
+    if gstreamer_qmmf_fit_streams auto 1 "$STREAMS $BASE_STREAM"; then
+      head=""
+      last=""
+      for spec in $GSTREAMER_QMMF_STREAMS; do
+        [ -n "$last" ] && head="${head:+$head }$last"
+        last=$spec
+      done
+      [ "$head" = "$STREAMS" ] && fitted_base=$last
+    fi
+    if [ -z "$fitted_base" ]; then
+      # No free size (or the explicit streams repeat one): the base may share.
+      if ! gstreamer_qmmf_fit_streams auto 0 "$BASE_STREAM"; then
+        test_result_finish_unavailable "$REQUIRE" "--base-stream: $GSTREAMER_QMMF_FIT_REASON"
+      fi
+      fitted_base=$GSTREAMER_QMMF_STREAMS
+    fi
+    if [ "$fitted_base" != "$BASE_STREAM" ]; then
+      log_info "base stream fitted to the qtiqmmfsrc video range next to $STREAMS: $BASE_STREAM -> $fitted_base"
+      BASE_STREAM=$fitted_base
+    fi
+    ;;
+  *)
+    # The base comes first and keeps its size. With --streams auto, a camera
+    # too small for that many different sizes runs fewer added streams (at
+    # least one) instead of none.
+    while ! gstreamer_qmmf_fit_streams auto 1 "$BASE_STREAM $STREAMS"; do
+      kept=""
+      last=""
+      for spec in $STREAMS; do
+        [ -n "$last" ] && kept="${kept:+$kept }$last"
+        last=$spec
+      done
+      if [ -z "$kept" ]; then
+        test_result_finish_unavailable "$REQUIRE" "--base-stream/--streams: $GSTREAMER_QMMF_FIT_REASON"
+      fi
+      log_info "the qtiqmmfsrc video range has no distinct size for $last next to $BASE_STREAM $kept, leaving it out"
+      STREAMS=$kept
+    done
+    fitted_base=""
+    fitted_streams=""
+    for spec in $GSTREAMER_QMMF_STREAMS; do
+      if [ -z "$fitted_base" ]; then
+        fitted_base=$spec
+      else
+        fitted_streams="${fitted_streams:+$fitted_streams }$spec"
+      fi
+    done
+    if [ "$BASE_MODE" = explicit ] && [ "$fitted_base" != "$BASE_STREAM" ]; then
+      if ! gstreamer_qmmf_fit_streams explicit 0 "$BASE_STREAM"; then
+        test_result_finish_unavailable "$REQUIRE" "--base-stream: $GSTREAMER_QMMF_FIT_REASON"
+      fi
+      test_result_finish_unavailable "$REQUIRE" "--base-stream: $BASE_STREAM leaves no size of the qtiqmmfsrc video range for the added streams"
+    fi
+    if [ "$fitted_base $fitted_streams" != "$BASE_STREAM $STREAMS" ]; then
+      log_info "streams fitted to the qtiqmmfsrc video range: base $BASE_STREAM -> $fitted_base, added $STREAMS -> $fitted_streams"
+      BASE_STREAM=$fitted_base
+      STREAMS=$fitted_streams
+    fi
+    ;;
+esac
 stream_count=0
 for spec in $STREAMS; do
   stream_count=$((stream_count + 1))
 done
 run_seconds=$((WARMUP + CYCLES * HOLD * 2 + CYCLES * stream_count))
+log_info "streams: base $BASE_STREAM, added $STREAMS; $CYCLES cycles of ${HOLD}s with the added streams and ${HOLD}s without, about ${run_seconds}s in all"
 if ! gstreamer_python_gi_ready "$OUT_DIR/python-gi.txt"; then
   test_result_finish_unavailable "$REQUIRE" "Streams cannot be added at run time from a shell pipeline: $GSTREAMER_READY_REASON"
 fi
