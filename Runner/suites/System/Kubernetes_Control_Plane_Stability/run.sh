@@ -174,8 +174,7 @@ log_info "iter | init_ms | components_ms | node_ready_ms | pod_ms | reset_ms | s
 while :; do
     if ! k8s_bringup_verified; then
         test_result_record FAIL "iteration $iter: bring-up failed (first failing iteration)"
-        k8s_teardown || true
-        test_result_finish
+        k8s_abort_finish
     fi
     marker="testkit-stab-$iter-$$"
     pod_t0=$(get_monotonic_ms)
@@ -187,15 +186,16 @@ while :; do
     else
         test_result_record FAIL "iteration $iter: pod tk-stab not Running with its log (phase '$(k8s_pod_phase tk-stab)'), first failing iteration"
         k8s_diag
-        k8s_teardown || true
-        test_result_finish
+        k8s_abort_finish
     fi
     if ! k8s_teardown_record; then
         test_result_record FAIL "iteration $iter: reset left state behind (first failing iteration)"
+        k8s_fault_record "$K8S_OUT_DIR"
         test_result_finish
     fi
     if bridge_left; then
         test_result_record FAIL "iteration $iter: bridge $K8S_CNI_BRIDGE still present after reset"
+        k8s_fault_record "$K8S_OUT_DIR"
         test_result_finish
     fi
     if [ "$iter" -eq 1 ]; then

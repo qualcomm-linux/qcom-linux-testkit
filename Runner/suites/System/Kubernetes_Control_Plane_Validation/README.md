@@ -21,7 +21,7 @@ The verdict, the steps and the evidence print on stdout; `results/` keeps the
 
 ## Sequence
 
-1. Preflight (SKIP conditions below), clock check, kernel log baseline.
+1. Clock seeded (ensure_reasonable_clock, then wait_for_time_sync), preflight (SKIP conditions below), kernel log baseline.
 2. `kubeadm init --kubernetes-version=<upstream release> --pod-network-cidr=<CIDR> --cri-socket=unix://<socket>` (plus `--image-repository` when given), untaint the node.
 3. Wait, bounded by `--wait-timeout`, for the `component=` pods of kube-apiserver, etcd, kube-scheduler and kube-controller-manager to be Running and ready and to stay so for one probe period, then the node Ready and the `default` ServiceAccount.
 4. `/readyz`, node count, `kubectl run` a pod from the local image with `imagePullPolicy=Never`, require Running on the node and its logs.
@@ -29,7 +29,7 @@ The verdict, the steps and the evidence print on stdout; `results/` keeps the
 
 ## Cases
 
-Cluster up, four components, node Ready, default ServiceAccount, `/readyz`, single node, pod Running, scheduling, logs, clean reset, no API afterwards, kernel faults (12 PASS records).
+Cluster up, four components, node Ready, default ServiceAccount, `/readyz`, single node, pod Running, scheduling, logs, clean reset, no API afterwards, kernel faults (15 PASS records).
 
 Result file: `Kubernetes_Control_Plane_Validation.res`. Build: container orchestration image
 (`kubeadm`, `kubernetes`, `kubernetes-misc`, containerd) on the base or overlay
@@ -93,12 +93,24 @@ test image that cannot be built and imported.
 ## Host changes and restore
 
 The run turns swap off, sets `net.ipv4.ip_forward` and
-`net.bridge.bridge-nf-call-iptables` to 1 (loading `br_netfilter`), writes
-`/etc/cni/net.d/99-testkit-k8s.conflist` with bridge `tkcni0` when no CNI config
-exists, and runs `kubeadm init`. On exit, including a signal, it runs
+`net.bridge.bridge-nf-call-iptables` to 1 (loading `br_netfilter` when it is not
+loaded), writes `/etc/cni/net.d/99-testkit-k8s.conflist` with bridge `tkcni0`
+when no CNI config exists, and runs `kubeadm init`. It also saves the tunables
+kubelet and kube-proxy rewrite on their own: `vm.overcommit_memory`,
+`vm.panic_on_oom`, `kernel.panic`, `kernel.panic_on_oops`,
+`kernel.keys.root_maxkeys`, `kernel.keys.root_maxbytes`,
+`net.ipv4.conf.all.route_localnet` and, when present before the run,
+`net.netfilter.nf_conntrack_max`, `nf_conntrack_tcp_timeout_established` and
+`nf_conntrack_tcp_timeout_close_wait` (when `nf_conntrack` is loaded only during
+the run, their values are printed at teardown and left as kube-proxy set them). On exit, including a signal, it runs
 `kubeadm reset -f`, removes the CNI config and bridge, drops the KUBE-* and CNI-*
-iptables lines, restores the saved sysctl values and swap, and stops kubelet when
-it was stopped before. The DUT keeps no control plane afterwards.
+iptables lines, writes back and reads back every saved sysctl, turns swap back
+on, unloads `br_netfilter` with `rmmod` when the run loaded it (the `bridge`,
+`stp` and `llc` modules it pulled in stay loaded and are printed), and stops
+kubelet when it was stopped before. A value that does not read back, a swap device missing from
+`/proc/swaps`, a bridge left behind or KUBE-/CNI- iptables lines left beyond the
+saved ruleset make the teardown record FAIL and name what was left. The DUT
+keeps no control plane afterwards.
 
 ## Common options
 

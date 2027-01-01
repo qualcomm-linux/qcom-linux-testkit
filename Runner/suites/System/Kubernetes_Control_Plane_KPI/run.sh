@@ -204,8 +204,7 @@ while [ "$cycle" -lt "$total" ]; do
     log_info "cycle $cycle of $total ($label)"
     if ! k8s_bringup_verified; then
         test_result_record FAIL "cycle $cycle: bring-up failed, measurement invalid"
-        k8s_teardown || true
-        test_result_finish
+        k8s_abort_finish
     fi
     marker="testkit-kpi-$cycle-$$"
     t0=$(get_monotonic_ms)
@@ -216,19 +215,19 @@ while [ "$cycle" -lt "$total" ]; do
     else
         test_result_record FAIL "cycle $cycle: pod not Running with its log, measurement invalid"
         k8s_diag
-        k8s_teardown || true
-        test_result_finish
+        k8s_abort_finish
     fi
     api_total=0
     n=0
     while [ "$n" -lt 10 ]; do
         a0=$(get_monotonic_ms)
-        k8s_kc get nodes >/dev/null 2>&1 || { test_result_record FAIL "cycle $cycle: kubectl get nodes failed during latency sampling"; k8s_teardown || true; test_result_finish; }
+        k8s_kc get nodes >/dev/null 2>&1 || { test_result_record FAIL "cycle $cycle: kubectl get nodes failed during latency sampling"; k8s_abort_finish; }
         api_total=$((api_total + $(get_monotonic_ms) - a0))
         n=$((n + 1))
     done
     api_ms=$((api_total / 10))
     if ! k8s_teardown_record; then
+        k8s_fault_record "$K8S_OUT_DIR"
         test_result_finish
     fi
     log_info "cycle $cycle ($label): init=${K8S_INIT_MS}ms components=${K8S_COMPONENTS_MS}ms node_ready=${K8S_NODE_READY_MS}ms pod_start=${pod_ms}ms api_get_nodes=${api_ms}ms reset=${K8S_RESET_MS}ms"

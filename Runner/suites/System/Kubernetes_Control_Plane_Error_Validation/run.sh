@@ -143,8 +143,11 @@ log_info "cmd: kubeadm init --dry-run ${K8S_VERSION:+--kubernetes-version=$K8S_V
 run_with_timeout 120 kubeadm init --dry-run ${K8S_VERSION:+--kubernetes-version="$K8S_VERSION"} --cri-socket=unix:///run/testkit-none.sock >"$bad_out" 2>&1
 rc=$?
 tail -n 6 "$bad_out"
-if [ "$rc" -ne 0 ]; then
-    test_result_record PASS "kubeadm init rejects a missing runtime socket (exit $rc)"
+bad_err=$(grep -m 1 -F '[ERROR' "$bad_out" | cut -c1-240)
+if [ "$rc" -ne 0 ] && grep -q -F 'testkit-none.sock' "$bad_out"; then
+    test_result_record PASS "kubeadm init rejects a missing runtime socket (exit $rc, names testkit-none.sock: ${bad_err:-no [ERROR line})"
+elif [ "$rc" -ne 0 ]; then
+    test_result_record FAIL "kubeadm init --dry-run exited $rc for another reason than the missing runtime socket, first error: ${bad_err:-none, see the tail above}"
 else
     test_result_record FAIL "kubeadm init --dry-run with a nonexistent runtime socket exited 0"
 fi
@@ -163,15 +166,14 @@ else
 fi
 
 if ! k8s_bringup_verified; then
-    k8s_teardown || true
-    test_result_finish
+    k8s_abort_finish
 fi
 
 pod_failed() {
     [ "$(k8s_pod_phase tk-exit3)" = Failed ]
 }
 
-log_info "cmd: kubectl run tk-missing --image=registry.invalid/testkit/none:0 --image-pull-policy=Never"
+k8s_kc_log run tk-missing --image=registry.invalid/testkit/none:0 --image-pull-policy=Never --restart=Never --command -- sh -c true
 k8s_kc run tk-missing --image=registry.invalid/testkit/none:0 --image-pull-policy=Never --restart=Never --command -- sh -c true 2>&1 | sed 's/^/  /'
 # The kubelet first reports the transient ContainerCreating, then the
 # verdict for the image; wait for a reason past the transient one.
@@ -207,6 +209,7 @@ else
     test_result_record FAIL "pod tk-exit3 did not reach Failed within ${K8S_WAIT_TIMEOUT}s, phase '$(k8s_pod_phase tk-exit3)'"
 fi
 
+k8s_kc_log run tk-exit3 --image="$K8S_TEST_IMAGE" --image-pull-policy=Never --restart=Never
 dup=$(k8s_kc run tk-exit3 --image="$K8S_TEST_IMAGE" --image-pull-policy=Never --restart=Never 2>&1)
 rc=$?
 log_info "duplicate kubectl run tk-exit3: exit $rc: $dup"
@@ -216,6 +219,7 @@ else
     test_result_record FAIL "duplicate pod create exit $rc output '$dup', expected AlreadyExists"
 fi
 
+k8s_kc_log delete pod tk-does-not-exist
 gone=$(k8s_kc delete pod tk-does-not-exist 2>&1)
 rc=$?
 log_info "delete absent pod: exit $rc: $gone"
@@ -225,6 +229,7 @@ else
     test_result_record FAIL "delete of an absent pod exit $rc output '$gone', expected NotFound"
 fi
 
+log_info "cmd: printf 'apiVersion: v1 / kind: Pod / metadata.name: tk-invalid / spec: {}' | KUBECONFIG=$K8S_KUBECONFIG kubectl --request-timeout=15s create -f -"
 inv=$(printf 'apiVersion: v1\nkind: Pod\nmetadata:\n  name: tk-invalid\nspec: {}\n' | k8s_kc create -f - 2>&1)
 rc=$?
 log_info "create pod without containers: exit $rc: $inv"

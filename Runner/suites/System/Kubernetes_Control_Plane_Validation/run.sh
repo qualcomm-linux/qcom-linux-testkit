@@ -125,16 +125,17 @@ k8s_fault_begin
 if k8s_bringup_verified; then
     :
 else
-    k8s_teardown || true
-    test_result_finish
+    k8s_abort_finish
 fi
 
+k8s_kc_log get --raw /readyz
 if [ "$(k8s_kc get --raw /readyz 2>/dev/null)" = ok ]; then
     test_result_record PASS "kube-apiserver /readyz returned ok"
 else
     test_result_record FAIL "kube-apiserver /readyz did not return ok: $(k8s_kc get --raw '/readyz?verbose' 2>&1 | grep -v 'ok$' | head -n 10)"
 fi
 
+k8s_kc_log get nodes -o 'jsonpath={.items[*].metadata.name}'
 nodes=$(k8s_kc get nodes -o 'jsonpath={.items[*].metadata.name}' 2>/dev/null)
 log_info "nodes registered: $nodes"
 if [ "$nodes" = "$K8S_NODE" ]; then

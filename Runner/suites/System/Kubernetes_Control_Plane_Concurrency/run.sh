@@ -139,8 +139,7 @@ k8s_preflight_finish
 k8s_fault_begin
 
 if ! k8s_bringup_verified; then
-    k8s_teardown || true
-    test_result_finish
+    k8s_abort_finish
 fi
 
 cpus=$(nproc 2>/dev/null || echo 2)
@@ -167,6 +166,7 @@ reader() {
     exit 0
 }
 
+log_info "cmd: $CC_PODS concurrent KUBECONFIG=$K8S_KUBECONFIG kubectl --request-timeout=15s run tk-cc-<1..$CC_PODS> --image=$K8S_TEST_IMAGE --image-pull-policy=Never --restart=Never --command -- sh -c 'echo testkit-cc-<i>-$$; sleep 3600'"
 pids=""
 i=1
 while [ "$i" -le "$CC_PODS" ]; do
@@ -257,6 +257,7 @@ fi
 
 dpids=""
 n=1
+log_info "cmd: $CC_PODS concurrent KUBECONFIG=$K8S_KUBECONFIG kubectl --request-timeout=15s delete pod tk-cc-<1..$CC_PODS> --wait=true --grace-period=1 --timeout=120s"
 while [ "$n" -le "$CC_PODS" ]; do
     ( k8s_kc delete pod "tk-cc-$n" --wait=true --grace-period=1 --timeout=120s >/dev/null 2>&1 ) &
     dpids="$dpids $!"
