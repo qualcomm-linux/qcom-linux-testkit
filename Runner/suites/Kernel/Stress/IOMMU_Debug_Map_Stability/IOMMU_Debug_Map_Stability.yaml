@@ -1,0 +1,26 @@
+metadata:
+  name: IOMMU_Debug_Map_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Repeated attach, map of 4K/64K/2M/20M with ATOS verify, unmap and detach on one iommu-debug client, asserting every iteration, descriptor count and kernel log, with MemAvailable and Slab printed as evidence. Base build with a kernel that carries the downstream iommu-debug test nodes (debugfs iommu/tests); SKIP when the downstream iommu-debug test nodes are absent."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Kernel/Stress
+  requirements:
+    - PR12900
+
+params:
+  CLIENT: null  # client under iommu/tests (default first non-KGSL client)
+  ITERATIONS: "100"  # attach/map/unmap/detach iterations
+  SLAB_GROWTH_KB: "8192"  # Slab growth allowed after 3 warm-up iterations, kB
+  DURATION: "0"  # stop early after this many seconds, 0 = iterations only
+  IOVA_BASE: null  # first IOVA to try, else probed
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Stress/IOMMU_Debug_Map_Stability
+    - ./run.sh ${CLIENT:+--client "${CLIENT}"} ${ITERATIONS:+--iterations "${ITERATIONS}"} ${DURATION:+--duration "${DURATION}"} ${SLAB_GROWTH_KB:+--slab-growth-kb "${SLAB_GROWTH_KB}"} ${IOVA_BASE:+--iova-base "${IOVA_BASE}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IOMMU_Debug_Map_Stability.res || true
