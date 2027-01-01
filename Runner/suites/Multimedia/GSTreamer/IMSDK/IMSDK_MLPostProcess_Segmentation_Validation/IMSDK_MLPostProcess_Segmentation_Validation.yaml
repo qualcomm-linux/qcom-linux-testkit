@@ -1,0 +1,28 @@
+metadata:
+  name: imsdk-mlpostprocess-segmentation-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional test of qtimlpostprocess segmentation with the deeplab-argmax module, chained after qtimlvconverter without a model. A solid colour becomes a FLOAT32 tensor whose class is the index of its largest channel, and the mask frame must have the tensor size, hold the colour of that class from a JSON labels file over the image region and stay transparent over the padding. A reverse subpixel-layout moves the class to another label, and a 2:1 input with top-left and centre dispositions checks that the padding is not segmented and that the mask sits on the image. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - FR101690
+    - FR109839
+
+params:
+  IMSDK_MLPP_CASES: "0xC04020:regular:top-left:4x3 0x30B050:regular:top-left:4x3 0x2050D0:regular:top-left:4x3 0xC04020:reverse:top-left:4x3 0x2050D0:regular:top-left:2x1 0x2050D0:regular:centre:2x1" # COLOR:SUBPIXEL:DISPOSITION:ASPECT entries
+  IMSDK_MLPP_LABEL_COLORS: "0x20C0A0FF 0xD04080FF 0x6020E0FF" # opaque colours of classes 0, 1 and 2
+  IMSDK_MLPP_FRAMES: "4" # frames per pipeline
+  IMSDK_MLPP_TOLERANCE: "4" # largest channel difference of a mask pixel
+  IMSDK_MLPP_TIMEOUT: "60" # seconds per pipeline
+  IMSDK_MLPP_REQUIRE: "0" # 1 = FAIL instead of SKIP when an element or the deeplab-argmax module is missing
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_MLPostProcess_Segmentation_Validation
+    - ./run.sh --cases "${IMSDK_MLPP_CASES:-0xC04020:regular:top-left:4x3 0x30B050:regular:top-left:4x3 0x2050D0:regular:top-left:4x3 0xC04020:reverse:top-left:4x3 0x2050D0:regular:top-left:2x1 0x2050D0:regular:centre:2x1}" --label-colors "${IMSDK_MLPP_LABEL_COLORS:-0x20C0A0FF 0xD04080FF 0x6020E0FF}" --frames "${IMSDK_MLPP_FRAMES:-4}" --tolerance "${IMSDK_MLPP_TOLERANCE:-4}" --timeout "${IMSDK_MLPP_TIMEOUT:-60}" --require "${IMSDK_MLPP_REQUIRE:-0}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_MLPostProcess_Segmentation_Validation.res || true

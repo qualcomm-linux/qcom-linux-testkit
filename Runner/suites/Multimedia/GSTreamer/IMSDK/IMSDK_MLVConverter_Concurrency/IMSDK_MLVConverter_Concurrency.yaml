@@ -1,0 +1,33 @@
+metadata:
+  name: imsdk-mlvconverter-concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Concurrency test of qtimlvconverter. Several conversion pipelines run at the same time in separate processes, each a different conversion (an NCHW reverse layout, a centred disposition, a FLOAT32 normalization, a non-cumulative batch) of a live 30 fps source. Every instance must overlap the others, finish, write one tensor per frame and keep the exactly known tensor values in its first, middle and last tensor, and the kernel log must stay free of GPU and dma-buf faults. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: concurrency
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - PR77192
+    - FR73705
+    - FR79415
+    - FR101689
+
+params:
+  # Concurrent pipelines, 2 to 16. The default 4 runs each conversion (NCHW
+  # reverse layout, centred disposition, FLOAT32 normalization, batch) once: a
+  # chosen test matrix, not target-dependent.
+  IMSDK_MLC_INSTANCES: "4"
+  IMSDK_MLC_FRAMES: "150" # frames per pipeline at 30 fps
+  IMSDK_MLC_TOLERANCE: "6" # largest tensor value difference on the 0-255 scale
+  IMSDK_MLC_TIMEOUT: "120" # seconds per pipeline
+  IMSDK_MLC_REQUIRE: "0" # 1 = FAIL instead of SKIP when qtimlvconverter is not installed
+  IMSDK_MLC_ENGINE: null # optional qtimlvconverter engine, null keeps the element default
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_MLVConverter_Concurrency
+    - ./run.sh --instances "${IMSDK_MLC_INSTANCES:-4}" --frames "${IMSDK_MLC_FRAMES:-150}" --tolerance "${IMSDK_MLC_TOLERANCE:-6}" --timeout "${IMSDK_MLC_TIMEOUT:-120}" --require "${IMSDK_MLC_REQUIRE:-0}" ${IMSDK_MLC_ENGINE:+--engine "$IMSDK_MLC_ENGINE"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_MLVConverter_Concurrency.res || true
