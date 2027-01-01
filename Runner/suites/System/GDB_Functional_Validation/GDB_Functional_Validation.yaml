@@ -1,0 +1,28 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+metadata:
+  name: gdb_functional_validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Run a shell that kills itself with SIGSEGV under gdb batch mode; gdb must report SIGSEGV and print at least one backtrace frame. Base build (packagegroup-qcom-utilities)."
+  maintainer:
+    - "Qualcomm Linux Testkit"
+  level: functional
+  area: System
+  requirements:
+    - PR77283
+
+params:
+  REQUIRE_GDB: "true"
+  GDB_TIMEOUT: "60"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/GDB_Functional_Validation"
+    - rm -f gdb_functional_validation.res
+    - ./run.sh --require-gdb "${REQUIRE_GDB}" --timeout "${GDB_TIMEOUT}"  || true
+    - grep -Eq '^gdb_functional_validation (PASS|FAIL|SKIP)$' gdb_functional_validation.res
+    - cat gdb_functional_validation.res
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" gdb_functional_validation.res --strict --expected-testcase-id gdb_functional_validation'
+    - if grep -Eq '^gdb_functional_validation FAIL$' gdb_functional_validation.res; then lava-test-raise 'gdb_functional_validation failed'; fi
