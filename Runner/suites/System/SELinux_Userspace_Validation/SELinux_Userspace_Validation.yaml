@@ -1,0 +1,34 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+metadata:
+  name: SELinux_Userspace_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Verify the SELinux userspace on a running SELinux: libselinux, getenforce, sestatus, setenforce present, loaded policy, process context and ls -Z labels of known files (read-only). SELinux images only: runs only on `qcom-distro-catchall` in the lab (meta-qcom-distro qcom-distro-selinux.inc: packagegroup-core-selinux, DEFAULT_ENFORCING=enforcing; qcom-distro-selinux builds as well). The expected mode is read from the image (/etc/selinux/config, kernel command line). SKIPs with the evidence where the image does not enable SELinux (default qcom-distro, Debian, Ubuntu, CentOS kiwi image)."
+  maintainer:
+    - "Qualcomm Linux Testkit"
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR77283
+    - PR79824
+    - PR79894
+
+params:
+  EXPECTED_MODE: "auto"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/SELinux_Userspace_Validation"
+    - rm -f SELinux_Userspace_Validation.res
+    - chmod +x ./run.sh
+    - ./run.sh --expected-mode "${EXPECTED_MODE}" || true
+    - grep -Eq '^SELinux_Userspace_Validation (PASS|FAIL|SKIP)$' SELinux_Userspace_Validation.res
+    - cat SELinux_Userspace_Validation.res
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" SELinux_Userspace_Validation.res --strict --expected-testcase-id SELinux_Userspace_Validation'
+    - if grep -Eq '^SELinux_Userspace_Validation FAIL$' SELinux_Userspace_Validation.res; then lava-test-raise 'SELinux_Userspace_Validation failed'; fi
