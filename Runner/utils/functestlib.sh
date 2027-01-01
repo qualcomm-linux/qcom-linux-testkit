@@ -24448,3 +24448,286 @@ mem_pressure_report() {
     done <"$MEM_PRESSURE_DIR/exit-status"
     return 0
 }
+
+# ---------- Test lifecycle and kernel log windows ----------
+# text_files_identical <file-a> <file-b>
+# Return 0 when the two text files hold the same lines in the same order, else
+# 1. Uses cmp when the image has it, otherwise an awk line comparison, so a
+# console image without diffutils (CentOS Stream kiwi) can still compare
+# listings. Only a missing final newline is not told apart by the fallback.
+text_files_identical() {
+    if command -v cmp >/dev/null 2>&1; then
+        cmp -s "$1" "$2"
+        return $?
+    fi
+    [ -r "$1" ] && [ -r "$2" ] || return 1
+    awk '
+        FILENAME == ARGV[1] { a[++n] = $0; next }
+        { if (++m > n || a[m] != $0) { d = 1; exit } }
+        END { exit (d || m != n) ? 1 : 0 }
+    ' "$1" "$2"
+}
+
+# test_require_commands <command>...
+# Check the commands a test needs. A missing command is recovered through the
+# shared package provider where its policy allows it (Debian, Ubuntu and
+# CentOS, the same path check_dependencies takes); image-managed builds such
+# as Yocto keep the image-provided set. A command still missing records SKIP
+# and returns 1, all available commands return 0.
+test_require_commands() {
+    local tool missing=0
+    if [ -n "${TOOLS:-}" ] && [ -f "$TOOLS/lib_pkg_provider.sh" ] &&
+        ! command -v pkg_ensure_command >/dev/null 2>&1; then
+        # shellcheck disable=SC1091
+        . "$TOOLS/lib_pkg_provider.sh"
+    fi
+    for tool in "$@"; do
+        command -v "$tool" >/dev/null 2>&1 && continue
+        if command -v pkg_check_dependencies_recover_enabled >/dev/null 2>&1 &&
+            pkg_package_recovery_supported_os "$(pkg_detect_os_id)" &&
+            pkg_check_dependencies_recover_enabled &&
+            pkg_ensure_command "$tool" && command -v "$tool" >/dev/null 2>&1; then
+            log_info "Utility=$tool provided by package recovery"
+            continue
+        fi
+        test_result_record SKIP "Utility=$tool is unavailable after permitted package recovery, provision it in the image or supply its installed path"
+        missing=1
+    done
+    [ "$missing" -eq 0 ]
+}
+
+# test_run_command [--stdout-only] <label> <command>...
+# Bound a command and retain CWD output, optionally keep stderr out of parsed stdout.
+test_run_command() {
+    local stdout_only=0 label status
+    if [ "$1" = --stdout-only ]; then
+        stdout_only=1
+        shift
+    fi
+    label="$1"
+    shift
+    test_result_valid_name "$label" || return 3
+    log_info "[$label] command=$* timeout=${TEST_RUN_TIMEOUT}s"
+    if [ "$stdout_only" = 1 ]; then
+        run_with_managed_timeout "$TEST_RUN_TIMEOUT" "$TEST_RUN_DIR" "$label" \
+            "$@" >"$TEST_RUN_DIR/$label.log" 2>"$TEST_RUN_DIR/$label.stderr.log"
+        status=$?
+        log_file_with_label "$label-diagnostics" "$TEST_RUN_DIR/$label.stderr.log" 40
+    else
+        run_with_managed_timeout "$TEST_RUN_TIMEOUT" "$TEST_RUN_DIR" "$label" \
+            "$@" >"$TEST_RUN_DIR/$label.log" 2>&1
+        status=$?
+    fi
+    log_file_with_label "$label" "$TEST_RUN_DIR/$label.log" 40
+    return "$status"
+}
+
+# test_run_start
+# Create fresh evidence and preserve bootstrap stdout cleanup on all exits.
+test_run_start() {
+    TEST_RUN_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") || {
+        test_result_record FAIL "Cannot create results under CWD=$PWD"
+        test_result_finish
+    }
+    TEST_RUN_CLEANUP=""
+    TEST_RUN_CLEANUP_FAULT_MODULES=""
+    TEST_RUN_CLEANUP_LOG_SEQUENCE=0
+    TEST_RUN_LOAD_PIDS=""
+    TEST_RUN_FINISHED=0
+    TEST_RUN_VALIDATED=0
+    trap 'test_run_exit "$?"' EXIT
+    trap 'test_run_interrupt' INT TERM
+    log_info "Test=$TESTNAME kernel=$(uname -r) arch=$(uname -m) artifacts=$TEST_RUN_DIR"
+}
+
+# test_run_cleanup
+# Stop owned workers before restoration, retaining unfinished cleanup for retry.
+# With TEST_RUN_CLEANUP_FAULT_MODULES set, each cleanup attempt, including a
+# deferred restoration, is a kernel log window judged for those modules.
+test_run_cleanup() {
+    local pid remaining="" failed=0 evidence_failed=0 cleanup_label="" cleanup_mark=""
+    if [ -n "${TEST_RUN_CLEANUP_FAULT_MODULES:-}" ]; then
+        TEST_RUN_CLEANUP_LOG_SEQUENCE=$((${TEST_RUN_CLEANUP_LOG_SEQUENCE:-0} + 1))
+        cleanup_label="cleanup-$TEST_RUN_CLEANUP_LOG_SEQUENCE"
+        cleanup_mark=$(kernel_log_mark) || cleanup_mark=""
+    fi
+    if ! managed_timeout_cancel_bounded 2; then
+        test_result_record FAIL "Managed command cleanup incomplete, restoration deferred"
+        failed=1
+    fi
+    for pid in $TEST_RUN_LOAD_PIDS; do
+        if ! kill_process "$pid"; then
+            remaining="$remaining $pid"
+            test_result_record FAIL "Owned workload PID=$pid could not be stopped before restoration"
+            failed=1
+        fi
+    done
+    TEST_RUN_LOAD_PIDS="${remaining# }"
+    if [ "$failed" -eq 0 ] && [ -n "$TEST_RUN_CLEANUP" ]; then
+        if "$TEST_RUN_CLEANUP"; then
+            TEST_RUN_CLEANUP=""
+        else
+            test_result_record FAIL "State restoration failed, artifacts=$TEST_RUN_DIR"
+            failed=1
+        fi
+    fi
+    if [ -n "$cleanup_label" ]; then
+        test_kernel_window_check "$cleanup_mark" "$cleanup_label" "$TEST_RUN_CLEANUP_FAULT_MODULES" ||
+            evidence_failed=1
+    fi
+    [ "$failed" -eq 0 ] && [ "$evidence_failed" -eq 0 ]
+}
+
+# test_run_finish [PASS|FAIL|SKIP] [message]
+# Restore state before choosing the final shared PASS/FAIL/SKIP result.
+# shellcheck disable=SC2120 # Optional status/message are supplied by sourced runners.
+test_run_finish() {
+    if [ "$#" -gt 0 ]; then
+        test_result_record "$1" "$2"
+    fi
+    test_run_cleanup
+    TEST_RUN_FINISHED=1
+    if [ "$TEST_RESULT_FAIL_COUNT" -eq 0 ] && [ "$TEST_RUN_VALIDATED" -eq 0 ]; then
+        # The default SKIP line repeats the first recorded prerequisite reason.
+        if [ -n "${TEST_RESULT_FIRST_SKIP:-}" ]; then
+            test_result_finish SKIP
+        fi
+        test_result_finish SKIP "$TESTNAME SKIP: no selected functional validation completed, see prerequisite messages"
+    fi
+    test_result_finish
+}
+
+# test_run_interrupt
+# Mark interruptions as failures, restore owned state, and publish the result.
+test_run_interrupt() {
+    trap '' INT TERM
+    test_result_record FAIL "Test interrupted before validation completed"
+    # shellcheck disable=SC2119 # Interrupts finalize counters without CLI arguments.
+    test_run_finish
+}
+
+# test_run_exit <exit-status>
+# Preserve failed early exits and the repository's stdout capture cleanup.
+test_run_exit() {
+    local status="$1" unexpected=0
+    trap - EXIT
+    if [ "$TEST_RUN_FINISHED" -ne 1 ]; then
+        test_run_cleanup
+        test_result_record FAIL "Unexpected exit before validation completed, status=$status"
+        TEST_RUN_FINISHED=1
+        unexpected=1
+    fi
+    # Retry pending cleanup once on final exit, without clearing earlier FAIL.
+    if [ -n "$TEST_RUN_CLEANUP$TEST_RUN_LOAD_PIDS${MANAGED_TIMEOUT_CMD_PID:-}${MANAGED_TIMEOUT_WATCHER_PID:-}" ]; then
+        test_run_cleanup || true
+    fi
+    if [ "$unexpected" -eq 1 ]; then
+        # Finalization exits, keep the parent alive for stdout capture cleanup.
+        (test_result_finish)
+    fi
+    if [ "${__RUN_STDOUT_ACTIVE:-0}" = 1 ]; then
+        # Repository bootstrap API, retain its externally defined name.
+        _runner_stdout_cleanup
+    fi
+    if [ "$unexpected" -eq 1 ]; then
+        exit 0
+    fi
+}
+
+# kernel_scan_report <label> <kernel-log> <counted> <benign> <counted-rule> <benign-rule> [counted-tag] [benign-tag]
+# Print the evidence of a kernel log scan that feeds a verdict: the source,
+# lines read and both rules, every counted line ([KERNEL-COUNTED]) and every
+# line treated as benign ([KERNEL-BENIGN]) prefixed with the tag of the rule
+# that took it (omit a tag when the file lines already carry one), up to
+# TEST_KERNEL_WINDOW_LINES (default 100) lines per class so a fault storm
+# cannot flood the console, and the collected/benign/counted summary.
+# A missing counted or benign file counts as empty. Returns 0.
+kernel_scan_report() {
+    local max="${TEST_KERNEL_WINDOW_LINES:-100}" lines=0 counted=0 benign=0
+    case "$max" in
+        ''|*[!0-9]*) max=100 ;;
+    esac
+    [ -r "$2" ] && lines=$(awk 'END { print NR }' "$2" 2>/dev/null)
+    [ -r "$3" ] && counted=$(awk 'END { print NR }' "$3" 2>/dev/null)
+    [ -r "$4" ] && benign=$(awk 'END { print NR }' "$4" 2>/dev/null)
+    log_info "[KERNEL-SCAN] $1 source=$2 lines_read=${lines:-0} counted rule: $5; benign rule: $6"
+    if [ "${counted:-0}" -gt 0 ]; then
+        awk -v tag="${7:-}" '{ print (tag != "" ? tag " " : "") $0 }' "$3" >"$3.tagged" 2>/dev/null
+        log_file_with_label_escaped KERNEL-COUNTED "$3.tagged" "$max"
+    fi
+    if [ "${benign:-0}" -gt 0 ]; then
+        awk -v tag="${8:-}" '{ print (tag != "" ? tag " " : "") $0 }' "$4" >"$4.tagged" 2>/dev/null
+        log_file_with_label_escaped KERNEL-BENIGN "$4.tagged" "$max"
+    fi
+    log_info "[KERNEL-SCAN] $1 summary: lines_read=${lines:-0} collected=$((${counted:-0} + ${benign:-0})) benign=${benign:-0} counted=${counted:-0}"
+    return 0
+}
+
+# kernel_scan_first <file>
+# Print the first line of a counted scan file, cut to 200 characters and with
+# "<LAVA_" escaped as log_file_with_label_escaped does, so a FAIL message can
+# name the line that decided it.
+kernel_scan_first() {
+    head -n 1 "$1" 2>/dev/null | cut -c1-200 | sed 's/<LAVA_/< LAVA_/g'
+}
+
+# test_kernel_window_check <mark> <label> <fault-module-regex> [error-regex]
+# Judge the kernel log logged since kernel_log_mark printed <mark>, saved as
+# $TEST_RUN_DIR/<label>.kernel.log, with kernel_log_window_faults. Fault
+# blocks attributed to <fault-module-regex> and lines matching <error-regex>
+# record FAIL. Other fault blocks belong to drivers the test does not
+# exercise, so they are logged as a warning only. Pass "." as the module
+# regex to judge every fault, for a window whose faults are the test's own
+# effect. An empty <mark> or an unreadable log records SKIP. The console
+# shows the window mark and whether its start is exact, lost or
+# approximate (KERNEL_LOG_SINCE_STATUS), the scan evidence
+# (kernel_scan_report) and, on FAIL, the first counted line and a window
+# start that was not exact.
+# Returns 0 for a clean window, 1 for attributed faults, 2 when unavailable.
+test_kernel_window_check() {
+    local log="$TEST_RUN_DIR/$2.kernel.log" status=0 first="" window=""
+    if [ -z "$1" ]; then
+        test_result_record SKIP "Kernel log window $2 has no start mark, the kernel log was unreadable, no fault verdict"
+        return 2
+    fi
+    kernel_log_window_faults "$1" "$log" "$3" "${4:-}" || status=$?
+    log_info "[KERNEL-WINDOW] $2 source=dmesg since mark=$1 window=${KERNEL_LOG_SINCE_STATUS:-unavailable} attributes faults of modules matching: $3${4:+, and lines matching: $4}"
+    case "${KERNEL_LOG_SINCE_STATUS:-}" in
+        lost)
+            window=" (window start lost: the mark left the ring buffer, the whole retained log was judged)"
+            ;;
+        approximate)
+            window=" (window start approximate: the ring buffer wrapped after the numeric mark)"
+            ;;
+    esac
+    if [ "$status" -eq 2 ]; then
+        test_result_record SKIP "Kernel log of window $2 is unreadable, no fault verdict, artifact=$log"
+        return 2
+    fi
+    : >"$log.counted"
+    if [ "$status" -eq 0 ]; then
+        # kernel_log_window_faults appends the error-regex lines after the
+        # attributed blocks; tag each counted line with the rule that took it.
+        kernel_log_filter_faults "$log" "$3" >"$log.attributed" 2>/dev/null || : >"$log.attributed"
+        awk -v attributed="$log.attributed" '
+            BEGIN { while ((getline line < attributed) > 0) n++ }
+            { print (NR <= n ? "attributed: " : "error-line: ") $0 }
+        ' "$log.faults" >"$log.counted" 2>/dev/null || true
+    fi
+    : >"$log.other"
+    if [ "$3" != . ]; then
+        kernel_log_filter_faults "$log" "$3" "" "$log.other" >/dev/null 2>&1 || : >"$log.other"
+    fi
+    if [ -s "$log.other" ]; then
+        log_warn "Kernel faults of other drivers during $2 are not attributed to this test, artifact=$log.other"
+    fi
+    kernel_scan_report "$2" "$log" "$log.counted" "$log.other" \
+        "attributed=fault block (BUG, WARNING, Oops, panic, stall, hung task, SError) with a frame or module matching $3${4:+; error-line=line matching $4}" \
+        "unattributed=fault block of another driver" "" "unattributed:"
+    if [ "$status" -eq 0 ]; then
+        first=$({ grep -m 1 -E 'WARNING:|BUG:|Oops|panic|Unable to handle|crash detected|fatal error|watchdog' "$log.faults" || head -n 1 "$log.faults"; } | cut -c1-160)
+        test_result_record FAIL "Kernel faults of the tested drivers during $2$window: $first, artifact=$log.faults"
+        return 1
+    fi
+    test_result_record PASS "No kernel faults of the tested drivers during $2"
+}
