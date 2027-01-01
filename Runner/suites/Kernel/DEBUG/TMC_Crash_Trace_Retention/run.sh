@@ -421,7 +421,9 @@ phase_verify() {
     dmesg >"$OUT_DIR/dmesg.log" 2>&1 || log_warn "dmesg is not readable"
     grep -i -E "tmc|crash|coresight" "$OUT_DIR/dmesg.log" | tail -n 30 | while IFS= read -r l; do log_info "DMESG $l"; done
     dev="$DEV_DIR/crash_$sink"
-    if grep -q "CRC mismatch in tmc crash" "$OUT_DIR/dmesg.log"; then
+    crc_n=$(grep -c "CRC mismatch in tmc crash" "$OUT_DIR/dmesg.log" 2>/dev/null) || crc_n=0
+    log_info "CRC-SCAN source=$OUT_DIR/dmesg.log window=this boot lines=$(wc -l <"$OUT_DIR/dmesg.log" | tr -d ' ') pattern='CRC mismatch in tmc crash' counted=$crc_n"
+    if [ "$crc_n" -gt 0 ]; then
         finish FAIL "The driver rejected the retained data: $(grep -m 1 'CRC mismatch in tmc crash' "$OUT_DIR/dmesg.log")"
     fi
     if [ ! -e "$dev" ]; then
@@ -460,8 +462,8 @@ phase_verify() {
         msg="$bytes bytes for the STM trace ID $tid"
     fi
     log_info "Marker check: $msg"
-    if kernel_fault_report "$OUT_DIR/dmesg.log" 'coresight|tmc' "$OUT_DIR" "the crash retention verify"; then
-        finish FAIL "Kernel fault block attributed to CoreSight/TMC in the new boot, see KERNEL-FAULT lines"
+    if tcr_fault_scan "$OUT_DIR/dmesg.log" "the crash retention verify"; then
+        finish FAIL "Kernel fault block attributed to CoreSight/TMC in the new boot, first: $TCR_FAULT_FIRST (see KERNEL-FAULT lines)"
     fi
     tcr_state_put "$STATE" status "done"
     finish PASS "$dev retained $size bytes of $src trace across the panic: $msg, content stable, metadata accepted by the driver"

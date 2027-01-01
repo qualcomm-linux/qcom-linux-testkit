@@ -148,7 +148,7 @@ for dev in $devs; do
     test_result_record PASS "$dev: $ITERATIONS reads of $size bytes identical, SUnreclaim and MemAvailable steady"
 done
 dmesg >"$OUT_DIR/dmesg.log" 2>&1 || log_warn "dmesg is not readable"
-if kernel_fault_report "$OUT_DIR/dmesg.log" 'coresight|tmc' "$OUT_DIR" "the retained trace reads"; then
-    test_result_finish FAIL "Kernel fault block attributed to CoreSight/TMC, see KERNEL-FAULT lines"
+if tcr_fault_scan "$OUT_DIR/dmesg.log" "the retained trace reads"; then
+    test_result_finish FAIL "Kernel fault block attributed to CoreSight/TMC, first: $TCR_FAULT_FIRST (see KERNEL-FAULT lines)"
 fi
 test_result_finish
