@@ -14,11 +14,12 @@ metadata:
 params:
     IMAGE: ""  # local source image, default the first runnable local image, else one built offline from the board binaries
     IMAGE_TAR: ""  # docker save archive providing the source image (loaded when absent, removed at the end)
+    WORK_DIR: ""  # directory for the archives and command output, default a new dil-work.* directory under the suite directory
     CMD_TIMEOUT: "120"  # deadline of every docker command in seconds
 
 run:
     steps:
         - REPO_PATH=$PWD
         - cd Runner/suites/System/Docker_Image_List_Validation
-        - ./run.sh ${IMAGE:+--image "${IMAGE}"} ${IMAGE_TAR:+--image-tar "${IMAGE_TAR}"} ${CMD_TIMEOUT:+--cmd-timeout "${CMD_TIMEOUT}"} || true
+        - ./run.sh ${IMAGE:+--image "${IMAGE}"} ${IMAGE_TAR:+--image-tar "${IMAGE_TAR}"} ${WORK_DIR:+--work-dir "${WORK_DIR}"} ${CMD_TIMEOUT:+--cmd-timeout "${CMD_TIMEOUT}"} || true
         - $REPO_PATH/Runner/utils/send-to-lava.sh Docker_Image_List_Validation.res

@@ -47,6 +47,8 @@ usage() {
         "  --image REF          local source image (default: first runnable local image, else" \
         "                       one built offline from the board's sh, true, cat, sleep)" \
         "  --image-tar FILE     docker save archive providing the source image (loaded when absent)" \
+        "  --work-dir DIR       directory for the archives and command output (default: a new" \
+        "                       dil-work.* directory under the current directory)" \
         "  --cmd-timeout SEC    deadline of every docker command (default: $DIMG_TIMEOUT)"
     suite_usage
     printf '%s\n' "  -h, --help           show this help and exit"
@@ -76,7 +78,7 @@ parse_args() {
                 usage
                 exit 0
                 ;;
-            --image|--image-tar|--cmd-timeout)
+            --image|--image-tar|--work-dir|--cmd-timeout)
                 if [ "$#" -lt 2 ]; then
                     log_error "$1 needs a value"
                     usage
@@ -85,6 +87,7 @@ parse_args() {
                 case "$1" in
                     --image) dimg_set_option image "$2" ;;
                     --image-tar) dimg_set_option tar "$2" ;;
+                    --work-dir) dimg_set_option workdir "$2" ;;
                     --cmd-timeout)
                         opt_num "$1" "$2" 5 3600
                         dimg_set_option timeout "$2"

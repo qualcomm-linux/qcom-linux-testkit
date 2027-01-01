@@ -22,6 +22,7 @@ DIMG_LABEL_KEY="dil.run"
 DIMG_TIMEOUT=120
 DIMG_OPT_IMAGE=""
 DIMG_OPT_TAR=""
+DIMG_OPT_WORK_DIR=""
 DIMG_RUN_ID=""
 DIMG_WORK=""
 DIMG_SRC=""
@@ -42,12 +43,13 @@ DIMG_LAYER_COUNT=0
 DIMG_DMESG_LINES=0
 DIMG_FAULT_MODULES='overlay|ext4|f2fs|erofs|squashfs|dockerd|containerd|runc|veth'
 
-# dimg_set_option <image|tar|timeout> <value>
+# dimg_set_option <image|tar|workdir|timeout> <value>
 # Set a common option of the suites.
 dimg_set_option() {
     case "$1" in
         image) DIMG_OPT_IMAGE=$2 ;;
         tar) DIMG_OPT_TAR=$2 ;;
+        workdir) DIMG_OPT_WORK_DIR=$2 ;;
         timeout) DIMG_TIMEOUT=$2 ;;
     esac
 }
@@ -378,12 +380,25 @@ dimg_have_cmd() {
 }
 
 # dimg_init_run
-# Create the run id and the work directory.
+# Create the run id and the work directory for archives and command output:
+# a new dil-work.* directory under --work-dir, default the invocation CWD.
+# Return 1 with the reason logged when it cannot be created.
 dimg_init_run() {
     DIMG_RUN_ID="$$-$(get_monotonic_ms)"
-    dir_base=${DIMG_TMPDIR:-/var/tmp}
-    [ -d "$dir_base" ] && [ -w "$dir_base" ] || dir_base=${TMPDIR:-/tmp}
-    DIMG_WORK=$(mktemp -d "$dir_base/dil.XXXXXX") || return 1
+    dir_base=${DIMG_OPT_WORK_DIR:-$PWD}
+    if [ ! -d "$dir_base" ] && ! mkdir -p "$dir_base" 2>/dev/null; then
+        log_error "work directory base $dir_base does not exist and cannot be created, pass --work-dir DIR"
+        return 1
+    fi
+    if [ ! -w "$dir_base" ]; then
+        log_error "work directory base $dir_base is not writable, pass --work-dir DIR"
+        return 1
+    fi
+    if ! DIMG_WORK=$(mktemp -d "$dir_base/dil-work.XXXXXX"); then
+        DIMG_WORK=""
+        log_error "cannot create a work directory under $dir_base, pass --work-dir DIR"
+        return 1
+    fi
     log_info "Run id $DIMG_RUN_ID, work directory $DIMG_WORK, per-command deadline ${DIMG_TIMEOUT}s"
 }
 
@@ -696,7 +711,7 @@ dimg_make_scratch() {
 # dimg_begin
 # Common start of every suite: work directory, docker prerequisites, source.
 dimg_begin() {
-    dimg_init_run || test_result_finish FAIL "cannot create a work directory"
+    dimg_init_run || test_result_finish FAIL "cannot create a work directory under ${DIMG_OPT_WORK_DIR:-$PWD} (see the error above), pass --work-dir DIR on a writable filesystem"
     dimg_require_docker
     dimg_select_source
     dimg_kernel_begin
@@ -764,8 +779,8 @@ dimg_cleanup() {
     dimg_bg_stop
     if ! bounded_timeout_cancel; then
         dc_status=1
-    elif command -v docker >/dev/null 2>&1 && [ -n "$DIMG_RUN_ID" ]; then
-        dc_f="${DIMG_WORK:-/tmp}/cleanup.list"
+    elif command -v docker >/dev/null 2>&1 && [ -n "$DIMG_RUN_ID" ] && [ -n "$DIMG_WORK" ]; then
+        dc_f="$DIMG_WORK/cleanup.list"
         if run_with_bounded_timeout 60 docker ps -aq --filter "label=$DIMG_LABEL_KEY=$DIMG_RUN_ID" >"$dc_f" 2>/dev/null; then
             while IFS= read -r dc_c; do
                 [ -n "$dc_c" ] || continue

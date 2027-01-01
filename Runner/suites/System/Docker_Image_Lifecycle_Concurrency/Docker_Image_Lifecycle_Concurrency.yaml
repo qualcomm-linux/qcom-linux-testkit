@@ -14,6 +14,7 @@ metadata:
 params:
     IMAGE: ""  # local source image, default the first runnable local image, else one built offline from the board binaries
     IMAGE_TAR: ""  # docker save archive providing the source image (loaded when absent, removed at the end)
+    WORK_DIR: ""  # directory for the archives and command output, default a new dil-work.* directory under the suite directory
     CMD_TIMEOUT: "120"  # deadline of every docker command in seconds
     CLIENTS: "4"  # overlapping clients per phase, 2-8, limited to nproc
     BG_LOAD: "1"  # background file writer in the mixed phase
@@ -22,5 +23,5 @@ run:
     steps:
         - REPO_PATH=$PWD
         - cd Runner/suites/System/Docker_Image_Lifecycle_Concurrency
-        - ./run.sh ${IMAGE:+--image "${IMAGE}"} ${IMAGE_TAR:+--image-tar "${IMAGE_TAR}"} ${CMD_TIMEOUT:+--cmd-timeout "${CMD_TIMEOUT}"} ${CLIENTS:+--clients "${CLIENTS}"} ${BG_LOAD:+--bg-load "${BG_LOAD}"} || true
+        - ./run.sh ${IMAGE:+--image "${IMAGE}"} ${IMAGE_TAR:+--image-tar "${IMAGE_TAR}"} ${WORK_DIR:+--work-dir "${WORK_DIR}"} ${CMD_TIMEOUT:+--cmd-timeout "${CMD_TIMEOUT}"} ${CLIENTS:+--clients "${CLIENTS}"} ${BG_LOAD:+--bg-load "${BG_LOAD}"} || true
         - $REPO_PATH/Runner/utils/send-to-lava.sh Docker_Image_Lifecycle_Concurrency.res

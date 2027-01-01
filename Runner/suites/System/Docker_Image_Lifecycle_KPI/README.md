@@ -29,6 +29,7 @@ Packaging evidence: meta-qcom-distro `recipes-products/images/qcom-multimedia-im
 |---|---|---|---|
 | IMAGE | `--image` | unset | local source image, default the first runnable local image, else one built offline from the board's binaries |
 | IMAGE_TAR | `--image-tar` | unset | docker save archive providing the source image (loaded when absent, removed at the end) |
+| WORK_DIR | `--work-dir` | unset | directory for the archives and command output, default a new `dil-work.*` directory under the current directory |
 | CMD_TIMEOUT | `--cmd-timeout` | 120 | deadline of every docker command in seconds |
 | SAMPLES | `--samples` | 7 | measured cycles |
 | WARMUP | `--warmup` | 1 | discarded cycles |
@@ -44,7 +45,7 @@ Packaging evidence: meta-qcom-distro `recipes-products/images/qcom-multimedia-im
 - `docker` CLI not found, or the daemon does not answer `docker version`.
 - `--image` or the images of `--image-tar` are not present, or no container command (default, `true`, `/bin/true`, `sh -c true`) of the given image exits 0.
 - No runnable local image, no source given and no `sh` binary on the board to build one offline (not seen on any supported image).
-- Free space in the work directory (`DIMG_TMPDIR`, default `/var/tmp`) is below three archives of the source image.
+- Free space in the work directory (`--work-dir`, default a new `dil-work.*` directory under the current directory) is below three archives of the source image.
 
 Case-level SKIPs are printed with their reason (no `sh`/`cat`, no `sleep`, archive too small to truncate).
 
