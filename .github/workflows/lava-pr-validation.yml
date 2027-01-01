@@ -137,7 +137,8 @@ jobs:
     if: github.repository == 'qualcomm-linux/qcom-linux-testkit' && github.ref == 'refs/heads/main'
     environment: lava-foundries
     runs-on: ubuntu-latest
-    # Three native queues cap validation jobs across manual and approval runs.
+    # VALIDATION_SLOTS (six) native queues in lava_pr_validation.py cap validation jobs
+    # across manual and approval runs.
     # A new request takes the queue with the fewest active and pending validations.
     # Pending jobs wait without occupying a hosted runner or replacing each other.
     concurrency:

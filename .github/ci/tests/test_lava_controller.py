@@ -185,8 +185,9 @@ class RevisionTests(OfflineTest):
                     controller.begin_request(self.folder)
                 saved = json.loads((self.folder / "context.json").read_text())
                 self.assertEqual(saved["sha"], HEAD)
-                # Run number 4 maps to queue 1, an idle lookup also gives queue 1.
-                self.assertEqual(saved["validation_slot"], 1)
+                # An idle lookup gives queue 1. A rerun without a saved queue uses
+                # the run-number queue: run 4 maps to queue 4 of six.
+                self.assertEqual(saved["validation_slot"], 1 if mode == "new" else 4)
                 if mode == "legacy":
                     self.assertNotIn("tested_sha", saved)
                 else:
@@ -226,6 +227,9 @@ class FakeRunsGitHub:
 
 
 class ValidationSlotTests(OfflineTest):
+    def test_six_queues(self):
+        self.assertEqual(controller.VALIDATION_SLOTS, 6)
+
     def api(self, runs, jobs):
         for number, run in enumerate(runs, 1):
             run.setdefault("run_number", 1000 + number)
@@ -270,22 +274,29 @@ class ValidationSlotTests(OfflineTest):
         self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "384"), 3)
 
     def test_all_busy_takes_the_shortest_queue(self):
-        # The lab backlog: queue 2 is long and queue 3 short, whatever the run number says.
-        runs, jobs = self.queued(1, {1: (1, 11), 2: (1, 25), 3: (1, 3)})
-        for run_number in ("380", "381", "382"):
+        # The lab backlog: queue 5 is the shortest, whatever the run number says.
+        runs, jobs = self.queued(1, {1: (1, 11), 2: (1, 25), 3: (1, 3), 4: (1, 7), 5: (1, 2), 6: (1, 9)})
+        for run_number in ("380", "381", "382", "383", "384", "385"):
             with self.subTest(run_number=run_number):
-                self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", run_number), 3)
+                self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", run_number), 5)
+
+    def test_requests_queued_on_the_first_three_fill_the_new_queues(self):
+        # Runs queued before the change wait on queues 1-3 only.
+        runs, jobs = self.queued(1, {1: (1, 3), 2: (1, 4), 3: (1, 3)})
+        self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "381"), 4)
+        runs, jobs = self.queued(1, {1: (1, 3), 2: (1, 4), 3: (1, 3), 4: (1, 0), 5: (1, 0)})
+        self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "381"), 6)
 
     def test_legacy_jobs_count_toward_their_queue_length(self):
-        runs, jobs = self.queued(1, {1: (1, 0), 2: (1, 0), 3: (1, 0)})
-        # Legacy run 382 waits on queue 1, so queue 2 is now the shortest.
-        runs.append({"id": 50, "status": "queued", "run_number": 382})
+        runs, jobs = self.queued(1, {1: (1, 1), 2: (1, 0), 3: (1, 0), 4: (1, 0), 5: (1, 0), 6: (1, 0)})
+        # Legacy run 380 waits on queue 2, so queue 3 is now the shortest.
+        runs.append({"id": 50, "status": "queued", "run_number": 380})
         jobs["50"] = [{"name": "validate", "status": "pending"}]
-        self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "390"), 2)
+        self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "390"), 3)
 
     def test_equal_queues_take_the_lowest(self):
-        for counts, expected in (({1: (1, 2), 2: (1, 2), 3: (1, 2)}, 1),
-                                 ({1: (1, 4), 2: (1, 2), 3: (1, 2)}, 2)):
+        even = {slot: (1, 2) for slot in range(1, 7)}
+        for counts, expected in ((even, 1), (even | {1: (1, 4)}, 2), (even | {1: (1, 4), 2: (1, 3)}, 3)):
             with self.subTest(counts=counts):
                 runs, jobs = self.queued(1, counts)
                 self.assertEqual(controller.free_validation_slot(self.api(runs, jobs), "123", "381"), expected)
@@ -293,7 +304,7 @@ class ValidationSlotTests(OfflineTest):
     def test_old_pending_run_beyond_the_newest_page_is_counted(self):
         # 120 newer completed runs push the old pending run out of the newest 50.
         runs = [{"id": 1000 + index, "status": "completed"} for index in range(120)]
-        busy, jobs = self.queued(1, {1: (1, 0), 3: (1, 0)})
+        busy, jobs = self.queued(1, {1: (1, 0), 3: (1, 0), 4: (1, 0), 5: (1, 0), 6: (1, 0)})
         busy[1]["status"] = "waiting"
         old_runs, old_jobs = [], {}
         for index in range(150):
@@ -317,8 +328,8 @@ class ValidationSlotTests(OfflineTest):
         self.assertEqual(kinds, sorted(kinds, key=lambda kind: kind != "runs"))
 
     def test_run_listed_under_two_statuses_counts_once(self):
-        # Queue lengths 2, 1, 2: counting the queue 2 run twice would make every queue equal.
-        runs, jobs = self.queued(1, {1: (1, 1), 2: (1, 0), 3: (1, 1)})
+        # Queue lengths 2, 1, 2, 2, 2, 2: counting the queue 2 run twice would make every queue equal.
+        runs, jobs = self.queued(1, {1: (1, 1), 2: (1, 0), 3: (1, 1), 4: (1, 1), 5: (1, 1), 6: (1, 1)})
         gh = self.api(runs, jobs)
         real_pages = gh.pages
 
@@ -333,13 +344,16 @@ class ValidationSlotTests(OfflineTest):
         self.assertEqual(controller.free_validation_slot(gh, "123", "381"), 2)
 
     def test_unreadable_queues_fall_back_to_the_run_number(self):
-        for error in (controller.APIError("GET runs: HTTP 502", 502),
-                      RuntimeError("GET runs: connection failed or timed out"), KeyError("workflow_runs")):
-            with self.subTest(error=error):
-                gh = FakeRunsGitHub([], {}, error=error)
-                with redirect_stdout(io.StringIO()) as output:
-                    self.assertEqual(controller.free_validation_slot(gh, "123", "381"), 3)
-                self.assertIn("using queue 3", output.getvalue())
+        errors = (controller.APIError("GET runs: HTTP 502", 502),
+                  RuntimeError("GET runs: connection failed or timed out"), KeyError("workflow_runs"))
+        # Run numbers cycle through all six queues.
+        for run_number, expected in (("381", 3), ("384", 6), ("385", 1), ("388", 4)):
+            for error in errors:
+                with self.subTest(run_number=run_number, error=error):
+                    gh = FakeRunsGitHub([], {}, error=error)
+                    with redirect_stdout(io.StringIO()) as output:
+                        self.assertEqual(controller.free_validation_slot(gh, "123", run_number), expected)
+                    self.assertIn(f"using queue {expected}", output.getvalue())
 
     def test_error_after_partial_counts_still_falls_back(self):
         runs, jobs = self.queued(1, {1: (1, 0), 2: (1, 0)})
@@ -356,7 +370,8 @@ class ValidationSlotTests(OfflineTest):
             self.assertEqual(controller.free_validation_slot(gh, "123", "380"), 2)
 
     def test_rerun_keeps_its_saved_queue(self):
-        for saved_slot, expected in ((3, 3), (None, 1)):
+        # Run number 4 maps to queue 4. A saved queue outside 1-6 also takes it.
+        for saved_slot, expected in ((3, 3), (6, 6), (None, 4), (7, 4), (0, 4)):
             with self.subTest(saved_slot=saved_slot):
                 previous = dict(pr=42, sha=HEAD, lava_url=controller.LAVA, tested_sha=MERGE, base_sha=BASE,
                                 tested_repository=controller.REPOSITORY, source_mode="base-plus-pr",
@@ -372,6 +387,18 @@ class ValidationSlotTests(OfflineTest):
                 self.assertEqual(json.loads((self.folder / "context.json").read_text())["validation_slot"], expected)
                 self.assertIn(f"validation_slot={expected}", (self.folder / "outputs").read_text())
                 gh.pages.assert_not_called()
+
+    def test_queued_message_names_the_queue_count(self):
+        gh = Mock()
+        gh.get.side_effect = [pull_request(), {"status": "identical"},
+                              {"object": {"sha": BASE}}, {"parents": [{"sha": BASE}, {"sha": HEAD}]}]
+        gh.pages.return_value = []
+        with patch.object(controller, "github", return_value=gh), \
+                patch.object(controller, "previous_request", return_value=None), \
+                patch.object(controller, "update_validation_status") as status, \
+                redirect_stdout(io.StringIO()):
+            controller.begin_request(self.folder)
+        self.assertIn("validation slot 1/6 ", status.call_args.args[3])
 
 class PreparationTests(OfflineTest):
     def setUp(self):
