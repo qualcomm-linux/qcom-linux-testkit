@@ -1,0 +1,29 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: KVM_Libvirt_Domain_List_Validation
+    description: "Functional virsh list on a KVM libvirt host with one running and one defined shut off domain: plain list shows only active domains, list --all shows both with states matching domstate, Id column, --inactive and --state-* filters, --uuid, paused domain listing and list changes after destroy, start and undefine. Needs a base image with libvirt/virsh, /dev/kvm and guest kernel/rootfs assets; SKIP when virsh, libvirtd, assets or KVM (for example Gunyah) are absent."
+    maintainer:
+        - smuppand@qualcomm.com
+    os:
+        - openembedded
+    scope:
+        - functional
+    level: functional
+    area: Virtualization/KVM
+    requirements:
+        - PR63162
+params:
+    GUEST_KERNEL: ""
+    GUEST_ROOTFS: ""
+    GUEST_CMDLINE: ""
+    LV_URI: "qemu:///system"
+    GUEST_MEM_MB: "128"
+    GUEST_VCPUS: "1"
+    RUNNING_TIMEOUT: "30"
+    HOLD_SEC: "2"
+run:
+    steps:
+        - REPO_PATH=$(pwd)
+        - cd "$REPO_PATH/Runner/suites/Virtualization/KVM/KVM_Libvirt_Domain_List_Validation"
+        - ./run.sh ${GUEST_KERNEL:+--kernel "${GUEST_KERNEL}"} ${GUEST_ROOTFS:+--rootfs "${GUEST_ROOTFS}"} ${GUEST_CMDLINE:+--cmdline "${GUEST_CMDLINE}"} --uri "${LV_URI}" --mem-mb "${GUEST_MEM_MB}" --vcpus "${GUEST_VCPUS}" --running-timeout "${RUNNING_TIMEOUT}" --hold-sec "${HOLD_SEC}" || true
+        - '"$REPO_PATH/Runner/utils/send-to-lava.sh" "KVM_Libvirt_Domain_List_Validation.res"'
