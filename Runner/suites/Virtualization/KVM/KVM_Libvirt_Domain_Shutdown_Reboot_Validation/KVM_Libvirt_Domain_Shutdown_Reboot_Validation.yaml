@@ -1,0 +1,30 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: KVM_Libvirt_Domain_Shutdown_Reboot_Validation
+    description: "Functional virsh shutdown and reboot on a KVM libvirt domain: the guest request must end in shut off with the qemu process gone (domain defined with on_poweroff and on_reboot destroy) when the guest reacts; the built-in stub guest (used unless GUEST_KERNEL or GUEST_ROOTFS is set) must react, no reaction or libvirt rejecting the request FAILs; a supplied guest kernel that does not react gives a logged not-applicable, destroy and a SKIP result; restart after each end, agent mode without an agent channel and shutdown of a shut off domain fail cleanly. The built-in stub guest answers the QEMU virt power button with PSCI SYSTEM_OFF; a supplied guest kernel needs a power-button and PSCI handler. Needs a base image with libvirt/virsh, /dev/kvm and guest kernel/rootfs assets; SKIP when virsh, libvirtd, assets or KVM (for example Gunyah) are absent."
+    maintainer:
+        - smuppand@qualcomm.com
+    os:
+        - openembedded
+    scope:
+        - functional
+    level: functional
+    area: Virtualization/KVM
+    requirements:
+        - PR63162
+params:
+    GUEST_KERNEL: ""
+    GUEST_ROOTFS: ""
+    GUEST_CMDLINE: ""
+    LV_URI: "qemu:///system"
+    GUEST_MEM_MB: "128"
+    GUEST_VCPUS: "1"
+    RUNNING_TIMEOUT: "30"
+    HOLD_SEC: "2"
+    GUEST_REACT_SEC: "20"
+run:
+    steps:
+        - REPO_PATH=$(pwd)
+        - cd "$REPO_PATH/Runner/suites/Virtualization/KVM/KVM_Libvirt_Domain_Shutdown_Reboot_Validation"
+        - ./run.sh ${GUEST_KERNEL:+--kernel "${GUEST_KERNEL}"} ${GUEST_ROOTFS:+--rootfs "${GUEST_ROOTFS}"} ${GUEST_CMDLINE:+--cmdline "${GUEST_CMDLINE}"} --uri "${LV_URI}" --mem-mb "${GUEST_MEM_MB}" --vcpus "${GUEST_VCPUS}" --running-timeout "${RUNNING_TIMEOUT}" --hold-sec "${HOLD_SEC}" --guest-react-sec "${GUEST_REACT_SEC}" || true
+        - '"$REPO_PATH/Runner/utils/send-to-lava.sh" "KVM_Libvirt_Domain_Shutdown_Reboot_Validation.res"'
