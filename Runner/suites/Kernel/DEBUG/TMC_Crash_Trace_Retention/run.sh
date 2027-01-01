@@ -176,6 +176,13 @@ STATE="$STATE_DIR/state"
 if ! CHECK_DEPS_NO_EXIT=1 check_dependencies awk sed cat od cksum dd tr sync; then
     finish SKIP "Image-provided utilities are unavailable (awk sed cat od cksum dd tr sync)"
 fi
+# Seed the wall clock once (RTC, then the kernel build time) so log and evidence
+# timestamps are usable; durations and deadlines stay monotonic. The trigger phase
+# does not wait for NTP, so the panic follows the arm step without extra delay.
+ensure_reasonable_clock || log_warn "System clock is still before 2020; durations stay monotonic"
+if [ "$PHASE" != "trigger" ]; then
+    wait_for_time_sync || log_info "System clock is not synchronized; durations stay monotonic"
+fi
 mkdir -p "$STATE_DIR" || finish FAIL "Cannot create --state-dir $STATE_DIR"
 if [ "$PHASE" = "trigger" ]; then
     OUT_DIR="$STATE_DIR/trigger-evidence"

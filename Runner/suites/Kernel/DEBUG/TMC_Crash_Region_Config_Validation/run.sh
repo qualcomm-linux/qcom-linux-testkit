@@ -80,6 +80,10 @@ if ! CHECK_DEPS_NO_EXIT=1 check_dependencies awk tr grep; then
     test_result_finish SKIP "Image-provided utilities are unavailable (awk tr grep)"
 fi
 trap 'test_result_finish FAIL "interrupted"' HUP INT TERM
+# Seed the wall clock once (RTC, then the kernel build time) so log and evidence
+# timestamps are usable; durations and deadlines stay monotonic.
+ensure_reasonable_clock || log_warn "System clock is still before 2020; durations stay monotonic"
+wait_for_time_sync || log_info "System clock is not synchronized; durations stay monotonic"
 log_info "Test: $TESTNAME root=$CS_ROOT dev=$DEV_DIR kernel $(uname -r 2>/dev/null)"
 
 if [ ! -d "$CS_ROOT" ]; then

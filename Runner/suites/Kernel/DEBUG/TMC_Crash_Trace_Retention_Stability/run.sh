@@ -104,6 +104,10 @@ esac
 [ -n "$STATE_DIR" ] || STATE_DIR="/var/tmp/$TESTNAME-$KIND"
 [ -x "$RETENTION_RUN" ] || test_result_finish FAIL "$RETENTION_RUN is missing or not executable"
 trap 'test_result_finish FAIL "interrupted"' HUP INT TERM
+# Seed the wall clock once (RTC, then the kernel build time) so log and evidence
+# timestamps are usable; durations and deadlines stay monotonic.
+ensure_reasonable_clock || log_warn "System clock is still before 2020; durations stay monotonic"
+wait_for_time_sync || log_info "System clock is not synchronized; durations stay monotonic"
 log_info "Test: $TESTNAME phase=$PHASE kind=$KIND state=$STATE_DIR kernel $(uname -r 2>/dev/null)"
 tcr_retained_phase "$PHASE" "$KIND" "$STATE_DIR" "$CRASH_DELAY" "$RETENTION_RUN"
 tcr_require_retained "$DEV_DIR"
