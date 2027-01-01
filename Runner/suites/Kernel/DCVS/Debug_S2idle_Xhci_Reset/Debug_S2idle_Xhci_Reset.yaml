@@ -1,0 +1,24 @@
+metadata:
+  name: Debug_S2idle_Xhci_Reset
+  format: "Lava-Test Test Definition 1.0"
+  description: "Temporary debug experiment, not a product test; PASS means the diagnosis was confirmed. Destructive: suspends the board (s2idle, RTC wake) with the console kept alive through the suspend, optionally with the host-only USB 2.0 controller at 0xa400000 unbound, so a cycle that fails or resets the board prints its kernel lines. Run it in an isolated (fresh boot) job. Base build."
+  os:
+    - linux
+  scope:
+    - functional
+    - power-management
+  level: functional
+  area: Kernel/DCVS
+
+params:
+  DBG_ARM: "observe"  # observe (control) or no-usb2 (a400000.usb unbound first)
+  DBG_CYCLES: "4"  # s2idle cycles
+  DBG_SLEEP_S: "10"  # seconds suspended before the RTC alarm
+  DBG_PRINT_TIMES: "1"  # 1 sets /sys/power/pm_print_times (one line per device callback)
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/Debug_S2idle_Xhci_Reset
+    - ./run.sh ${DBG_ARM:+--arm "${DBG_ARM}"} ${DBG_CYCLES:+--cycles "${DBG_CYCLES}"} ${DBG_SLEEP_S:+--sleep "${DBG_SLEEP_S}"} ${DBG_PRINT_TIMES:+--print-times "${DBG_PRINT_TIMES}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Debug_S2idle_Xhci_Reset.res || true
