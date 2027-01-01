@@ -1,0 +1,28 @@
+metadata:
+  name: IOMMU_Debug_Map_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Map and unmap latency per 4K, 64K and 2M region through the iommu-debug test nodes (debugfs write round trip), warm-up, several samples, min/median/max table under results, optional goals. Base build with a kernel that carries the downstream iommu-debug test nodes (debugfs iommu/tests); SKIP when the downstream iommu-debug test nodes are absent."
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Kernel/KPI
+  requirements:
+    - PR12900
+
+params:
+  CLIENT: null  # client under iommu/tests (default first non-KGSL client)
+  COUNT: "128"  # regions mapped then unmapped per sample
+  SAMPLES: "7"  # timed samples per size
+  WARMUP: "2"  # discarded warm-up samples per size
+  MAX_MAP_US: null  # optional goal for the median map latency per region
+  MAX_UNMAP_US: null  # optional goal for the median unmap latency per region
+  IOVA_BASE: null  # first IOVA to try, else probed
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/KPI/IOMMU_Debug_Map_KPI
+    - ./run.sh ${CLIENT:+--client "${CLIENT}"} ${COUNT:+--count "${COUNT}"} ${SAMPLES:+--samples "${SAMPLES}"} ${WARMUP:+--warmup "${WARMUP}"} ${MAX_MAP_US:+--max-map-us "${MAX_MAP_US}"} ${MAX_UNMAP_US:+--max-unmap-us "${MAX_UNMAP_US}"} ${IOVA_BASE:+--iova-base "${IOVA_BASE}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IOMMU_Debug_Map_KPI.res || true
