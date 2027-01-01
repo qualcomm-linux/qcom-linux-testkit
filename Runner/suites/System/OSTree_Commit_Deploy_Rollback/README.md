@@ -4,10 +4,11 @@ Reset suite, destructive. Needs a catchall (OSTree) image.
 
 It changes which deployment the board boots. Run it on iq-9075-evk
 (lemans-evk) units, each from a fresh boot; the LAVA controller always gives a
-reset suite its own job. Validate with `image_type=base`: the staged commit
-is the proprietary image's, so the deployed commit differs from the flashed
-one (on the proprietary image it is the same commit, and the new deployment
-differs only by its serial).
+reset suite its own job. Validate with `image_type=overlay`: the staged commit
+is the base multimedia image's, so the deployed commit differs from the flashed
+one (on the base image it is the same commit, and the new deployment differs
+only by its serial). The base image's bundle is staged because the proprietary
+one does not fit the base rootfs image.
 
 ## Scenario
 
@@ -72,7 +73,7 @@ because the reboot would boot or finalize it.
 
 ```sh
 cd Runner/suites/System/OSTree_Commit_Deploy_Rollback
-./run.sh --phase arm --bundle /path/to/qcom-multimedia-proprietary-image-<machine>.rootfs.ostreecommit.tar.zst
+./run.sh --phase arm --bundle /path/to/qcom-multimedia-image-<machine>.rootfs.ostreecommit.tar.zst
 # the board reboots after --delay seconds; log in again
 ./run.sh --phase verify
 # the board reboots again; log in again
@@ -91,7 +92,7 @@ reboots only after an arm or rearm step that passed; pass
 |---|---|---|---|
 | `--phase` | `PHASE` | `arm` | set by the controller per phase |
 | `--state-dir DIR` | `STATE_DIR` | `state/` | set by the controller |
-| `--bundle FILE` | `OSTREE_COMMIT_PROPRIETARY` | staged by the controller | commit bundle of the same build (arm) |
+| `--bundle FILE` | `OSTREE_COMMIT_BASE` | staged by the controller | commit bundle of the same build (arm) |
 | `--ref NAME` | `REF` | the bundle's only ref | ref to deploy when the bundle holds several |
 | `--delay S` | `DELAY` | `15` | seconds between the phase result and its reboot |
 | `--fallback-reboot 0\|1` | `FALLBACK_REBOOT` | `0` (YAML `1`) | reboot after an arm or rearm step that did not pass |
@@ -99,7 +100,7 @@ reboots only after an arm or rearm step that passed; pass
 | `--cycles N` | `REBOOT_CYCLES` | `2` | resets after arm; anything but 2 FAILs |
 
 The YAML declares `testkit: {reboot: {mode: warm, minutes: 15, cycles:
-REBOOT_CYCLES}, ostree_commit: {variants: [proprietary]}}` with
+REBOOT_CYCLES}, ostree_commit: {variants: [base]}}` with
 `REBOOT_CYCLES: "2"`: the controller inserts the arm, reboot, verify, reboot
 and verify actions and stages the bundle.
 
@@ -107,8 +108,8 @@ and verify actions and stages the bundle.
 
 | Image | ostree / OSTree boot | Bundle | Result |
 |---|---|---|---|
-| qcom-distro-catchall base | boots OSTree (`DISTRO_FEATURES` sota, [qcom-distro-catchall.conf](https://github.com/qualcomm-linux/meta-qcom-distro/blob/330e65edac8a1bf652fa56435ba6de53128d28e2/conf/distro/qcom-distro-catchall.conf)), `ostree` and `zstd` from [sota.bbclass L14-L18](https://github.com/uptane/meta-updater/blob/f47c08b1c167994557db2217d95dd6ba596483a3/classes/sota.bbclass#L14-L18) | proprietary bundle of the same run | runs, the recommended configuration |
-| qcom-distro-catchall overlay | same | same | runs, the deployed commit equals the flashed one |
+| qcom-distro-catchall base (`qcom-multimedia-image`) | boots OSTree (`DISTRO_FEATURES` sota, [qcom-distro-catchall.conf](https://github.com/qualcomm-linux/meta-qcom-distro/blob/330e65edac8a1bf652fa56435ba6de53128d28e2/conf/distro/qcom-distro-catchall.conf)), `ostree` and `zstd` from [sota.bbclass L14-L18](https://github.com/uptane/meta-updater/blob/f47c08b1c167994557db2217d95dd6ba596483a3/classes/sota.bbclass#L14-L18) | base (`qcom-multimedia-image`) bundle of the same run | runs, the deployed commit equals the flashed one |
+| qcom-distro-catchall overlay (`qcom-multimedia-proprietary-image`) | same | same | runs, the recommended configuration |
 | qcom-distro (meta-qcom-main), performance, debug | no OSTree boot | not published | excluded by the controller; standalone: SKIP (`/run/ostree-booted` absent) |
 | Debian, Ubuntu, CentOS | not OSTree images | not published | not applicable, excluded by the controller |
 

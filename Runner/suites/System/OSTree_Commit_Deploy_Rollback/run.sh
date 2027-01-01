@@ -283,7 +283,7 @@ if [ "$PHASE" = arm ]; then
     ostree_state_set "$STATE" staged_version "$B_VER"
     log_info "staged commit: ref $OSTREE_BUNDLE_REF -> $B_CSUM version '$B_VER'"
     if [ "$B_CSUM" = "$OSTREE_BOOTED_CSUM" ]; then
-        log_info "the staged commit is the booted commit: the new deployment differs only by its serial (flash the base image to deploy a different commit)"
+        log_info "the staged commit is the booted commit: the new deployment differs only by its serial (flash the overlay image to deploy a different commit)"
     fi
     # By checksum: the system repository gains no ref, so undeploy's cleanup prunes it again.
     ostree_run "$RESULTS_DIR/pull.txt" "$TIMEOUT_S" pull-local --repo="$OSTREE_REPO_DIR" --untrusted "$WORK" "$B_CSUM"

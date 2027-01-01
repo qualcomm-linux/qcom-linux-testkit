@@ -274,7 +274,7 @@ ostree_bundle_open() {
     obo_extra=$4
     OSTREE_BUNDLE_REASON=""
     if [ -z "$obo_bundle" ]; then
-        OSTREE_BUNDLE_REASON="no commit bundle given: pass --bundle (LAVA: the controller stages it as OSTREE_COMMIT_PROPRIETARY)"
+        OSTREE_BUNDLE_REASON="no commit bundle given: pass --bundle (LAVA: the controller stages it as OSTREE_COMMIT_BASE)"
         return 1
     fi
     if [ ! -f "$obo_bundle" ]; then

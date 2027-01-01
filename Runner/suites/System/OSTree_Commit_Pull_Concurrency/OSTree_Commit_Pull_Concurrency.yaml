@@ -1,7 +1,7 @@
 metadata:
   name: OSTree_Commit_Pull_Concurrency
   format: "Lava-Test Test Definition 1.0"
-  description: "Concurrency, non-destructive: needs a catchall (OSTree) image. Several ostree pull-local clients import the OSTree commit bundle of the same build (proprietary multimedia image, staged by the controller) into one shared scratch repository at the same time while an fsync'd dd writer loads the same filesystem; every pull must succeed, fsck must be clean and the ref must resolve to the bundle's commit and version, for each round. Runs on qcom-distro-catchall only; the controller excludes it on other distros."
+  description: "Concurrency, non-destructive: needs a catchall (OSTree) image. Several ostree pull-local clients import the OSTree commit bundle of the same build (multimedia image, the smaller bundle that also fits the base rootfs, staged by the controller) into one shared scratch repository at the same time while an fsync'd dd writer loads the same filesystem; every pull must succeed, fsck must be clean and the ref must resolve to the bundle's commit and version, for each round. Runs on qcom-distro-catchall only; the controller excludes it on other distros."
   os:
     - linux
   scope:
@@ -13,10 +13,10 @@ metadata:
 
 testkit:
   ostree_commit:
-    variants: [proprietary]
+    variants: [base]
 
 params:
-  OSTREE_COMMIT_PROPRIETARY: ""
+  OSTREE_COMMIT_BASE: ""
   REF: ""
   WORKERS: "auto"
   ROUNDS: "3"
@@ -27,5 +27,5 @@ run:
   steps:
     - REPO_PATH=$PWD
     - cd Runner/suites/System/OSTree_Commit_Pull_Concurrency
-    - ./run.sh --bundle "${OSTREE_COMMIT_PROPRIETARY}" ${REF:+--ref "${REF}"} --workers "${WORKERS}" --rounds "${ROUNDS}" --timeout "${TIMEOUT_S}" --io-load "${IO_LOAD}" || true
+    - ./run.sh --bundle "${OSTREE_COMMIT_BASE}" ${REF:+--ref "${REF}"} --workers "${WORKERS}" --rounds "${ROUNDS}" --timeout "${TIMEOUT_S}" --io-load "${IO_LOAD}" || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh OSTree_Commit_Pull_Concurrency.res || true

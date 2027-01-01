@@ -1,7 +1,7 @@
 metadata:
   name: OSTree_Commit_Pull_Local
   format: "Lava-Test Test Definition 1.0"
-  description: "Functional, non-destructive: needs a catchall (OSTree) image. Pull the OSTree commit bundle published by the same build (proprietary multimedia image, staged by the controller) into a scratch repository below the test directory with ostree pull-local --untrusted, fsck it, and require its ref, commit checksum and version to equal what the bundle records. Runs on qcom-distro-catchall only; the controller excludes it on other distros."
+  description: "Functional, non-destructive: needs a catchall (OSTree) image. Pull the OSTree commit bundle published by the same build (multimedia image, the smaller bundle that also fits the base rootfs, staged by the controller) into a scratch repository below the test directory with ostree pull-local --untrusted, fsck it, and require its ref, commit checksum and version to equal what the bundle records. Runs on qcom-distro-catchall only; the controller excludes it on other distros."
   os:
     - linux
   scope:
@@ -13,10 +13,10 @@ metadata:
 
 testkit:
   ostree_commit:
-    variants: [proprietary]
+    variants: [base]
 
 params:
-  OSTREE_COMMIT_PROPRIETARY: ""
+  OSTREE_COMMIT_BASE: ""
   REF: ""
   TIMEOUT_S: "900"
 
@@ -24,5 +24,5 @@ run:
   steps:
     - REPO_PATH=$PWD
     - cd Runner/suites/System/OSTree_Commit_Pull_Local
-    - ./run.sh --bundle "${OSTREE_COMMIT_PROPRIETARY}" ${REF:+--ref "${REF}"} --timeout "${TIMEOUT_S}" || true
+    - ./run.sh --bundle "${OSTREE_COMMIT_BASE}" ${REF:+--ref "${REF}"} --timeout "${TIMEOUT_S}" || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh OSTree_Commit_Pull_Local.res || true

@@ -36,7 +36,7 @@ and a failure, corruption or hang is a FAIL.
 
 ```sh
 cd Runner/suites/System/OSTree_Commit_Pull_Concurrency
-./run.sh --bundle /path/to/qcom-multimedia-proprietary-image-<machine>.rootfs.ostreecommit.tar.zst
+./run.sh --bundle /path/to/qcom-multimedia-image-<machine>.rootfs.ostreecommit.tar.zst
 cat OSTree_Commit_Pull_Concurrency.res
 ```
 
@@ -44,7 +44,7 @@ cat OSTree_Commit_Pull_Concurrency.res
 
 | Option | YAML param | Default | Meaning |
 |---|---|---|---|
-| `--bundle FILE` | `OSTREE_COMMIT_PROPRIETARY` | staged by the controller | commit bundle of the same build |
+| `--bundle FILE` | `OSTREE_COMMIT_BASE` | staged by the controller | commit bundle of the same build |
 | `--ref NAME` | `REF` | the bundle's only ref | ref to pull when the bundle holds several |
 | `--workers N` | `WORKERS` | `auto` (or `0`) = online CPUs (`nproc`) capped to 2..4 | concurrent clients |
 | `--rounds N` | `ROUNDS` | `3` | rounds, each in a fresh repository |

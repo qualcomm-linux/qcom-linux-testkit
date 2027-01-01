@@ -40,9 +40,9 @@ which qcom-distro-catchall sets through
 [qcom-distro-sota.inc L11](https://github.com/qualcomm-linux/meta-qcom-distro/blob/330e65edac8a1bf652fa56435ba6de53128d28e2/conf/distro/include/qcom-distro-sota.inc#L11).
 
 In LAVA the controller pins the bundle of the flashed image's producer run,
-distro and machine (`testkit.ostree_commit.variants: [proprietary]` in the
+distro and machine (`testkit.ostree_commit.variants: [base]` in the
 YAML), stages it under `/home/testkit-media/ostree/` and passes the path as
-`OSTREE_COMMIT_PROPRIETARY`. On any distro other than qcom-distro-catchall the
+`OSTREE_COMMIT_BASE`. On any distro other than qcom-distro-catchall the
 controller excludes the suite ("OSTree suites need an OSTree
 (qcom-distro-catchall) image").
 
@@ -50,7 +50,7 @@ controller excludes the suite ("OSTree suites need an OSTree
 
 ```sh
 cd Runner/suites/System/OSTree_Commit_Pull_Local
-./run.sh --bundle /path/to/qcom-multimedia-proprietary-image-<machine>.rootfs.ostreecommit.tar.zst
+./run.sh --bundle /path/to/qcom-multimedia-image-<machine>.rootfs.ostreecommit.tar.zst
 cat OSTree_Commit_Pull_Local.res
 ```
 
@@ -58,7 +58,7 @@ cat OSTree_Commit_Pull_Local.res
 
 | Option | YAML param | Default | Meaning |
 |---|---|---|---|
-| `--bundle FILE` | `OSTREE_COMMIT_PROPRIETARY` | staged by the controller | commit bundle of the same build |
+| `--bundle FILE` | `OSTREE_COMMIT_BASE` | staged by the controller | commit bundle of the same build |
 | `--ref NAME` | `REF` | the bundle's only ref | ref to pull when the bundle holds several |
 | `--timeout S` | `TIMEOUT_S` | `900` | deadline of each unpack, pull and fsck step |
 | `--work-dir DIR` | | `work/` | where the private scratch directory (`ostree-pull.XXXXXX`) is created; only that directory is removed at exit |
@@ -74,7 +74,7 @@ grows to the partition on first boot
 
 | Image | ostree, zstd | Bundle | Result |
 |---|---|---|---|
-| qcom-distro-catchall base (`qcom-multimedia-image`) | shipped: `IMAGE_INSTALL:append:sota` adds `ostree` and, with `BUILD_OSTREE_REPO_TARBALL`, `zstd` ([sota.bbclass L14-L18](https://github.com/uptane/meta-updater/blob/f47c08b1c167994557db2217d95dd6ba596483a3/classes/sota.bbclass#L14-L18)) | proprietary bundle of the same run | runs |
+| qcom-distro-catchall base (`qcom-multimedia-image`) | shipped: `IMAGE_INSTALL:append:sota` adds `ostree` and, with `BUILD_OSTREE_REPO_TARBALL`, `zstd` ([sota.bbclass L14-L18](https://github.com/uptane/meta-updater/blob/f47c08b1c167994557db2217d95dd6ba596483a3/classes/sota.bbclass#L14-L18)) | base (`qcom-multimedia-image`) bundle of the same run | runs |
 | qcom-distro-catchall overlay (`qcom-multimedia-proprietary-image`) | same | same | runs |
 | qcom-distro (meta-qcom-main), performance, debug | not shipped (no `sota` distro feature) | not published | excluded by the controller; standalone: SKIP when `ostree` is absent |
 | Debian, Ubuntu, CentOS | not OSTree images | not published | not applicable, excluded by the controller |
