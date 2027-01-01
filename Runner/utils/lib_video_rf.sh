@@ -76,6 +76,136 @@ vrf_find_node() {
     "$VRF_PY" "$VRF_CLIENT" ctrl-nodes "$VRF_CID_ROTATE" "$VRF_CID_HFLIP" "$VRF_CID_VFLIP" 2>/dev/null | head -n 1
 }
 
+# vrf_no_node_verdict
+# Called when no /dev/video node answers QUERYCTRL for the three controls.
+# Sets VRF_WHY and returns 0 when that is a capability SKIP (every codec node
+# opened and the bound codec lacks the controls, or the device tree enables
+# no video-codec device), 1 when it is a FAIL:
+#   - a video-codec device is enabled but no driver is bound to it; the
+#     reason comes from device_unbound_reason (deferred supplier, probe
+#     failure, driver present but not bound, no driver in the image);
+#   - a node of a bound codec cannot be opened: the codec drivers load and
+#     boot their firmware at the first open, so a firmware or core init
+#     failure shows here; EACCES/EPERM names the permission; EBUSY with no
+#     process holding a codec node means leaked sessions.
+# EBUSY while another process holds a codec node is a SKIP naming the
+# holders (the capacity belongs to that client).
+# Prints the codec inventory and, on FAIL, the codec kernel lines.
+# VRF_PLATFORM_DEVICES and VRF_V4L_CLASS override the sysfs directories for
+# host checks.
+vrf_no_node_verdict() {
+    vn_ctl="ROTATE (0x980922), HFLIP (0x980914) and VFLIP (0x980915)"
+    vn_plat=${VRF_PLATFORM_DEVICES:-/sys/bus/platform/devices}
+    vn_v4l=${VRF_V4L_CLASS:-/sys/class/video4linux}
+    vn_stack=$(video_runtime_stack_status 2>&1 >/dev/null | sed 's/^/  /')
+    log_info "Codec nodes and bound drivers:"
+    printf '%s\n' "${vn_stack:-  none}"
+    # kernel log snapshot in the suite directory (OUT_DIR does not exist yet)
+    vn_klog=$(mktemp "$PWD/vrf_klog.XXXXXX" 2>/dev/null) || vn_klog=""
+    if [ -n "$vn_klog" ]; then
+        dmesg >"$vn_klog" 2>/dev/null || true
+    else
+        log_warn "Kernel log snapshot unavailable (cannot create a file under $PWD): no probe-failure class, codec kernel lines come from live dmesg"
+    fi
+    # a bound platform device with a modalias, for device_driver_availability
+    vn_ctrl=""
+    for vn_dev in "$vn_plat"/*; do
+        if [ -L "$vn_dev/driver" ] && [ -r "$vn_dev/modalias" ]; then
+            vn_ctrl=$vn_dev
+            break
+        fi
+    done
+    vn_bound=""
+    vn_unbound=""
+    for vn_dev in "$vn_plat"/*video-codec*; do
+        [ -e "$vn_dev" ] || continue
+        vn_name=${vn_dev##*/}
+        vn_compat=""
+        if [ -r "$vn_dev/of_node/compatible" ]; then
+            vn_compat=$(tr '\000' ' ' <"$vn_dev/of_node/compatible" | sed 's/ *$//')
+        fi
+        vn_why=$(device_unbound_reason "$vn_dev" "${vn_klog:-/dev/null}" "$vn_ctrl") || vn_why="unknown device_unbound_reason failed"
+        case "$vn_why" in
+            "bound "*)
+                vn_bound="$vn_bound $vn_name (driver=${vn_why#bound }, compatible=${vn_compat:-unknown})"
+                ;;
+            *)
+                vn_unbound="$vn_unbound $vn_name (compatible=${vn_compat:-unknown}, ${vn_why%% *}: ${vn_why#* })"
+                ;;
+        esac
+    done
+    log_info "video-codec platform devices: bound=[${vn_bound# }] unbound=[${vn_unbound# }]"
+    # codec nodes, and the ones that exist but cannot be opened; the holders
+    # are looked up over every node of the codec (the driver counts decoder
+    # and encoder sessions together)
+    vn_nodes=""
+    for vn_cls in "$vn_v4l"/video*; do
+        [ -e "$vn_cls" ] || continue
+        case "$(readlink -f "$vn_cls/device" 2>/dev/null)" in
+            *video-codec*) vn_nodes="$vn_nodes /dev/${vn_cls##*/}" ;;
+        esac
+    done
+    vn_holders=""
+    if [ -n "$vn_nodes" ]; then
+        # shellcheck disable=SC2086 # one word per node
+        vn_holders=$(device_node_holders $vn_nodes 2>/dev/null) || vn_holders=""
+    fi
+    vn_openerr=""
+    vn_held=""
+    for vn_line in $("$VRF_PY" "$VRF_CLIENT" ctrl-nodes "$VRF_CID_ROTATE" "$VRF_CID_HFLIP" "$VRF_CID_VFLIP" 2>&1 >/dev/null |
+        awk '$1 == "OPENERR" { print $2 "=" $3 }'); do
+        vn_node=${vn_line%%=*}
+        vn_err=${vn_line#*=}
+        case " $vn_nodes " in
+            *" $vn_node "*) ;;
+            *) continue ;;
+        esac
+        vn_parent=$(readlink -f "$vn_v4l/${vn_node##*/}/device" 2>/dev/null) || vn_parent=""
+        case "$vn_err" in
+            EBUSY)
+                if [ -n "$vn_holders" ]; then
+                    vn_held="$vn_held $vn_node (${vn_parent##*/}, EBUSY, held by $vn_holders)"
+                else
+                    vn_openerr="$vn_openerr $vn_node (${vn_parent##*/}): EBUSY with no process holding a codec node, the driver still counts closed sessions;"
+                fi
+                ;;
+            EACCES|EPERM)
+                vn_openerr="$vn_openerr $vn_node (${vn_parent##*/}): $vn_err, run as root or in the group owning the node;"
+                ;;
+            *)
+                vn_openerr="$vn_openerr $vn_node (${vn_parent##*/}): $vn_err, the codec loads and boots its firmware at the first open, so a firmware or core init failure shows here;"
+                ;;
+        esac
+    done
+    log_info "codec nodes:${vn_nodes:- none} holders: ${vn_holders:-none visible}"
+    [ -z "$vn_openerr" ] || log_info "codec nodes that cannot be opened:$vn_openerr"
+    [ -z "$vn_held" ] || log_info "codec nodes held by another client:$vn_held"
+    vn_rc=0
+    if [ -n "$vn_unbound" ]; then
+        VRF_WHY="The device tree enables the video codec${vn_unbound} but no driver is bound to it, so no V4L2 encoder node exists"
+        vn_rc=1
+    elif [ -n "$vn_openerr" ]; then
+        VRF_WHY="A codec node cannot be opened, so its controls cannot be queried:${vn_openerr%;}"
+        vn_rc=1
+    elif [ -n "$vn_held" ]; then
+        VRF_WHY="Another client holds every codec session, so the encoder controls cannot be queried:$vn_held"
+    elif [ -n "$vn_bound" ]; then
+        VRF_WHY="No /dev/video encoder node answers VIDIOC_QUERYCTRL for $vn_ctl; the bound codec${vn_bound} does not expose them"
+    else
+        VRF_WHY="No /dev/video encoder node answers VIDIOC_QUERYCTRL for $vn_ctl and the device tree enables no video-codec device"
+    fi
+    if [ "$vn_rc" -ne 0 ]; then
+        log_info "Codec kernel lines:"
+        if [ -n "$vn_klog" ]; then
+            grep -iE 'iris|venus|vidc|video-codec|firmware' "$vn_klog" 2>/dev/null | tail -n 20
+        else
+            dmesg 2>/dev/null | grep -iE 'iris|venus|vidc|video-codec|firmware' | tail -n 20
+        fi
+    fi
+    [ -z "$vn_klog" ] || rm -f "$vn_klog"
+    return "$vn_rc"
+}
+
 # vrf_check_num <name> <value> <regex>: print the reason and return 1 when it does not match.
 vrf_check_num() {
     if ! printf '%s\n' "$2" | grep -Eq "$3"; then

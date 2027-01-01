@@ -128,7 +128,10 @@ bring_up() {
     VRF_NODE=$(vrf_find_node | awk '{ print $1 }')
     log_info "Encoder node exposing V4L2_CID_ROTATE/HFLIP/VFLIP: ${VRF_NODE:-none}"
     if [ -z "$VRF_NODE" ]; then
-        test_result_finish SKIP "No /dev/video encoder node answers VIDIOC_QUERYCTRL for ROTATE (0x980922), HFLIP (0x980914) and VFLIP (0x980915), the active codec stack does not expose them"
+        if vrf_no_node_verdict; then
+            test_result_finish SKIP "$VRF_WHY"
+        fi
+        test_result_finish FAIL "$VRF_WHY"
     fi
     OUT_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") ||
         test_result_finish FAIL "Cannot create results under CWD=$PWD"

@@ -5,7 +5,8 @@
 
   selftest                         print struct sizes and run the SPS parser self check
   ctrl-nodes ID [ID...]            encoder nodes (BITRATE present) answering QUERYCTRL
-                                   for every ID; "node ID=min..max,def ..."; exit 1 if none
+                                   for every ID; "node ID=min..max,def ..."; exit 1 if none;
+                                   stderr: "OPENERR node ERRNO" per node that cannot be opened
   yuv OUT W H FRAMES               deterministic NV12 pattern that is asymmetric in x and y
   sps FILE avc|hevc                key=value: width, height (cropped), frames, idr_frames
   psnr-xform REF TEST W H ROT HF VF NFRAMES [CONV_PREFIX]
@@ -55,7 +56,11 @@ def cmd_ctrl_nodes(args):
     for node in sorted(glob.glob("/dev/video*")):
         try:
             fd = os.open(node, os.O_RDWR | os.O_NONBLOCK)
-        except OSError:
+        except OSError as exc:
+            # the codec drivers boot their firmware at the first open, so a
+            # node that exists but cannot be opened is reported, not skipped
+            sys.stderr.write("OPENERR %s %s\n" % (
+                node, errno.errorcode.get(exc.errno, str(exc.errno))))
             continue
         try:
             if queryctrl(fd, BITRATE, node) is None:
