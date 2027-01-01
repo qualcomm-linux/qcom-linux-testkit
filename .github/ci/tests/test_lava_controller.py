@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -520,6 +521,52 @@ class PreparationTests(OfflineTest):
                     self.assertEqual(definitions[0]["from"], "git")
                     self.assertEqual(definitions[0]["revision"], self.head)
                 self.assertFalse(list(output.rglob("SHOULD_NOT_RUN")))
+
+    def test_prepare_keeps_the_dtb_overlay_phases_inline(self):
+        output = self.folder / "dtb-overlays"
+        output.mkdir()
+        controller.save_json(output / "context.json", self.pins)
+        controller.save_json(output / "target-matrix.json", {"selected": ["iq-9075-evk"], "plans_revision": PLAN})
+        url = f"https://github.com/{controller.REPOSITORY}/archive/{self.merge}.tar.gz"
+
+        def render(plans, target, context, config, **kwargs):
+            context.update(expected_device_type="lemans-evk", excluded_definitions=[])
+            job = template_jobs()["pre-merge-basic"] | {"device_type": "lemans-evk"}
+            job["actions"][3]["test"]["definitions"] = [
+                {"name": "Unrelated", "path": "Runner/suites/Kernel/Unrelated/Unrelated.yaml", "from": "url",
+                 "repository": url, "strip-components": 1}]
+            return {"pre-merge-basic": job}, []
+
+        gh = Mock()
+        gh.get.return_value = self.pr | {"base": {"sha": self.merge, "ref": "main"}}
+        build = dict(id=456, prefix="https://example.invalid/images/", url="https://example.invalid/run",
+                     images={"iq-9075-evk": "https://example.invalid/image.tar.gz"})
+        selections = {SUITE: {"path": DEFINITION, "group": "pre-merge-basic", "fresh_boot": True,
+                              "dtb_overlays": "staging"}}
+        with patch.dict(os.environ, {"PR_REVISION": self.head, "LAVA_PLANS_PATH": "/fixture-plans",
+                                     "INCLUDE_META_QCOM": "false", "TEST_SELECTIONS": json.dumps(selections)}), \
+                patch.object(preparation, "github", return_value=gh), \
+                patch.object(preparation, "previous_request", return_value=None), \
+                patch.object(preparation, "artifact_token_name", return_value="fixture-token-name"), \
+                patch.object(preparation, "validate_target_templates"), \
+                patch.object(preparation, "select_build", return_value=build), \
+                patch.object(preparation, "check_download"), \
+                patch.object(preparation, "resolve_flash_variants", return_value={}), \
+                patch.object(preparation, "render_baseline", side_effect=render):
+            preparation.prepare(output)
+        manifest = json.loads((output / "manifest.json").read_text())
+        (entry,) = manifest["jobs"]
+        job = yaml.safe_load((output / entry["file"]).read_text())
+        items = preparation.entries(job, inline=True)
+        self.assertEqual([item["from"] for item in items], ["inline", "inline", "url", "inline", "inline"])
+        # Only the suite definition takes the PR archive, the phases stay inline.
+        self.assertEqual([item.get("repository") == url for item in items], [False, False, True, False, False])
+        self.assertEqual([item["name"] for item in entry["definitions"]], [item["name"] for item in items])
+        self.assertEqual([item["coverage"] for item in entry["definitions"]],
+                         ["Setup", "Setup", "PR addition", "Setup", "Setup"])
+        self.assertEqual([item.get("inline", False) for item in entry["definitions"]],
+                         [True, True, False, True, True])
+        self.assertEqual(manifest["selections"][0]["disposition"], "added with fresh boot and dtb_overlays staging")
 
     def test_prepare_flashes_the_camera_variant_only_for_camera_jobs(self):
         root = FlashVariantTests.ROOT
@@ -1390,9 +1437,11 @@ class SchedulingTests(OfflineTest):
                 {"name": "Example", "path": DEFINITION}]}}])
             filename = f"{tag}.yaml"
             (self.folder / filename).write_text(yaml.safe_dump(job))
+            # A dtb_overlays phase is inline: the job validation checks it, it has no source file.
             jobs.append(dict(key=tag, target="fixture-board", group=tag, file=filename,
                              device_type="fixture-board", definition_hash=controller.digest(job),
-                             definitions=[{"path": DEFINITION}]))
+                             definitions=[{"path": DEFINITION},
+                                          {"path": "inline/dtb-overlays-0123abcd-select.yaml", "inline": True}]))
         api = Mock()
         inventory = {
             "/api/v0.2/tags/": [{"name": "available", "id": 1}, {"name": "missing", "id": 2}],
@@ -1406,6 +1455,7 @@ class SchedulingTests(OfflineTest):
             results = controller.validate_jobs(api, self.folder, manifest)
         self.assertEqual(results[0]["eligible"], ["board"])
         self.assertEqual(results[0]["error"], "")
+        self.assertEqual(controller.tested_paths(manifest), (set(), {SUITE}))
         self.assertTrue(results[1]["skip"])
         self.assertIn("missing tags", results[1]["error"])
         api.request.assert_called_once_with("GET", "/api/v0.2/remote-artifact-tokens/fixture/", stream=True)
@@ -1737,6 +1787,543 @@ class RebootPreparationTests(unittest.TestCase):
         self.assertEqual(preparation.reboot_state_dir(job, "x"), "/home/testkit-state/x")
         job = {"actions": [{"boot": {"method": "minimal"}}]}
         self.assertEqual(preparation.reboot_state_dir(job, "x"), "/testkit-state/x")
+
+
+def dtb_documents():
+    """A plain suite YAML, as the TGU suites are: no reboot declaration."""
+    return {DEFINITION: {"metadata": {"name": "Example", "format": "Lava-Test Test Definition 1.0"},
+                         "params": {"MODE": "default"}, "run": {"steps": ["./run.sh"]}}}
+
+
+class DtbOverlayPreparationTests(unittest.TestCase):
+    config = {"groups": ["pre-merge-basic"], "addition_minutes": 20, "passive_definitions": [],
+              "dtb_overlay_targets": {"iq-9075-evk": {"staging": "qcom,tgu"}}}
+    selection = {"path": DEFINITION, "group": "pre-merge-basic", "fresh_boot": True, "dtb_overlays": "staging"}
+
+    def append(self, choice=None, target="iq-9075-evk", documents=None, jobs=None):
+        jobs = jobs or template_jobs()
+        choice = self.selection if choice is None else choice
+        manifest = preparation.append_tests(jobs, {SUITE: [f"{SUITE}/run.sh"]}, documents or dtb_documents(),
+                                            {SUITE: [DEFINITION]}, {SUITE: choice}, self.config, SOURCE_URL,
+                                            include_meta_qcom=False, target=target)
+        return jobs, manifest
+
+    @staticmethod
+    def actions_of(job):
+        return [action["test"] for action in job["actions"] if "test" in action]
+
+    def test_layout_selects_runs_and_restores(self):
+        jobs, manifest = self.append()
+        # The shared baseline job is dropped, only the suite's own job remains.
+        self.assertEqual(len(jobs), 1)
+        group, job = next(iter(jobs.items()))
+        self.assertEqual([next(iter(action)) for action in job["actions"]],
+                         ["deploy", "boot", "boot", "test", "boot", "test", "test", "boot", "test", "boot", "test"])
+        template = template_jobs()["pre-merge-basic"]["actions"][2]["boot"]
+        boots = [action["boot"] for action in job["actions"][4:] if "boot" in action]
+        self.assertEqual([boot["reset"] for boot in boots], [False, True, False])
+        for boot in boots:
+            self.assertEqual({key: value for key, value in boot.items() if key != "reset"}, template)
+        select, active, suite, restore, check = self.actions_of(job)
+        # Every action before check may skip its timeout, so the restore always runs.
+        self.assertEqual([test["timeout"] for test in (select, active, suite, restore, check)],
+                         [{"minutes": 5, "skip": True}, {"minutes": 5, "skip": True},
+                          {"minutes": 20, "skip": True}, {"minutes": 5, "skip": True}, {"minutes": 5}])
+        (definition,) = suite["definitions"]
+        # The selected definition runs under its own name, so its rows fold into its suite cell.
+        self.assertRegex(definition["name"], r"^pr-Example-[0-9a-f]{8}$")
+        self.assertEqual(group, "pre-merge-basic-" + definition["name"])
+        self.assertEqual({key: definition[key] for key in ("path", "params", "repository", "from")},
+                         {"path": DEFINITION, "params": {}, "repository": SOURCE_URL, "from": "url"})
+        phases = [test["definitions"][0] for test in (select, active, restore, check)]
+        names = [item["name"] for item in phases]
+        key = names[0].split("-")[2]
+        self.assertEqual(names, [f"dtb-overlays-{key}-{phase}" for phase in ("select", "active", "restore", "check")])
+        state = f"{preparation.OSTREE_WORKSPACE}/testkit-state/dtb-overlays-{key}"
+        for item, phase, result in zip(phases, ("select", "active", "restore", "check"),
+                                       ("DTB_Overlays_Select", "DTB_Overlays_Active",
+                                        "DTB_Overlays_Restore", "DTB_Overlays_Check")):
+            self.assertEqual(item["from"], "inline")
+            self.assertEqual(item["path"], f"inline/{item['name']}.yaml")
+            self.assertEqual(item["expected"], [result])
+            script, command = item["repository"]["run"]["steps"]
+            self.assertTrue(script.startswith("cat > dtb-overlays.sh <<'TESTKIT_DTB_OVERLAYS'\n"))
+            self.assertIn(preparation.DTB_OVERLAY_SCRIPT, script)
+            self.assertEqual(command, f"sh ./dtb-overlays.sh {phase} staging {state} {result} 20 qcom,tgu || true")
+        # Select, one login, active, the test, a power-cycle login, restore, a login and check.
+        self.assertEqual(job["timeouts"]["job"]["minutes"], 60 + 5 + 15 + 5 + 20 + 15 + 5 + 15 + 5)
+        self.assertEqual(manifest, [dict(suite=SUITE, path=DEFINITION, group="pre-merge-basic", params={},
+                                         execution_group=group, definitions=[definition["name"]],
+                                         reasons=[f"{SUITE}/run.sh"],
+                                         disposition="added with fresh boot and dtb_overlays staging")])
+        # The inline phases never reach the suite YAML checks.
+        self.assertEqual(preparation.entries(job), [definition])
+        self.assertEqual(len(preparation.entries(job, inline=True)), 5)
+
+    def test_restore_follows_a_test_that_may_time_out(self):
+        jobs, _ = self.append(self.selection | {"minutes": 90})
+        job = next(iter(jobs.values()))
+        actions = job["actions"]
+        position = next(index for index, action in enumerate(actions)
+                        if action.get("test", {}).get("definitions", [{}])[0].get("path") == DEFINITION)
+        self.assertEqual(actions[position]["test"]["timeout"], {"minutes": 90, "skip": True})
+        # After a skipped timeout LAVA continues at the next boot: a power reset, then the restore.
+        self.assertEqual(actions[position + 1]["boot"]["reset"], True)
+        self.assertTrue(actions[position + 2]["test"]["definitions"][0]["name"].endswith("-restore"))
+        self.assertEqual(actions[position + 3]["boot"]["reset"], False)
+        self.assertTrue(actions[position + 4]["test"]["definitions"][0]["name"].endswith("-check"))
+        self.assertEqual(len(actions), position + 5)
+
+    def test_weston_setup_runs_on_the_selected_dtb_boot(self):
+        jobs = template_jobs()
+        weston = {"name": "Weston", "path": "Runner/suites/Multimedia/Weston_Runtime_Preflight/Weston.yaml",
+                  "repository": SOURCE_URL, "from": "url"}
+        jobs["pre-merge-basic"]["actions"][3]["test"]["definitions"].append(weston)
+        jobs, _ = self.append(jobs=jobs)
+        job = next(iter(jobs.values()))
+        names = [test["definitions"][0]["name"] for test in self.actions_of(job)]
+        self.assertEqual([name.rsplit("-", 1)[-1] if name.startswith("dtb-") else name[:10] for name in names],
+                         ["select", "active", "Weston", "pr-Example", "restore", "check"])
+        self.assertEqual(job["timeouts"]["job"]["minutes"], 60 + 5 + 15 + 5 + 10 + 20 + 15 + 5 + 15 + 5)
+
+    def test_dtb_overlays_needs_fresh_boot(self):
+        for choice in ({"fresh_boot": False}, {}):
+            selection = {key: value for key, value in self.selection.items() if key != "fresh_boot"} | choice
+            with self.subTest(choice=choice), self.assertRaisesRegex(ValueError, "needs fresh_boot: true"):
+                self.append(selection)
+
+    def test_invalid_tokens_are_rejected(self):
+        for token in ("", "Staging", "staging,el2kvm", "el2 kvm", "a" * 33, "camx;reboot", 7, None, ["staging"]):
+            with self.subTest(token=token), self.assertRaisesRegex(ValueError, "must be one VendorDtbOverlays token"):
+                self.append(self.selection | {"dtb_overlays": token})
+        # A well-formed token is accepted only where it is verified.
+        with self.assertRaisesRegex(ValueError, "'camx_2-x' is not verified on iq-9075-evk \\(verified: staging\\)"):
+            self.append(self.selection | {"dtb_overlays": "camx_2-x"})
+        config = self.config | {"dtb_overlay_targets": {"iq-9075-evk": {"staging": "qcom,tgu", "camx_2-x": "qcom,camss"}}}
+        manifest = preparation.append_tests(template_jobs(), {SUITE: [f"{SUITE}/run.sh"]}, dtb_documents(),
+                                            {SUITE: [DEFINITION]}, {SUITE: self.selection | {"dtb_overlays": "camx_2-x"}},
+                                            config, SOURCE_URL, include_meta_qcom=False, target="iq-9075-evk")
+        self.assertEqual(manifest[0]["disposition"], "added with fresh boot and dtb_overlays camx_2-x")
+
+    def test_malformed_target_maps_are_rejected(self):
+        for targets in (["iq-9075-evk"], {"iq-9075-evk": ["staging"]}, {"iq-9075-evk": {"staging": ""}},
+                        {"iq-9075-evk": {"Staging": "qcom,tgu"}}, {"iq-9075-evk": {"staging": "qcom,tgu; x"}}):
+            with self.subTest(targets=targets), self.assertRaisesRegex(ValueError, "must map each target"):
+                preparation.append_tests(template_jobs(), {SUITE: [f"{SUITE}/run.sh"]}, dtb_documents(),
+                                         {SUITE: [DEFINITION]}, {SUITE: self.selection},
+                                         self.config | {"dtb_overlay_targets": targets}, SOURCE_URL,
+                                         include_meta_qcom=False, target="iq-9075-evk")
+
+    def test_targets_without_the_variable_are_rejected(self):
+        for target in ("glymur-crd", None):
+            with self.subTest(target=target), \
+                    self.assertRaisesRegex(ValueError, "VendorDtbOverlays \\(iq-9075-evk\\), not " + str(target)):
+                self.append(target=target)
+
+    def test_reboot_suites_and_suspend_pairs_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, "resets the board itself"):
+            preparation.append_tests(template_jobs(), {REBOOT_SUITE: [REBOOT_YAML]}, suite_documents("warm"),
+                                     {REBOOT_SUITE: [REBOOT_YAML]},
+                                     {REBOOT_SUITE: {"path": REBOOT_YAML, "group": "pre-merge-basic",
+                                                     "fresh_boot": True, "dtb_overlays": "staging"}},
+                                     self.config, SOURCE_URL, include_meta_qcom=False, target="iq-9075-evk")
+        pair = {"pre": PRE_SUITE, "resume": RESUME_SUITE, "group": "pre-merge-basic"}
+        with self.assertRaisesRegex(ValueError, "cannot set dtb_overlays"):
+            preparation.suspend_pair_choice(pair, {"pre": PRE_YAML, "resume": RESUME_YAML}, suspend_documents(),
+                                            {PRE_SUITE: {"dtb_overlays": "staging"}})
+
+    def test_manifest_entries_of_the_inline_phases(self):
+        jobs, _ = self.append()
+        job = next(iter(jobs.values()))
+        inline = [item for item in preparation.entries(job, inline=True) if item["from"] == "inline"]
+        rows = [preparation.dtb_overlay_result_definition(item) for item in inline]
+        self.assertEqual([row.get("reboot") for row in rows],
+                         [dict(mode="warm", phase="select", rearm=True), None,
+                          dict(mode="warm", phase="restore", rearm=True), None])
+        self.assertEqual({(row["coverage"], row["inline"]) for row in rows}, {("Setup", True)})
+        # No other inline definition is accepted into a job.
+        with self.assertRaisesRegex(ValueError, "exact PR archive"):
+            preparation.dtb_overlay_result_definition({"name": "other", "path": "inline/other.yaml",
+                                                       "from": "inline", "expected": []})
+
+    def test_shipped_config_lists_known_targets(self):
+        config = json.loads((ROOT / ".github/ci/lava-pr-validation.json").read_text(encoding="utf-8"))
+        # Only supervised pairs: the staging configuration of iq-9075-evk adds the qcom,tgu nodes.
+        self.assertEqual(config["dtb_overlay_targets"], {"iq-9075-evk": {"staging": "qcom,tgu"}})
+        self.assertLessEqual(set(config["dtb_overlay_targets"]), set(config["targets"]))
+
+
+class DtbOverlayScriptTests(unittest.TestCase):
+    """Run the generated target script against a fake efivarfs directory."""
+
+    GUID = "882f8c2b-9646-435f-8de5-f208ff80c1bd"
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+        self.efivars, self.bin, self.state = self.root / "efivars", self.root / "bin", self.root / "state"
+        self.efivars.mkdir()
+        self.bin.mkdir()
+        self.results = self.root / "results"
+        fakes = {"lava-test-case": f'printf "%s %s\\n" "$1" "$3" >>"{self.results}"',
+                 # efivar fails, so the script writes efivarfs directly.
+                 "efivar": "exit 1", "mount": "exit 1", "chattr": "exit 0", "lsattr": "echo fake",
+                 "systemctl": "exit 0", "reboot": "exit 0", "sleep": "exit 0"}
+        for name, body in fakes.items():
+            path = self.bin / name
+            path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+            path.chmod(0o755)
+        self.script = self.root / "dtb-overlays.sh"
+        self.script.write_text(preparation.DTB_OVERLAY_SCRIPT, encoding="utf-8")
+        # A fake device tree: the default configuration, /chosen changes every boot.
+        self.dt, self.boot_id = self.root / "devicetree", self.root / "boot_id"
+        for node in ("soc@0/serial@1", "chosen/framebuffer", "memory@80000000"):
+            (self.dt / node).mkdir(parents=True)
+        (self.dt / "soc@0/serial@1/compatible").write_bytes(b"qcom,geni-debug-uart\x00")
+        self.console, self.sysrq = self.root / "console", self.root / "sysrq-trigger"
+        (self.dt / "model").write_bytes(b"Lemans EVK\x00")
+        self.boot_id.write_text("boot-1\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def reboot(self, number, tgu=False):
+        """Boot again, the selected configuration adding a qcom,tgu node, with a new /chosen child."""
+        self.boot_id.write_text(f"boot-{number}\n", encoding="utf-8")
+        (self.dt / "chosen" / f"boot-{number}").mkdir()
+        self.tgu(tgu)
+
+    def tgu(self, present, node="tgu@10b0e000"):
+        """Add or remove a qcom,tgu node, the one the staging configuration adds."""
+        tgu_node = self.dt / "soc@0" / node
+        if present and not tgu_node.exists():
+            tgu_node.mkdir()
+            (tgu_node / "compatible").write_bytes(b"qcom,tgu\x00arm,primecell\x00")
+        elif not present and tgu_node.exists():
+            shutil.rmtree(tgu_node)
+
+    @property
+    def variable(self):
+        return self.efivars / f"VendorDtbOverlays-{self.GUID}"
+
+    def run_phase(self, phase, token="staging", expect="qcom,tgu"):
+        # The console and sysrq trigger are files here: the host is never rebooted.
+        environment = {"PATH": f"{self.bin}:/usr/bin:/bin", "DTB_OVERLAYS_EFIVARFS": str(self.efivars),
+                       "DTB_OVERLAYS_DEVICETREE": str(self.dt), "DTB_OVERLAYS_BOOT_ID": str(self.boot_id),
+                       "DTB_OVERLAYS_CONSOLE": str(self.console), "DTB_OVERLAYS_SYSRQ": str(self.sysrq)}
+        result = dict(preparation.DTB_OVERLAY_PHASES)[phase][0]
+        self.console.write_text("", encoding="utf-8")
+        self.sysrq.unlink(missing_ok=True)
+        completed = subprocess.run(["sh", str(self.script), phase, token, str(self.state), result, "0", expect],
+                                   env=environment, capture_output=True, text=True, timeout=60, check=True)
+        output = completed.stdout + completed.stderr
+        if dict(preparation.DTB_OVERLAY_PHASES)[phase][1]:
+            # select and restore always end in the background reboot; wait for its forced sysrq step.
+            for _ in range(100):
+                if self.sysrq.exists() and self.sysrq.read_text(encoding="utf-8"):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(self.sysrq.read_text(encoding="utf-8"), "b\n", self.console.read_text(encoding="utf-8"))
+        lines = self.results.read_text(encoding="utf-8").splitlines() if self.results.exists() else []
+        return output, lines[-1] if lines else ""
+
+    def test_select_adds_the_token_and_restore_writes_the_original_back(self):
+        self.variable.write_bytes(b"\x07\x00\x00\x00el2kvm")
+        output, result = self.run_phase("select")
+        self.assertEqual(result, "DTB_Overlays_Select pass", output)
+        self.assertEqual(self.variable.read_bytes(), b"\x07\x00\x00\x00staging,el2kvm")
+        self.assertIn("VendorDtbOverlays 'el2kvm' -> 'staging,el2kvm'", output)
+        self.reboot(2, tgu=True)
+        output, result = self.run_phase("active")
+        self.assertEqual(result, "DTB_Overlays_Active pass", output)
+        self.assertIn("only in this boot: " + str(self.dt / "soc@0" / "tgu@10b0e000"), output)
+        self.assertNotIn("chosen", output)
+        # The original is written back once the selected boot is confirmed.
+        self.assertEqual(self.variable.read_bytes(), b"\x07\x00\x00\x00el2kvm")
+        self.assertIn("the next boot uses the original configuration", output)
+        self.reboot(3, tgu=False)
+        output, result = self.run_phase("restore")
+        self.assertEqual(result, "DTB_Overlays_Restore pass", output)
+        self.assertIn("is already the original 'el2kvm'", output)
+        self.assertEqual(self.variable.read_bytes(), b"\x07\x00\x00\x00el2kvm")
+        self.reboot(4, tgu=False)
+        output, result = self.run_phase("check")
+        self.assertEqual(result, "DTB_Overlays_Check pass", output)
+
+    def test_active_fails_without_a_reboot_and_still_writes_the_original_back(self):
+        self.variable.write_bytes(b"\x07\x00\x00\x00el2kvm")
+        self.run_phase("select")
+        output, result = self.run_phase("active")
+        self.assertEqual(result, "DTB_Overlays_Active fail", output)
+        self.assertIn("did not reboot", output)
+        self.assertEqual(self.variable.read_bytes(), b"\x07\x00\x00\x00el2kvm")
+        self.assertEqual(self.run_phase("restore")[1], "DTB_Overlays_Restore pass")
+
+    def test_active_fails_when_the_token_selected_no_other_device_tree(self):
+        self.variable.write_bytes(b"\x07\x00\x00\x00el2kvm")
+        self.run_phase("select")
+        # Same model, same node set: UEFI booted the default configuration again.
+        self.reboot(2, tgu=False)
+        output, result = self.run_phase("active")
+        self.assertEqual(result, "DTB_Overlays_Active fail", output)
+        self.assertIn("UEFI selected no other FIT configuration for 'staging'", output)
+        self.assertEqual(self.variable.read_bytes(), b"\x07\x00\x00\x00el2kvm")
+
+    def test_a_value_that_already_carries_the_token_needs_no_other_device_tree(self):
+        # The unit already boots the staging configuration, with its qcom,tgu nodes.
+        self.variable.write_bytes(b"\x07\x00\x00\x00staging,el2kvm")
+        self.tgu(True)
+        self.run_phase("select")
+        self.reboot(2, tgu=True)
+        output, result = self.run_phase("active")
+        self.assertEqual(result, "DTB_Overlays_Active pass", output)
+        self.assertIn("already carried 'staging' before select", output)
+        self.assertEqual(self.variable.read_bytes(), b"\x07\x00\x00\x00staging,el2kvm")
+        # Without the nodes the token adds, the configuration did not boot.
+        self.reboot(3, tgu=False)
+        self.run_phase("select")
+        self.reboot(4, tgu=False)
+        output, result = self.run_phase("active")
+        self.assertEqual(result, "DTB_Overlays_Active fail", output)
+        self.assertIn("no node of this boot has compatible 'qcom,tgu'", output)
+
+    def test_active_needs_the_nodes_the_token_adds(self):
+        self.variable.write_bytes(b"\x07\x00\x00\x00el2kvm")
+        self.run_phase("select")
+        # A node set that changed for another reason (a late runtime node) is not the selected boot.
+        self.reboot(2, tgu=False)
+        (self.dt / "soc@0" / "pcie@1c00000").mkdir()
+        output, result = self.run_phase("active")
+        self.assertEqual(result, "DTB_Overlays_Active fail", output)
+        self.assertIn("no node of this boot has compatible 'qcom,tgu'", output)
+        self.assertEqual(self.variable.read_bytes(), b"\x07\x00\x00\x00el2kvm")
+
+    def test_active_fails_when_the_default_boot_had_the_nodes_already(self):
+        self.variable.write_bytes(b"\x07\x00\x00\x00el2kvm")
+        self.tgu(True, node="tgu@10b0f000")
+        output, _ = self.run_phase("select")
+        self.assertIn("nodes with compatible 'qcom,tgu' before select: 1", output)
+        self.reboot(2, tgu=True)
+        output, result = self.run_phase("active")
+        self.assertEqual(result, "DTB_Overlays_Active fail", output)
+        self.assertIn("the boot before select already had 1 nodes with compatible 'qcom,tgu'", output)
+
+    def test_a_refused_reboot_is_forced_and_logged(self):
+        self.variable.write_bytes(b"\x07\x00\x00\x00el2kvm")
+        for name in ("systemctl", "reboot"):
+            (self.bin / name).write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        output, result = self.run_phase("select")
+        self.assertEqual(result, "DTB_Overlays_Select pass", output)
+        console = self.console.read_text(encoding="utf-8")
+        for line in ("run: systemctl reboot", "systemctl reboot exited 1", "run: reboot", "reboot exited 1",
+                     f"run: echo b >{self.sysrq}"):
+            self.assertIn(line, console)
+
+    def test_check_fails_when_the_selected_device_tree_is_still_booted(self):
+        self.variable.write_bytes(b"\x07\x00\x00\x00el2kvm")
+        self.run_phase("select")
+        self.reboot(2, tgu=True)
+        self.run_phase("active")
+        self.run_phase("restore")
+        self.reboot(3, tgu=True)
+        output, result = self.run_phase("check")
+        self.assertEqual(result, "DTB_Overlays_Check fail", output)
+        self.assertIn("this boot has 1 nodes with compatible 'qcom,tgu', not the 0 booted before select", output)
+        self.assertIn("only in this boot: " + str(self.dt / "soc@0" / "tgu@10b0e000"), output)
+
+    def test_check_passes_when_only_an_unrelated_node_differs(self):
+        self.variable.write_bytes(b"\x07\x00\x00\x00el2kvm")
+        self.run_phase("select")
+        self.reboot(2, tgu=True)
+        self.run_phase("active")
+        self.reboot(3, tgu=False)
+        self.run_phase("restore")
+        # The default configuration again, with one runtime node the first boot lacked.
+        self.reboot(4, tgu=False)
+        (self.dt / "soc@0" / "pcie@1c00000").mkdir()
+        output, result = self.run_phase("check")
+        self.assertEqual(result, "DTB_Overlays_Check pass", output)
+        self.assertIn("only in this boot: " + str(self.dt / "soc@0" / "pcie@1c00000"), output)
+        self.assertIn("warning: the node set", output)
+        self.assertIn("0 nodes with 'qcom,tgu' as before the select phase", output)
+
+    def test_a_value_that_carries_the_token_is_left_unchanged(self):
+        self.variable.write_bytes(b"\x07\x00\x00\x00el2kvm,staging")
+        output, result = self.run_phase("select")
+        self.assertEqual(result, "DTB_Overlays_Select pass", output)
+        self.assertIn("already carries 'staging', left unchanged", output)
+        self.assertEqual(self.variable.read_bytes(), b"\x07\x00\x00\x00el2kvm,staging")
+        # A longer token that only contains the requested one is not a match.
+        self.variable.write_bytes(b"\x07\x00\x00\x00nostaging")
+        self.run_phase("select")
+        self.assertEqual(self.variable.read_bytes(), b"\x07\x00\x00\x00staging,nostaging")
+
+    def test_check_rewrites_a_value_left_changed(self):
+        self.variable.write_bytes(b"\x07\x00\x00\x00el2kvm")
+        self.run_phase("select")
+        output, result = self.run_phase("check")
+        self.assertEqual(result, "DTB_Overlays_Check fail", output)
+        self.assertEqual(self.variable.read_bytes(), b"\x07\x00\x00\x00el2kvm")
+
+    def test_absent_or_binary_variable_is_never_written(self):
+        output, result = self.run_phase("select")
+        self.assertEqual(result, "DTB_Overlays_Select fail", output)
+        self.assertIn("absent on this unit", output)
+        self.assertEqual(self.run_phase("restore")[1], "DTB_Overlays_Restore pass")
+        self.variable.write_bytes(b"\x07\x00\x00\x00\x01\x02")
+        output, result = self.run_phase("select")
+        self.assertEqual(result, "DTB_Overlays_Select fail", output)
+        self.assertEqual(self.variable.read_bytes(), b"\x07\x00\x00\x00\x01\x02")
+
+    def test_a_nul_terminated_value_is_restored_byte_for_byte(self):
+        self.variable.write_bytes(b"\x07\x00\x00\x00el2kvm\x00")
+        output, result = self.run_phase("select")
+        self.assertEqual(result, "DTB_Overlays_Select pass", output)
+        # The requested value keeps the original's trailing NUL.
+        self.assertEqual(self.variable.read_bytes(), b"\x07\x00\x00\x00staging,el2kvm\x00")
+        self.reboot(2, tgu=True)
+        output, result = self.run_phase("active")
+        self.assertEqual(result, "DTB_Overlays_Active pass", output)
+        self.assertEqual(self.variable.read_bytes(), b"\x07\x00\x00\x00el2kvm\x00")
+        # A value whose text matches but whose NUL was lost is written again.
+        self.variable.write_bytes(b"\x07\x00\x00\x00el2kvm")
+        self.reboot(3, tgu=False)
+        output, result = self.run_phase("restore")
+        self.assertEqual(result, "DTB_Overlays_Restore pass", output)
+        self.assertEqual(self.variable.read_bytes(), b"\x07\x00\x00\x00el2kvm\x00")
+        self.reboot(4, tgu=False)
+        output, result = self.run_phase("check")
+        self.assertEqual(result, "DTB_Overlays_Check pass", output)
+        self.assertIn("payload bytes '101 108 50 107 118 109 0'", output)
+
+    def test_check_fails_when_a_text_match_lost_the_nul(self):
+        self.variable.write_bytes(b"\x07\x00\x00\x00el2kvm\x00")
+        self.run_phase("select")
+        self.reboot(2, tgu=True)
+        self.run_phase("active")
+        self.run_phase("restore")
+        self.variable.write_bytes(b"\x07\x00\x00\x00el2kvm")
+        self.reboot(3, tgu=False)
+        output, result = self.run_phase("check")
+        self.assertEqual(result, "DTB_Overlays_Check fail", output)
+        self.assertIn("payload bytes '101 108 50 107 118 109'", output)
+        self.assertEqual(self.variable.read_bytes(), b"\x07\x00\x00\x00el2kvm\x00")
+
+    def test_check_fails_on_the_boot_of_the_restore_phase(self):
+        self.variable.write_bytes(b"\x07\x00\x00\x00el2kvm")
+        self.run_phase("select")
+        self.reboot(2, tgu=True)
+        self.run_phase("active")
+        self.reboot(3, tgu=False)
+        self.run_phase("restore")
+        output, result = self.run_phase("check")
+        self.assertEqual(result, "DTB_Overlays_Check fail", output)
+        self.assertIn("did not reboot after the restore phase (same boot_id boot-3)", output)
+        self.reboot(4, tgu=False)
+        self.assertEqual(self.run_phase("check")[1], "DTB_Overlays_Check pass")
+
+    def test_restore_without_recorded_state_fails(self):
+        self.variable.write_bytes(b"\x07\x00\x00\x00staging,el2kvm")
+        output, result = self.run_phase("restore")
+        self.assertEqual(result, "DTB_Overlays_Restore fail", output)
+        self.assertEqual(self.variable.read_bytes(), b"\x07\x00\x00\x00staging,el2kvm")
+
+
+class DtbOverlayResultTests(unittest.TestCase):
+    def collect(self, suites, order, device="lemans-evk-01"):
+        key = "0123abcd"
+        names = [f"dtb-overlays-{key}-{phase}" for phase in ("select", "active", "restore", "check")]
+        inline = [preparation.dtb_overlay_result_definition(
+            {"name": name, "path": f"inline/{name}.yaml", "from": "inline",
+             "expected": [preparation.DTB_OVERLAY_PHASES[name.rsplit("-", 1)[1]][0]]}) for name in names]
+        definitions = inline[:2] + [dict(name="pr-Example-abc12345", path=DEFINITION, coverage="PR addition",
+                                         expected=[])] + inline[2:]
+        actions = [{"deploy": {}}, {"boot": {}}, {"boot": {}}] + [
+            {"boot": {}} if name is None else {"test": {"definitions": [{"name": name}]}} for name in order]
+        listing = [{"id": index, "name": name} for index, name in enumerate(suites)]
+        api = Mock()
+        api.pages.side_effect = lambda path, **kwargs: (
+            listing if path.endswith("/suites/") else
+            suites[listing[int(path.rstrip("/").split("/")[-2])]["name"]])
+        job = dict(id=9, state="Finished", health="Incomplete", actual_device=device,
+                   definition=yaml.safe_dump({"actions": actions}))
+        entry = dict(target="fixture-board", group="pre-merge-basic-pr-Example-abc12345", definitions=definitions)
+        return names, {row["name"]: row for row in controller.collect_results(api, job, entry)[0]}
+
+    def test_a_job_that_ends_after_select_names_the_unit(self):
+        names = [f"dtb-overlays-0123abcd-{phase}" for phase in ("select", "active", "restore", "check")]
+        order = [names[0], None, names[1], "pr-Example-abc12345", None, names[2], None, names[3]]
+        suites = {"lava": [lava_case("lava-test-shell", "fail", level="4.1")],
+                  f"3_{names[0]}": [lava_case("DTB_Overlays_Select", "pass")]}
+        names, rows = self.collect(suites, order)
+        self.assertEqual(rows[names[3]]["errors"][-1],
+                         "The board did not reboot after DTB_Overlays_Select or did not reach the login: "
+                         "lemans-evk-01 may keep the selected VendorDtbOverlays value, write back the original "
+                         "value the select phase printed")
+        # After the active phase the value is written back already: only a confirmation is asked for.
+        suites[f"4_{names[1]}"] = [lava_case("DTB_Overlays_Active", "pass")]
+        names, rows = self.collect(suites, order)
+        self.assertIn("DTB_Overlays_Check did not pass: confirm that VendorDtbOverlays on lemans-evk-01",
+                      rows[names[3]]["errors"][-1])
+
+    def test_a_result_not_taken_on_the_selected_dtb_says_so(self):
+        names = [f"dtb-overlays-0123abcd-{phase}" for phase in ("select", "active", "restore", "check")]
+        order = [names[0], None, names[1], "pr-Example-abc12345", None, names[2], None, names[3]]
+        passed = {f"3_{names[0]}": [lava_case("DTB_Overlays_Select", "pass")],
+                  f"4_{names[1]}": [lava_case("DTB_Overlays_Active", "pass")],
+                  "5_pr-Example-abc12345": [lava_case("Example", "pass")],
+                  f"6_{names[2]}": [lava_case("DTB_Overlays_Restore", "pass")],
+                  f"7_{names[3]}": [lava_case("DTB_Overlays_Check", "pass")]}
+        names, rows = self.collect(dict(passed, lava=[]), order)
+        self.assertEqual(rows["pr-Example-abc12345"]["errors"], [])
+        for failed, result in ((0, "DTB_Overlays_Select"), (1, "DTB_Overlays_Active")):
+            suites = dict(passed, lava=[])
+            suites[f"{failed + 3}_{names[failed]}"] = [lava_case(result, "fail")]
+            names, rows = self.collect(suites, order)
+            self.assertEqual(rows["pr-Example-abc12345"]["errors"],
+                             [f"Not run on the requested DTB: {result} did not pass, so this result comes from "
+                              "the board's default device tree (see the [dtb_overlays] lines of that phase)"])
+            self.assertEqual(rows["pr-Example-abc12345"]["counts"], {"pass": 1})
+        # A test that never ran keeps its own missing-result errors only.
+        suites = {"lava": [], f"3_{names[0]}": [lava_case("DTB_Overlays_Select", "pass")]}
+        names, rows = self.collect(suites, order)
+        self.assertEqual(rows["pr-Example-abc12345"]["errors"], ["No results", "No executed PASS/FAIL validation"])
+
+    def test_a_timed_out_test_is_reported_and_the_restore_still_counts(self):
+        key = "0123abcd"
+        names = [f"dtb-overlays-{key}-{phase}" for phase in ("select", "active", "restore", "check")]
+        inline = [preparation.dtb_overlay_result_definition(
+            {"name": name, "path": f"inline/{name}.yaml", "from": "inline",
+             "expected": [preparation.DTB_OVERLAY_PHASES[name.rsplit("-", 1)[1]][0]]}) for name in names]
+        definitions = inline[:2] + [dict(name="pr-Example-abc12345", path=DEFINITION, coverage="PR addition",
+                                         expected=[])] + inline[2:]
+        order = [names[0], None, names[1], "pr-Example-abc12345", None, names[2], None, names[3]]
+        actions = [{"deploy": {}}, {"boot": {}}, {"boot": {}}] + [
+            {"boot": {}} if name is None else {"test": {"definitions": [{"name": name}]}} for name in order]
+        suites = {"lava": [lava_case("lava-test-shell", "fail", level="4.1"),  # select: the reboot ended it
+                           lava_case("lava-test-shell", "fail", level="7.1"),  # the selected test timed out
+                           lava_case("lava-test-shell", "fail", level="9.1")],  # restore: the reboot ended it
+                  f"3_{names[0]}": [lava_case("DTB_Overlays_Select", "pass")],
+                  f"4_{names[1]}": [lava_case("DTB_Overlays_Active", "pass")],
+                  f"6_{names[2]}": [lava_case("DTB_Overlays_Restore", "pass")],
+                  f"7_{names[3]}": [lava_case("DTB_Overlays_Check", "pass")]}
+        listing = [{"id": index, "name": name} for index, name in enumerate(suites)]
+        api = Mock()
+        api.pages.side_effect = lambda path, **kwargs: (
+            listing if path.endswith("/suites/") else
+            suites[listing[int(path.rstrip("/").split("/")[-2])]["name"]])
+        job = dict(id=9, state="Finished", health="Complete", definition=yaml.safe_dump({"actions": actions}))
+        entry = dict(target="fixture-board", group="pre-merge-basic-pr-Example-abc12345", definitions=definitions)
+        rows = {row["name"]: row for row in controller.collect_results(api, job, entry)[0]}
+        for name in names:
+            self.assertEqual(rows[name]["errors"], [], name)
+            self.assertEqual(rows[name]["coverage"], "Setup")
+        self.assertEqual(rows[names[2]]["counts"], {"pass": 1})
+        self.assertEqual(rows[names[3]]["counts"], {"pass": 1})
+        # The test's own timeout stays visible; the reboots that end select and restore do not.
+        self.assertEqual(rows["pr-Example-abc12345"]["errors"],
+                         ["No results", "No executed PASS/FAIL validation"])
+        self.assertEqual(rows["Deploy/boot/execution"]["errors"], ["Finished/Complete", "lava-test-shell"])
 
 
 class SuiteReferenceTests(unittest.TestCase):

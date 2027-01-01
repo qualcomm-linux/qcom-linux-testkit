@@ -78,6 +78,379 @@ OSTREE_WORKSPACE = "/var/lib/lava-testkit"
 # next reset, so its timeout may be skipped like the arm phase's.
 REBOOT_CYCLES_MAX = 20
 REBOOT_MODES = ("warm", "power-cycle", "crashdump")
+# A fresh_boot selection may add "dtb_overlays": "<token>" for a target and
+# token pair listed in the config's dtb_overlay_targets ({target: {token:
+# compatible}}), whose UEFI picks the FIT DTB configuration from the
+# VendorDtbOverlays variable (the last configuration whose overlay tokens all
+# appear in the value wins). A pair is listed only after a supervised run showed
+# that configuration booting there, because a selected DTB that never reaches
+# the login leaves the shared unit on it. The compatible names nodes that the
+# configuration adds, which active requires on the selected boot. The controller then
+# generates inline definitions around the selected one (dtb_overlay_layout):
+# select records the value and writes <token>,<value>, a warm reboot and login
+# boot the selected DTB, active checks the boot, the selected definition runs
+# under its own name, a power-cycle login gives a fresh shell even after a hung
+# test, restore confirms or writes the recorded value back, and after a warm
+# reboot check confirms the restored value and the original device tree.
+# UEFI reads the variable only at boot, so active writes the recorded value
+# back as soon as it has confirmed the selected boot: the test still runs on
+# the selected DTB, and every later boot, including one after a job that ended
+# early, boots the original configuration. Every test action before the check
+# may skip its timeout, so a failing, hung or timed-out test still reaches the
+# restore. A job that ends between select and active (the selected DTB not
+# reaching the login, a boot timeout, a lab error or a cancellation) leaves
+# the value changed; the result step then names the unit.
+DTB_OVERLAY_TOKEN = re.compile(r"[a-z0-9_-]{1,32}")
+DTB_OVERLAY_COMPATIBLE = re.compile(r"[A-Za-z0-9][A-Za-z0-9,._+-]{0,63}")
+DTB_OVERLAY_MINUTES = 5
+DTB_OVERLAY_REBOOT_SECONDS = 20
+DTB_OVERLAY_SETUP_MINUTES = 10
+# Phase: (result name, whether the phase reboots the board after its result).
+DTB_OVERLAY_PHASES = {"select": ("DTB_Overlays_Select", True), "active": ("DTB_Overlays_Active", False),
+                      "restore": ("DTB_Overlays_Restore", True), "check": ("DTB_Overlays_Check", False)}
+DTB_OVERLAY_NAME = re.compile(r"dtb-overlays-[0-9a-f]{8}-(%s)" % "|".join(DTB_OVERLAY_PHASES))
+# POSIX sh run on the target: <phase> <token> <state dir> <result name> <reboot delay> <compatible>.
+# efivarfs has no llseek, so values are read with od (no dd skip, no tail -c).
+# A write goes through efivar, which keeps the variable's NV|BS|RT attributes,
+# else straight to efivarfs with the recorded attribute bytes. The payload is
+# recorded, written and read back as bytes, so trailing NULs survive the restore.
+# The model and root compatible are the same in the default and overlay FIT
+# configurations, so the booted device tree is identified by its node set
+# (every node directory but /chosen, whose content changes per boot).
+DTB_OVERLAY_SCRIPT = r"""
+phase=$1 token=$2 state=$3 result=$4 delay=$5 expect=$6
+var=VendorDtbOverlays
+root=${DTB_OVERLAYS_EFIVARFS:-/sys/firmware/efi/efivars}
+dt=${DTB_OVERLAYS_DEVICETREE:-/sys/firmware/devicetree/base}
+boot_id_file=${DTB_OVERLAYS_BOOT_ID:-/proc/sys/kernel/random/boot_id}
+console=${DTB_OVERLAYS_CONSOLE:-/dev/console}
+sysrq=${DTB_OVERLAYS_SYSRQ:-/proc/sysrq-trigger}
+force=${DTB_OVERLAYS_FORCE_SECONDS:-120}
+say() { printf '[dtb_overlays] %s: %s\n' "$result" "$*"; }
+finish() {
+    say "$1: $2"
+    lava-test-case "$result" --result "$1" || true
+}
+# The reboot runs after this shell has ended, so it reports on the console. A
+# refused reboot is forced at once. After an accepted one, init normally ends
+# this subshell while it shuts down; it forces the reboot only when no
+# shutdown has started $force seconds later.
+later_reboot() {
+    out=/dev/null
+    [ -w "$console" ] && out=$console
+    say "rebooting in ${delay}s: systemctl reboot, else reboot, else echo b >$sysrq, also if no shutdown started ${force}s later (output to $out)"
+    (
+        trap '' HUP
+        sleep "$delay"
+        sync
+        say "run: systemctl reboot"
+        systemctl reboot
+        rc=$?
+        say "systemctl reboot exited $rc"
+        if [ "$rc" != 0 ]; then
+            say "run: reboot"
+            reboot
+            rc=$?
+            say "reboot exited $rc"
+        fi
+        [ "$rc" = 0 ] && sleep "$force"
+        say "run: echo b >$sysrq"
+        sync
+        echo b >"$sysrq" || say "sysrq reboot failed"
+    ) </dev/null >"$out" 2>&1 &
+}
+get() { [ -r "$state/state.env" ] && sed -n "s/^$1=//p" "$state/state.env" | tail -n 1; }
+put() { printf '%s=%s\n' "$1" "$2" >>"$state/state.env"; sync; }
+boot_id() { cat "$boot_id_file" 2>/dev/null || echo unknown; }
+model() { [ -r "$dt/model" ] && tr -d '\000' <"$dt/model"; }
+# Write the booted device tree's node directories, /chosen excluded, to $1.
+dt_nodes() {
+    [ -d "$dt" ] || return 1
+    find "$dt" -path "$dt/chosen" -prune -o -type d -print | LC_ALL=C sort >"$1"
+}
+# Print the size of node list $1; dt_same compares two lists (no cksum, BusyBox may lack it).
+dt_print() { printf '%s nodes\n' "$(wc -l <"$1" | tr -d ' ')"; }
+dt_same() { [ -s "$1" ] && [ -s "$2" ] && [ "$(cat "$1")" = "$(cat "$2")" ]; }
+# Print the number of device tree nodes (/chosen excluded) whose compatible lists $1, naming up to 5.
+dt_compatible() {
+    if [ -z "$1" ] || [ ! -d "$dt" ]; then
+        echo 0
+        return
+    fi
+    find "$dt" -path "$dt/chosen" -prune -o -type f -name compatible -print | LC_ALL=C sort |
+        while IFS= read -r file; do
+            tr '\000' '\n' <"$file" | grep -Fxq -- "$1" && printf '%s\n' "${file%/compatible}"
+        done >"$state/compatible.list"
+    count=$(wc -l <"$state/compatible.list" | tr -d ' ')
+    head -n 5 "$state/compatible.list" | sed "s/^/    node with $1: /" >&2
+    echo "$count"
+}
+# Print up to 20 lines of node list $2 that node list $1 lacks, labelled $3.
+dt_only() {
+    awk -v label="$3" 'NR == FNR { seen[$0] = 1; next }
+        !($0 in seen) && n++ < 20 { print "    only in " label ": " $0 }' "$1" "$2"
+}
+var_file() {
+    count=0 file=
+    for candidate in "$root/$var"-*; do
+        [ -f "$candidate" ] || continue
+        file=$candidate count=$((count + 1))
+    done
+    [ "$count" -eq 1 ] && printf '%s\n' "$file"
+}
+# Print the text payload; 1: no single variable file, 2: empty, oversized or not text.
+# Trailing NUL bytes end the text; read_bytes keeps them for an exact restore.
+read_value() {
+    file=$(var_file) || return 1
+    size=$(wc -c <"$file") || return 2
+    [ "$size" -gt 4 ] && [ "$size" -le 4096 ] || return 2
+    od -An -tu1 -v "$file" | awk '
+        { for (i = 1; i <= NF; i++) {
+            if (++n <= 4) continue
+            if ($i == 0) { ended = 1; continue }
+            if (ended || $i < 32 || $i > 126) exit 2
+            printf "%c", $i
+        } }'
+}
+# Print the payload bytes after the 4 attribute bytes, as space-separated decimals.
+read_bytes() {
+    file=$(var_file) || return 1
+    od -An -tu1 -v "$file" | awk '{ for (i = 1; i <= NF; i++) if (++n > 4) printf "%s%s", (m++ ? " " : ""), $i }
+        END { print "" }'
+}
+# Print the bytes of text $1 the same way.
+text_bytes() {
+    printf '%s' "$1" | od -An -tu1 -v | awk '{ for (i = 1; i <= NF; i++) printf "%s%s", (m++ ? " " : ""), $i }
+        END { print "" }'
+}
+# Print byte list $1 as printf octal escapes.
+octal() {
+    out=
+    for byte in $1; do out="$out$(printf '\\%03o' "$byte")"; done
+    printf '%s' "$out"
+}
+# Write payload byte list $1 (text $2) and compare the read-back payload byte for byte.
+write_value() {
+    file=$(var_file) || { say "no single $var-* file under $root"; return 1; }
+    guid=${file##*/}
+    guid=${guid#"$var"-}
+    attributes=$(od -An -tu1 -N4 "$file" | tr -s ' ' | sed 's/^ //;s/ $//')
+    say "writing '$2' (payload bytes '$1') to $file (attribute bytes '$attributes')"
+    options=$(awk -v root="$root" '$2 == root && $3 == "efivarfs" { print $4 }' /proc/mounts)
+    remounted=0
+    case ",$options," in
+        *,rw,*) ;;
+        *)
+            say "run: mount -o remount,rw $root"
+            if mount -o remount,rw "$root"; then
+                remounted=1
+            else
+                say "efivarfs remount rw failed (options '$options')"
+            fi
+            ;;
+    esac
+    command -v lsattr >/dev/null 2>&1 && say "lsattr: $(lsattr "$file" 2>&1)"
+    say "run: chattr -i $file"
+    chattr -i "$file" 2>/dev/null || say "chattr -i unavailable or failed"
+    payload=$(octal "$1")
+    # shellcheck disable=SC2059
+    printf "$payload" >"$state/payload"
+    written=0
+    if command -v efivar >/dev/null 2>&1; then
+        say "run: efivar -n $guid-$var -w -f $state/payload"
+        if efivar -n "$guid-$var" -w -f "$state/payload"; then
+            written=1
+        else
+            say "efivar exited $?"
+        fi
+    else
+        say "efivar not found"
+    fi
+    if [ "$written" = 0 ]; then
+        prefix=$(octal "$attributes")
+        say "run: printf '${prefix:-\\007\\000\\000\\000}$payload' >$file"
+        # shellcheck disable=SC2059
+        printf "${prefix:-\\007\\000\\000\\000}$payload" >"$file" || say "direct efivarfs write failed"
+    fi
+    sync
+    if [ "$remounted" = 1 ]; then
+        say "run: mount -o remount,ro $root"
+        mount -o remount,ro "$root" || say "efivarfs remount ro failed"
+    fi
+    back=$(read_bytes) || back="<unreadable>"
+    say "read back payload bytes '$back', text '$(read_value)'"
+    [ "$back" = "$1" ]
+}
+evidence() {
+    say "boot_id=$(boot_id) kernel=$(uname -r) model='$(model)'"
+    say "compatible='$([ -r "$dt/compatible" ] && tr '\000' ' ' <"$dt/compatible")'"
+    value=$(read_value)
+    say "$var='$value' (read status $?, file $(var_file || echo none), payload bytes '$(read_bytes)')"
+}
+# The layout waits for a reboot after select and restore, so they reboot in every case.
+end() {
+    case "$phase" in
+    select | restore) later_reboot ;;
+    esac
+    exit 0
+}
+mkdir -p "$state" || { finish fail "cannot create $state"; end; }
+say "phase=$phase token=$token state=$state"
+evidence
+case "$phase" in
+select)
+    rm -f "$state/state.env"
+    put boot_id "$(boot_id)"
+    put model "$(model)"
+    if dt_nodes "$state/nodes.select"; then
+        put dt "$(dt_print "$state/nodes.select")"
+    else
+        put dt none
+    fi
+    say "device tree before select: $(get dt) under $dt (/chosen excluded)"
+    put expect_before "$(dt_compatible "$expect")"
+    say "nodes with compatible '$expect' before select: $(get expect_before)"
+    original=$(read_value)
+    status=$?
+    if [ "$status" = 1 ]; then
+        put present 0
+        finish fail "$var is absent on this unit: the token cannot be added (a new variable needs its GUID)"
+    elif [ "$status" != 0 ]; then
+        put present unreadable
+        finish fail "$var is empty or not readable text: not changing it"
+    else
+        # The requested payload keeps the original bytes, trailing NULs included.
+        original_bytes=$(read_bytes)
+        case ",$original," in
+            *",$token,"*) requested=$original requested_bytes=$original_bytes ;;
+            *) requested="$token,$original" requested_bytes="$(text_bytes "$token,") $original_bytes" ;;
+        esac
+        put present 1
+        put original "$original"
+        put original_bytes "$original_bytes"
+        put requested "$requested"
+        put requested_bytes "$requested_bytes"
+        say "payload bytes: original '$original_bytes', requested '$requested_bytes'"
+        if [ "$requested_bytes" = "$original_bytes" ]; then
+            finish pass "$var '$original' already carries '$token', left unchanged"
+        elif write_value "$requested_bytes" "$requested"; then
+            finish pass "$var '$original' -> '$requested'"
+        else
+            finish fail "could not set $var to '$requested' (see the write lines above)"
+        fi
+    fi
+    ;;
+active)
+    original=$(get original) requested=$(get requested)
+    original_bytes=$(get original_bytes) requested_bytes=$(get requested_bytes)
+    value=$(read_value) || value="<unreadable>"
+    bytes=$(read_bytes) || bytes="<unreadable>"
+    selected=none
+    dt_nodes "$state/nodes.active" && selected=$(dt_print "$state/nodes.active")
+    say "device tree: $(get dt) before select, $selected now"
+    if [ -s "$state/nodes.select" ] && [ -s "$state/nodes.active" ]; then
+        dt_only "$state/nodes.select" "$state/nodes.active" "this boot"
+        dt_only "$state/nodes.active" "$state/nodes.select" "the boot before select"
+    fi
+    expected=$(dt_compatible "$expect") expected_before=$(get expect_before)
+    say "nodes with compatible '$expect': ${expected_before:-none recorded} before select, $expected now"
+    if [ "$(get present)" != 1 ]; then
+        verdict=fail reason="the select phase changed nothing, so this is the default boot"
+    elif [ "$(get boot_id)" = "$(boot_id)" ]; then
+        verdict=fail reason="the board did not reboot after the select phase (same boot_id)"
+    elif [ "$bytes" != "$requested_bytes" ]; then
+        verdict=fail reason="$var is '$value' (payload bytes '$bytes') at this boot, not '$requested' ('$requested_bytes')"
+    elif [ "$selected" = none ] || [ "$(get dt)" = none ]; then
+        verdict=fail reason="no device tree under $dt to compare with the boot before select"
+    elif [ "$requested_bytes" != "$original_bytes" ] && dt_same "$state/nodes.select" "$state/nodes.active"; then
+        verdict=fail reason="$var is '$value' but the device tree is the one booted before select ($selected): UEFI selected no other FIT configuration for '$token' on this unit"
+    elif [ -n "$expect" ] && [ "$expected" = 0 ]; then
+        verdict=fail reason="$var is '$value' but no node of this boot has compatible '$expect', which the '$token' configuration adds: UEFI did not boot it"
+    elif [ "$requested_bytes" = "$original_bytes" ]; then
+        verdict=pass reason="$var '$value' already carried '$token' before select, device tree $selected, $expected nodes with '$expect'"
+    elif [ -n "$expect" ] && [ "$expected_before" != 0 ]; then
+        verdict=fail reason="the boot before select already had ${expected_before:-an unknown number of} nodes with compatible '$expect', so they do not show the '$token' configuration"
+    else
+        verdict=pass reason="booted with $var='$value', device tree of $selected differs from the $(get dt) before select, $expected nodes with '$expect' (0 before), model '$(model)'"
+    fi
+    # UEFI reads the variable only at boot. Write the original back now: this
+    # boot keeps the selected device tree for the test, and every later boot,
+    # even after a job that ends early, is the original configuration.
+    if [ "$(get present)" = 1 ] && [ "$bytes" != "$original_bytes" ]; then
+        if write_value "$original_bytes" "$original"; then
+            say "$var written back to '$original': the next boot uses the original configuration"
+        else
+            say "could not write $var back to '$original' now, the restore phase retries"
+        fi
+    fi
+    finish "$verdict" "$reason"
+    ;;
+restore)
+    original=$(get original) original_bytes=$(get original_bytes)
+    value=$(read_value) || value="<unreadable>"
+    bytes=$(read_bytes) || bytes="<unreadable>"
+    # check proves the restored configuration only on the boot after this one.
+    [ -r "$state/state.env" ] && put restore_boot_id "$(boot_id)"
+    if [ ! -r "$state/state.env" ]; then
+        finish fail "no recorded original value in $state: $var stays '$value', set it back by hand"
+    elif [ "$(get present)" != 1 ]; then
+        finish pass "the select phase changed nothing, $var is '$value'"
+    elif [ "$bytes" = "$original_bytes" ]; then
+        finish pass "$var is already the original '$original' (payload bytes '$bytes', the active phase writes it back)"
+    elif write_value "$original_bytes" "$original"; then
+        finish pass "$var '$value' -> '$original'"
+    else
+        finish fail "could not restore $var to '$original' ('$original_bytes'): the unit keeps '$value' ('$bytes')"
+    fi
+    ;;
+check)
+    original=$(get original) original_bytes=$(get original_bytes)
+    value=$(read_value) || value="<unreadable>"
+    bytes=$(read_bytes) || bytes="<unreadable>"
+    now=none
+    dt_nodes "$state/nodes.check" && now=$(dt_print "$state/nodes.check")
+    say "device tree: $(get dt) before select, $now now"
+    if [ ! -r "$state/state.env" ]; then
+        finish fail "no recorded state in $state: $var is '$value', compare it with the unit's usual value"
+    elif [ "$(get present)" != 1 ]; then
+        finish pass "the select phase changed nothing, $var is '$value'"
+    elif [ "$bytes" != "$original_bytes" ]; then
+        # Last chance to leave the unit as it was found.
+        write_value "$original_bytes" "$original" || true
+        finish fail "$var was '$value' (payload bytes '$bytes') at this boot, not the original '$original' ('$original_bytes')"
+    elif [ "$(get restore_boot_id)" = "$(boot_id)" ]; then
+        finish fail "the board did not reboot after the restore phase (same boot_id $(boot_id)): this boot does not show the restored configuration"
+    else
+        # The compatible the token's configuration adds decides which configuration
+        # booted; a node set that differs for another reason is printed as evidence.
+        same=1
+        if [ "$(get dt)" != none ] && ! dt_same "$state/nodes.select" "$state/nodes.check"; then
+            same=0
+            if [ -s "$state/nodes.select" ] && [ -s "$state/nodes.check" ]; then
+                dt_only "$state/nodes.select" "$state/nodes.check" "this boot"
+                dt_only "$state/nodes.check" "$state/nodes.select" "the boot before select"
+            fi
+        fi
+        expected=$(dt_compatible "$expect") expected_before=$(get expect_before)
+        say "nodes with compatible '$expect': ${expected_before:-none recorded} before select, $expected now"
+        if [ -n "$expect" ] && [ "$expected" != "${expected_before:-0}" ]; then
+            finish fail "$var is '$original' again but this boot has $expected nodes with compatible '$expect', not the ${expected_before:-0} booted before select: the selected configuration is still booted"
+        elif [ -z "$expect" ] && [ "$same" = 0 ]; then
+            finish fail "$var is '$original' again but the device tree ($now) is not the one booted before select ($(get dt))"
+        elif [ "$same" = 0 ]; then
+            say "warning: the node set ($now) differs from the $(get dt) before select in nodes other than '$expect' (listed above)"
+            finish pass "$var restored to '$original' (payload bytes '$bytes'), $expected nodes with '$expect' as before the select phase, model '$(model)'"
+        else
+            finish pass "$var restored to '$original' (payload bytes '$bytes'), device tree $now and model '$(model)' as before the select phase"
+        fi
+    fi
+    ;;
+*)
+    finish fail "unknown phase '$phase'"
+    ;;
+esac
+end
+"""
 # Debian and CentOS native images ship an expired password. The template's
 # first login answers the forced change (lava-test-plans
 # include/boot_target/auto_login_commands.jinja2) with the current password and
@@ -2025,9 +2398,12 @@ def render_baseline(plans, target, context, config, native=None, distro_plans=No
     return jobs, excluded
 
 
-def entries(job):
+def entries(job, inline=False):
+    """Return the job's test definitions in action order; those the controller generates
+    inline (dtb_overlays phases) only with inline=True, they name no suite YAML."""
     return [definition for action in job["actions"]
-            for definition in action.get("test", {}).get("definitions", [])]
+            for definition in action.get("test", {}).get("definitions", [])
+            if inline or definition.get("from") != "inline"]
 
 
 def effective_params(definition, documents):
@@ -2240,6 +2616,39 @@ def reset_login(boot):
     return boot
 
 
+def dtb_overlay_choice(choice, path, reboot, target, config):
+    """Return the validated dtb_overlays token of a selection and the compatible it must add, ("", "") for none."""
+    if "dtb_overlays" not in choice:
+        return "", ""
+    token = choice["dtb_overlays"]
+    if not isinstance(token, str) or not DTB_OVERLAY_TOKEN.fullmatch(token):
+        raise ValueError(f"dtb_overlays for {path} must be one VendorDtbOverlays token of 1..32 characters "
+                         f"a-z, 0-9, _ or -, got {token!r}")
+    if choice.get("fresh_boot") is not True:
+        raise ValueError(f"{path}: dtb_overlays needs fresh_boot: true, the selected DTB boots in the "
+                         "suite's own job and is restored at its end")
+    if reboot:
+        raise ValueError(f"{path} resets the board itself (testkit.reboot): dtb_overlays is offered only "
+                         "for suites without a reboot declaration")
+    targets = config.get("dtb_overlay_targets", {})
+    if not isinstance(targets, dict) or not all(
+            isinstance(tokens, dict) and all(isinstance(name, str) and DTB_OVERLAY_TOKEN.fullmatch(name) and
+                                             isinstance(value, str) and DTB_OVERLAY_COMPATIBLE.fullmatch(value)
+                                             for name, value in tokens.items())
+            for tokens in targets.values()):
+        raise ValueError("dtb_overlay_targets must map each target to {token: compatible the token's "
+                         "configuration adds}")
+    if target not in targets:
+        raise ValueError(f"{path}: dtb_overlays needs a target whose UEFI selects the FIT DTB configuration "
+                         f"from VendorDtbOverlays ({', '.join(sorted(targets)) or 'none configured'}), not {target}. "
+                         "Select only those targets for this run.")
+    if token not in targets[target]:
+        raise ValueError(f"{path}: dtb_overlays '{token}' is not verified on {target} (verified: "
+                         f"{', '.join(sorted(targets[target])) or 'none'}). A target/token pair is added to "
+                         "dtb_overlay_targets only after a supervised run shows its configuration booting there.")
+    return token, targets[target][token]
+
+
 def reboot_layout(destination, definition, reboot, arm_minutes, verify_minutes, cycles=1):
     """Append the arm action, then cycles reboot and verify actions; return the definitions and added minutes."""
     mode = reboot["mode"]
@@ -2289,6 +2698,78 @@ def reboot_layout(destination, definition, reboot, arm_minutes, verify_minutes, 
         added += timeout_minutes(boot.get("timeout"), 15) + verify_minutes
         phases.append(verify)
     return phases, added
+
+
+def dtb_overlay_definition(destination, key, phase, token, expect):
+    """Return the inline definition of one dtb_overlays phase; key names the selection's definitions."""
+    result, _ = DTB_OVERLAY_PHASES[phase]
+    name = f"dtb-overlays-{key}-{phase}"
+    state = reboot_state_dir(destination, f"dtb-overlays-{key}")
+    arguments = " ".join(shlex.quote(str(value))
+                         for value in (phase, token, state, result, DTB_OVERLAY_REBOOT_SECONDS, expect))
+    steps = ["cat > dtb-overlays.sh <<'TESTKIT_DTB_OVERLAYS'" + DTB_OVERLAY_SCRIPT + "TESTKIT_DTB_OVERLAYS",
+             f"sh ./dtb-overlays.sh {arguments} || true"]
+    return {"from": "inline", "name": name, "path": f"inline/{name}.yaml", "expected": [result],
+            "repository": {"metadata": {"format": "Lava-Test Test Definition 1.0", "name": name,
+                                        "description": f"dtb_overlays {phase} phase for VendorDtbOverlays "
+                                                       f"token {token}"},
+                           "run": {"steps": steps}}}
+
+
+def dtb_overlay_result_definition(item):
+    """Return the manifest entry of a dtb_overlays phase, the only inline definitions a job may hold."""
+    phase = DTB_OVERLAY_NAME.fullmatch(item.get("name", ""))
+    if not phase:
+        raise ValueError("All test definitions must use the exact PR archive")
+    entry = dict(name=item["name"], path=item["path"], params={}, expected=item["expected"],
+                 coverage="Setup", inline=True)
+    if DTB_OVERLAY_PHASES[phase.group(1)][1]:
+        # Its shell may end in the reboot it schedules, like a re-arming verify phase.
+        entry["reboot"] = dict(mode="warm", phase=phase.group(1), rearm=True)
+    return entry
+
+
+def dtb_overlay_layout(destination, definition, token, minutes, setup=(), expect=""):
+    """Run definition on a boot whose VendorDtbOverlays carries token, then restore the variable.
+
+    expect is the compatible the token's configuration adds, required by active.
+
+    Append select, a warm reboot login, active, the setup definitions, the
+    definition, a power-cycle login, restore, a warm reboot login and check.
+    Every test action before check may skip its timeout: a reset ends the
+    select and restore shells, and a hung or failing test still reaches the
+    power-cycle login and the restore. Return the inline definitions and the
+    added minutes."""
+    logins = [action["boot"] for action in destination["actions"]
+              if action.get("boot", {}).get("method") == "minimal" and action["boot"].get("auto_login")]
+    if not logins:
+        raise ValueError(f"{definition['path']}: dtb_overlays needs a template login boot")
+    try:
+        boot = reset_login(logins[-1])
+    except ValueError as error:
+        raise ValueError(f"{definition['path']}: {error}") from None
+    key = digest(dict(name=definition["name"], dtb_overlays=token))[:8]
+    phases = {phase: dtb_overlay_definition(destination, key, phase, token, expect) for phase in DTB_OVERLAY_PHASES}
+    boot_minutes = timeout_minutes(boot.get("timeout"), 15)
+
+    def login(reset):
+        destination["actions"].append({"boot": deepcopy(boot) | {"reset": reset}})
+        return boot_minutes
+
+    def test(items, duration, skip=True):
+        timeout = {"minutes": duration, "skip": True} if skip else {"minutes": duration}
+        destination["actions"].append({"test": {"timeout": timeout, "definitions": list(items)}})
+        return duration
+
+    added = test([phases["select"]], DTB_OVERLAY_MINUTES) + login(False)
+    added += test([phases["active"]], DTB_OVERLAY_MINUTES)
+    if setup:
+        added += test(setup, DTB_OVERLAY_SETUP_MINUTES)
+    added += test([definition], minutes)
+    # A power reset gives the restore a fresh shell, whatever the test left behind.
+    added += login(True) + test([phases["restore"]], DTB_OVERLAY_MINUTES) + login(False)
+    added += test([phases["check"]], DTB_OVERLAY_MINUTES, skip=False)
+    return list(phases.values()), added
 
 
 # Paths a suite's files name outside its own directory: a relative ../ chain
@@ -2543,6 +3024,9 @@ def suspend_pair_choice(pair, paths, documents, selections):
             raise ValueError(f"Selection for {suite} must be one object: the suspend pair runs both halves "
                              "in one job, list more modes under cycles")
         unknown = set(choice) - SUSPEND_SELECTION_KEYS
+        if "dtb_overlays" in unknown:
+            raise ValueError(f"Selection for {suite} cannot set dtb_overlays: the suspend pair runs on the "
+                             "board's default DTB")
         if unknown:
             raise ValueError(f"Selection for {suite} cannot set {', '.join(sorted(unknown))}: "
                              "the controller names the results of both halves of the suspend pair")
@@ -2726,13 +3210,14 @@ def suspend_pair_tests(jobs, pair, affected, documents, by_suite, selections, so
 
 def append_tests(jobs, affected, documents, by_suite, selections, config, source_url, source=None,
                  include_meta_qcom=True, excluded_definitions=(), ostree_image=False, upgrade_unavailable=None,
-                 suspend_modes=None):
+                 suspend_modes=None, target=None):
     """Append the affected suites to the board's jobs.
 
     upgrade_unavailable(path, params) names why an upgrade suite has no TO
     build on this board, empty when it has one. suspend_modes is the board
     template's SUSPEND_MODES mapping of wake source to suspend modes, None
-    when it declares none."""
+    when it declares none. target is the board, which must be one of the
+    config's dtb_overlay_targets for a dtb_overlays selection."""
     manifest = []
     selected = set()
     baseline = [(group, definition) for group, job in jobs.items() for definition in entries(job)]
@@ -2812,6 +3297,7 @@ def append_tests(jobs, affected, documents, by_suite, selections, config, source
             if reboot and ({"PHASE", "STATE_DIR"} & set(params) or choice.get("fresh_boot") is False):
                 raise ValueError(f"{path} resets the board: the controller sets PHASE and STATE_DIR "
                                  "and always runs it in an isolated job")
+            token, expect = dtb_overlay_choice(choice, path, reboot, target, config)
             if "expected" in choice and (not isinstance(choice["expected"], list) or
                                          not all(isinstance(name, str) and name for name in choice["expected"])):
                 raise ValueError("expected must be a list of result names")
@@ -2889,6 +3375,7 @@ def append_tests(jobs, affected, documents, by_suite, selections, config, source
                 if risky and not reboot and (not explicit or not fresh):
                     raise ValueError(f"{path} needs an explicit fresh_boot selection")
                 destination = jobs[group]
+                setup = []
                 if fresh:
                     unique = group + "-" + name
                     execution_group = unique
@@ -2899,7 +3386,8 @@ def append_tests(jobs, affected, documents, by_suite, selections, config, source
                     # Preserve required Weston setup on a fresh graphics boot.
                     setup = [deepcopy(item) for old_group, item in baseline if old_group == group
                              and "Weston_Runtime_Preflight" in item["path"]]
-                    if setup:
+                    if setup and not token:
+                        # With dtb_overlays it runs on the selected DTB's boot instead.
                         destination["actions"].append({"test": {"timeout": {"minutes": 10}, "definitions": setup}})
                     jobs[unique] = destination
                 if reboot:
@@ -2910,6 +3398,12 @@ def append_tests(jobs, affected, documents, by_suite, selections, config, source
                     selected_names = [item["name"] for item in phases]
                     destination["timeouts"]["job"]["minutes"] += added
                     disposition = f"added with {reboot['mode']} reboot"
+                elif token:
+                    inline, added = dtb_overlay_layout(destination, definition, token, minutes, setup, expect)
+                    selected.add(id(definition))
+                    selected.update(id(item) for item in inline + setup)
+                    destination["timeouts"]["job"]["minutes"] += added
+                    disposition = f"added with fresh boot and dtb_overlays {token}"
                 else:
                     destination["actions"].append({"test": {"timeout": {"minutes": minutes},
                                                              "definitions": [definition]}})
@@ -3258,7 +3752,7 @@ def prepare(folder):
                                  excluded_definitions=context["excluded_definitions"],
                                  ostree_image=ostree_image,
                                  upgrade_unavailable=partial(upgrade_unavailable, target, image_name),
-                                 suspend_modes=context.get("suspend_modes"))
+                                 suspend_modes=context.get("suspend_modes"), target=target)
         # One line per board, image variant and suite, prefixed like the template exclusions.
         for row in selection:
             if not row["disposition"].startswith("excluded: "):
@@ -3367,7 +3861,10 @@ def prepare(folder):
                 filename = f"jobs/{target}-{variant}-{group}.yaml"
             (folder / filename).write_text(yaml.safe_dump(job, sort_keys=False), encoding="utf-8")
             result_definitions = []
-            for item in definitions:
+            for item in entries(job, inline=True):
+                if item.get("from") == "inline":
+                    result_definitions.append(dtb_overlay_result_definition(item))
+                    continue
                 coverage = "Baseline" if include_meta_qcom and id(item) in baseline_ids else "Setup"
                 if (group, item["name"]) in pr_definitions:
                     coverage = "PR change" if id(item) in baseline_ids else "PR addition"

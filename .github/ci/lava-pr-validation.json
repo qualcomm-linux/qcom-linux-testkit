@@ -78,5 +78,6 @@
     {"pre": "Runner/suites/Kernel/Baseport/Pre_Suspend_Check", "resume": "Runner/suites/Kernel/Baseport/Resume_Check",
      "group": "pre-merge-basic", "cycles": [{"mode": "default", "wake": "rtc"}], "rtc_wake_seconds": 30, "minutes": 5}
   ],
+  "dtb_overlay_targets": {"iq-9075-evk": {"staging": "qcom,tgu"}},
   "selections": {}
 }
