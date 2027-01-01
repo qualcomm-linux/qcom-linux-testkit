@@ -156,6 +156,8 @@ esac
 if ! CHECK_DEPS_NO_EXIT=1 check_dependencies awk od cat readlink wc sort; then
     test_result_finish SKIP "Image-provided utilities for remote ETM validation are unavailable (awk od cat readlink wc sort)"
 fi
+# Seed the wall clock before the first evidence and log line.
+cre_clock_prepare
 OUT_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") ||
     test_result_finish FAIL "Cannot create evidence under CWD=$PWD"
 log_info "Evidence: $OUT_DIR"
@@ -191,10 +193,6 @@ log_info "[env] test $TESTNAME, build requirement: debug (CoreSight remote ETM d
 coresight_log_environment
 LOG_MARK=$(kernel_log_mark || printf '0\n')
 cre_select "$OUT_DIR" "$DSP_FILTER"
-# The latencies are wall-clock readings checked against /proc/uptime: seed a
-# sane clock and let NTP settle once so a step does not void the samples.
-ensure_reasonable_clock || log_warn "The system clock could not be seeded, a later NTP step can void latency samples"
-wait_for_time_sync || log_warn "The clock is not synchronized yet, a sample whose writes span a clock step is discarded and retaken"
 
 KPI="$OUT_DIR/kpi.tsv"
 printf 'metric\tunit\tsamples\tmedian\tmin\tmax\n' >"$KPI"
