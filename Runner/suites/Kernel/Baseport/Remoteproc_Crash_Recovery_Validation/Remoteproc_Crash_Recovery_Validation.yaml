@@ -1,0 +1,23 @@
+metadata:
+  name: Remoteproc_Crash_Recovery_Validation
+  format: Lava-Test Test Definition 1.0
+  description: Inject one synthetic watchdog crash in each selected runtime DSP and verify automatic recovery with RPMsg and driver restoration. Destructive, run on an isolated board booted fresh.
+  os:
+  - linux
+  scope:
+  - functional
+  level: functional
+  area: Kernel/Baseport
+params:
+  TIMEOUT: "30"
+  EXERCISE: "1"
+  SUBSYSTEM: "dsp"
+  ROUNDS: "1"
+  PROCESSORS: null
+  STABLE_SECONDS: null
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Remoteproc_Crash_Recovery_Validation
+    - ./run.sh --timeout "$TIMEOUT" --exercise "$EXERCISE" --subsystem "$SUBSYSTEM" --rounds "$ROUNDS" ${PROCESSORS:+--processors "${PROCESSORS}"} ${STABLE_SECONDS:+--stable-seconds "${STABLE_SECONDS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Remoteproc_Crash_Recovery_Validation.res
