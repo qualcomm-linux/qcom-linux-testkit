@@ -19363,6 +19363,108 @@ elf_max_load_align() {
     '
 }
 
+# shell_quote_args <arg>...
+# Print the arguments as one command line that a POSIX shell parses back into
+# the same words: an argument with a character outside [A-Za-z0-9_./:=,+%@#-],
+# or starting with # or ~, is single-quoted (an embedded ' becomes '\''), an empty one is ''. Used to
+# print a launched command so it can be copied and rerun by hand.
+shell_quote_args() {
+    sqa_out=""
+    for sqa_arg in "$@"; do
+        case "$sqa_arg" in
+            "") sqa_q="''" ;;
+            \#*|~*|*[!A-Za-z0-9_./:=,+%@#-]*)
+                sqa_q="'$(printf '%s' "$sqa_arg" | sed "s/'/'\\\\''/g")'"
+                ;;
+            *) sqa_q=$sqa_arg ;;
+        esac
+        sqa_out="${sqa_out:+$sqa_out }$sqa_q"
+    done
+    printf '%s\n' "$sqa_out"
+}
+
+# elf_interpreter <path>
+# Print the program interpreter (PT_INTERP, for example
+# /lib/ld-linux-aarch64.so.1) of a little-endian ELF file. Prints nothing for
+# a static executable. Returns 1 when the file is not a readable
+# little-endian ELF file or its program headers or interpreter string lie
+# beyond the first 64 KiB.
+# shellcheck disable=SC2317
+elf_interpreter() {
+    od -An -v -tu1 -N 65536 "$1" 2>/dev/null | awk '
+        function num(off, len,    r, i) {
+            r = 0
+            for (i = len - 1; i >= 0; i--) {
+                r = r * 256 + b[off + i]
+            }
+            return r
+        }
+        { for (i = 1; i <= NF; i++) b[n++] = $i }
+        END {
+            if (n < 52 || b[0] != 127 || b[1] != 69 || b[2] != 76 || b[3] != 70 || b[5] != 1) {
+                exit 1
+            }
+            if (b[4] == 2) {
+                phoff = num(32, 8); entsz = num(54, 2); phnum = num(56, 2)
+                ooff = 8; olen = 8; soff = 32
+            } else if (b[4] == 1) {
+                phoff = num(28, 4); entsz = num(42, 2); phnum = num(44, 2)
+                ooff = 4; olen = 4; soff = 16
+            } else {
+                exit 1
+            }
+            if (entsz < soff + olen || phoff + phnum * entsz > n) {
+                exit 1
+            }
+            for (i = 0; i < phnum; i++) {
+                base = phoff + i * entsz
+                if (num(base, 4) != 3) {
+                    continue
+                }
+                off = num(base + ooff, olen)
+                len = num(base + soff, olen)
+                if (len < 2 || off + len > n) {
+                    exit 1
+                }
+                s = ""
+                for (j = off; j < off + len && b[j] != 0; j++) {
+                    s = s sprintf("%c", b[j])
+                }
+                print s
+                exit 0
+            }
+        }
+    '
+}
+
+# elf_runtime_libs <path>
+# Print, one per line, the files a dynamically linked ELF executable needs to
+# start: its program interpreter, then every shared library the loader
+# resolves for it, listed with ldd or, on images without ldd, with the
+# interpreter's own --list mode (what ldd runs). Prints nothing for a static
+# executable. Returns 1 when the file is not a little-endian ELF file, when
+# neither listing works, or when a library is not found (the listing is then
+# printed on stderr).
+# shellcheck disable=SC2317
+elf_runtime_libs() {
+    erl_interp=$(elf_interpreter "$1") || return 1
+    [ -n "$erl_interp" ] || return 0
+    if command -v ldd >/dev/null 2>&1 && erl_list=$(ldd "$1" 2>&1); then
+        :
+    elif [ -x "$erl_interp" ] && erl_list=$("$erl_interp" --list "$1" 2>&1); then
+        :
+    else
+        printf 'cannot list the shared libraries of %s: no ldd, and %s --list failed\n' "$1" "$erl_interp" >&2
+        return 1
+    fi
+    if printf '%s\n' "$erl_list" | grep -q 'not found'; then
+        printf '%s\n' "$erl_list" >&2
+        return 1
+    fi
+    printf '%s\n' "$erl_interp"
+    printf '%s\n' "$erl_list" | grep -o '/[^ ]*' | grep -vxF "$erl_interp" || true
+}
+
 # aslr_sample_layouts <program> <prefix> <count> [wrapper...]
 # Execute <program> /proc/self/stat /proc/self/maps <count> times, optionally
 # through a wrapper command such as "setarch aarch64 -R" or "taskset -c 2",
