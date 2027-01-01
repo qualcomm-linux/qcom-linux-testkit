@@ -2224,18 +2224,21 @@ get_clock_ns() {
     printf '%s\n' "$gcn_value"
 }
 
-# clock_ns_interval <start-ns> <end-ns> <start-uptime> <end-uptime>
+# clock_ns_interval <start-ns> <end-ns> <start-uptime> <end-uptime> [tolerance-ns]
 # Print the nanoseconds between two get_clock_ns readings, given the
 # /proc/uptime seconds read next to each of them. Return 1 when the two
-# intervals differ by more than 0.5 s, for example after an NTP step of the
-# wall clock, so a short measurement is discarded instead of reported skewed.
+# intervals differ by more than the tolerance (default 0.5 s), for example
+# after an NTP step of the wall clock, so a short measurement is discarded
+# instead of reported skewed. A caller timing intervals far below 0.5 s passes
+# a tolerance sized to them (/proc/uptime has 10 ms steps).
 clock_ns_interval() {
-    awk -v s="$1" -v e="$2" -v us="$3" -v ue="$4" 'BEGIN {
+    awk -v s="$1" -v e="$2" -v us="$3" -v ue="$4" -v tol="${5:-500000000}" 'BEGIN {
         if (s !~ /^[0-9]+$/ || e !~ /^[0-9]+$/) exit 1
         if (us !~ /^[0-9]+(\.[0-9]+)?$/ || ue !~ /^[0-9]+(\.[0-9]+)?$/) exit 1
+        if (tol !~ /^[0-9]+$/) exit 1
         d = e - s
         u = (ue - us) * 1000000000
-        if (d < 0 || d - u > 500000000 || u - d > 500000000) exit 1
+        if (d < 0 || d - u > tol || u - d > tol) exit 1
         printf "%.0f\n", d
     }'
 }
