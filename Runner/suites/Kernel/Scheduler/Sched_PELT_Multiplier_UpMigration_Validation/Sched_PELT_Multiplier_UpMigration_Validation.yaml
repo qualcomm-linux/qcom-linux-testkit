@@ -1,0 +1,34 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: sched-pelt-multiplier-upmigration-validation
+    description: "Functional comparison of the up-migration latency of a CPU-bound task that starts on a smallest-capacity CPU and is then allowed on every CPU, at sched_pelt_multiplier 1 versus 4; FAIL when the higher multiplier does not shorten it. SKIP when neither the sysctl nor the kernel.sched_pelt_multiplier boot parameter exists, when the multiplier is a read-only boot parameter, or when all CPUs have the same capacity. Default (base) build."
+    os:
+        - linux
+    scope:
+        - functional
+    level: functional
+    area: Kernel/Scheduler
+    requirements:
+        - PR54687
+
+params:
+    LOW: "1"
+    HIGH: "4"
+    SAMPLES: "5"
+    TIMEOUT_MS: "3000"
+    MIN_SPEEDUP: "1.0"
+    CPU: "auto"
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Scheduler/Sched_PELT_Multiplier_UpMigration_Validation
+        - OPTS=""
+        - OPTS="$OPTS --low \"${LOW}\""
+        - OPTS="$OPTS --high \"${HIGH}\""
+        - OPTS="$OPTS --samples \"${SAMPLES}\""
+        - OPTS="$OPTS --timeout-ms \"${TIMEOUT_MS}\""
+        - OPTS="$OPTS --min-speedup \"${MIN_SPEEDUP}\""
+        - OPTS="$OPTS --cpu \"${CPU}\""
+        - eval "./run.sh $OPTS" || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Sched_PELT_Multiplier_UpMigration_Validation.res || true
