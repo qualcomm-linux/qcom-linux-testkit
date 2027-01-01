@@ -11579,42 +11579,65 @@ remoteproc_name_selected() {
 # Returns 0 when recovered, 1 when not recovered within the timeout, 2 when
 # the crash control is unavailable and 3 for invalid input, a failed crash
 # write or an unreadable kernel log, so that recovery cannot be attributed.
-# shellcheck disable=SC2034 # REMOTEPROC_RECOVERY_SECONDS is read by callers.
+# Sets REMOTEPROC_RECOVERY_REASON to the deciding step: recovered, timeout,
+# no-crash-control, invalid-timeout, name-unreadable, kernel-log-mark,
+# crash-write or kernel-log-read. Prints its required lines before the
+# injection and, with log_info, the matched lines, state and elapsed time when
+# it returns 0 or 1, kept in REMOTEPROC_RECOVERY_SUMMARY. Call it directly,
+# not in a command substitution.
+# shellcheck disable=SC2034 # REMOTEPROC_RECOVERY_SECONDS/_REASON/_SUMMARY are read by callers.
 remoteproc_crash_recover() {
     rcr_path=$1
     rcr_timeout=$2
     rcr_log=$3
     REMOTEPROC_RECOVERY_SECONDS=-
+    REMOTEPROC_RECOVERY_SUMMARY=""
+    REMOTEPROC_RECOVERY_REASON="invalid-timeout"
     case "$rcr_timeout" in
         ''|*[!0-9]*|0*) return 3 ;;
     esac
     rcr_name=""
     [ -r "$rcr_path/name" ] && IFS= read -r rcr_name <"$rcr_path/name"
+    REMOTEPROC_RECOVERY_REASON="name-unreadable"
     [ -n "$rcr_name" ] || return 3
+    REMOTEPROC_RECOVERY_REASON="kernel-log-mark"
     rcr_mark=$(kernel_log_mark) || return 3
+    log_info "[REMOTEPROC-RECOVERY] instance=${rcr_path##*/} name=$rcr_name timeout=${rcr_timeout}s requires: ' ${rcr_path##*/}: handling crash #N in $rcr_name', then ' ${rcr_path##*/}: remote processor $rcr_name is now up', then sysfs state=running (kernel log from mark $rcr_mark)"
     rcr_begin=$(get_monotonic_seconds)
     remoteproc_inject_crash "$rcr_path" 1
     rcr_rc=$?
     case "$rcr_rc" in
         0) ;;
-        2) return 2 ;;
-        *) return 3 ;;
+        2) REMOTEPROC_RECOVERY_REASON="no-crash-control"; return 2 ;;
+        *) REMOTEPROC_RECOVERY_REASON="crash-write"; return 3 ;;
     esac
     while :; do
+        REMOTEPROC_RECOVERY_REASON="kernel-log-read"
         kernel_log_since "$rcr_mark" "$rcr_log" || return 3
         rcr_elapsed=$(($(get_monotonic_seconds) - rcr_begin))
-        # remoteproc_core.c logs both lines against the rproc device.
-        if [ "$(get_remoteproc_state "$rcr_path")" = running ] &&
-           awk -v inst=" ${rcr_path##*/}: " -v name="$rcr_name" '
+        rcr_state=$(get_remoteproc_state "$rcr_path")
+        # remoteproc_core.c logs both lines against the rproc device: line 1
+        # is the first crash handling line, line 2 the first "is now up" after it.
+        rcr_found=$(awk -v inst=" ${rcr_path##*/}: " -v name="$rcr_name" '
                { sub(/\r$/, "") }
-               index($0, inst "handling crash #") && substr($0, length($0) - length(name) - 3) == " in " name { crashed = 1 }
-               crashed && index($0, inst "remote processor " name " is now up") { up = 1 }
-               END { exit !up }
-           ' "$rcr_log"; then
+               !handled && index($0, inst "handling crash #") && substr($0, length($0) - length(name) - 3) == " in " name { handled = $0; next }
+               handled && !up && index($0, inst "remote processor " name " is now up") { up = $0 }
+               END { printf "%s\n%s\n", handled, up }
+           ' "$rcr_log")
+        rcr_handled=$(printf '%s\n' "$rcr_found" | sed -n '1{s/<LAVA_/< LAVA_/g;p;}' | cut -c1-200)
+        rcr_up=$(printf '%s\n' "$rcr_found" | sed -n '2{s/<LAVA_/< LAVA_/g;p;}' | cut -c1-200)
+        REMOTEPROC_RECOVERY_SUMMARY="instance=${rcr_path##*/} name=$rcr_name handled='${rcr_handled:-missing}' up='${rcr_up:-missing}' state=$rcr_state elapsed=${rcr_elapsed}s"
+        if [ "$rcr_state" = running ] && [ -n "$rcr_up" ]; then
             REMOTEPROC_RECOVERY_SECONDS=$rcr_elapsed
+            REMOTEPROC_RECOVERY_REASON="recovered"
+            log_info "[REMOTEPROC-RECOVERY] recovered: $REMOTEPROC_RECOVERY_SUMMARY"
             return 0
         fi
-        [ "$rcr_elapsed" -lt "$rcr_timeout" ] || return 1
+        REMOTEPROC_RECOVERY_REASON="timeout"
+        if [ "$rcr_elapsed" -ge "$rcr_timeout" ]; then
+            log_info "[REMOTEPROC-RECOVERY] not recovered within ${rcr_timeout}s: $REMOTEPROC_RECOVERY_SUMMARY"
+            return 1
+        fi
         sleep 1
     done
 }
@@ -21800,6 +21823,81 @@ kernel_log_window_report() {
     echo "[$klwr_tag-SCAN] summary: collected=$((klwr_f + klwr_o + klwr_b)) counted=$klwr_f other=$klwr_o benign=$klwr_b artifacts=$klwr_dir${KERNEL_SCAN_FIRST:+ first counted: $KERNEL_SCAN_FIRST}"
     [ "$KERNEL_SCAN_COUNTED" -gt 0 ] && return 0
     return 1
+}
+
+# kernel_log_window_error_scan <label> <mark> <output-file> <fault-module-regex> [error-regex] [benign-regex] [end-mark]
+# Annotated form of kernel_log_window_faults. Save the kernel log from the
+# kernel_log_mark <mark> up to the optional later [end-mark] (kernel_log_since)
+# to <output-file>. Count the lines matching [error-regex] (extended,
+# case-sensitive) that [benign-regex] does not drop, and the fault blocks
+# kernel_log_filter_faults attributes to <fault-module-regex>. Write the
+# counted lines and blocks to <output-file>.faults, the dropped lines to
+# <output-file>.benign.
+# Console (log_info, never call it in a command substitution): the window and
+# its parameters, each benign line with the rule that dropped it, each counted
+# line with the pattern it matched, each fault-block line, and
+# "[<label>] summary: collected=N benign=B counted=C faults=F". Each class is
+# bounded by KERNEL_LOG_SCAN_PRINT_MAX (default 50, 0 = no bound).
+# Sets KERNEL_LOG_WINDOW_FIRST (the first counted line, else the first fault
+# line, "<LAVA_" escaped, at most 300 characters) and KERNEL_LOG_WINDOW_COUNT
+# (counted lines plus fault blocks).
+# Returns 0 when anything was counted, 1 for a clean window and 2 when the
+# kernel log cannot be read, so a clean window cannot be claimed.
+kernel_log_window_error_scan() {
+    KERNEL_LOG_WINDOW_FIRST=""
+    KERNEL_LOG_WINDOW_COUNT=0
+    klws_max="${KERNEL_LOG_SCAN_PRINT_MAX:-50}"
+    klws_out="$3"
+    if ! kernel_log_since "$2" "$klws_out" "" "${7:-}" 2>/dev/null; then
+        log_info "[$1] kernel log unreadable: source=dmesg mark=$2, no clean window can be claimed"
+        return 2
+    fi
+    klws_read=$(awk 'END { print NR }' "$klws_out" 2>/dev/null)
+    log_info "[$1] source=dmesg mark='$2' end='${7:-now}' window=$KERNEL_LOG_SINCE_STATUS lines_read=${klws_read:-0} log=$klws_out print_max=$klws_max per class"
+    log_info "[$1] fault_regex='$4' (fault blocks: kernel_log_filter_faults, the module in a header or stack symbol)"
+    log_info "[$1] fault_header_regex='$KERNEL_FAULT_HEADER_ERE'"
+    log_info "[$1] error_regex='${5:-none}' (extended, case-sensitive)"
+    log_info "[$1] benign_regex='${6:-none}' (an error line matching it is dropped)"
+    : >"$klws_out.faults" 2>/dev/null || return 2
+    : >"$klws_out.benign" 2>/dev/null || return 2
+    if [ -n "${5:-}" ]; then
+        if [ -n "${6:-}" ]; then
+            grep -E -- "$5" "$klws_out" 2>/dev/null | grep -vE -- "$6" >"$klws_out.faults"
+            grep -E -- "$5" "$klws_out" 2>/dev/null | grep -E -- "$6" >"$klws_out.benign"
+        else
+            grep -E -- "$5" "$klws_out" >"$klws_out.faults" 2>/dev/null
+        fi
+    fi
+    klws_counted=$(awk 'END { print NR }' "$klws_out.faults" 2>/dev/null)
+    klws_benign=$(awk 'END { print NR }' "$klws_out.benign" 2>/dev/null)
+    : >"$klws_out.heads" 2>/dev/null || return 2
+    kernel_log_filter_faults "$klws_out" "$4" "" "" "" "$klws_out.heads" >>"$klws_out.faults" 2>/dev/null ||
+        return 2
+    klws_total=$(awk 'END { print NR }' "$klws_out.faults" 2>/dev/null)
+    klws_fault_lines=$(( ${klws_total:-0} - ${klws_counted:-0} ))
+    klws_blocks=$(awk 'END { print NR }' "$klws_out.heads" 2>/dev/null)
+    if [ "$klws_fault_lines" -gt 0 ]; then
+        case "$klws_blocks" in ''|*[!0-9]*|0) klws_blocks=1 ;; esac
+    else
+        klws_blocks=0
+    fi
+    KERNEL_LOG_WINDOW_COUNT=$(( ${klws_counted:-0} + klws_blocks ))
+    KERNEL_LOG_WINDOW_FIRST=$(sed -n '1{s/<LAVA_/< LAVA_/g;p;q;}' "$klws_out.faults" 2>/dev/null | cut -c1-300)
+    [ "${klws_benign:-0}" -eq 0 ] ||
+        kernel_log_scan_annotate "$1-BENIGN" rule "$klws_out.benign" "$klws_max" "$6"
+    [ "${klws_counted:-0}" -eq 0 ] ||
+        kernel_log_scan_annotate "$1-ERROR" pattern "$klws_out.faults" "$klws_max" "$5" 1 "$klws_counted"
+    if [ "$klws_fault_lines" -gt 0 ]; then
+        klws_headers=${KERNEL_FAULT_HEADER_ERE#\(}
+        klws_headers=${klws_headers%\)}
+        kernel_log_scan_annotate "$1-FAULT" 'header?' "$klws_out.faults" "$klws_max" "$klws_headers" \
+            "$(( ${klws_counted:-0} + 1 ))"
+    fi
+    klws_verdict=clean
+    [ "$KERNEL_LOG_WINDOW_COUNT" -eq 0 ] || klws_verdict=counted
+    log_info "[$1] summary: collected=$(( ${klws_counted:-0} + ${klws_benign:-0} )) benign=${klws_benign:-0} counted=${klws_counted:-0} faults=$klws_blocks (fault_lines=$klws_fault_lines) verdict=$klws_verdict"
+    [ -z "$KERNEL_LOG_WINDOW_FIRST" ] || log_info "[$1] first counted: $KERNEL_LOG_WINDOW_FIRST"
+    [ "$KERNEL_LOG_WINDOW_COUNT" -gt 0 ]
 }
 
 # kernel_log_unseen_errors <log-file> <error-regex> <baseline-log> <output-file>
