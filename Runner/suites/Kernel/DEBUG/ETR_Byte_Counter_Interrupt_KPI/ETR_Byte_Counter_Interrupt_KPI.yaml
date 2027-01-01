@@ -1,0 +1,30 @@
+metadata:
+  name: ETR_Byte_Counter_Interrupt_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build KPI of the CTCU byte counter of a TMC-ETR: CTCU interrupt rate (per second), byte-cntr read throughput (kB/s) and bytes per interrupt for a fixed busy workload on one CPU trace source and a fixed ETR buffer, warm-up samples dropped, each sample verified against the programmed block size, median, minimum and maximum reported with optional goals. Needs the posted byte-cntr series (FROMLIST). Debug build only."
+  os:
+    - linux
+  scope:
+    - performance
+  level: kpi
+  area: Kernel/DEBUG
+  requirements:
+    - PR45507
+
+params:
+  SAMPLES: "5"  # measured samples
+  WARMUP: "1"  # warm-up samples
+  DURATION: "8"  # traced seconds per sample
+  BUFFER_SIZE: "0x1000000"  # ETR buffer size in bytes, a chosen test value (>= 1 MiB byte-cntr minimum), not target-dependent
+  MIN_IRQ_RATE: "0"  # optional goal, median interrupts/s, 0 none; not target-dependent
+  MIN_KBPS: "0"  # optional goal, median byte-cntr read throughput in kB/s (streamed bytes over the reader time), 0 none; not target-dependent
+  TOLERANCE_PCT: "30"  # accepted interrupt-count deviation per sample, percent
+  ABS_TOLERANCE: "2"  # accepted interrupt-count deviation per sample
+  ETR: null  # ETR device name
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/ETR_Byte_Counter_Interrupt_KPI
+    - ./run.sh ${SAMPLES:+--samples "${SAMPLES}"} ${WARMUP:+--warmup "${WARMUP}"} ${DURATION:+--duration "${DURATION}"} ${BUFFER_SIZE:+--buffer-size "${BUFFER_SIZE}"} ${MIN_IRQ_RATE:+--min-irq-rate "${MIN_IRQ_RATE}"} ${MIN_KBPS:+--min-throughput-kbps "${MIN_KBPS}"} ${TOLERANCE_PCT:+--tolerance-pct "${TOLERANCE_PCT}"} ${ABS_TOLERANCE:+--abs-tolerance "${ABS_TOLERANCE}"} ${ETR:+--etr "${ETR}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ETR_Byte_Counter_Interrupt_KPI.res || true
