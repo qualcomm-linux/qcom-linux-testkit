@@ -19,8 +19,15 @@
                                    prints first_flip_frame and the table
   nv12-crop IN OUT W H FRAMES      crop a decoder dump stored at an aligned size (16..128)
                                    to W x H NV12; prints decoded_dims, exit 1 if no layout fits
+  sessions NODE avc|hevc W H MAX   hold up to MAX encoder sessions of W x H on NODE at once,
+                                   each opened, formatted (S_FMT on both queues), given
+                                   buffers (REQBUFS) and started (STREAMON on both queues),
+                                   until the driver refuses one for load (ENOMEM/ENOSPC at
+                                   REQBUFS/STREAMON); prints "SESSCAP status=refused|all|
+                                   error accepted=N [stage=S errno=E]", error for any other
+                                   errno or a refused open
 """
-import fcntl, glob, math, os, struct, sys
+import errno, fcntl, glob, math, os, struct, sys
 
 BITRATE = 0x00990900 + 207
 QC_FMT = "=II32siiiiI2I"
@@ -480,6 +487,76 @@ def cmd_nv12_crop(args):
     return 0
 
 
+CAP_MP, OUT_MP, MEM_MMAP = 9, 10, 1
+FMT_SIZE, REQ_SIZE = 208, 20
+VIDIOC_S_FMT = (3 << 30) | (FMT_SIZE << 16) | (ord("V") << 8) | 5
+VIDIOC_REQBUFS = (3 << 30) | (REQ_SIZE << 16) | (ord("V") << 8) | 8
+VIDIOC_STREAMON = (1 << 30) | (4 << 16) | (ord("V") << 8) | 18
+CODED = {"avc": b"H264", "hevc": b"HEVC"}
+# A configured session the driver refuses for load: ENOMEM or ENOSPC from
+# REQBUFS or STREAMON (the in-kernel iris driver sums the core load in
+# queue_setup and again at STREAMON and returns ENOMEM over it). Opens are not
+# a load refusal here: the probe stops at the instance capacity found by the
+# open-only probe, so a refused open is below it. Any other errno (EINVAL from
+# a failed firmware session open, ETIMEDOUT, EIO, EBUSY of an errored
+# instance) is a failure, not the capacity.
+LOAD_REFUSAL = (errno.ENOMEM, errno.ENOSPC)
+LOAD_STAGES = ("REQBUFS", "STREAMON")
+
+
+def fmt_mp(qtype, fourcc, w, h, sizeimage=0):
+    b = bytearray(FMT_SIZE)
+    struct.pack_into("=I", b, 0, qtype)
+    struct.pack_into("=III", b, 8, w, h, struct.unpack("<I", fourcc)[0])
+    if sizeimage:
+        struct.pack_into("=I", b, 28, sizeimage)
+        b[188] = 1
+    return b
+
+
+def encoder_session(node, codec, w, h):
+    """Open one encoder session configured like the encode: S_FMT on both
+    queues, two MMAP buffers each, STREAMON on both. Returns (fd, None) or
+    (None, (stage, errno)); the fd is closed on a refusal."""
+    try:
+        fd = os.open(node, os.O_RDWR | os.O_NONBLOCK)
+    except OSError as e:
+        return None, ("open", e.errno)
+    steps = [("S_FMT", VIDIOC_S_FMT, fmt_mp(CAP_MP, CODED[codec], w, h, w * h * 3 // 2)),
+             ("S_FMT", VIDIOC_S_FMT, fmt_mp(OUT_MP, b"NV12", w, h)),
+             ("REQBUFS", VIDIOC_REQBUFS, bytearray(struct.pack("=IIII4x", 2, OUT_MP, MEM_MMAP, 0))),
+             ("REQBUFS", VIDIOC_REQBUFS, bytearray(struct.pack("=IIII4x", 2, CAP_MP, MEM_MMAP, 0))),
+             ("STREAMON", VIDIOC_STREAMON, bytearray(struct.pack("=I", OUT_MP))),
+             ("STREAMON", VIDIOC_STREAMON, bytearray(struct.pack("=I", CAP_MP)))]
+    for stage, req, buf in steps:
+        try:
+            fcntl.ioctl(fd, req, buf)
+        except OSError as e:
+            os.close(fd)
+            return None, (stage, e.errno)
+    return fd, None
+
+
+def cmd_sessions(args):
+    node, codec, w, h, most = args[0], args[1], int(args[2]), int(args[3]), int(args[4])
+    held, refusal = [], None
+    while len(held) < most:
+        fd, refusal = encoder_session(node, codec, w, h)
+        if fd is None:
+            break
+        held.append(fd)
+    for fd in held:
+        os.close(fd)
+    if refusal is None:
+        print("SESSCAP status=all accepted=%d max=%d node=%s size=%dx%d codec=%s" % (len(held), most, node, w, h, codec))
+        return 0
+    name = errno.errorcode.get(refusal[1], str(refusal[1]))
+    status = "refused" if refusal[0] in LOAD_STAGES and refusal[1] in LOAD_REFUSAL else "error"
+    print("SESSCAP status=%s accepted=%d max=%d node=%s size=%dx%d codec=%s stage=%s errno=%s" % (
+        status, len(held), most, node, w, h, codec, refusal[0], name))
+    return 0 if status == "refused" else 1
+
+
 def cmd_selftest(args):
     print("queryctrl_size=%d request=0x%08x" % (QC_SIZE, VIDIOC_QUERYCTRL))
     rows = [bytes([1, 2, 3]), bytes([4, 5, 6])]
@@ -491,7 +568,8 @@ def cmd_selftest(args):
 
 def main(argv):
     cmds = {"selftest": cmd_selftest, "ctrl-nodes": cmd_ctrl_nodes, "yuv": cmd_yuv, "sps": cmd_sps,
-            "psnr-xform": cmd_psnr_xform, "flipmatch": cmd_flipmatch, "nv12-crop": cmd_nv12_crop}
+            "psnr-xform": cmd_psnr_xform, "flipmatch": cmd_flipmatch, "nv12-crop": cmd_nv12_crop,
+            "sessions": cmd_sessions}
     if len(argv) < 2 or argv[1] in ("-h", "--help"):
         print(__doc__)
         return 0 if len(argv) >= 2 else 2

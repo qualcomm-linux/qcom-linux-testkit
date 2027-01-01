@@ -3191,3 +3191,77 @@ video_stage_control_override() {
     printf '%s\n' "$vsc_tmp"
     return 0
 }
+
+# video_m2m_open_cap <node> <log>
+# Detect the instance capacity of the V4L2 codec driver behind <node>: open the
+# node (O_RDWR | O_NONBLOCK, no format, no buffers) again and again while the
+# earlier opens stay held, until the driver refuses one or a generic safety
+# bound is reached, then close them all. The in-kernel iris driver refuses an
+# open beyond max_session_count times the core count, venus beyond the session
+# count its firmware reports; downstream drivers do the same with their own
+# limit. Sets:
+#   VIDEO_OPEN_CAP         accepted opens (the detected instance capacity)
+#   VIDEO_OPEN_CAP_ERRNO   errno name of the refused open, empty when none was
+#   VIDEO_OPEN_CAP_SOURCE  where the value comes from, for the console
+# The safety bound (64, lowered to the open-file limit minus 32) only keeps a
+# driver without an instance limit from exhausting descriptors; it is not a
+# codec or SoC value and is logged as such. Prints the probe line and returns
+# 0 when the probe ran and accepted at least one open, 1 otherwise. Run it
+# while no other client holds the codec.
+# shellcheck disable=SC2034  # VIDEO_OPEN_CAP_* are read by the calling suite
+video_m2m_open_cap() {
+    vmoc_node=$1
+    vmoc_log=$2
+    VIDEO_OPEN_CAP=0
+    VIDEO_OPEN_CAP_ERRNO=""
+    VIDEO_OPEN_CAP_SOURCE=""
+    vmoc_bound=64
+    vmoc_nofile=$(awk '/^Max open files/ { print $4 }' /proc/self/limits 2>/dev/null) || vmoc_nofile=""
+    case "$vmoc_nofile" in
+        ''|*[!0-9]*) ;;
+        *) [ $((vmoc_nofile - 32)) -lt "$vmoc_bound" ] && vmoc_bound=$((vmoc_nofile - 32)) ;;
+    esac
+    [ "$vmoc_bound" -ge 1 ] || vmoc_bound=1
+    if ! command -v python3 >/dev/null 2>&1; then
+        VIDEO_OPEN_CAP_SOURCE="not detected, python3 is unavailable"
+        return 1
+    fi
+    python3 - "$vmoc_node" "$vmoc_bound" >"$vmoc_log" 2>&1 <<'PYEOF'
+import errno
+import os
+import sys
+
+node, bound = sys.argv[1], int(sys.argv[2])
+held, refused = [], None
+while len(held) < bound:
+    try:
+        held.append(os.open(node, os.O_RDWR | os.O_NONBLOCK))
+    except OSError as exc:
+        refused = errno.errorcode.get(exc.errno, str(exc.errno))
+        break
+for fd in held:
+    os.close(fd)
+if refused:
+    print("OPENCAP status=refused accepted=%d node=%s errno=%s bound=%d" % (len(held), node, refused, bound))
+else:
+    print("OPENCAP status=no_limit accepted=%d node=%s bound=%d" % (len(held), node, bound))
+PYEOF
+    vmoc_line=$(grep '^OPENCAP ' "$vmoc_log" 2>/dev/null | tail -n 1)
+    log_info "[config] open-only probe of $vmoc_node: ${vmoc_line:-no OPENCAP line, see $vmoc_log} (safety bound $vmoc_bound: 64 or the open-file limit ${vmoc_nofile:-unknown} minus 32, not a codec or SoC value)"
+    VIDEO_OPEN_CAP=$(printf '%s\n' "$vmoc_line" | sed -n 's/.* accepted=\([0-9]*\).*/\1/p')
+    VIDEO_OPEN_CAP=${VIDEO_OPEN_CAP:-0}
+    VIDEO_OPEN_CAP_ERRNO=$(printf '%s\n' "$vmoc_line" | sed -n 's/.* errno=\([^ ]*\).*/\1/p')
+    case "$vmoc_line" in
+        "OPENCAP status=refused "*)
+            VIDEO_OPEN_CAP_SOURCE="detected, open $((VIDEO_OPEN_CAP + 1)) of $vmoc_node refused with $VIDEO_OPEN_CAP_ERRNO"
+            ;;
+        "OPENCAP status=no_limit "*)
+            VIDEO_OPEN_CAP_SOURCE="safety bound, the driver refused no open of $vmoc_node up to $vmoc_bound"
+            ;;
+        *)
+            VIDEO_OPEN_CAP_SOURCE="not detected, the open-only probe printed no result"
+            return 1
+            ;;
+    esac
+    [ "$VIDEO_OPEN_CAP" -ge 1 ]
+}

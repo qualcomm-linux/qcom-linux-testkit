@@ -227,7 +227,73 @@ vrf_uptime_cs() {
     awk '{ printf "%d\n", $1 * 100 }' /proc/uptime
 }
 
-# vrf_case <tag> <codec> <profile> <w> <h> <frames> <rot> <hflip> <vflip> <check-pixels 0|1>
+# vrf_pixels <tag> <codec> <w> <h> <frames> <rot> <hflip> <vflip> <encode-cs>
+# Decode <tag>'s stream and compare its luma with the input transformed on the
+# host. Sets VRF_PX_PSNR and VRF_PX_DIR and returns 0 when the PSNR goal is met;
+# writes a FAIL verdict and returns 1 otherwise.
+vrf_pixels() {
+    vp_tag=$1 vp_codec=$2 vp_w=$3 vp_h=$4 vp_n=$5 vp_rot=$6 vp_hf=$7 vp_vf=$8 vp_cs=$9
+    VRF_PX_PSNR=""
+    VRF_PX_DIR=""
+    vp_ew=$vp_w
+    vp_eh=$vp_h
+    if [ "$vp_rot" -eq 90 ] || [ "$vp_rot" -eq 270 ]; then
+        vp_ew=$vp_h
+        vp_eh=$vp_w
+    fi
+    if ! vp_in=$(vrf_input "$vp_w" "$vp_h" "$vp_n"); then
+        vrf_verdict "$vp_tag" FAIL "cannot generate the ${vp_w}x${vp_h} input for the pixel check" "$vp_cs"
+        return 1
+    fi
+    vp_dec="$OUT_DIR/$vp_tag.nv12"
+    if ! vrf_decode "$vp_codec" "$OUT_DIR/$vp_tag.bit" "$vp_ew" "$vp_eh" "$vp_n" "$vp_dec"; then
+        log_file_tail_with_label "DECODE-$vp_tag" "$vp_dec.decode.log" 30
+        vrf_verdict "$vp_tag" FAIL "$VRF_DECODER could not decode the ${vp_ew}x${vp_eh} $vp_codec stream (see $vp_dec.decode.log)" "$vp_cs"
+        return 1
+    fi
+    vp_pr=0
+    "$VRF_PY" "$VRF_CLIENT" psnr-xform "$vp_in" "$vp_dec" "$vp_w" "$vp_h" "$vp_rot" "$vp_hf" "$vp_vf" "$vp_n" "$OUT_DIR/rf_conv" \
+        >"$OUT_DIR/$vp_tag.psnr" 2>&1 || vp_pr=$?
+    log_file_with_label "PSNR-$vp_tag" "$OUT_DIR/$vp_tag.psnr" 20
+    VRF_PX_PSNR=$(vrf_stat "$OUT_DIR/$vp_tag.psnr" psnr_min)
+    VRF_PX_DIR=$(vrf_stat "$OUT_DIR/$vp_tag.psnr" psnr_dir)
+    if [ "$vp_pr" -ne 0 ] || [ -z "$VRF_PX_PSNR" ]; then
+        vrf_verdict "$vp_tag" FAIL "decoded output has no comparable frames against the transformed input (see $OUT_DIR/$vp_tag.psnr)" "$vp_cs"
+        return 1
+    fi
+    if ! awk -v v="$VRF_PX_PSNR" -v m="$MIN_PSNR" 'BEGIN { exit !(v + 0 >= m + 0) }'; then
+        vrf_verdict "$vp_tag" FAIL "luma PSNR min=$VRF_PX_PSNR dB below $MIN_PSNR dB against the input transformed with rotate=$vp_rot hflip=$vp_hf vflip=$vp_vf (best direction $VRF_PX_DIR)" "$vp_cs" "$VRF_PX_PSNR" "$VRF_PX_DIR"
+        return 1
+    fi
+    return 0
+}
+
+# vrf_case_pixels <tag> <codec> <w> <h> <frames> <rot> <hflip> <vflip>
+# The pixel check of a case vrf_case ran with check-pixels 2 (deferred, so a
+# concurrent run holds only its encoder sessions while the encodes overlap).
+# Leaves a non-PASS verdict as it is; otherwise rewrites it with the PSNR, or
+# as FAIL when the check fails or the codec stack logged kernel faults.
+vrf_case_pixels() {
+    [ "$(vrf_vfield "$1" 1)" = PASS ] || return 0
+    vcp_cs=$(vrf_vfield "$1" 3)
+    vcp_note=$(vrf_vfield "$1" 2)
+    vcp_mark=$(kernel_log_mark) || vcp_mark=""
+    vrf_pixels "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$vcp_cs" || return 1
+    if [ -n "$vcp_mark" ]; then
+        vcp_k=0
+        kernel_log_window_faults "$vcp_mark" "$OUT_DIR/$1.decode.kernel.log" 'iris|venus|vidc|v4l2|videobuf|vb2' || vcp_k=$?
+        if [ "$vcp_k" -eq 0 ]; then
+            log_file_with_label_escaped KERNEL-FAULT "$OUT_DIR/$1.decode.kernel.log.faults" 20
+            vrf_verdict "$1" FAIL "codec stack logged kernel faults during the pixel check decode" "$vcp_cs" "$VRF_PX_PSNR" "$VRF_PX_DIR"
+            return 1
+        fi
+    fi
+    vrf_verdict "$1" PASS "${vcp_note%, pixel check deferred}, PSNR min=$VRF_PX_PSNR dB >= $MIN_PSNR dB dir=$VRF_PX_DIR" "$vcp_cs" "$VRF_PX_PSNR" "$VRF_PX_DIR"
+    return 0
+}
+
+# vrf_case <tag> <codec> <profile> <w> <h> <frames> <rot> <hflip> <vflip> <check-pixels 0|1|2>
+# check-pixels 2 defers the pixel check to vrf_case_pixels.
 # One encode and its checks. Needs VRF_NODE, OUT_DIR, TIMEOUT, MIN_PSNR. Always
 # writes $OUT_DIR/<tag>.verdict and prints the evidence; safe in a subshell.
 vrf_case() {
@@ -297,27 +363,12 @@ vrf_case() {
     vc_dir=""
     vc_note="geometry ${vc_ew}x${vc_eh} frames=$vc_n"
     if [ "$vc_px" -eq 1 ]; then
-        vc_dec="$OUT_DIR/$vc_tag.nv12"
-        if ! vrf_decode "$vc_codec" "$vc_bit" "$vc_ew" "$vc_eh" "$vc_n" "$vc_dec"; then
-            log_file_tail_with_label "DECODE-$vc_tag" "$vc_dec.decode.log" 30
-            vrf_verdict "$vc_tag" FAIL "$VRF_DECODER could not decode the ${vc_ew}x${vc_eh} $vc_codec stream (see $vc_dec.decode.log)" "$vc_cs"
-            return 1
-        fi
-        vc_pr=0
-        "$VRF_PY" "$VRF_CLIENT" psnr-xform "$vc_in" "$vc_dec" "$vc_w" "$vc_h" "$vc_rot" "$vc_hf" "$vc_vf" "$vc_n" "$OUT_DIR/rf_conv" \
-            >"$OUT_DIR/$vc_tag.psnr" 2>&1 || vc_pr=$?
-        log_file_with_label "PSNR-$vc_tag" "$OUT_DIR/$vc_tag.psnr" 20
-        vc_psnr=$(vrf_stat "$OUT_DIR/$vc_tag.psnr" psnr_min)
-        vc_dir=$(vrf_stat "$OUT_DIR/$vc_tag.psnr" psnr_dir)
-        if [ "$vc_pr" -ne 0 ] || [ -z "$vc_psnr" ]; then
-            vrf_verdict "$vc_tag" FAIL "decoded output has no comparable frames against the transformed input (see $OUT_DIR/$vc_tag.psnr)" "$vc_cs"
-            return 1
-        fi
-        if ! awk -v v="$vc_psnr" -v m="$MIN_PSNR" 'BEGIN { exit !(v + 0 >= m + 0) }'; then
-            vrf_verdict "$vc_tag" FAIL "luma PSNR min=$vc_psnr dB below $MIN_PSNR dB against the input transformed with rotate=$vc_rot hflip=$vc_hf vflip=$vc_vf (best direction $vc_dir)" "$vc_cs" "$vc_psnr" "$vc_dir"
-            return 1
-        fi
+        vrf_pixels "$vc_tag" "$vc_codec" "$vc_w" "$vc_h" "$vc_n" "$vc_rot" "$vc_hf" "$vc_vf" "$vc_cs" || return 1
+        vc_psnr=$VRF_PX_PSNR
+        vc_dir=$VRF_PX_DIR
         vc_note="$vc_note, PSNR min=$vc_psnr dB >= $MIN_PSNR dB dir=$vc_dir"
+    elif [ "$vc_px" -eq 2 ]; then
+        vc_note="$vc_note, pixel check deferred"
     fi
     if [ -n "$vc_mark" ]; then
         vc_k=0
