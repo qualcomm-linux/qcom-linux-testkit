@@ -801,7 +801,7 @@ hardening_load_start() {
     HARDENING_LOAD_PID=$!
 }
 
-# hardening_scan_kernel_faults <kernel-log> <output>
+# hardening_scan_kernel_faults <kernel-log> <output> [other-output]
 # Save to <output> the kernel faults of a native-client run: fault blocks
 # whose header or stack names the code under test, that is a BTI or FPAC
 # kernel oops, the EL0 BTI and FPAC trap handlers, the signal generation and
@@ -813,11 +813,14 @@ hardening_load_start() {
 # CPU brought online. Generic syscall entry (el0_svc) and the exit-to-user
 # path (get_signal, arch_do_signal_or_restart, exit_to_user_mode_loop, or
 # do_notify_resume and do_signal on older kernels), which end every splat
-# raised from user space, do not attribute a fault. Returns 0 when something was
-# found.
+# raised from user space, do not attribute a fault. With [other-output], every
+# fault block not attributed this way is written there, block by block
+# (kernel_log_filter_faults OTHER_OUT), for the caller to report without
+# counting. Returns 0 when something was found.
 hardening_scan_kernel_faults() {
+    [ -z "${3:-}" ] || : >"$3"
     {
-        kernel_log_filter_faults "$1" 'Oops - (BTI|FPAC)|el[01]_bti|el[01]_fpac|force_signal_inject|arm64_force_sig|force_sig_fault|setup_rt_frame|setup_sigframe|setup_return|restore_sigframe|rt_sigreturn|ptrauth|pointer_auth|futex|cpufeature|cpuhp|_cpu_up|_cpu_down|secondary_start' 2>/dev/null
+        kernel_log_filter_faults "$1" 'Oops - (BTI|FPAC)|el[01]_bti|el[01]_fpac|force_signal_inject|arm64_force_sig|force_sig_fault|setup_rt_frame|setup_sigframe|setup_return|restore_sigframe|rt_sigreturn|ptrauth|pointer_auth|futex|cpufeature|cpuhp|_cpu_up|_cpu_down|secondary_start' "" "${3:-}" 2>/dev/null
         grep -E 'python3[.0-9]*\[[0-9]+\]: unhandled exception|CPU[0-9]+: (Detected conflict for capability|missing HWCAP)' "$1" 2>/dev/null
     } >"$2"
     [ -s "$2" ]
@@ -875,4 +878,202 @@ hardening_kpi_goal() {
     else
         log_info "$1: $2 $4 meets the goal of $3 $4"
     fi
+}
+
+# ---------- Arm64 CPU feature exposure helpers ----------
+# Parsers for the per-CPU EL0 ID register, PAC and vector output of the
+# bundled arm64_hardening_client.py cpu-features command and of an installed
+# idregs-arm64, and for the /proc/cpuinfo Features lines.
+
+# Each parser prints its first offending item on stderr as one
+# "<what> <expected> <observed>" line, for the caller's FAIL or SKIP message.
+
+# cpu_features_views <register-log> <online-cpu-list>
+# Require a complete, identical system-wide EL0 view on every selected CPU.
+cpu_features_views() {
+    awk -v cpus="$2" '
+        function fail(text) { if (!bad) reason = text; bad = 1 }
+        BEGIN { total = split(cpus, list, /[[:space:]]+/); for (i = 1; i <= total; i++) if (list[i] != "") expected["cpu" list[i]] = 1 }
+        $1 == "el0" && $2 in expected && $3 ~ /^ID_AA64/ && $4 ~ /^0x[0-9a-fA-F]+$/ {
+            if (length($4) != 18) fail($2 " " $3 "=" $4 " is not a 64-bit hex value")
+            key = $2 SUBSEP $3
+            if (key in observed) fail($2 " " $3 " is reported twice")
+            observed[key] = tolower($4)
+            registers[$3] = 1
+            if ($3 in value && value[$3] != tolower($4)) fail($3 " differs: " owner[$3] "=" value[$3] ", " $2 "=" tolower($4))
+            if (!($3 in value)) owner[$3] = $2
+            value[$3] = tolower($4)
+            count++
+        }
+        END {
+            if (!count) fail("no el0 ID_AA64 register line for CPUs " cpus)
+            for (cpu in expected) for (reg in registers) if (!(cpu SUBSEP reg in observed)) fail(cpu " lacks " reg " (other CPUs report it)")
+            if (bad) print "EL0 view: " reason > "/dev/stderr"
+            exit bad
+        }
+    ' "$1"
+}
+
+# cpu_features_validate_pac <log> <online-cpu-list>
+# Require all per-CPU keys, corrupt-modifier faults and key-reset evidence.
+cpu_features_validate_pac() {
+    awk -v cpus="$2" '
+        function fail(text) { if (!bad) reason = text; bad = 1 }
+        BEGIN { n = split(cpus, list, /[[:space:]]+/); for (i = 1; i <= n; i++) if (list[i] != "") expected["cpu" list[i]] = 1 }
+        $2 in expected && $4 == "sign" {
+            if ($8 !~ /^(ok|unsigned)$/) fail($2 " " $3 " sign result=" $8 ", expected ok or unsigned")
+            if ($8 == "ok") signed_keys++
+            keys[$2, $3]++
+        }
+        $2 in expected && $3 == "APGA" { if ($6 != "ok") fail($2 " APGA result=" $6 ", expected ok"); keys[$2, $3]++ }
+        $2 in expected && $4 == "corrupt" {
+            if ($5 != "signal" || ($6 != 4 && $6 != 11)) fail($2 " " $3 " corrupt modifier gave " $5 " " $6 ", expected signal 4 or 11")
+            faults[$2, $3]++
+        }
+        $2 == "reset" && $3 ~ /^AP/ { if ($4 != "changed") fail("reset " $3 " " $4 ", expected changed"); resets[$3]++ }
+        END {
+            split("APIA APIB APDA APDB APGA", names, " ")
+            for (key_index in names) {
+                key = names[key_index]
+                if (resets[key] != 1) fail("reset " key " reported " resets[key] + 0 " times, expected once")
+                for (cpu in expected) {
+                    if (keys[cpu, key] != 1) fail(cpu " " key " result reported " keys[cpu, key] + 0 " times, expected once")
+                    if (key != "APGA" && faults[cpu, key] != 1) fail(cpu " " key " corrupt-modifier fault reported " faults[cpu, key] + 0 " times, expected once")
+                }
+            }
+            if (!signed_keys) fail("no key signed with result ok")
+            if (bad) print "PAC: " reason > "/dev/stderr"
+            exit bad
+        }
+    ' "$1"
+}
+
+# cpu_features_validate_kvm_pac <pac-log>
+# Require the idregs-arm64 "pac" KVM evidence: a PAC-enabled guest whose
+# four keys authenticate their own signature and reject a wrong modifier,
+# and a PAC-disabled guest whose four signing attempts leave the pointer
+# unchanged and that exits through the expected trap.
+cpu_features_validate_kvm_pac() {
+    awk '
+        function fail(text) { if (!bad) reason = text; bad = 1 }
+        $2 == "kvm-ptrauth" && $4 == "auth" { if ($5 != "0x0000000080000000") fail("kvm-ptrauth " $3 " auth gave " $5 ", expected 0x0000000080000000"); auth++ }
+        $2 == "kvm-ptrauth" && $4 == "wrong" { if ($5 == "0x0000000080000000") fail("kvm-ptrauth " $3 " authenticated a wrong modifier"); wrong++ }
+        $2 == "kvm-ptrauth" && $3 == "done" { positive = $4 == 1; positive_line = $0 }
+        $2 == "kvm-noptrauth" && $4 == "sign" { if ($5 != "0x0000000080000000") fail("kvm-noptrauth " $3 " sign changed the pointer to " $5); negative_keys++ }
+        $2 == "kvm-noptrauth" && $3 == "done" { negative = $4 == 1 && $6 > 0 && $8 ~ /^0x2000000/; negative_line = $0 }
+        END {
+            if (!positive) fail("PAC-enabled guest done line is " (positive_line == "" ? "missing" : "\"" positive_line "\"") ", expected done 1")
+            if (!negative) fail("PAC-disabled guest done line is " (negative_line == "" ? "missing" : "\"" negative_line "\"") ", expected done 1 with a trap exit 0x2000000...")
+            if (auth != 4 || wrong != 4 || negative_keys != 4) fail("auth=" auth + 0 " wrong=" wrong + 0 " disabled-guest sign=" negative_keys + 0 ", expected 4 each")
+            if (bad) print "KVM PAC: " reason > "/dev/stderr"
+            exit bad
+        }
+    ' "$1"
+}
+
+# cpu_features_vector <vector-log> <feature> <instruction> <online-cpu-list> <decoded-features>
+# Compare instruction availability, HWCAP, decoded registers and CPU flags.
+# Returns 0 when they agree, 1 when they differ, 2 when the decoded register
+# field is unknown.
+cpu_features_vector() {
+    local log="$1" feature="$2" instruction="$3" cpus="$4" decoded_features="$5" hw register_value flags
+    hw=$(awk -v feature="$feature" '
+        $1 == "vec" && $2 == "hwcap" { for (i = 3; i < NF; i += 2) if ($i == feature) print $(i + 1) }
+    ' "$log")
+    case "$hw" in
+        0|1)
+            ;;
+        *)
+            printf '%s: HWCAP value=%s in the vec hwcap line, expected 0 or 1\n' "$feature" "${hw:-missing}" >&2
+            return 1
+            ;;
+    esac
+    flags=$(awk -v feature="$feature" '
+        /^Features[[:space:]]*:/ { count++; have = 0; for (i = 3; i <= NF; i++) if ($i == feature) have = 1; if (!have) absent++ }
+        END { if (!count) print "unknown"; else if (absent == count) print 0; else if (!absent) print 1; else print "mixed" }
+    ' /proc/cpuinfo)
+    if [ "$flags" != "$hw" ]; then
+        printf '%s: /proc/cpuinfo Features flag=%s, HWCAP=%s\n' "$feature" "$flags" "$hw" >&2
+        return 1
+    fi
+    if [ -s "$decoded_features" ]; then
+        register_value=$(awk -v feature="FEAT_$(printf '%s' "$feature" | tr '[:lower:]' '[:upper:]')" '$1 == feature {print $2}' "$decoded_features")
+        case "$register_value:$hw" in
+            present:1|absent:0)
+                ;;
+            unknown:*|'':*)
+                printf '%s: decoded ID register field FEAT_%s is %s\n' "$feature" "$feature" "${register_value:-missing}" >&2
+                return 2
+                ;;
+            *)
+                printf '%s: decoded ID register field=%s, HWCAP=%s\n' "$feature" "$register_value" "$hw" >&2
+                return 1
+                ;;
+        esac
+    else
+        printf '%s: no decoded ID register table %s\n' "$feature" "$decoded_features" >&2
+        return 2
+    fi
+    [ -n "$instruction" ] || return 0
+    awk -v cpus="$cpus" -v instruction="$instruction" -v present="$hw" -v feature="$feature" '
+        function fail(text) { if (!bad) reason = text; bad = 1 }
+        BEGIN { n = split(cpus, list, /[[:space:]]+/); for (i = 1; i <= n; i++) if (list[i] != "") expected["cpu" list[i]] = 1 }
+        $2 in expected && $3 == instruction {
+            seen[$2]++
+            if (present && ($4 != "exit" || $5 != 0)) fail($2 " " instruction " gave " $4 " " $5 ", expected exit 0 with HWCAP=1")
+            if (!present && ($4 != "signal" || $5 != 4)) fail($2 " " instruction " gave " $4 " " $5 ", expected signal 4 with HWCAP=0")
+        }
+        END {
+            for (cpu in expected) if (seen[cpu] != 1) fail(cpu " " instruction " result reported " seen[cpu] + 0 " times, expected once")
+            if (bad) print feature ": " reason > "/dev/stderr"
+            exit bad
+        }
+    ' "$log"
+}
+
+# cpu_reporting_flags <cpuinfo-file> <online-cpu-list>
+# Emit CPU/flag rows and verify complete, consistent Arm64 userspace exposure.
+cpu_reporting_flags() {
+    awk -F ':' -v online="$2" '
+        function fail(text) { if (!bad) reason = text; bad = 1 }
+        BEGIN {
+            n = split(online, cpus, /[[:space:]]+/)
+            for (i = 1; i <= n; i++) if (cpus[i] != "") { expected[cpus[i]] = 1; expected_count++ }
+        }
+        {
+            key = $1
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+            if (key == "processor") {
+                cpu = $2
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", cpu)
+                if (cpu !~ /^[0-9]+$/) fail("processor entry \"" cpu "\" is not a CPU number")
+                else if (seen[cpu]++) fail("processor " cpu " is listed twice")
+            }
+            if (key == "Features" && cpu in expected) {
+                if (features[cpu]++) fail("CPU" cpu " has two Features lines")
+                n = split($2, tokens, /[[:space:]]+/)
+                for (i = 1; i <= n; i++) {
+                    flag = tokens[i]
+                    if (flag == "") continue
+                    if (flag !~ /^[a-z][a-z0-9_]*$/) fail("CPU" cpu " Features flag \"" flag "\" is malformed")
+                    else if (exposed[cpu, flag]++) fail("CPU" cpu " lists Features flag " flag " twice")
+                    if (!(flag in flags)) first_cpu[flag] = cpu
+                    flags[flag] = 1
+                    count[cpu]++
+                    print cpu "|" flag
+                }
+            }
+        }
+        END {
+            if (!expected_count) fail("no online CPU was given")
+            for (cpu in expected) {
+                if (seen[cpu] != 1) fail("online CPU" cpu " has " seen[cpu] + 0 " processor entries, expected one")
+                else if (features[cpu] != 1) fail("online CPU" cpu " has " features[cpu] + 0 " Features lines, expected one")
+                else if (!count[cpu]) fail("online CPU" cpu " has an empty Features line")
+                for (flag in flags) if (!exposed[cpu, flag]) fail("CPU" cpu " lacks Features flag " flag " that CPU" first_cpu[flag] " reports")
+            }
+            if (bad) print "cpuinfo: " reason > "/dev/stderr"
+            exit bad
+        }
+    ' "$1"
 }

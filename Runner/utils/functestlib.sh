@@ -19042,8 +19042,10 @@ cpu_hotplug_scan_kernel_faults() {
     grep -E "$(cpu_hotplug_fault_signature_ere)" "$1" >"$2" 2>/dev/null
     kernel_log_filter_faults "$1" "$chskf_stack" >>"$2" 2>/dev/null || true
     if [ -n "${3:-}" ]; then
+        # BusyBox grep -v -f with an empty pattern file prints nothing, so
+        # subtract the counted lines only when there are some.
         grep -E "$(cpu_hotplug_fault_header_ere)" "$1" 2>/dev/null |
-            grep -vxF -f "$2" >"$3" 2>/dev/null || true
+            if [ -s "$2" ]; then grep -vxF -f "$2"; else cat; fi >"$3" 2>/dev/null || true
     fi
     [ -s "$2" ]
 }
