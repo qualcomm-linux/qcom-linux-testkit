@@ -1,0 +1,31 @@
+metadata:
+  name: imsdk-vcomposer-throughput-kpi
+  format: "Lava-Test Test Definition 1.0"
+  description: "KPI of qtivcomposer throughput in fps for video wall cases: four and two 1080p NV12 inputs and four 1080p RGBA inputs, each scaled into a cell of a 2x2 grid of a 1080p output. Free-running sources feed the composer, every frame must reach the sink, and the median of several samples after a warm-up pass is compared with the goal rate. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: kpi
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - FR62320
+    - FR62399
+
+params:
+  IMSDK_VC_CASES: "4:NV12:1920x1080 2:NV12:1920x1080 4:RGBA:1920x1080" # N:FMT:WxH cases
+  IMSDK_VC_FRAMES: "300" # frames per sample
+  IMSDK_VC_SAMPLES: "3" # measured samples per case
+  IMSDK_VC_WARMUP: "1" # unmeasured passes before the samples
+  IMSDK_VC_MIN_FPS: "30" # goal for the median rate in fps, 0 = report only
+  IMSDK_VC_PATTERN: "black" # videotestsrc pattern
+  IMSDK_VC_ENGINE: null # optional qtivcomposer engine, null keeps the element default
+  IMSDK_VC_TIMEOUT: "120" # seconds per pipeline
+  IMSDK_VC_REQUIRE: "0" # 1 = FAIL instead of SKIP when qtivcomposer is not installed
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_VComposer_Throughput_KPI
+    - ./run.sh --cases "${IMSDK_VC_CASES:-4:NV12:1920x1080 2:NV12:1920x1080 4:RGBA:1920x1080}" --frames "${IMSDK_VC_FRAMES:-300}" --samples "${IMSDK_VC_SAMPLES:-3}" --warmup "${IMSDK_VC_WARMUP:-1}" --min-fps "${IMSDK_VC_MIN_FPS:-30}" --pattern "${IMSDK_VC_PATTERN:-black}" --timeout "${IMSDK_VC_TIMEOUT:-120}" --require "${IMSDK_VC_REQUIRE:-0}" ${IMSDK_VC_ENGINE:+--engine "$IMSDK_VC_ENGINE"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_VComposer_Throughput_KPI.res || true
