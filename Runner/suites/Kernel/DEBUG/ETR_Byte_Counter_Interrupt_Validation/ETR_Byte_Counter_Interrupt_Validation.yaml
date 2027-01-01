@@ -1,0 +1,26 @@
+metadata:
+  name: ETR_Byte_Counter_Interrupt_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of the CTCU byte counter of a TMC-ETR: the CTCU interrupt count in /proc/interrupts must grow by the bytes streamed through /dev/tmc_etrN divided by the programmed block size (buffer_size / 20), for each ETR buffer size. Needs the posted byte-cntr series (FROMLIST); SKIP when irq_enabled or the CTCU interrupt is absent. Debug build only."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/DEBUG
+  requirements:
+    - PR45507
+
+params:
+  BUFFER_SIZES: "0x100000 0x1000000"  # ETR buffer sizes in bytes, space separated; the block size is buffer_size / 20
+  DURATION: "8"  # traced seconds per buffer size
+  TOLERANCE_PCT: "30"  # accepted deviation of the interrupt count, percent
+  ABS_TOLERANCE: "2"  # accepted deviation in interrupts when larger than the percentage
+  ETR: null  # ETR device name, default the first ETR wired to the CTCU
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/ETR_Byte_Counter_Interrupt_Validation
+    - ./run.sh ${BUFFER_SIZES:+--buffer-sizes "${BUFFER_SIZES}"} ${DURATION:+--duration "${DURATION}"} ${TOLERANCE_PCT:+--tolerance-pct "${TOLERANCE_PCT}"} ${ABS_TOLERANCE:+--abs-tolerance "${ABS_TOLERANCE}"} ${ETR:+--etr "${ETR}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ETR_Byte_Counter_Interrupt_Validation.res || true
