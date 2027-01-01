@@ -1,0 +1,25 @@
+metadata:
+  name: LLCC_Client_Concurrency_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate LLCC slice usage with a CPU memory client and a display client running together: counters grow under each client and with both, no slice stops growing, clean kernel log. Base image; SKIPs without an LLCC slice status or perfmon interface or a connected display"
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: Kernel/Concurrency
+  requirements:
+    - PR42134
+
+params:
+  DURATION: "20"  # Seconds of each phase: cpu only, display only, both
+  MEM_MB: "auto"  # CPU client memory in MB, auto is 1024 capped at half of MemAvailable
+  INTERFACE: "auto"  # LLCC slice file or directory, auto searches debugfs and sysfs
+  REQUIRED: "0"  # 1 reports FAIL instead of SKIP when the interface or display is missing
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Concurrency/LLCC_Client_Concurrency_Validation
+    - ./run.sh --duration "${DURATION}" --mem-mb "${MEM_MB}" --interface "${INTERFACE}" --required "${REQUIRED}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh LLCC_Client_Concurrency_Validation.res
