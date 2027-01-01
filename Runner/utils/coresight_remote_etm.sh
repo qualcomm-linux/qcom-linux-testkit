@@ -289,19 +289,51 @@ cre_capture() (
     echo "Read $cc_bytes bytes from ${cc_sink##*/}, trace IDs (id bytes): $(tr '\n' ';' <"$cc_out/ids.txt"), remote ETM bytes $cc_rb"
 )
 
+# cre_clock_prepare
+# Seed the wall clock before the first log line (LAVA boards boot at 1970 or
+# the build date) and wait, bounded, for time sync once, then print it.
+# Durations stay on the monotonic helpers: the clock can still step later.
+cre_clock_prepare() {
+    ensure_reasonable_clock || log_warn "The system clock could not be seeded, log timestamps can be off until NTP syncs"
+    wait_for_time_sync || log_warn "The clock is not synchronized yet, a later NTP step can move log timestamps"
+    log_info "Wall clock: $(date -u '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null), uptime $(cut -d' ' -f1 /proc/uptime 2>/dev/null)s"
+}
+
+# Counting rules of coresight_kernel_faults, printed with every scan.
+CRE_FAULT_RULES="fault blocks from modules coresight|tmc_|etm4|etm_|ete_|stm_|tpdm|tpda|tnoc|ctcu|funnel|replicator; lines 'coresight <device>: ...' with Error|Fail|Timeout|Unable"
+
 # cre_kernel_check <mark> <out-dir> <what>
-# Print the CoreSight driver fault lines logged since <mark>. Return 1
-# when there are any, 0 when clean or the log is unreadable (warned).
+# Scan the kernel log since <mark> for CoreSight driver faults. Prints the
+# scan parameters, every counted line (KERNEL-FAULT) and every line dropped
+# as a known issue (KNOWN-ISSUE) with its rule, and a summary.
+# CRE_FAULT_FIRST holds the first counted line. Returns 1 when a line was
+# counted, 0 when clean, and 0 with a "not evaluated" warning when the
+# kernel log is unreadable (no clean verdict is claimed).
 cre_kernel_check() {
+    CRE_FAULT_FIRST=""
     if ! kernel_log_since "$1" "$2/kernel-during-test.log"; then
-        log_warn "Kernel log is unavailable, driver messages during $3 were not checked"
+        log_warn "Kernel fault scan during $3 not evaluated: the kernel log (dmesg) is unreadable, mark $1"
         return 0
     fi
+    ckc_lines=$(wc -l <"$2/kernel-during-test.log" 2>/dev/null | tr -d ' ')
+    log_info "Kernel fault scan during $3: source=dmesg window=since mark $1 (${KERNEL_LOG_SINCE_STATUS:-unknown}) lines=${ckc_lines:-0} counted: $CRE_FAULT_RULES; known issue (not counted): '$CORESIGHT_KNOWN_FAULT_REGEX' ($CORESIGHT_KNOWN_FAULT_ISSUE)"
+    ckc_rc=0
     if coresight_kernel_faults "$2/kernel-during-test.log" "$2/kernel-cs-faults.log" "$2/kernel-known-issues.log"; then
-        log_file_with_label_escaped KERNEL-FAULT "$2/kernel-cs-faults.log" 40
-        return 1
+        ckc_rc=1
     fi
-    return 0
+    ckc_counted=$(grep -c . "$2/kernel-cs-faults.log" 2>/dev/null) || ckc_counted=0
+    ckc_known=$(grep -c . "$2/kernel-known-issues.log" 2>/dev/null) || ckc_known=0
+    if [ "$ckc_known" -gt 0 ]; then
+        log_info "Lines dropped as the known issue $CORESIGHT_KNOWN_FAULT_ISSUE (rule '$CORESIGHT_KNOWN_FAULT_REGEX'):"
+        log_file_with_label_escaped KNOWN-ISSUE "$2/kernel-known-issues.log" 20
+    fi
+    if [ "$ckc_rc" -eq 1 ]; then
+        log_info "Counted lines (rule: $CRE_FAULT_RULES):"
+        log_file_with_label_escaped KERNEL-FAULT "$2/kernel-cs-faults.log" 40
+        CRE_FAULT_FIRST=$(grep -m 1 . "$2/kernel-cs-faults.log" 2>/dev/null | cut -c1-200)
+    fi
+    log_info "Kernel fault scan summary during $3: collected=$((ckc_counted + ckc_known)) known-issue (not counted)=$ckc_known counted=$ckc_counted${CRE_FAULT_FIRST:+, first counted: $CRE_FAULT_FIRST}"
+    return "$ckc_rc"
 }
 
 # cre_set_buffer <sink-dir> <bytes> <restore-file>
