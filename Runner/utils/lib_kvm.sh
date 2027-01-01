@@ -708,6 +708,10 @@ kvm_log_optional_kernel_config() {
     return 1
 }
 
+# KVM_KERNEL_ERROR_ERE (grep -Ei) matches the error or failure reports logged
+# under the kvm prefix.
+KVM_KERNEL_ERROR_ERE='(^|[^[:alnum:]_])kvm([[:space:]]+\[[0-9]+\])?:.*(error|fail|invalid|unexpected|bug)'
+
 # kvm_kernel_log_faults <window-file>
 # Print KVM fault evidence from a kernel log window saved with
 # kernel_log_since: error or failure reports logged under the kvm prefix and
@@ -717,9 +721,67 @@ kvm_log_optional_kernel_config() {
 kvm_kernel_log_faults() {
     kklf_window=$1
     [ -r "$kklf_window" ] || return 1
-    grep -Ei '(^|[^[:alnum:]_])kvm([[:space:]]+\[[0-9]+\])?:.*(error|fail|invalid|unexpected|bug)' \
-        "$kklf_window" || true
+    grep -Ei "$KVM_KERNEL_ERROR_ERE" "$kklf_window" || true
     kernel_log_filter_faults "$kklf_window" 'kvm|vgic'
+}
+
+# kvm_kernel_log_scan <window-file> <out-dir> <what>
+# Annotated KVM scan of a kernel log window saved with kernel_log_since. It
+# prints the source, the line count and both rules (KVM_KERNEL_ERROR_ERE for kvm
+# error reports, KERNEL_FAULT_HEADER_ERE blocks attributed to kvm|vgic through
+# kernel_fault_report), every counted kvm error line, the fault blocks as
+# KERNEL-FAULT (counted) and KERNEL-OTHER-FAULT (not counted) lines, and a
+# summary. <what> names the exercised path in the messages. Sets
+# KVM_SCAN_ERR_N and KVM_SCAN_ERR_FIRST (kvm error lines), KVM_SCAN_FAULT_N and
+# KVM_SCAN_FAULT_FIRST (attributed fault header lines) and KVM_SCAN_FAULT_RC
+# (kernel_fault_report: 0 fault, 1 clean, 2 unreadable) for the caller's
+# verdict. Keeps kvm-errors.log, kernel-faults.log and kernel-other-faults.log
+# in <out-dir>. Returns 0 when something was counted, 1 when clean, 2 when the
+# window is unreadable.
+# shellcheck disable=SC2034 # the KVM_SCAN_* results are read by callers.
+kvm_kernel_log_scan() {
+    kkls_win=$1
+    kkls_out=$2
+    kkls_what=${3:-the KVM run}
+    KVM_SCAN_ERR_N=0
+    KVM_SCAN_ERR_FIRST=""
+    KVM_SCAN_FAULT_N=0
+    KVM_SCAN_FAULT_FIRST=""
+    KVM_SCAN_FAULT_RC=2
+    if [ ! -r "$kkls_win" ]; then
+        log_warn "[KVM-FAULT-SCAN] $kkls_win is unreadable, $kkls_what was not checked"
+        return 2
+    fi
+    log_info "[KVM-FAULT-SCAN] source=$kkls_win lines=$(awk 'END { print NR }' "$kkls_win") what=$kkls_what"
+    log_info "[KVM-FAULT-SCAN] kvm-error rule (grep -Ei, counted): $KVM_KERNEL_ERROR_ERE"
+    log_info "[KVM-FAULT-SCAN] fault-block rule: header $KERNEL_FAULT_HEADER_ERE; counted when the block names kvm|vgic, otherwise printed as KERNEL-OTHER-FAULT and not counted"
+    grep -Ei "$KVM_KERNEL_ERROR_ERE" "$kkls_win" >"$kkls_out/kvm-errors.log" 2>/dev/null || :
+    while IFS= read -r kkls_l; do
+        log_info "[KVM-FAULT-SCAN] counted (kvm-error rule): $kkls_l"
+    done <"$kkls_out/kvm-errors.log"
+    KVM_SCAN_ERR_N=$(awk 'END { print NR }' "$kkls_out/kvm-errors.log" 2>/dev/null)
+    KVM_SCAN_ERR_N=${KVM_SCAN_ERR_N:-0}
+    KVM_SCAN_ERR_FIRST=$(head -n 1 "$kkls_out/kvm-errors.log" 2>/dev/null | cut -c1-200)
+    KVM_SCAN_FAULT_RC=0
+    kernel_fault_report "$kkls_win" 'kvm|vgic' "$kkls_out" "$kkls_what" || KVM_SCAN_FAULT_RC=$?
+    kkls_other=$(grep -c -E "$KERNEL_FAULT_HEADER_ERE" "$kkls_out/kernel-other-faults.log" 2>/dev/null) || kkls_other=0
+    KVM_SCAN_FAULT_N=$(grep -c -E "$KERNEL_FAULT_HEADER_ERE" "$kkls_out/kernel-faults.log" 2>/dev/null) || KVM_SCAN_FAULT_N=0
+    if [ "$KVM_SCAN_FAULT_RC" -eq 0 ]; then
+        KVM_SCAN_FAULT_FIRST=$(grep -m 1 -E "$KERNEL_FAULT_HEADER_ERE" "$kkls_out/kernel-faults.log" 2>/dev/null | cut -c1-200)
+        [ -n "$KVM_SCAN_FAULT_FIRST" ] || KVM_SCAN_FAULT_FIRST=$(head -n 1 "$kkls_out/kernel-faults.log" 2>/dev/null | cut -c1-200)
+    fi
+    case "$KVM_SCAN_FAULT_RC" in
+        0) kkls_outcome=fault ;;
+        1) kkls_outcome=clean ;;
+        *) kkls_outcome=unreadable ;;
+    esac
+    [ "$KVM_SCAN_ERR_N" -gt 0 ] && kkls_outcome="$kkls_outcome+kvm-error"
+    log_info "[KVM-FAULT-SCAN] summary: kvm error lines counted=$KVM_SCAN_ERR_N; fault block header lines collected=$((kkls_other + KVM_SCAN_FAULT_N)) not-counted=$kkls_other counted=$KVM_SCAN_FAULT_N; outcome=$kkls_outcome"
+    [ "$KVM_SCAN_FAULT_RC" -eq 2 ] && return 2
+    if [ "$KVM_SCAN_ERR_N" -gt 0 ] || [ "$KVM_SCAN_FAULT_RC" -eq 0 ]; then
+        return 0
+    fi
+    return 1
 }
 
 # kvm_stream_start <tag> <log-file> <command> [args...]
