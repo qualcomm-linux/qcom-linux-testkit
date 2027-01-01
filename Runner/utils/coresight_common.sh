@@ -382,6 +382,52 @@ coresight_frame_tail_summary() {
     rm -f "$1.tail"
 }
 
+# coresight_capture_layout <trace-file> [max-changes] [chunk-bytes]
+# Print the layout of a capture of CoreSight formatter frames to stdout, so a
+# capture whose trace IDs look wrong can be judged from the console after the
+# file is gone: the first 128 bytes in hex, the byte offset and trace ID of
+# the first [max-changes] (default 16) ID changes (ID bytes are the odd
+# values in the even bytes of a 16-byte frame; IDs 0 and 127 are skipped),
+# and how many of the [chunk-bytes] (default 4096) chunks of the capture are
+# distinct (identical chunks point at a replayed buffer, distinct ones at a
+# live stream). Only the first CORESIGHT_LAYOUT_CAP bytes (default 1048576)
+# are scanned, so a large ETR capture cannot stall the console. Uses od and awk.
+coresight_capture_layout() {
+    ccl_max=${2:-16}
+    ccl_chunk=${3:-4096}
+    ccl_cap=${CORESIGHT_LAYOUT_CAP:-1048576}
+    echo "  layout: first 128 bytes (scan capped at the first $ccl_cap bytes):"
+    od -An -v -tx1 -N128 "$1" 2>/dev/null | sed 's/^/    /'
+    od -An -v -tu1 -N "$ccl_cap" "$1" 2>/dev/null | awk -v max="$ccl_max" -v chunk="$ccl_chunk" '
+        BEGIN { cur = -1; n = 0; off = 0; h = 0; nchunk = 0; ndist = 0; list = "" }
+        {
+            for (j = 1; j <= NF; j++) {
+                v = $j
+                if (off % 16 < 15 && off % 2 == 0 && v % 2 == 1) {
+                    id = int(v / 2)
+                    if (id != 0 && id != 127 && id != cur) {
+                        if (n < max) list = list " " off ":" id
+                        n++
+                        cur = id
+                    }
+                }
+                h = (h * 31 + v + 1) % 2147483647
+                off++
+                if (off % chunk == 0) {
+                    nchunk++
+                    if (!(h in seen)) { seen[h] = 1; ndist++ }
+                    h = 0
+                }
+            }
+        }
+        END {
+            if (off % chunk != 0) { nchunk++; if (!(h in seen)) ndist++ }
+            printf "  layout: %d ID change(s), first %d as offset:id:%s\n", n, (n < max ? n : max), (list == "" ? " none" : list)
+            printf "  layout: %d bytes in %d chunk(s) of %d bytes, %d distinct\n", off, nchunk, chunk, ndist
+        }
+    '
+}
+
 # coresight_stream_has_async <byte-stream-file>
 # Return 0 when an ETMv4/ETE alignment synchronization packet (eleven 0x00
 # bytes followed by 0x80) is present in a de-formatted byte stream.
