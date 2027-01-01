@@ -1217,21 +1217,57 @@ k8s_fault_begin() {
 # k8s_fault_end <out-dir>
 # Report kernel fault blocks raised since k8s_fault_begin by the networking
 # and container paths the control plane drives (FF01: module filtered,
-# baseline taken at the start). Returns 1 on an attributed fault.
+# baseline taken at the start). Prints the scan parameters, every counted and
+# not-counted block and a collected/not-counted/counted summary. Returns 0
+# when clean, 1 on an attributed fault (K8S_FAULT_REASON names the first
+# counted line), 2 when the kernel log cannot be read.
+K8S_FAULT_MODULES='veth|bridge|br_netfilter|overlayfs|overlay|nf_conntrack|nf_tables|ip_tables|cgroup|runc|containerd'
 k8s_fault_end() {
     kfe_dir=$1
+    K8S_FAULT_REASON=""
     mkdir -p "$kfe_dir"
     if ! dmesg >"$kfe_dir/dmesg-full.log" 2>/dev/null; then
-        log_warn "dmesg unreadable, kernel fault scan not possible"
-        return 0
+        log_warn "kernel fault scan: dmesg unreadable, no fault verdict possible"
+        return 2
     fi
     # Start after the last line seen at k8s_fault_begin (robust to ring
     # buffer wrap); the whole buffer when that line has been overwritten.
     awk -v base="${K8S_DMESG_BASE:-}" '{l[NR]=$0} END {s=1; if (base != "") for (i=NR; i>=1; i--) if (l[i]==base) {s=i+1; break} for (i=s; i<=NR; i++) print l[i]}' "$kfe_dir/dmesg-full.log" >"$kfe_dir/dmesg-run.log"
-    if kernel_fault_report "$kfe_dir/dmesg-run.log" 'veth|bridge|br_netfilter|overlayfs|overlay|nf_conntrack|nf_tables|ip_tables|cgroup|runc|containerd' "$kfe_dir" "the Kubernetes control plane run"; then
-        return 1
+    kfe_lines=$(wc -l <"$kfe_dir/dmesg-run.log" 2>/dev/null | tr -d ' ')
+    if [ -n "${K8S_DMESG_BASE:-}" ] && grep -qxF -- "$K8S_DMESG_BASE" "$kfe_dir/dmesg-full.log" 2>/dev/null; then
+        kfe_window="after the baseline line taken at the start: ${K8S_DMESG_BASE}"
+    else
+        kfe_window="whole buffer (baseline line overwritten or absent)"
     fi
+    log_info "kernel fault scan: source=dmesg window=$kfe_window lines=${kfe_lines:-0} headers='$KERNEL_FAULT_HEADER_ERE' counted_modules='$K8S_FAULT_MODULES'"
+    kernel_fault_report "$kfe_dir/dmesg-run.log" "$K8S_FAULT_MODULES" "$kfe_dir" "the Kubernetes control plane run"
+    kfe_rc=$?
+    kfe_all=$(grep -c -E "$KERNEL_FAULT_HEADER_ERE" "$kfe_dir/dmesg-run.log" 2>/dev/null) || kfe_all=0
+    kfe_other=$(grep -c -E "$KERNEL_FAULT_HEADER_ERE" "$kfe_dir/kernel-other-faults.log" 2>/dev/null) || kfe_other=0
+    kfe_counted=$(grep -c -E "$KERNEL_FAULT_HEADER_ERE" "$kfe_dir/kernel-faults.log" 2>/dev/null) || kfe_counted=0
+    log_info "kernel fault scan summary: collected=$kfe_all fault header line(s), not counted (outside the counted modules)=$kfe_other, counted=$kfe_counted"
+    case "$kfe_rc" in
+        0)
+            kfe_first=$(grep -m 1 -E "$KERNEL_FAULT_HEADER_ERE" "$kfe_dir/kernel-faults.log" 2>/dev/null | cut -c1-200)
+            [ -n "$kfe_first" ] || kfe_first=$(head -n 1 "$kfe_dir/kernel-faults.log" 2>/dev/null | cut -c1-200)
+            K8S_FAULT_REASON="$kfe_counted kernel fault header line(s) attributed to the networking or container path (modules $K8S_FAULT_MODULES), first: $kfe_first"
+            return 1
+            ;;
+        2) return 2 ;;
+    esac
     return 0
+}
+
+# k8s_fault_record <out-dir>
+# k8s_fault_end with its outcome recorded: PASS when clean, FAIL naming the
+# first counted line, and no verdict (a warning) when dmesg is unreadable.
+k8s_fault_record() {
+    k8s_fault_end "$1"
+    case $? in
+        0) test_result_record PASS "no kernel fault attributed to veth, bridge, netfilter, overlay or cgroup during the run" ;;
+        1) test_result_record FAIL "$K8S_FAULT_REASON" ;;
+        *) log_warn "kernel fault check not evaluated: dmesg unreadable" ;;
+    esac
 }
 
 # k8s_clock_prepare
