@@ -1,0 +1,26 @@
+metadata:
+  name: TUN_TAP_Pcap_Replay_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Kernel TUN/TAP data path: frame sets generated at runtime (TCP handshake, data, RST and full cycle, three TCP streams, UDP, ICMP echo and a 20-frame ICMP burst, IPv4 fragments, DNS query and answer, FIN+PSH+URG with a bad checksum, noise, overlap, a 60-byte minimum frame, an MTU-sized frame, an 802.1Q frame and IPv6 UDP) are replayed out of a TAP interface with tcpreplay (image or distro package provider) or, where tcpreplay is not shipped, the PF_PACKET transmit path tcpreplay uses. Every frame must be read back from the TAP file descriptor byte-exact, in order and once, tx_packets and tx_bytes must match what was read, tx_dropped and tx_errors must not move, the TAP must disappear when its descriptor closes and no new tun kernel error may be logged. Needs CONFIG_TUN (arm64 defconfig) and python3; runs on every image and distro."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+
+params:
+  # auto: tcpreplay from the image or the distro package provider, else the PF_PACKET engine.
+  ENGINE: "auto"
+  TAPS: "1"
+  LOOPS: "1"
+  # Comma list of frame sets; empty replays all 17.
+  SETS: ""
+  TIMEOUT_S: "30"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/TUN_TAP_Pcap_Replay_Validation
+    - ./run.sh --engine "${ENGINE}" --taps "${TAPS}" --loops "${LOOPS}" --timeout "${TIMEOUT_S}" ${SETS:+--sets "${SETS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TUN_TAP_Pcap_Replay_Validation.res
