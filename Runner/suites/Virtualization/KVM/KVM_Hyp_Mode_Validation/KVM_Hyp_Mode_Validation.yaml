@@ -1,0 +1,20 @@
+metadata:
+  name: KVM_Hyp_Mode_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Check that the KVM state the kernel reports matches the firmware handover: EL1 entry or kvm-arm.mode=none must log the matching KVM-unavailable line and leave no /dev/kvm; EL2 entry must log one 'mode initialized successfully' line in the mode the command line asks for (protected, nvhe/hvhe, nested VHE[+NV2], arm64_sw.hvhe=1 hVHE, default VHE or nVHE), no KVM error line from the init task (errors other pids log later are a warning) and a usable /dev/kvm. KVM_EXPECTED_MODE makes the mode an exact contract; vhe-nv2 also requires the +NV2 suffix. Base build."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Virtualization/KVM
+
+params:
+  KVM_EXPECTED_MODE: null  # vhe, vhe-nv2, nvhe, hvhe, protected or unavailable; default derived from the entry EL and kvm-arm.mode
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Virtualization/KVM/KVM_Hyp_Mode_Validation
+    - ./run.sh ${KVM_EXPECTED_MODE:+--expected-mode "${KVM_EXPECTED_MODE}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KVM_Hyp_Mode_Validation.res || true
