@@ -1,0 +1,27 @@
+metadata:
+  name: LLCC_Client_Concurrency_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Repeat the concurrent CPU memory and display client run against the LLCC slice counters: the same slices grow in every iteration, memory does not leak, no kernel fault. Base image; SKIPs without an LLCC slice interface or a connected display"
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Kernel/Stress
+  requirements:
+    - PR42134
+
+params:
+  ITERATIONS: "5"  # Concurrent CPU plus display runs
+  DURATION: "10"  # Seconds of each run
+  MEM_MB: "auto"  # CPU client memory in MB, auto is 1024 capped at half of MemAvailable
+  INTERFACE: "auto"  # LLCC slice file or directory, auto searches debugfs and sysfs
+  MEM_DRIFT_MB: "auto"  # MemAvailable drop allowed after iteration 1, auto is half the CPU client size (min 32)
+  REQUIRED: "0"  # 1 reports FAIL instead of SKIP when the interface or display is missing
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Stress/LLCC_Client_Concurrency_Stability
+    - ./run.sh --iterations "${ITERATIONS}" --duration "${DURATION}" --mem-mb "${MEM_MB}" --interface "${INTERFACE}" --mem-drift-mb "${MEM_DRIFT_MB}" --required "${REQUIRED}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh LLCC_Client_Concurrency_Stability.res
