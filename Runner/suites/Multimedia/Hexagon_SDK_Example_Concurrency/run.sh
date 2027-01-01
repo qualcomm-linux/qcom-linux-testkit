@@ -37,7 +37,7 @@ RES_FILE="$SCRIPT_DIR/${TESTNAME}_${HSDK_EXAMPLE}.res"
 test_result_init "${TESTNAME}_${HSDK_EXAMPLE}" "$RES_FILE" || exit 1
 LOG_ROOT="$SCRIPT_DIR/results/${TESTNAME}_${HSDK_EXAMPLE}"
 mkdir -p "$LOG_ROOT" || test_result_finish FAIL "$TESTNAME FAIL - cannot create evidence directory $LOG_ROOT"
-CLIENTS="4"
+CLIENTS="auto"
 ROUNDS="3"
 BG_LOAD="0"
 
@@ -56,7 +56,9 @@ $(hsdk_usage_payload)
   --pd-mode <both|signed-only|unsigned-only>  (default: both)
   --timeout <s>           Timeout of each example run (default: 120)
   --healthcheck-timeout <s>  Timeout of fastrpc-healthcheck (default: 15)
-  --clients <n>           Overlapping example instances (default: 4)
+  --clients <n|auto>      Overlapping example instances; auto: the domain's FastRPC
+                          sessions (compute-cb nodes) less the daemon's, 2 when the
+                          devicetree describes none (default: auto)
   --rounds <n>            Rounds per domain and PD (default: 3)
   --bg-load <n>           Background CPU busy loops, capped at nproc (default: 0)
   -h, --help              Show this help
@@ -99,11 +101,11 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-hsdk_is_posint "$CLIENTS" || test_result_finish FAIL "$TESTNAME FAIL - --clients must be a positive integer, got '$CLIENTS'"
+[ "$CLIENTS" = auto ] || hsdk_is_posint "$CLIENTS" || test_result_finish FAIL "$TESTNAME FAIL - --clients must be auto or a positive integer, got '$CLIENTS'"
 hsdk_is_posint "$ROUNDS" || test_result_finish FAIL "$TESTNAME FAIL - --rounds must be a positive integer, got '$ROUNDS'"
 hsdk_is_uint "$BG_LOAD" || test_result_finish FAIL "$TESTNAME FAIL - --bg-load must be a number, got '$BG_LOAD'"
 ncpu=$(nproc 2>/dev/null || echo 1)
-if [ "$CLIENTS" -gt $((ncpu * 4)) ]; then
+if [ "$CLIENTS" != auto ] && [ "$CLIENTS" -gt $((ncpu * 4)) ]; then
     log_warn "clients $CLIENTS above 4 x nproc ($ncpu), capped"
     CLIENTS=$((ncpu * 4))
 fi
@@ -142,17 +144,31 @@ for pair in $HSDK_MATRIX; do
     dname=$(domain_to_name "$d")
     # Each client process takes one of the domain's FastRPC sessions (its
     # compute-cb nodes) and the domain's daemon holds one, so more clients than
-    # that would test session exhaustion, not overlap.
+    # that would test session exhaustion, not overlap. auto uses exactly that.
     dclients=$CLIENTS
     if sessions=$(fastrpc_domain_session_count "$d"); then
-        if [ "$sessions" -gt 1 ] && [ "$CLIENTS" -gt $((sessions - 1)) ]; then
+        if [ "$CLIENTS" = auto ]; then
+            dclients=$((sessions - 1))
+            log_info "[HSDK-CONC] $dname offers $sessions FastRPC session(s) (compute-cb nodes), the daemon holds one: clients=auto -> $dclients"
+            if [ "$dclients" -lt 2 ]; then
+                test_result_record SKIP "$HSDK_EXAMPLE $dname pd=$pd: the devicetree gives the domain $sessions FastRPC session(s) and its daemon holds one, so two clients cannot overlap"
+                continue
+            fi
+        elif [ "$sessions" -gt 1 ] && [ "$CLIENTS" -gt $((sessions - 1)) ]; then
             dclients=$((sessions - 1))
             log_warn "[HSDK-CONC] $dname offers $sessions FastRPC session(s) (compute-cb nodes), clients capped from $CLIENTS to $dclients"
         else
             log_info "[HSDK-CONC] $dname offers $sessions FastRPC session(s) (compute-cb nodes), $CLIENTS client(s)"
         fi
     else
-        log_info "[HSDK-CONC] $dname: no devicetree fastrpc node labelled $dname, session count unknown, $CLIENTS client(s)"
+        if [ "$CLIENTS" = auto ]; then
+            dclients=2
+        fi
+        log_info "[HSDK-CONC] $dname: no devicetree fastrpc node labelled $dname, session count unknown, $dclients client(s)"
+    fi
+    if [ "$dclients" -gt $((ncpu * 4)) ]; then
+        log_warn "[HSDK-CONC] $dname: clients $dclients above 4 x nproc ($ncpu), capped"
+        dclients=$((ncpu * 4))
     fi
     r=1
     while [ "$r" -le "$ROUNDS" ]; do

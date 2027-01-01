@@ -1,6 +1,6 @@
 # Hexagon_SDK_Example_Concurrency
 
-Starts CLIENTS instances of the example at once per domain/PD, waits for each PID and requires every client to succeed, remoteproc to stay running and the kernel log window of the round to be clean. CLIENTS is capped per domain at the FastRPC sessions it offers (its devicetree compute-cb nodes) minus the one its daemon holds, and the cap is logged. The _Load YAML adds BG_LOAD CPU busy loops.
+Starts CLIENTS instances of the example at once per domain/PD, waits for each PID and requires every client to succeed, remoteproc to stay running and the kernel log window of the round to be clean. CLIENTS defaults to `auto`: per domain, the FastRPC sessions it offers (its devicetree compute-cb nodes) minus the one its daemon holds, so the clients use the domain up to its capacity; 2 when the devicetree describes no fastrpc node for the domain, and a SKIP for that domain when fewer than two sessions are left. A number is capped at the same count. The count, and 4 x nproc as a generic bound, are logged. The _Load YAML adds BG_LOAD CPU busy loops.
 
 Build requirement: Config 2/overlay (FastRPC/DSP). Debug build not needed.
 

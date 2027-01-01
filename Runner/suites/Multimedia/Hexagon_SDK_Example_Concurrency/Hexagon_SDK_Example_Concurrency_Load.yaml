@@ -24,7 +24,7 @@ params:
   DOMAIN_NAME: ""   # one DSP domain, empty runs every discovered domain
   PD_MODE: "both"   # both|signed-only|unsigned-only
   TIMEOUT: "120"   # seconds per example run
-  CLIENTS: "4"   # overlapping instances
+  CLIENTS: "auto"   # overlapping instances, auto = the domain's FastRPC sessions (compute-cb nodes) less the daemon's
   ROUNDS: "3"   # rounds per domain and PD
   BG_LOAD: "2"   # background CPU busy loops, capped at nproc
   HEALTHCHECK_TIMEOUT: "15"   # seconds for fastrpc-healthcheck
