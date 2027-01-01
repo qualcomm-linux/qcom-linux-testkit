@@ -15,8 +15,9 @@
 # the source is enabled again, that its trace ID is valid, that a capture
 # holds framed trace with that ID, that the CPU and every control are
 # restored and that the kernel log has no fault. Every online CPU is held out
-# of power-down idle while a source is enabled (coresight_idle_hold_all), and
-# the boot CPU0 is cycled last.
+# of power-down idle while a source is enabled (coresight_idle_hold_all). The
+# boot CPU0 is cycled only when selected (--include-boot-cpu 1 or --cpus),
+# and then last.
 
 RES_FILE="$SCRIPT_DIR/$TESTNAME.res"
 HOTPLUG_START_S=$(get_monotonic_seconds)
@@ -42,22 +43,30 @@ CPUS=$HOTPLUG_DEFAULT_CPUS
 HOTPLUG_DEFAULT_MAX_SECONDS=${HOTPLUG_DEFAULT_MAX_SECONDS:-900}
 MAX_SECONDS=$HOTPLUG_DEFAULT_MAX_SECONDS
 CONCURRENT=${HOTPLUG_DEFAULT_CONCURRENT:-0}
+INCLUDE_BOOT_CPU=0
 SINK=""
 
 usage() {
     cat <<EOF
-Usage: $0 [--cycles N] [--cpus all|policy|LIST] [--concurrent 0|1]
-          [--max-seconds N] [--sink NAME] [--help]
+Usage: $0 [--cycles N] [--cpus all|policy|LIST] [--include-boot-cpu 0|1]
+          [--concurrent 0|1] [--max-seconds N] [--sink NAME] [--help]
 
   --cycles      Offline/online cycles per traced CPU, 1 to 1000 (default $HOTPLUG_DEFAULT_CYCLES).
   --concurrent  1 enables and disables another CPU's source while the traced
                 CPU is hot-plugged, 0 does not (default $HOTPLUG_DEFAULT_CONCURRENT).
-  --cpus        all: every hot-pluggable CPU with a CoreSight source.
+  --cpus        all: every hot-pluggable CPU with a CoreSight source,
+                except the boot CPU0 (see --include-boot-cpu).
                 policy: one such CPU per CPUFreq policy (core type), the
-                first in CPU order that can be cycled, the boot CPU0 only
-                when no other CPU of its policy can be.
-                LIST: comma-separated CPU numbers, for example 2,3.
+                first in CPU order that can be cycled.
+                LIST: comma-separated CPU numbers, for example 2,3, cycled
+                as given, the boot CPU0 included when listed.
                 Default $HOTPLUG_DEFAULT_CPUS. The boot CPU0 is cycled last.
+  --include-boot-cpu
+                1 adds the boot CPU0 to the all and policy selections, cycled
+                last, where it stands for its policy only when no other CPU
+                of the policy can be cycled (default $INCLUDE_BOOT_CPU). A boot
+                CPU that does not come back online, or panics doing so, takes
+                the rest of the boot with it (qualcomm-linux/kernel#1744).
   --max-seconds Time budget of the run in seconds, 0 to 86400, 0 for none
                 (default $HOTPLUG_DEFAULT_MAX_SECONDS). No cycle or CPU is started that
                 would end past it; the CPUs and cycles left out are reported.
@@ -81,6 +90,11 @@ while [ "$#" -gt 0 ]; do
         --max-seconds)
             [ "$#" -ge 2 ] || test_result_finish FAIL "--max-seconds needs a value"
             MAX_SECONDS=$2
+            shift 2
+            ;;
+        --include-boot-cpu)
+            [ "$#" -ge 2 ] || test_result_finish FAIL "--include-boot-cpu needs a value"
+            INCLUDE_BOOT_CPU=$2
             shift 2
             ;;
         --concurrent)
@@ -108,6 +122,10 @@ case "$CONCURRENT" in
     0|1) ;;
     *) test_result_finish FAIL "--concurrent must be 0 or 1, got '$CONCURRENT'" ;;
 esac
+case "$INCLUDE_BOOT_CPU" in
+    0|1) ;;
+    *) test_result_finish FAIL "--include-boot-cpu must be 0 or 1, got '$INCLUDE_BOOT_CPU'" ;;
+esac
 if [ "$HOTPLUG_REQUIRE_PEER" -eq 1 ] && [ "$CONCURRENT" -ne 1 ]; then
     test_result_finish FAIL "$TESTNAME needs --concurrent 1, its objective is hotplug with a concurrent source"
 fi
@@ -125,7 +143,7 @@ esac
 if [ "$HOTPLUG_FD_CHECK" -eq 1 ] && ! command -v cpufreq_fd_count >/dev/null 2>&1; then
     test_result_finish FAIL "HOTPLUG_FD_CHECK=1 needs cpufreq_fd_count: $TESTNAME/run.sh must source lib_performance.sh"
 fi
-for fn in coresight_idle_hold_all cpuidle_hold_shallow cpuidle_release cpuidle_state_report cpu_hotplug_boot_cpu_last; do
+for fn in coresight_idle_hold_all cpuidle_hold_shallow cpuidle_release cpuidle_state_report cpu_hotplug_boot_cpu_last cpu_hotplug_without_boot_cpu; do
     command -v "$fn" >/dev/null 2>&1 ||
         test_result_finish FAIL "$fn is not defined: Runner/utils (functestlib.sh, coresight_common.sh) is older than this engine, use the matching Testkit tree"
 done
@@ -135,7 +153,7 @@ fi
 OUT_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") ||
     test_result_finish FAIL "Cannot create evidence under CWD=$PWD"
 log_info "Evidence: $OUT_DIR"
-log_info "Selection: cycles=$CYCLES cpus=$CPUS concurrent=$CONCURRENT max_seconds=$MAX_SECONDS sink=${SINK:-auto} coresight=$CS_ROOT"
+log_info "Selection: cycles=$CYCLES cpus=$CPUS include_boot_cpu=$INCLUDE_BOOT_CPU concurrent=$CONCURRENT max_seconds=$MAX_SECONDS sink=${SINK:-auto} coresight=$CS_ROOT"
 # Seed the wall clock (RTC, then the kernel build time) and give time
 # synchronization a bounded chance before the first cycle, so console and
 # kernel-log timestamps are real. Durations and the budget stay monotonic:
@@ -356,20 +374,39 @@ while read -r name cpu; do
         log_info "$name (CPU $cpu) is not hot-pluggable: $CPU_ONLINE_ROOT/cpu$cpu/online is not writable"
     fi
 done <"$OUT_DIR/cpu-sources.txt"
-# The boot CPU0 is cycled last and stands for its policy only when no other
-# CPU of the policy can: its online can fail or panic and reset the SoC
-# (qualcomm-linux/kernel#1744). The other CPUs then run and log their
-# verdicts first; a reset still ends the run without a result file.
-# shellcheck disable=SC2046 # One CPU number per word.
-for cpu in $(cpu_hotplug_boot_cpu_last $(awk '{ print $2 }' "$OUT_DIR/candidates.txt")); do
+# The boot CPU0 is cycled only when selected: its online can fail, or panic
+# and reset the SoC (qualcomm-linux/kernel#1744 on glymur), which ends the
+# run and every later suite of the boot without a result. When selected it
+# is cycled last and stands for its policy only when no other CPU of the
+# policy can be, so the other CPUs log their verdicts first.
+cand_cpus=$(awk '{ print $2 }' "$OUT_DIR/candidates.txt" | tr '\n' ' ')
+boot_left_out=0
+boot_left_word=no
+case "$CPUS" in
+    all|policy)
+        # shellcheck disable=SC2086 # One CPU number per word.
+        if [ "$INCLUDE_BOOT_CPU" -eq 0 ] && cand_cpus=$(cpu_hotplug_without_boot_cpu $cand_cpus); then
+            boot_left_out=1
+            boot_left_word=yes
+            log_info "The boot CPU0 is not cycled (--include-boot-cpu 0): a CPU0 that does not come back online, or panics doing so, ends the boot; cycle it with --include-boot-cpu 1 (INCLUDE_BOOT_CPU) or --cpus"
+        fi
+        ;;
+    *)
+        if [ "$INCLUDE_BOOT_CPU" -eq 1 ] && ! cpu_in_list 0 "$CPUS"; then
+            log_info "--include-boot-cpu 1 is ignored: --cpus '$CPUS' does not list the boot CPU0, only the listed CPUs are cycled"
+        fi
+        ;;
+esac
+# shellcheck disable=SC2086 # One CPU number per word.
+for cpu in $(cpu_hotplug_boot_cpu_last $cand_cpus); do
     awk -v c="$cpu" '$2 == c' "$OUT_DIR/candidates.txt"
 done >"$OUT_DIR/candidates-order.txt"
 mv "$OUT_DIR/candidates-order.txt" "$OUT_DIR/candidates.txt" ||
     finish FAIL "Cannot write $OUT_DIR/candidates.txt"
 log_info "CPU trace sources: $(tr '\n' ';' <"$OUT_DIR/cpu-sources.txt")"
-log_info "Hot-pluggable traced CPUs in cycle order, the boot CPU0 last (source cpu policy): $(tr '\n' ';' <"$OUT_DIR/candidates.txt")"
+log_info "Hot-pluggable traced CPUs in cycle order, the boot CPU0 last when selected (source cpu policy): $(tr '\n' ';' <"$OUT_DIR/candidates.txt")"
 if [ "$CPUS" = policy ]; then
-    log_info "--cpus policy: one CPU of each CPUFreq policy is cycled, the first in the order above that can be (no route, no peer or EBUSY moves to the next CPU of that policy), so CPU0 only when no other CPU of its policy can be; --cpus all cycles every CPU above"
+    log_info "--cpus policy: one CPU of each CPUFreq policy is cycled, the first in the order above that can be (no route, no peer or EBUSY moves to the next CPU of that policy); --cpus all cycles every CPU above"
 fi
 case "$CPUS" in
     all|policy) ;;
@@ -391,6 +428,9 @@ if [ ! -s "$OUT_DIR/candidates.txt" ]; then
     fi
     # Every candidate left out for a wedged source keeps its FAIL above.
     [ "${TEST_RESULT_FAIL_COUNT:-0}" -eq 0 ] || finish FAIL
+    if [ "$boot_left_out" -eq 1 ]; then
+        finish SKIP "Only the boot CPU0 is a hot-pluggable CPU with a CoreSight trace source ($(tr '\n' ' ' <"$OUT_DIR/cpu-sources.txt")), and it is not cycled by default: cycle it with --include-boot-cpu 1 (INCLUDE_BOOT_CPU) or --cpus 0"
+    fi
     finish SKIP "No hot-pluggable CPU has a CoreSight trace source: $CPU_ONLINE_ROOT/cpuN/online is absent or read-only for $(tr '\n' ' ' <"$OUT_DIR/cpu-sources.txt")"
 fi
 if [ -n "$SINK" ] && [ ! -d "$CS_ROOT/$SINK" ]; then
@@ -1093,7 +1133,7 @@ while read -r name cpu policy; do
         log_warn "CPU$cpu: no other CPU source shares ${sink##*/}, the concurrent enable/disable is not exercised for this CPU"
     fi
     if [ "$cpu" = 0 ]; then
-        log_warn "CPU0: the boot CPU is about to be cycled. On a board with qualcomm-linux/kernel#1744 (glymur, CPU0 does not come back online: "CPU0: failed in unknown state", or PSCI -22 on a retry) the online can panic or reset the SoC and no result file is then published: a reset here is that known defect, the verdicts of the other CPUs are above"
+        log_warn "CPU0: the boot CPU is about to be cycled. On a board with qualcomm-linux/kernel#1744 (glymur, CPU0 does not come back online: 'CPU0: failed in unknown state', or PSCI -22 on a retry, or a NULL pointer dereference in the idle path right after it booted) the online can panic or reset the SoC and no result file is then published: a reset here is that known defect, the verdicts of the other CPUs are above"
     fi
     cpu_failed=0
     cpu_done=0
@@ -1189,7 +1229,7 @@ fi
 if [ -n "$budget_left_out" ]; then
     test_result_record SKIP "The --max-seconds $MAX_SECONDS time budget left no room to start $budget_what $budget_left_out, $CYCLES cycles each of up to $(((cycle_max_ms + 999) / 1000)) s: they were not cycled, raise --max-seconds or narrow --cpus"
 fi
-log_info "Run summary: $cycles_run cycles run in $(($(get_monotonic_seconds) - HOTPLUG_START_S)) s, CPUs completed or failed:${tested_cpus:- none}, without a baseline trace (not cycled):${untraced:- none}, lost:${LOST_CPUS:- none}, left out after a lost CPU:${lost_left_out:- none}, stopped by the time budget: ${budget_partial:-none}, left out by the time budget: ${budget_left_out:-none}, not selected by --cpus policy:${not_selected:- none} (cpus=$CPUS cycles=$CYCLES max_seconds=$MAX_SECONDS)"
+log_info "Run summary: $cycles_run cycles run in $(($(get_monotonic_seconds) - HOTPLUG_START_S)) s, CPUs completed or failed:${tested_cpus:- none}, without a baseline trace (not cycled):${untraced:- none}, lost:${LOST_CPUS:- none}, left out after a lost CPU:${lost_left_out:- none}, stopped by the time budget: ${budget_partial:-none}, left out by the time budget: ${budget_left_out:-none}, not selected by --cpus policy:${not_selected:- none}, boot CPU0 left out by --include-boot-cpu 0: $boot_left_word (cpus=$CPUS include_boot_cpu=$INCLUDE_BOOT_CPU cycles=$CYCLES max_seconds=$MAX_SECONDS)"
 
 if [ "$HOTPLUG_FD_CHECK" -eq 1 ] && [ "$tested" -gt 0 ]; then
     fd_after=$(fd_count_min)
