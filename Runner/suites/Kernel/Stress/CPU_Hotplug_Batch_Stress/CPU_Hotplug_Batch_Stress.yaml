@@ -1,0 +1,23 @@
+metadata:
+  name: CPU_Hotplug_Batch_Stress
+  format: Lava-Test Test Definition 1.0
+  description: Take every controllable secondary CPU offline together, keep the retained CPU schedulable and restore the online mask, repeated over rounds with EBUSY retries and optional stress-ng load.
+  os:
+  - linux
+  scope:
+  - functional
+  level: stress
+  area: Kernel/Stress
+params:
+  TIMEOUT: "60"
+  EXERCISE: "1"
+  ROUNDS: "5"
+  LOAD_SECONDS: null
+  RETRIES: null
+  RETRY_DELAY: null
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Stress/CPU_Hotplug_Batch_Stress
+    - ./run.sh --timeout "$TIMEOUT" --exercise "$EXERCISE" --rounds "$ROUNDS" ${LOAD_SECONDS:+--load-seconds "${LOAD_SECONDS}"} ${RETRIES:+--retries "${RETRIES}"} ${RETRY_DELAY:+--retry-delay "${RETRY_DELAY}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CPU_Hotplug_Batch_Stress.res
