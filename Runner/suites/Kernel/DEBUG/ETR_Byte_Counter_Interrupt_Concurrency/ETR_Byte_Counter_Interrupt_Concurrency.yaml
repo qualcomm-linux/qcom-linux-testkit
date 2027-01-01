@@ -1,0 +1,28 @@
+metadata:
+  name: ETR_Byte_Counter_Interrupt_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of the byte-cntr read of a TMC-ETR with overlapping clients: while one reader streams under CPU load on other CPUs, N clients open /dev/tmc_etrN and N writers change irq_enabled simultaneously; every extra open must get EBUSY, every write must be refused, and the streaming reader keeps its data and the CTCU interrupt count matches the bytes read. Needs the posted byte-cntr series (FROMLIST). Debug build only."
+  os:
+    - linux
+  scope:
+    - functional
+  level: concurrency
+  area: Kernel/DEBUG
+  requirements:
+    - PR45507
+
+params:
+  CLIENTS: null  # overlapping open clients and attribute writers, default auto: one of each per online CPU
+  LOAD_CPUS: null  # other CPUs kept busy during the run, default auto: every online CPU but the source CPU
+  BUFFER_SIZE: "0x1000000"  # ETR buffer size in bytes, a chosen test value (>= 1 MiB byte-cntr minimum), not target-dependent
+  DURATION: "10"  # traced seconds
+  TOLERANCE_PCT: "30"  # accepted interrupt-count deviation, percent
+  ABS_TOLERANCE: "2"  # accepted interrupt-count deviation
+  ETR: null  # ETR device name
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/ETR_Byte_Counter_Interrupt_Concurrency
+    - ./run.sh ${CLIENTS:+--clients "${CLIENTS}"} ${LOAD_CPUS:+--load-cpus "${LOAD_CPUS}"} ${BUFFER_SIZE:+--buffer-size "${BUFFER_SIZE}"} ${DURATION:+--duration "${DURATION}"} ${TOLERANCE_PCT:+--tolerance-pct "${TOLERANCE_PCT}"} ${ABS_TOLERANCE:+--abs-tolerance "${ABS_TOLERANCE}"} ${ETR:+--etr "${ETR}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ETR_Byte_Counter_Interrupt_Concurrency.res || true
