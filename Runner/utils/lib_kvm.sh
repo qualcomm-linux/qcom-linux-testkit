@@ -228,12 +228,35 @@ kvm_check_host_ready() {
         return 0
     fi
 
-    if grep -Eq 'kvm([[:space:]]+\[[0-9]+\])?:[[:space:]]+HYP mode not available[[:space:]]*$' "$kvm_host_dir/kvm_dmesg.log"; then
+    # The KVM init lines are logged at boot. kernel_boot_log_capture prefers
+    # the journal's boot kernel log, which keeps early boot after later
+    # messages overwrote the ring buffer start; when no source reaches the
+    # boot banner, the absence of an opt-out line proves nothing.
+    kvm_host_mode="$(kernel_cmdline_param kvm-arm.mode 2>/dev/null || true)"
+    if [ "$kvm_host_mode" = none ]; then
+        log_info "KVM host: kernel command line has kvm-arm.mode=none"
+        KVM_HOST_REASON="Kernel command line sets kvm-arm.mode=none, boot without it to run KVM tests"
+        return 2
+    fi
+    kvm_host_boot_rc=0
+    kernel_boot_log_capture "$kvm_host_dir/kvm_boot.log" || kvm_host_boot_rc=$?
+    if [ "$kvm_host_boot_rc" -eq 0 ]; then
+        log_info "KVM host: boot kernel log source=$KERNEL_BOOT_LOG_SOURCE ($kvm_host_dir/kvm_boot.log)"
+    else
+        log_info "KVM host: no kernel log source reaches the boot banner (last tried $KERNEL_BOOT_LOG_SOURCE), the log starts at '$(head -n 1 "$kvm_host_dir/kvm_boot.log" 2>/dev/null | cut -c1-120)'"
+    fi
+    if grep -Eq 'kvm([[:space:]]+\[[0-9]+\])?:[[:space:]]+HYP mode not available[[:space:]]*$' "$kvm_host_dir/kvm_boot.log"; then
+        log_info "KVM host: $(grep -m 1 -E 'kvm([[:space:]]+\[[0-9]+\])?:[[:space:]]+HYP mode not available' "$kvm_host_dir/kvm_boot.log")"
         KVM_HOST_REASON="Kernel reports HYP mode not available and /dev/kvm is absent, use firmware that exposes EL2 to Linux, a Gunyah boot without KVM cannot run these tests"
         return 2
     fi
-    if grep -Eq 'kvm([[:space:]]+\[[0-9]+\])?:[[:space:]]+KVM disabled from command line[[:space:]]*$' "$kvm_host_dir/kvm_dmesg.log"; then
+    if grep -Eq 'kvm([[:space:]]+\[[0-9]+\])?:[[:space:]]+KVM disabled from command line[[:space:]]*$' "$kvm_host_dir/kvm_boot.log"; then
+        log_info "KVM host: $(grep -m 1 -E 'kvm([[:space:]]+\[[0-9]+\])?:[[:space:]]+KVM disabled from command line' "$kvm_host_dir/kvm_boot.log")"
         KVM_HOST_REASON="Kernel reports KVM disabled from command line, boot without kvm-arm.mode=none to run KVM tests"
+        return 2
+    fi
+    if [ "$kvm_host_boot_rc" -ne 0 ]; then
+        KVM_HOST_REASON="/dev/kvm is absent and no kernel log reaches the boot KVM init lines (the ring buffer wrapped and no journal boot log is readable), so KVM availability cannot be established on this boot"
         return 2
     fi
     case "$kvm_host_config" in
