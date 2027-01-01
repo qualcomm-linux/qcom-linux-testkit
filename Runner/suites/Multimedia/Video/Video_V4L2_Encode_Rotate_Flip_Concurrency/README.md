@@ -55,10 +55,12 @@ suite. With `--workers auto` (the default; YAML `WORKERS: null`):
 The console prints `[config] <codec>_<WxH> workers=N source=...` with the probe line.
 All N encodes then overlap and every one must succeed; their pixel checks (decode and
 PSNR) run after the last encode ended, so the overlapping workers hold only encoder
-sessions. A driver that holds a single session of a size gives SKIP for that cell with
-the probe evidence. The sequential rotate=90 pin encodes are evidence only: a run in
-which no cell overlapped two sessions ends SKIP (or FAIL when something failed), never
-PASS. `--workers N` overrides the detection.
+sessions. A cell with fewer than two sessions to overlap (an instance capacity of 1,
+or a driver that holds one configured session of that size) gives SKIP with the probe
+evidence. A cell counts as a concurrency result only when at least two of its
+overlapping encodes were judged (not SKIP). The sequential rotate=90 pin encodes are
+evidence only: a run with no such cell ends SKIP (or FAIL when something failed),
+never PASS. `--workers N` overrides the detection.
 
 ## Known limits
 

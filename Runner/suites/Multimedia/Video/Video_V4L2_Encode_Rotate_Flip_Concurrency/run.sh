@@ -202,8 +202,6 @@ session_cap() {
             CELL_SOURCE="detected, configured session $((sc_n + 1)) of ${2}x${3} $1 refused for load at $sc_why (instance capacity: $OPEN_CAP_SOURCE)"
             if [ "$sc_n" -lt 1 ]; then
                 CELL_STATE=fail
-            elif [ "$sc_n" -lt 2 ]; then
-                CELL_STATE=skip
             fi
             ;;
         *)
@@ -211,6 +209,11 @@ session_cap() {
             CELL_STATE=fail
             ;;
     esac
+    # Whatever the probe status, fewer than two held sessions cannot overlap
+    # (an instance capacity of 1, or one configured session of this size).
+    if [ "$CELL_STATE" = run ] && [ "$CELL_WORKERS" -lt 2 ]; then
+        CELL_STATE=skip
+    fi
     if [ "$CELL_STATE" = fail ] && [ -n "$sc_mark" ]; then
         kernel_log_since "$sc_mark" "$OUT_DIR/sesscap_${1}_${2}x${3}.kernel.log" || true
         grep -E 'iris|venus|vidc|v4l2|vb2' "$OUT_DIR/sesscap_${1}_${2}x${3}.kernel.log" 2>/dev/null |
@@ -252,7 +255,7 @@ for codec in $CODECS; do
                 continue
                 ;;
             skip)
-                test_result_record SKIP "${codec}_${res}: the encoder holds only $CELL_WORKERS session of this size at once ($CELL_SOURCE), no concurrent sessions are offered"
+                test_result_record SKIP "${codec}_${res}: the encoder holds only $CELL_WORKERS session(s) of this size at once ($CELL_SOURCE), no concurrent sessions are offered"
                 continue
                 ;;
         esac
@@ -286,16 +289,27 @@ for codec in $CODECS; do
         # The pixel checks decode on the same codec, so they run after every
         # overlapping encode ended: the workers held only encoder sessions.
         i=0
+        judged=0
         while [ "$i" -lt "$CELL_WORKERS" ]; do
             ft=$(mix_at "$i")
             rot=${ft%%:*}
             rest=${ft#*:}
             tag="${codec}_${res}_w${i}_r${rot}_h${rest%:*}_v${rest#*:}"
             vrf_case_pixels "$tag" "$codec" "$w" "$h" "$FRAMES" "$rot" "${rest%:*}" "${rest#*:}" || true
+            # as vrf_record: anything but SKIP (a missing verdict too) is judged
+            case "$(vrf_vfield "$tag" 1)" in
+                SKIP) ;;
+                *) judged=$((judged + 1)) ;;
+            esac
             vrf_record "$tag"
             i=$((i + 1))
         done
-        CONCURRENT_CELLS=$((CONCURRENT_CELLS + 1))
+        # a cell counts only when at least two overlapping encodes were judged
+        if [ "$judged" -ge 2 ]; then
+            CONCURRENT_CELLS=$((CONCURRENT_CELLS + 1))
+        else
+            log_info "${codec}_${res}: only $judged of $CELL_WORKERS overlapping encodes were judged (the others SKIPped), the cell is not a concurrency result"
+        fi
         # sessions did not share state: every worker's own transform was verified above
     done
 done
