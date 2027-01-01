@@ -38,7 +38,10 @@ Every case also checks that the open fd count and the numeric files of
 `/sys/class/kgsl/kgsl/proc/<pid>/` (names containing `max` excluded) return to
 their baseline after its buffers are freed (settle wait up to 2 s); the global
 `page_alloc` value is logged only, because other processes change it.
-After the run `gpu_kernel_log_faults` scans the kernel log window.
+After the run `gpu_kernel_log_faults` scans the kernel log window. The console
+shows the scan parameters, each benign and counted line with its rule
+(`[KGSL-SCAN-BENIGN]`, `[KGSL-SCAN-FAULT]`) and a summary; a FAIL names the first
+counted line.
 
 Not covered here: a GPU-written buffer followed by a FROM_GPU invalidate (needs
 the context/submit path of the KGSL context suite), readonly-buffer

@@ -113,6 +113,13 @@ for m in $MODES; do
 done
 [ -n "$MODES" ] || test_result_finish FAIL "--modes is empty"
 
+# Seed the clock before the first step, so console timestamps match the job
+# (boards boot at 1970 or the build date); durations stay monotonic.
+if ! ensure_reasonable_clock; then
+    log_warn "System clock is still before 2020: no usable RTC or kernel build time"
+fi
+wait_for_time_sync || true
+
 OUT_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") ||
     test_result_finish FAIL "Cannot create retained evidence under CWD=$PWD"
 

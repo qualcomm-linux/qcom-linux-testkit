@@ -11,7 +11,9 @@ Cases: `concurrent_shared_sync_<mode>` (4), `concurrent_private_cycles`, `concur
 
 Every case also checks that the fd count and the numeric per-process counters in
 `/sys/class/kgsl/kgsl/proc/<pid>/` return to baseline, and the kernel log is
-scanned with `gpu_kernel_log_faults` after the run.
+scanned with `gpu_kernel_log_faults` after the run. The console shows the scan
+parameters, each benign and counted line with its rule (`[KGSL-SCAN-BENIGN]`,
+`[KGSL-SCAN-FAULT]`) and a summary; a FAIL names the first counted line.
 
 ## Parameters
 
