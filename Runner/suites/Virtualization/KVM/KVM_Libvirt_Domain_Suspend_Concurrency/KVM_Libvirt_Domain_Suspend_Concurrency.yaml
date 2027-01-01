@@ -1,0 +1,33 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: KVM_Libvirt_Domain_Suspend_Concurrency
+    description: "Concurrency of virsh suspend/resume across several KVM libvirt guests: one guest is held paused and must stay paused with frozen vCPU time while sibling guests suspend and resume in parallel processes under host CPU load, two clients suspend or resume the same guest at once, and every guest ends in the expected state. Needs a base image with libvirt/virsh, /dev/kvm and guest kernel/rootfs assets; SKIP when virsh, libvirtd, assets or KVM (for example Gunyah) are absent."
+    maintainer:
+        - smuppand@qualcomm.com
+    os:
+        - openembedded
+    scope:
+        - concurrency
+    level: concurrency
+    area: Virtualization/KVM
+    requirements:
+        - PR63162
+params:
+    GUEST_KERNEL: ""
+    GUEST_ROOTFS: ""
+    GUEST_CMDLINE: ""
+    LV_URI: "qemu:///system"
+    GUEST_MEM_MB: "128"
+    GUEST_VCPUS: "1"
+    RUNNING_TIMEOUT: "30"
+    HOLD_SEC: "2"
+    DOMAINS: "3"
+    ROUNDS: "5"
+    FROZEN_MAX_TICKS: "1"
+    BG_LOAD: "1"
+run:
+    steps:
+        - REPO_PATH=$(pwd)
+        - cd "$REPO_PATH/Runner/suites/Virtualization/KVM/KVM_Libvirt_Domain_Suspend_Concurrency"
+        - ./run.sh ${GUEST_KERNEL:+--kernel "${GUEST_KERNEL}"} ${GUEST_ROOTFS:+--rootfs "${GUEST_ROOTFS}"} ${GUEST_CMDLINE:+--cmdline "${GUEST_CMDLINE}"} --uri "${LV_URI}" --mem-mb "${GUEST_MEM_MB}" --vcpus "${GUEST_VCPUS}" --running-timeout "${RUNNING_TIMEOUT}" --hold-sec "${HOLD_SEC}" --domains "${DOMAINS}" --rounds "${ROUNDS}" --frozen-max-ticks "${FROZEN_MAX_TICKS}" --bg-load "${BG_LOAD}" || true
+        - '"$REPO_PATH/Runner/utils/send-to-lava.sh" "KVM_Libvirt_Domain_Suspend_Concurrency.res"'
