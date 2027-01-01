@@ -1,0 +1,28 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+metadata:
+  name: gdb_attach_detach_validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Attach gdb to a test-owned sleep, print pc, detach and verify the target keeps running; SKIP when ptrace_scope=3. Base build (packagegroup-qcom-utilities)."
+  maintainer:
+    - "Qualcomm Linux Testkit"
+  level: functional
+  area: System
+  requirements:
+    - PR77283
+
+params:
+  REQUIRE_GDB: "true"
+  GDB_TIMEOUT: "60"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/GDB_Attach_Detach_Validation"
+    - rm -f gdb_attach_detach_validation.res
+    - ./run.sh --require-gdb "${REQUIRE_GDB}" --timeout "${GDB_TIMEOUT}"  || true
+    - grep -Eq '^gdb_attach_detach_validation (PASS|FAIL|SKIP)$' gdb_attach_detach_validation.res
+    - cat gdb_attach_detach_validation.res
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" gdb_attach_detach_validation.res --strict --expected-testcase-id gdb_attach_detach_validation'
+    - if grep -Eq '^gdb_attach_detach_validation FAIL$' gdb_attach_detach_validation.res; then lava-test-raise 'gdb_attach_detach_validation failed'; fi
