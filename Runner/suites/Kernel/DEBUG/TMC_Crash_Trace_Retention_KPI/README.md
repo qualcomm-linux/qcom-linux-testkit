@@ -45,5 +45,7 @@ reset, and the verify action (`PHASE=verify`). Other workflows run it with
 SKIP: the arm phase skipped (not root, no CoreSight bus, no TMC node with
 `memory-region-names` tracedata+metadata: qualcomm-linux/kernel#1779, no ETR
 `resrv` mode, no routed source), with its reason. FAIL: no `/dev/crash_tmc_*` after a triggered crash and reset, unreadable or
-empty device, a TMC fault block, an unmet MIN_KBPS goal, a failed arm or trigger
-phase, no reset after the trigger.
+empty device, a retained size that differs between reads, a TMC fault block, an
+unmet MIN_KBPS goal, a failed arm or trigger phase, no reset after the trigger.
+The PASS verdict rests on the integrity checks (non-empty, same size on every
+read); with the default `MIN_KBPS=0` the read rate is printed as report-only.

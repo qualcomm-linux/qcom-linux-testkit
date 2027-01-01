@@ -7,7 +7,8 @@
 # phased suite: arm runs TMC_Crash_Trace_Retention --phase arm, the YAML's
 # trigger step panics the target, verify measures in the next boot (FAIL when
 # the triggered crash left no retained device, SKIP with the arm reason when
-# nothing was armed). MIN_KBPS (0 = report only) is an optional goal.
+# nothing was armed). The verdict rests on integrity (non-empty, the same size
+# on every read); MIN_KBPS (0 = report only) is an optional rate goal.
 
 SCRIPT_DIR="$(
     cd "$(dirname "$0")" || exit 1
@@ -126,6 +127,7 @@ for dev in $devs; do
         cat "$dev" >/dev/null 2>&1 || test_result_finish FAIL "$dev: warm-up read failed"
     done
     : >"$OUT_DIR/rates.txt"
+    first_bytes=""
     n=0
     while [ "$n" -lt "$SAMPLES" ]; do
         n=$((n + 1))
@@ -136,6 +138,11 @@ for dev in $devs; do
         [ "$ms" -ge 1 ] || ms=1
         if [ "${bytes:-0}" -le 0 ]; then
             test_result_finish FAIL "$dev: sample $n read $bytes bytes, the measurement is invalid"
+        fi
+        # The retained buffer is static after the crash: every full read must return the same size.
+        [ -n "$first_bytes" ] || first_bytes=$bytes
+        if [ "$bytes" -ne "$first_bytes" ]; then
+            test_result_finish FAIL "$dev: sample $n read $bytes bytes, sample 1 read $first_bytes, the retained size changed between reads"
         fi
         rate=$((bytes * 1000 / 1024 / ms))
         printf '%s\t%s\t%s\t%s\t%s\n' "$dev" "$n" "$bytes" "$ms" "$rate" | tee -a "$OUT_DIR/kpi.tsv"
@@ -149,6 +156,11 @@ for dev in $devs; do
     if [ "$MIN_KBPS" -gt 0 ] && [ "$med" -lt "$MIN_KBPS" ]; then
         test_result_finish FAIL "$dev: median read rate $med KB/s is below the goal $MIN_KBPS KB/s (min $min, max $max)"
     fi
-    test_result_record PASS "$dev: $bytes bytes retained, read median $med KB/s (min $min, max $max)"
+    if [ "$MIN_KBPS" -gt 0 ]; then
+        goal="goal $MIN_KBPS KB/s met"
+    else
+        goal="rate report-only, no --min-kbps goal"
+    fi
+    test_result_record PASS "$dev: $bytes bytes retained in each of $SAMPLES reads, read median $med KB/s (min $min, max $max; $goal)"
 done
 test_result_finish
