@@ -146,6 +146,8 @@ log_info "[env] test $TESTNAME, build requirement: debug (CoreSight remote ETM d
 coresight_log_environment
 LOG_MARK=$(kernel_log_mark || printf '0\n')
 cre_select "$OUT_DIR" "$DSP_FILTER"
+# Another owner's session is checked before any sink setting is changed.
+reason=$(cre_idle_check) || test_result_finish SKIP "$reason"
 
 verified=0
 skipped=0
@@ -171,18 +173,19 @@ while IFS='|' read -r dev dsp sink rp; do
         continue
     fi
     log_info "[$dev] processor=$dsp ($(get_remoteproc_state "$rp" 2>/dev/null || printf 'state unknown')) sink=${sink##*/} window=${CAPTURE_SECS}s"
+    log_info "capture: $dev -> ${sink##*/} for ${CAPTURE_SECS}s, activity '${ACTIVITY_CMD:-none}'"
     cre_capture "$dev" "$sink" "$d" "$CAPTURE_SECS" "$ACTIVITY_CMD" >"$d/capture.log" 2>&1
     rc=$?
     cat "$d/capture.log"
     case "$rc" in
         0) ;;
         4)
-            test_result_record SKIP "$dev: $(tail -n 1 "$d/capture.log")"
+            test_result_record SKIP "$dev: $(cre_fail_reason "$d" "$d/capture.log")"
             skipped=$((skipped + 1))
             continue
             ;;
         *)
-            test_result_record FAIL "$dev ($dsp) capture failed: $(tail -n 1 "$d/capture.log"), see $d/capture.log"
+            test_result_record FAIL "$dev ($dsp) capture failed: $(cre_fail_reason "$d" "$d/capture.log"), see $d/capture.log"
             continue
             ;;
     esac

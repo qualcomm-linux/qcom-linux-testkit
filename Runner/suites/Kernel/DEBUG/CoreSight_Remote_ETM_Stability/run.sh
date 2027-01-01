@@ -234,6 +234,8 @@ coresight_log_environment
 LOG_MARK=$(kernel_log_mark || printf '0\n')
 cre_select "$OUT_DIR" "$DSP_FILTER"
 
+# Another owner's session is checked before any sink setting is changed.
+reason=$(cre_idle_check) || test_result_finish SKIP "$reason"
 n_targets=0
 : >"$OUT_DIR/ready.txt"
 while IFS='|' read -r dev dsp sink rp; do
@@ -250,7 +252,6 @@ while IFS='|' read -r dev dsp sink rp; do
     esac
 done <"$OUT_DIR/targets.txt"
 [ "$n_targets" -gt 0 ] || test_result_finish_skip_unless_failed "No remote ETM with a running processor and a reachable sink"
-reason=$(cre_idle_check) || test_result_finish SKIP "$reason"
 
 log_info "Stability: $n_targets remote ETM(s), ${CAPTURE_SECS}s per capture, limits iterations=$ITERATIONS duration=${DURATION}s"
 BASE=$(system_resource_snapshot)
@@ -273,6 +274,7 @@ $(sed -n "$(((i - 1) % n_targets + 1))p" "$OUT_DIR/ready.txt")
 EOF2
     rm -rf "$CAP"
     mkdir -p "$CAP" || test_result_finish FAIL "Cannot create $CAP"
+    log_info "capture: $dev -> ${sink##*/} for ${CAPTURE_SECS}s, activity '${ACTIVITY_CMD:-none}' (iteration $i)"
     cre_capture "$dev" "$sink" "$CAP" "$CAPTURE_SECS" "$ACTIVITY_CMD" >"$CAP/capture.log" 2>&1
     rc=$?
     reason=""
@@ -284,8 +286,8 @@ EOF2
             id=$(cat "$CAP/traceid.txt")
             [ "$bytes" -gt 0 ] || reason="the capture holds no remote trace data (IDs: $(tr '\n' ';' <"$CAP/ids.txt"))"
             ;;
-        4) reason="the route became busy: $(tail -n 1 "$CAP/capture.log")" ;;
-        *) reason="the capture failed: $(tail -n 1 "$CAP/capture.log")" ;;
+        4) reason="the route became busy: $(cre_fail_reason "$CAP" "$CAP/capture.log")" ;;
+        *) reason="the capture failed: $(cre_fail_reason "$CAP" "$CAP/capture.log")" ;;
     esac
     if [ -z "$reason" ]; then
         if [ "$(cat "$CRE_ROOT/$dev/enable_source" 2>/dev/null)" != 0 ] || [ "$(cat "$sink/enable_sink" 2>/dev/null)" != 0 ]; then

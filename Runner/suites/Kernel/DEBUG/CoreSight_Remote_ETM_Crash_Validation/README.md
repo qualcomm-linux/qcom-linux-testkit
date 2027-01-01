@@ -8,7 +8,7 @@ ADSP, CDSP or modem processor, enabled by the kernel through a QMI request and
 streamed through the CoreSight funnels into a TMC sink). Requirement: PR40252,
 PR40253.
 
-Arms a remote ETM into a sink with the processor running, crashes the processor with the remoteproc debugfs `crash` control (`remoteproc_crash_recover`: waits for "handling crash" and "is now up" and `running`), then verifies that the processor runs, that the trace gathered before the crash is retained in the sink with the remote trace ID, and that a fresh capture after the restart is non-empty. Destructive: isolate it in its own LAVA job (lemans-evk fresh_boot). Modem is crashed only with `--dsp modem`. The board is not rebooted, the processor restarts through remoteproc recovery (policy must be `enabled`).
+Arms a remote ETM into a sink with the processor running, crashes the processor with the remoteproc debugfs `crash` control (`remoteproc_crash_recover`: waits for "handling crash" and "is now up" and `running`), then verifies that the processor runs, that the trace gathered before the crash is retained in the sink with the remote trace ID, and that a fresh capture after the restart is non-empty. Destructive: isolate it in its own LAVA job. Modem is crashed only with `--dsp modem`. The board is not rebooted, the processor restarts through remoteproc recovery (policy must be `enabled`).
 
 ## Prerequisites and image matrix
 

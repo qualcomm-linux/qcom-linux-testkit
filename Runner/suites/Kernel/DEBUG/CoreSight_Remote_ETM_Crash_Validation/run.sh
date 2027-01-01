@@ -161,6 +161,10 @@ KEEP_ARMED=0
 # suite_cleanup
 # Disable the armed remote ETM and sink unless a later phase needs them.
 suite_cleanup() {
+    # --phase all never hands the arm state to a later run.
+    if [ "$PHASE" = all ] && [ -n "$ST" ]; then
+        rm -f "$ST"
+    fi
     if [ "$KEEP_ARMED" -eq 1 ] && [ "$PHASE" != all ] && [ "$PHASE" != verify ]; then
         return 0
     fi
@@ -185,10 +189,18 @@ phase_arm() {
             log_info "[$dev] modem is crashed only when named with --dsp modem"
             continue
         fi
-        if ! reason=$(cre_target_gate "$dsp" "$rp" "$sink"); then
-            log_info "[$dev] not traceable: $reason"
-            continue
-        fi
+        reason=$(cre_target_gate "$dsp" "$rp" "$sink")
+        case $? in
+            0) ;;
+            1)
+                test_result_record FAIL "$dev ($dsp): $reason"
+                continue
+                ;;
+            *)
+                log_info "[$dev] not traceable: $reason"
+                continue
+                ;;
+        esac
         if [ "$rp" = - ]; then
             log_info "[$dev] no remoteproc serves processor $dsp"
             continue
@@ -206,7 +218,7 @@ phase_arm() {
         pick="$dev|$dsp|$sink|$rp"
         break
     done <"$OUT_DIR/targets.txt"
-    [ -n "${pick:-}" ] || test_result_finish SKIP "No remote ETM has a running processor with recovery enabled and a debugfs crash control (see the [dev] lines above)"
+    [ -n "${pick:-}" ] || test_result_finish_skip_unless_failed "No remote ETM has a running processor with recovery enabled and a debugfs crash control (see the [dev] lines above)"
     IFS='|' read -r dev dsp sink rp <<EOF2
 $pick
 EOF2
@@ -240,7 +252,14 @@ phase_trigger() {
     case "$crc" in
         0) test_result_record PASS "${rp##*/} ($dsp) crashed and recovered in ${REMOTEPROC_RECOVERY_SECONDS}s" ;;
         1) test_result_record FAIL "${rp##*/} ($dsp) did not recover within ${RECOVERY_TIMEOUT}s after the forced crash, state $(get_remoteproc_state "$rp")" ;;
-        2) test_result_record SKIP "The remoteproc debugfs crash control of ${rp##*/} disappeared" ;;
+        2)
+            if [ "$PHASE" = all ]; then
+                # arm found the control moments ago: no crash was injected, so
+                # a later verify PASS would prove nothing.
+                test_result_finish FAIL "The remoteproc debugfs crash control of ${rp##*/} disappeared between arm and trigger, no crash was injected"
+            fi
+            test_result_record SKIP "The remoteproc debugfs crash control of ${rp##*/} disappeared"
+            ;;
         *) test_result_record FAIL "Could not inject or attribute the crash of ${rp##*/}, see $OUT_DIR/crash-kernel.log" ;;
     esac
     log_info "[trigger] after recovery: $dev enable_source=$(cat "$CRE_ROOT/$dev/enable_source" 2>/dev/null || printf 'unreadable') ${sink##*/} enable_sink=$(cat "$sink/enable_sink" 2>/dev/null || printf 'unreadable')"
@@ -283,11 +302,12 @@ phase_verify() {
     rm -f "$ST"
     if [ "$st" = running ]; then
         mkdir -p "$d/fresh" || test_result_finish FAIL "Cannot create $d/fresh"
+        log_info "capture: $dev -> ${sink##*/} for ${CAPTURE_SECS}s, activity '${ACTIVITY_CMD:-none}' (after the restart)"
         cre_capture "$dev" "$sink" "$d/fresh" "$CAPTURE_SECS" "$ACTIVITY_CMD" >"$d/fresh/capture.log" 2>&1
         rc=$?
         cat "$d/fresh/capture.log"
         if [ "$rc" -ne 0 ]; then
-            test_result_record FAIL "$dev cannot trace again after the $dsp restart: $(tail -n 1 "$d/fresh/capture.log")"
+            test_result_record FAIL "$dev cannot trace again after the $dsp restart: $(cre_fail_reason "$d/fresh" "$d/fresh/capture.log")"
         elif [ "$(cat "$d/fresh/remote-bytes.txt")" -gt 0 ]; then
             test_result_record PASS "$dev traces again after the $dsp restart: $(cat "$d/fresh/remote-bytes.txt") bytes"
         else

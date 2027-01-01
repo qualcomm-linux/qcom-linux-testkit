@@ -1,7 +1,7 @@
 metadata:
   name: CoreSight_Remote_ETM_Crash_Validation
   format: "Lava-Test Test Definition 1.0"
-  description: "Debug build validation of remote ETM across a forced processor crash (destructive, isolate this job, lemans-evk fresh_boot): arm the sink and remote ETM, crash the processor through the remoteproc debugfs crash knob, then verify the retained trace and that the ETM traces again after recovery. The job runs arm, trigger and verify in one boot; the board is not reset, the processor restarts through remoteproc recovery."
+  description: "Debug build validation of remote ETM across a forced processor crash (destructive, isolate this job): arm the sink and remote ETM, crash the processor through the remoteproc debugfs crash knob, then verify the retained trace and that the ETM traces again after recovery. The job runs arm, trigger and verify in one boot; the board is not reset, the processor restarts through remoteproc recovery."
   os:
     - linux
   scope:

@@ -193,6 +193,8 @@ log_info "[env] test $TESTNAME, build requirement: debug (CoreSight remote ETM d
 coresight_log_environment
 LOG_MARK=$(kernel_log_mark || printf '0\n')
 cre_select "$OUT_DIR" "$DSP_FILTER"
+# Another owner's session is checked before any sink setting is changed.
+reason=$(cre_idle_check) || test_result_finish SKIP "$reason"
 
 KPI="$OUT_DIR/kpi.tsv"
 printf 'metric\tunit\tsamples\tmedian\tmin\tmax\n' >"$KPI"
@@ -237,14 +239,24 @@ while IFS='|' read -r dev dsp sink rp; do
         n=$((n + 1))
         d="$OUT_DIR/$dev-$n"
         mkdir -p "$d" || test_result_finish FAIL "Cannot create $d"
+        log_info "capture: $dev -> ${sink##*/} for ${CAPTURE_SECS}s, activity '${ACTIVITY_CMD:-none}' (sample $n)"
         cre_capture "$dev" "$sink" "$d" "$CAPTURE_SECS" "$ACTIVITY_CMD" >"$d/capture.log" 2>&1
         rc=$?
-        if [ "$rc" -ne 0 ]; then
-            cat "$d/capture.log"
-            test_result_record FAIL "$dev sample $n failed: $(tail -n 1 "$d/capture.log")"
-            ok=0
-            break
-        fi
+        case "$rc" in
+            0) ;;
+            4)
+                cat "$d/capture.log"
+                test_result_record SKIP "$dev sample $n: $(cre_fail_reason "$d" "$d/capture.log")"
+                ok=0
+                break
+                ;;
+            *)
+                cat "$d/capture.log"
+                test_result_record FAIL "$dev sample $n failed: $(cre_fail_reason "$d" "$d/capture.log")"
+                ok=0
+                break
+                ;;
+        esac
         rb=$(cat "$d/remote-bytes.txt")
         if [ "$rb" -le 0 ]; then
             cat "$d/capture.log"

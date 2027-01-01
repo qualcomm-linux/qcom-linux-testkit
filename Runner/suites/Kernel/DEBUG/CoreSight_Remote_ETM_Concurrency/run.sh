@@ -230,6 +230,7 @@ if [ -n "$ACTIVITY_CMD" ]; then
     bg_pids="$bg_pids $!"
 fi
 log_info "Background clients overlapping the capture: $BG_WORKERS busy worker(s) on $nproc_online online CPU(s)${ACTIVITY_CMD:+, activity: $ACTIVITY_CMD}"
+log_info "capture: coresight_multi_capture sinks '$chosen' sources '$remotes $cpus' workload '${WORKLOAD:-none}' -> $OUT_DIR/multi/capture.log"
 coresight_multi_capture "$CRE_ROOT" /dev "$OUT_DIR/multi" "$chosen" "$remotes $cpus" "$WORKLOAD" >"$OUT_DIR/multi/capture.log" 2>&1
 rc=$?
 if [ -n "$bg_pids" ]; then
@@ -244,8 +245,8 @@ fi
 cat "$OUT_DIR/multi/capture.log"
 case "$rc" in
     0) ;;
-    4) test_result_finish SKIP "A component is busy: $(tail -n 1 "$OUT_DIR/multi/capture.log")" ;;
-    *) test_result_finish FAIL "The concurrent capture failed: $(tail -n 1 "$OUT_DIR/multi/capture.log")" ;;
+    4) test_result_finish SKIP "A component is busy: $(cre_fail_reason "$OUT_DIR/multi" "$OUT_DIR/multi/capture.log")" ;;
+    *) test_result_finish FAIL "The concurrent capture failed: $(cre_fail_reason "$OUT_DIR/multi" "$OUT_DIR/multi/capture.log")" ;;
 esac
 bin="$OUT_DIR/multi/${chosen##*/}.bin"
 coresight_frame_decode "$bin" ids "" 4194304 >"$OUT_DIR/multi/ids.txt"
