@@ -19411,16 +19411,19 @@ cpu_hotplug_kernel_fault_report() {
 cpu_hotplug_fault_report() {
     [ -r "$1" ] || return 2
     chfr_ere='cpuhp_[a-z_]+|_cpu_(up|down)|(^|[^a-z_])cpu_die|takedown_cpu|smpboot_[a-z_]+|sched_cpu_(activate|deactivate|dying|starting)|(hrtimers|timers)_(prepare|dead)_cpu|rcutree_[a-z_]*cpu|workqueue_(online|offline)_cpu|irq_migrate_all_off_this_cpu|(freeze|thaw)_secondary_cpus'
+    chfr_lockup='soft lockup|hard LOCKUP|rcu: INFO: .*stall|detected stalls? on CPUs|self-detected stall|workqueue lockup'
+    kernel_log_scan_params HOTPLUG-SCAN "$1" "window: $3; counted: the CPU bring-up and teardown failure messages of cpu_hotplug_failure_messages (HOTPLUG-FAILURE), lines matching /$chfr_lockup/ (LOCKUP), and the fault blocks kernel_fault_report attributes (KERNEL-SCAN below)"
     chfr_rc=1
     if cpu_hotplug_failure_messages "$1" "$2/hotplug-failures.log"; then
         log_file_with_label_escaped HOTPLUG-FAILURE "$2/hotplug-failures.log" 40
         chfr_rc=0
     fi
-    if grep -E 'soft lockup|hard LOCKUP|rcu: INFO: .*stall|detected stalls? on CPUs|self-detected stall|workqueue lockup' \
-        "$1" >"$2/hotplug-lockups.log" 2>/dev/null; then
+    if grep -E "$chfr_lockup" "$1" >"$2/hotplug-lockups.log" 2>/dev/null; then
         log_file_with_label_escaped LOCKUP "$2/hotplug-lockups.log" 40
         chfr_rc=0
     fi
+    cat "$2/hotplug-failures.log" "$2/hotplug-lockups.log" >"$2/hotplug-counted.log" 2>/dev/null || :
+    kernel_log_scan_summary HOTPLUG-SCAN "$1" /dev/null "$2/hotplug-counted.log"
     chfr_krc=0
     kernel_fault_report "$1" "$chfr_ere${4:+|$4}" "$2" "$3" || chfr_krc=$?
     case "$chfr_krc" in
