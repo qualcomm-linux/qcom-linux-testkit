@@ -167,10 +167,14 @@ fdk_check_prerequisites() {
 }
 
 # fdk_baseline
-# Check the DSP, the unit, the daemon, its endpoint fd, the restart policy and
-# one transaction before any kill. Sets FDK_RESTART_POLICY, FDK_NRESTARTS0, main_pid.
+# Seed the clock, then check the DSP, the unit, the daemon, its endpoint fd,
+# the restart policy and one transaction before any kill. Sets FDK_RESTART_POLICY, FDK_NRESTARTS0, main_pid.
 fdk_baseline() {
     POLL_I="${POLL_I:-1}"
+    # Seed the wall clock and let NTP settle once before the first timed
+    # cycle; the cycle times themselves stay on the monotonic clock.
+    ensure_reasonable_clock || log_warn "The wall clock could not be seeded, timestamps may be off (durations are monotonic)"
+    wait_for_time_sync || log_info "No synchronized time source within the wait, continuing (durations are monotonic)"
     if ! wait_remoteproc_boot_ready "$rpath" "$BOOT_TO" "$POLL_I" "$OUT_DIR/boot" "$rstate"; then
         test_result_finish FAIL "$inst_id: not ready, or crashed earlier in this boot, see $OUT_DIR/boot"
     fi
