@@ -10,6 +10,7 @@ KGSL_CLIENT_PID=""
 KGSL_FOLLOW_PID=""
 KGSL_N_CASE=0
 KGSL_SKIPALL=""
+KGSL_FAILALL=""
 KGSL_LOG_MARK=""
 
 # kgsl_cleanup_client
@@ -94,7 +95,8 @@ kgsl_prepare() {
 
 # kgsl_run_client <out-dir> <timeout-s> <client> <client-args...>
 # Run the client, stream its INFO lines and record every CASE line. Sets
-# KGSL_N_CASE and KGSL_SKIPALL, finishes SKIP on SKIPALL and records FAIL for
+# KGSL_N_CASE, KGSL_SKIPALL and KGSL_FAILALL, finishes FAIL on FAILALL (the
+# node exists but the GPU cannot be opened), SKIP on SKIPALL and records FAIL for
 # a client that exited non-zero.
 kgsl_run_client() {
     krc_out=$1
@@ -134,6 +136,7 @@ kgsl_run_client() {
 
     KGSL_N_CASE=0
     KGSL_SKIPALL=""
+    KGSL_FAILALL=""
     while read -r krc_line; do
         case "$krc_line" in
             "INFO "*)
@@ -141,6 +144,9 @@ kgsl_run_client() {
                 ;;
             "SKIPALL "*)
                 KGSL_SKIPALL="${krc_line#SKIPALL }"
+                ;;
+            "FAILALL "*)
+                KGSL_FAILALL="${krc_line#FAILALL }"
                 ;;
             "CASE "*)
                 krc_rest="${krc_line#CASE }"
@@ -167,6 +173,11 @@ kgsl_run_client() {
     if [ -s "$krc_out/client.err" ]; then
         log_warn "client stderr (first 20 lines of $krc_out/client.err):"
         head -n 20 "$krc_out/client.err"
+    fi
+    if [ -n "$KGSL_FAILALL" ]; then
+        log_info "KGSL kernel log lines:"
+        dmesg 2>/dev/null | grep -iE 'kgsl|adreno|gmu' | tail -n 20
+        test_result_finish FAIL "$KGSL_FAILALL"
     fi
     if [ -n "$KGSL_SKIPALL" ]; then
         test_result_finish SKIP "$KGSL_SKIPALL"

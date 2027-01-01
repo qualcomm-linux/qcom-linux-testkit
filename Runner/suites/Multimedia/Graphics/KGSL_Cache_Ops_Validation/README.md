@@ -69,6 +69,9 @@ No LAVA, network or controller is needed.
 * `/dev/kgsl-3d0` absent on an image that does not ship the kgsl module (base image). On an image
   that ships `msm_kgsl.ko` (overlay) a missing `/dev/kgsl-3d0` is a FAIL with the module path and
   the kgsl/adreno/gmu kernel lines.
+* `/dev/kgsl-3d0` present but the open is refused for permission (EACCES/EPERM). Any other
+  open error, or a failed KGSL_PROP_VERSION read, on a present node is a FAIL with the
+  kgsl/adreno/gmu kernel lines: opening the node starts the GPU.
 * python3 missing
 * client reports KGSL UAPI older than 3.14 or a non-LP64 userspace
 * `kernel_log_mark` fails (no readable dmesg)

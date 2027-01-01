@@ -27,8 +27,12 @@ KGSL_PROP_VERSION the driver reports, an older driver is not driven.
 run prints one line per result on stdout:
   INFO <text>
   CASE <name> <PASS|FAIL|SKIP> <detail>
-  SKIPALL <reason>               the device cannot be driven at all
-and exits 0 when it ran, 2 when it could not run (SKIPALL printed).
+  SKIPALL <reason>               the device cannot be driven at all (no
+                                 permission, non-LP64 userspace, older UAPI)
+  FAILALL <reason>               the node exists but cannot be opened or its
+                                 VERSION read (the GPU did not start)
+and exits 0 when it ran, 2 when it could not run (SKIPALL printed), 3 when
+the device failed (FAILALL printed).
 Every CASE also checks, around its allocations, that the open fd count and
 the per-process /sys/class/kgsl/kgsl/proc/<pid>/ counters are back at their
 baseline once its buffers are freed.
@@ -807,16 +811,10 @@ def cmd_run(args):
         say("SKIPALL the KGSL struct layouts are LP64, this userspace is %d-bit" %
             (ctypes.sizeof(ctypes.c_ulong) * 8))
         return 2
-    try:
-        dev = Kgsl(args.device)
-    except OSError as exc:
-        say("SKIPALL cannot open %s: %s" % (args.device, os.strerror(exc.errno or 0)))
-        return 2
-    try:
-        ver = dev.version()
-    except Fail as exc:
-        say("SKIPALL %s" % exc)
-        return 2
+    dev, rc = open_device(args.device)
+    if rc:
+        return rc
+    ver = dev.ver
     say("INFO kgsl driver version=%d.%d client layouts=%d.%d page=%d size=%d modes=%s pid=%d" % (
         ver[0], ver[1], CLIENT_UAPI_VERSION[0], CLIENT_UAPI_VERSION[1], dev.page,
         args.size_kib * 1024, ",".join(modes), os.getpid()))
@@ -856,22 +854,41 @@ def cmd_run(args):
 
 
 # shared command plumbing ---------------------------------------------------
+def open_device(path):
+    """Open the KGSL node and read its UAPI version. Returns (dev, 0), or
+    (None, rc) after printing the reason. The runner has already proved the
+    node is a character device, and opening it boots the GPU (kgsl_open ->
+    first_open), so an open or VERSION failure is a FAIL (FAILALL, rc 3);
+    only a permission refusal is a SKIP (SKIPALL, rc 2)."""
+    try:
+        dev = Kgsl(path)
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            say("SKIPALL cannot open %s: %s, the run has no permission on the node" % (
+                path, os.strerror(exc.errno)))
+            return None, 2
+        say("FAILALL cannot open %s: %s (%s), the GPU did not start" % (
+            path, errname(exc.errno or 0), os.strerror(exc.errno or 0)))
+        return None, 3
+    try:
+        dev.ver = dev.version()
+    except Fail as exc:
+        say("FAILALL %s" % exc)
+        dev.close()
+        return None, 3
+    return dev, 0
+
+
 def open_checked(args):
     """Open the device and check the UAPI version. Returns (dev, rc)."""
     if ctypes.sizeof(ctypes.c_ulong) != 8:
         say("SKIPALL the KGSL struct layouts are LP64, this userspace is %d-bit" %
             (ctypes.sizeof(ctypes.c_ulong) * 8))
         return None, 2
-    try:
-        dev = Kgsl(args.device)
-    except OSError as exc:
-        say("SKIPALL cannot open %s: %s" % (args.device, os.strerror(exc.errno or 0)))
-        return None, 2
-    try:
-        ver = dev.version()
-    except Fail as exc:
-        say("SKIPALL %s" % exc)
-        return None, 2
+    dev, rc = open_device(args.device)
+    if rc:
+        return None, rc
+    ver = dev.ver
     say("INFO kgsl driver version=%d.%d client layouts=%d.%d page=%d pid=%d" % (
         ver[0], ver[1], CLIENT_UAPI_VERSION[0], CLIENT_UAPI_VERSION[1], dev.page, os.getpid()))
     if ver[0] != CLIENT_UAPI_VERSION[0] or ver[1] < CLIENT_UAPI_VERSION[1]:
