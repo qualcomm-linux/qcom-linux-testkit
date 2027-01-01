@@ -255,6 +255,19 @@ kvm_check_host_ready() {
     return 2
 }
 
+# kvm_host_mode_line
+# Print the first boot log line that tells why /dev/kvm can be absent: the
+# KVM init line (kvm [N]: HYP mode not available, KVM disabled from command
+# line, ...) or the CPU exception level Linux started at. Reads dmesg only,
+# printk timestamp and caller-id groups allowed. Returns 1 when the kernel log
+# is unreadable or holds no such line.
+kvm_host_mode_line() {
+    command -v dmesg >/dev/null 2>&1 || return 1
+    khml_line=$(dmesg 2>/dev/null | grep -m 1 -E '(^|[] ])(kvm( \[[0-9]+\])?: |CPU: All CPU\(s\) started at EL|CPU features: .*started at EL)' | cut -c1-200)
+    [ -n "$khml_line" ] || return 1
+    printf '%s\n' "$khml_line"
+}
+
 # kvm_log_readiness <output-directory>
 # Capture readiness before callers gate on config, /dev/kvm, or optional clients.
 # This diagnostic does not replace ioctl or QEMU functional validation.
