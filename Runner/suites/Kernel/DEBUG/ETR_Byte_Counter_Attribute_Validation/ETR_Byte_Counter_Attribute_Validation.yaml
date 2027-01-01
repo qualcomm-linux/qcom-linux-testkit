@@ -1,0 +1,23 @@
+metadata:
+  name: ETR_Byte_Counter_Attribute_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of the CTCU irq_enabled<port> ABI of the byte counter: read back of 0 and 1, invalid values refused, a change refused while the byte counter is armed by an enabled trace path, no CTCU interrupts with irq_enabled=0 and none for an ETR buffer below 1 MiB, with an armed control run that must raise interrupts. Needs the posted byte-cntr series (FROMLIST). Debug build only."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/DEBUG
+  requirements:
+    - PR45507
+
+params:
+  DURATION: "5"  # traced seconds per run
+  ETR: null  # ETR device name
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/ETR_Byte_Counter_Attribute_Validation
+    - ./run.sh ${DURATION:+--duration "${DURATION}"} ${ETR:+--etr "${ETR}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ETR_Byte_Counter_Attribute_Validation.res || true
