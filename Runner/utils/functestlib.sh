@@ -10593,6 +10593,23 @@ tracefs_instance_enable_events() {
 }
 
 ###############################################################################
+# tracefs_instance_set_clock <instance-dir> <clock>
+# Selects the trace clock of the instance, for example mono so timestamps of
+# events on different CPUs compare. Returns 1 when the kernel does not offer
+# the clock or rejects it. Prints the clock in use either way.
+###############################################################################
+tracefs_instance_set_clock() {
+    tisc_file="$1/trace_clock"
+    if [ -w "$tisc_file" ] && tr ' ' '\n' <"$tisc_file" 2>/dev/null | tr -d '[]' | grep -qx "$2" &&
+        printf '%s\n' "$2" >"$tisc_file" 2>/dev/null; then
+        printf '%s\n' "$2"
+        return 0
+    fi
+    sed -n 's/.*\[\([^]]*\)\].*/\1/p' "$tisc_file" 2>/dev/null
+    return 1
+}
+
+###############################################################################
 # tracefs_instance_remove <instance-dir>
 # Stops tracing, disables every event of the instance and removes it. Returns
 # 0 when the instance is gone, 1 when it remains.
@@ -10841,6 +10858,235 @@ qcom_scm_trace_calls() {
 }
 
 ###############################################################################
+# qcom_scm_trace_latencies <trace-file>
+# Prints one line per completed SCM call of a text trace with the qcom_scm
+# tracepoints: "<owner> <svc>:<cmd> <latency-us> <cpu>". The latency runs from
+# the first scm_smc_request of the calling task for an smc_id to that task's
+# scm_smc_done for the same smc_id, so it covers firmware interruptions
+# resumed with QCOM_SCM_INTERRUPTED, waitqueue sleeps and busy retries, but
+# not the wait for the qcom_scm call lock, taken before the first request. Use a
+# trace clock that is common to all CPUs (tracefs_instance_set_clock mono).
+# Returns 1 when the file is unreadable.
+###############################################################################
+qcom_scm_trace_latencies() {
+    [ -r "${1:-}" ] || return 1
+    awk '
+        function hex(s,    i, d, v) {
+            s = tolower(s)
+            sub(/^0x/, "", s)
+            v = 0
+            for (i = 1; i <= length(s); i++) {
+                d = index("0123456789abcdef", substr(s, i, 1)) - 1
+                if (d < 0)
+                    return -1
+                v = v * 16 + d
+            }
+            return v
+        }
+        / scm_smc_(request|done): / {
+            if (!match($0, /-[0-9]+ +\[[0-9]+\]/))
+                next
+            hdr = substr($0, RSTART + 1, RLENGTH - 1)
+            split(hdr, h, /[ []+/)
+            pid = h[1]
+            # ftrace pads the CPU to three digits; strip the zeros as text,
+            # busybox awk reads "010" + 0 as octal.
+            cpu = h[2]
+            sub(/[]]$/, "", cpu)
+            sub(/^0+/, "", cpu)
+            if (cpu == "")
+                cpu = "0"
+            if (!match($0, /[0-9]+[.][0-9]+: scm_smc_/))
+                next
+            ts = substr($0, RSTART, RLENGTH)
+            sub(/: scm_smc_$/, "", ts)
+            if (!match($0, /smc_id:0x[0-9a-fA-F]+/))
+                next
+            id = substr($0, RSTART + 7, RLENGTH - 7)
+        }
+        / scm_smc_request: / {
+            if (hex(id) == 1)
+                next
+            # Keyed by task and smc_id like qcom_scm_trace_calls, so a call
+            # traced under the same task inside another keeps both starts.
+            k = pid SUBSEP id
+            if (!(k in start))
+                start[k] = ts
+            next
+        }
+        / scm_smc_done: / {
+            k = pid SUBSEP id
+            if (k in start) {
+                v = hex(id)
+                printf "%d %02x:%02x %.0f %s\n", int(v / 16777216) % 64, int(v / 256) % 256, v % 256, (ts - start[k]) * 1000000, cpu
+                delete start[k]
+            }
+        }
+    ' "$1"
+}
+
+###############################################################################
+# qcom_scm_call_counts <calls-file>
+# Counts the completed calls of a qcom_scm_trace_calls summary per call type,
+# one line per type sorted by owner and service:command:
+#   "<owner> <svc>:<cmd> calls=<n> failed=<kernel-ret-nonzero> status=<firmware-status-nonzero>"
+# and a last line "PENDING <n>" with the requests that never completed.
+# Returns 1 when the file is unreadable.
+###############################################################################
+qcom_scm_call_counts() {
+    [ -r "${1:-}" ] || return 1
+    awk '
+        $1 == "CALL" {
+            k = $4 " " $5
+            n[k]++
+            if ($6 != 0)
+                f[k]++
+            if ($7 != "0")
+                s[k]++
+        }
+        $1 == "PENDING" { p++ }
+        END {
+            for (k in n)
+                printf "%s calls=%d failed=%d status=%d\n", k, n[k], f[k], s[k] | "sort -k1,1n -k2,2"
+            close("sort -k1,1n -k2,2")
+            printf "PENDING %d\n", p
+        }
+    ' "$1"
+}
+
+###############################################################################
+# qcom_scm_calls_filter <match|other> <calls-file> <owner/svc:cmd>...
+# Prints the CALL and PENDING records of <calls-file> (qcom_scm_trace_calls
+# output) whose owner and svc:cmd match one of the keys (match) or none of
+# them (other). A key is "<owner>/<svc>:<cmd>" with the owner in decimal, for
+# example 2/05:01, or "<owner>/any" for every call of that owner. A tracing
+# window also records the SCM calls of other kernel users, such as a
+# remoteproc stop that is still in flight when tracing stops; this separates
+# the calls a test made from theirs. Returns 1 when the file is unreadable or
+# the mode is unknown.
+###############################################################################
+qcom_scm_calls_filter() {
+    case "${1:-}" in
+        match | other) ;;
+        *) return 1 ;;
+    esac
+    [ -r "${2:-}" ] || return 1
+    qcf_mode=$1
+    qcf_file=$2
+    shift 2
+    awk -v mode="$qcf_mode" -v keys="$*" '
+        BEGIN { n = split(keys, k, " ") }
+        $1 == "CALL" || $1 == "PENDING" {
+            o = ($1 == "CALL") ? $4 : $3
+            c = ($1 == "CALL") ? $5 : $4
+            hit = 0
+            for (i = 1; i <= n; i++)
+                if (k[i] == o "/" c || k[i] == o "/any") {
+                    hit = 1
+                    break
+                }
+            if (hit == (mode == "match"))
+                print
+        }
+    ' "$qcf_file"
+}
+
+###############################################################################
+# qcom_scm_trace_setup <instance-name> <buffer-kb>
+# Prepares SCM call tracing for a test that drives SCM calls through the
+# qcom_scm download_mode parameter: needs root, an enabled qcom,scm node
+# bound to qcom_scm, a writable download_mode and the qcom_scm tracepoints.
+# Creates a private trace instance with the mono clock when offered, enables
+# scm_smc_request, scm_smc_done and the waitqueue events the kernel has, and
+# leaves tracing off, logging each tracefs write as a command first. Sets
+# QCOM_SCM_NODE, QCOM_SCM_DEV, QCOM_SCM_PARAM_DIR, QCOM_SCM_TRACE_INSTANCE
+# (remove it with qcom_scm_trace_teardown or tracefs_instance_remove),
+# QCOM_SCM_TRACE_CLOCK and, on failure, QCOM_SCM_REASON. Returns 0 when
+# ready, 2 when not applicable on this target or image and 1 on a failure.
+###############################################################################
+# shellcheck disable=SC2034 # QCOM_SCM_* results are read by sourcing runners.
+qcom_scm_trace_setup() {
+    QCOM_SCM_TRACE_INSTANCE=""
+    QCOM_SCM_TRACE_CLOCK=""
+    QCOM_SCM_REASON=""
+    QCOM_SCM_PARAM_DIR=/sys/module/qcom_scm/parameters
+    if [ "$(id -u 2>/dev/null)" != 0 ]; then
+        QCOM_SCM_REASON="Tracing SCM calls and writing qcom_scm download_mode need root, run as root"
+        return 2
+    fi
+    QCOM_SCM_NODE=$(dt_list_compatible_nodes qcom,scm 2>/dev/null | head -n 1)
+    if [ -z "$QCOM_SCM_NODE" ]; then
+        QCOM_SCM_REASON="The runtime device tree has no enabled qcom,scm firmware node, so this target makes no Qualcomm SCM calls"
+        return 2
+    fi
+    if ! QCOM_SCM_DEV=$(qcom_scm_device); then
+        QCOM_SCM_REASON="The enabled qcom,scm node is not bound to the qcom_scm driver, so no SCM call can be made; QCOM_SCM_Driver_Validation reports the probe evidence"
+        return 1
+    fi
+    if [ ! -w "$QCOM_SCM_PARAM_DIR/download_mode" ]; then
+        QCOM_SCM_REASON="qcom_scm has no writable download_mode parameter at $QCOM_SCM_PARAM_DIR, so there is no userspace operation that makes SCM calls on this kernel"
+        return 2
+    fi
+    if ! qsts_root=$(tracefs_root); then
+        QCOM_SCM_REASON="tracefs is not available (CONFIG_TRACING or the tracefs mount is missing), so SCM calls cannot be observed"
+        return 2
+    fi
+    for qsts_event in scm_smc_request scm_smc_done; do
+        if [ ! -d "$qsts_root/events/qcom_scm/$qsts_event" ]; then
+            QCOM_SCM_REASON="The kernel has no qcom_scm:$qsts_event tracepoint under $qsts_root/events, so SCM calls cannot be observed; the qcom_scm tracepoints come from drivers/firmware/qcom/qcom_scm_trace.h"
+            return 2
+        fi
+    done
+    log_info "[CMD] mkdir $qsts_root/instances/$1"
+    if ! QCOM_SCM_TRACE_INSTANCE=$(tracefs_instance_create "$1"); then
+        QCOM_SCM_TRACE_INSTANCE=""
+        QCOM_SCM_REASON="Cannot create a private trace instance under $qsts_root/instances, needed to record SCM calls without touching the global trace buffer"
+        return 1
+    fi
+    log_info "[CMD] echo 0 > $QCOM_SCM_TRACE_INSTANCE/tracing_on; echo $2 > $QCOM_SCM_TRACE_INSTANCE/buffer_size_kb; echo mono > $QCOM_SCM_TRACE_INSTANCE/trace_clock"
+    printf '0\n' >"$QCOM_SCM_TRACE_INSTANCE/tracing_on" 2>/dev/null || true
+    printf '%s\n' "$2" >"$QCOM_SCM_TRACE_INSTANCE/buffer_size_kb" 2>/dev/null || true
+    QCOM_SCM_TRACE_CLOCK=$(tracefs_instance_set_clock "$QCOM_SCM_TRACE_INSTANCE" mono || true)
+    qsts_events="qcom_scm/scm_smc_request qcom_scm/scm_smc_done"
+    for qsts_event in scm_waitq_sleep scm_waitq_resume scm_waitq_get_wq_ctx; do
+        [ -d "$qsts_root/events/qcom_scm/$qsts_event" ] && qsts_events="$qsts_events qcom_scm/$qsts_event"
+    done
+    for qsts_event in $qsts_events; do
+        log_info "[CMD] echo 1 > $QCOM_SCM_TRACE_INSTANCE/events/$qsts_event/enable"
+    done
+    # shellcheck disable=SC2086 # One word per event.
+    if ! qsts_bad=$(tracefs_instance_enable_events "$QCOM_SCM_TRACE_INSTANCE" $qsts_events); then
+        QCOM_SCM_REASON="Cannot enable tracepoint $qsts_bad in $QCOM_SCM_TRACE_INSTANCE"
+        return 1
+    fi
+    log_info "qcom_scm trace instance $QCOM_SCM_TRACE_INSTANCE: clock ${QCOM_SCM_TRACE_CLOCK:-unknown}, buffer $(cat "$QCOM_SCM_TRACE_INSTANCE/buffer_size_kb" 2>/dev/null) kB per CPU, events $qsts_events"
+    return 0
+}
+
+###############################################################################
+# qcom_scm_trace_teardown [saved-download-mode]
+# Removes QCOM_SCM_TRACE_INSTANCE and, when a saved download_mode is given and
+# the parameter now reads differently, writes it back. Returns 1 when the
+# restore fails (logged), 0 otherwise; a trace instance that cannot be removed
+# is only warned about.
+###############################################################################
+qcom_scm_trace_teardown() {
+    if [ -n "${QCOM_SCM_TRACE_INSTANCE:-}" ]; then
+        tracefs_instance_remove "$QCOM_SCM_TRACE_INSTANCE" || log_warn "Could not remove trace instance $QCOM_SCM_TRACE_INSTANCE"
+        QCOM_SCM_TRACE_INSTANCE=""
+    fi
+    [ -n "${1:-}" ] || return 0
+    qstt_param="${QCOM_SCM_PARAM_DIR:-/sys/module/qcom_scm/parameters}/download_mode"
+    [ "$(cat "$qstt_param" 2>/dev/null)" != "$1" ] || return 0
+    log_info "[CMD] echo $1 > $qstt_param"
+    if ! printf '%s\n' "$1" >"$qstt_param" 2>/dev/null; then
+        log_fail "Could not restore download_mode $1 at $qstt_param"
+        return 1
+    fi
+    return 0
+}
+
+###############################################################################
 # qcom_scm_download_mode_rewrite
 # Writes the current qcom_scm download_mode back unchanged. The driver then
 # reprograms the boot firmware's download mode through SCM calls, so this is a
@@ -10860,11 +11106,52 @@ qcom_scm_download_mode_rewrite() {
 }
 
 ###############################################################################
+# qcom_scm_download_mode_rewrite_cmd [cpu]
+# Prints the shell command that does what qcom_scm_download_mode_rewrite does,
+# pinned to [cpu] with taskset when given, so a log shows the operation as a
+# command that can be run again by hand.
+###############################################################################
+qcom_scm_download_mode_rewrite_cmd() {
+    qsdrc_param="${QCOM_SCM_PARAM_DIR:-/sys/module/qcom_scm/parameters}/download_mode"
+    # shellcheck disable=SC2016 # Printed for the reader, not expanded here.
+    qsdrc_body=$(printf 'm=$(cat %s); echo "$m" > %s; cat %s' "$qsdrc_param" "$qsdrc_param" "$qsdrc_param")
+    if [ -n "${1:-}" ]; then
+        printf "taskset -c %s sh -c '%s'\n" "$1" "$qsdrc_body"
+    else
+        printf "sh -c '%s'\n" "$qsdrc_body"
+    fi
+}
+
+###############################################################################
+# qcom_scm_download_mode_keys <scm-dt-node> [qseecom]
+# Prints, space separated, the "<owner>/<svc>:<cmd>" keys of the SCM calls a
+# download_mode write makes (SIP, owner 2; see qcom_scm_download_mode_calls)
+# and, with "qseecom", "48/any" for every QSEECOM call (owner 48), for
+# qcom_scm_calls_filter. Without qcom,dload-mode the keys also hold the boot
+# service's set-download-mode call (01:10), which follows the availability
+# query when the firmware offers it; a key selects calls only, so an absent
+# 01:10 call is harmless. A tracing window also records other kernel users'
+# calls; these keys select the calls a download_mode or EFI variable test made.
+###############################################################################
+qcom_scm_download_mode_keys() {
+    qsdk_keys=""
+    for qsdk_fn in $(qcom_scm_download_mode_calls "${1:-}"); do
+        qsdk_keys="$qsdk_keys 2/$qsdk_fn"
+    done
+    [ -e "${1:-}/qcom,dload-mode" ] || qsdk_keys="$qsdk_keys 2/01:10"
+    [ "${2:-}" != qseecom ] || qsdk_keys="$qsdk_keys 48/any"
+    printf '%s\n' "${qsdk_keys# }"
+}
+
+###############################################################################
 # qcom_scm_download_mode_calls <scm-dt-node>
 # Prints, one "svc:cmd" per line in two-digit hex, the SCM calls every
 # download_mode write makes in qcom_scm_set_download_mode(): an IO read and an
 # IO write of the TCSR register that qcom,dload-mode names, otherwise the
-# availability query for the boot service's set-download-mode call.
+# availability query for the boot service's set-download-mode call. When the
+# query reports the call available, the set-download-mode call itself (01:10)
+# follows; it is not listed, since not every firmware offers it
+# (qcom_scm_download_mode_keys selects it).
 ###############################################################################
 qcom_scm_download_mode_calls() {
     if [ -e "${1:-}/qcom,dload-mode" ]; then
@@ -10891,6 +11178,51 @@ qcom_scm_log_errors() {
     grep -viE 'uefisecapp.*failed with error -16' "$2.all" >"$2" || true
     rm -f "$2.all"
     [ -s "$2" ]
+}
+
+###############################################################################
+# qcom_scm_kernel_log_scan <kernel-log> <out-dir> <window> <what>
+# Scans the kernel log of a test window with qcom_scm_log_errors and
+# kernel_fault_report and prints the scan: its parameters (source, <window>,
+# for example the KERNEL_LOG_SINCE_STATUS of kernel_log_since, lines read,
+# collect, benign and fault rules), every line dropped as benign with its
+# rule, every counted SCM error line and fault block, and a
+# collected/benign/counted summary. <what> names the exercised path. Writes
+# <out-dir>/scm-errors.log, scm-errors.log.efivars-busy, kernel-faults.log and
+# kernel-other-faults.log. Sets QCOM_SCM_KLOG_ERRORS and QCOM_SCM_KLOG_FAULTS
+# (counted error lines and fault header lines in the SCM call path) and
+# QCOM_SCM_KLOG_FIRST_ERROR and QCOM_SCM_KLOG_FIRST_FAULT (the first of each).
+# The caller decides which counts fail it. Returns 0 after a scan, 2 when the
+# log is unreadable.
+###############################################################################
+# shellcheck disable=SC2034 # QCOM_SCM_KLOG_* results are read by sourcing runners.
+qcom_scm_kernel_log_scan() {
+    QCOM_SCM_KLOG_ERRORS=0
+    QCOM_SCM_KLOG_FAULTS=0
+    QCOM_SCM_KLOG_FIRST_ERROR=""
+    QCOM_SCM_KLOG_FIRST_FAULT=""
+    if [ ! -r "${1:-}" ]; then
+        log_warn "[kernel-scan] the kernel log of ${4:-the test} is unreadable (${1:-no file}), nothing was scanned"
+        return 2
+    fi
+    qskls_read=$(awk 'END { print NR }' "$1" 2>/dev/null)
+    log_info "[kernel-scan] source=$1 window=${3:-unknown} lines_read=${qskls_read:-0}"
+    log_info "[kernel-scan] collect: lines matching /qcom_scm|qcom-scm|qseecom|qcuefi|uefisecapp/ and /fail|error|err:|unable|invalid|timeout|no available mechanism/, case-insensitive"
+    log_info "[kernel-scan] benign rule efivars-busy: /uefisecapp.*failed with error -16/, the uefisecapp client lost the efivars registration to another provider, which still serves EFI variables"
+    log_info "[kernel-scan] fault rule: blocks whose header matches KERNEL_FAULT_HEADER_ERE are counted when their header, stack or work function matches /qcom_scm|qseecom|qcuefi/, others are reported only"
+    qcom_scm_log_errors "$1" "$2/scm-errors.log" || true
+    log_file_with_label_escaped "kernel-scan benign rule=efivars-busy" "$2/scm-errors.log.efivars-busy" 20
+    log_file_with_label_escaped "kernel-scan counted rule=scm-error" "$2/scm-errors.log" 40
+    qskls_benign=$(awk 'END { print NR }' "$2/scm-errors.log.efivars-busy" 2>/dev/null)
+    QCOM_SCM_KLOG_ERRORS=$(awk 'END { print NR }' "$2/scm-errors.log" 2>/dev/null)
+    QCOM_SCM_KLOG_FIRST_ERROR=$(head -n 1 "$2/scm-errors.log" 2>/dev/null)
+    kernel_fault_report "$1" 'qcom_scm|qseecom|qcuefi' "$2" "${4:-the SCM call path}"
+    [ "$?" -ne 2 ] || return 2
+    QCOM_SCM_KLOG_FAULTS=$(grep -c -E "$KERNEL_FAULT_HEADER_ERE" "$2/kernel-faults.log" 2>/dev/null) || QCOM_SCM_KLOG_FAULTS=0
+    QCOM_SCM_KLOG_FIRST_FAULT=$(grep -m 1 -E "$KERNEL_FAULT_HEADER_ERE" "$2/kernel-faults.log" 2>/dev/null | cut -c1-200)
+    qskls_other=$(grep -c -E "$KERNEL_FAULT_HEADER_ERE" "$2/kernel-other-faults.log" 2>/dev/null) || qskls_other=0
+    log_info "[kernel-scan] summary: collected=$((${qskls_benign:-0} + ${QCOM_SCM_KLOG_ERRORS:-0})) benign=${qskls_benign:-0} counted=${QCOM_SCM_KLOG_ERRORS:-0} faults_counted=$QCOM_SCM_KLOG_FAULTS faults_reported_only=$qskls_other"
+    return 0
 }
 
 ###############################################################################
