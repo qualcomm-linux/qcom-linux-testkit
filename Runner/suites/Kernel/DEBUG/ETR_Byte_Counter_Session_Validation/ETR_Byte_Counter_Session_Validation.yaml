@@ -1,0 +1,25 @@
+metadata:
+  name: ETR_Byte_Counter_Session_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of the byte-cntr read session lifecycle of /dev/tmc_etrN: second open refused with EBUSY while a session is open, irq_enabled change refused during the session, a reader killed by SIGTERM releases the session, repeated open/read/close cycles each return data within a bounded time, and the reader sees the end of the trace after the stop. Needs the posted byte-cntr series (FROMLIST). Debug build only."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/DEBUG
+  requirements:
+    - PR45507
+
+params:
+  CYCLES: "5"  # open/read/close cycles
+  BUFFER_SIZE: "0x1000000"  # ETR buffer size in bytes, a chosen test value (>= 1 MiB byte-cntr minimum), not target-dependent
+  CYCLE_TIMEOUT: "20"  # seconds a cycle may wait for data
+  ETR: null  # ETR device name
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/ETR_Byte_Counter_Session_Validation
+    - ./run.sh ${CYCLES:+--cycles "${CYCLES}"} ${BUFFER_SIZE:+--buffer-size "${BUFFER_SIZE}"} ${CYCLE_TIMEOUT:+--cycle-timeout "${CYCLE_TIMEOUT}"} ${ETR:+--etr "${ETR}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ETR_Byte_Counter_Session_Validation.res || true
