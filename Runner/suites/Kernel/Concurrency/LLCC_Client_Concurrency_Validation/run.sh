@@ -2,9 +2,10 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: BSD-3-Clause
 # Validate that a CPU memory client and a display client use the last level
-# cache at the same time: the downstream or posted LLCC slice status or
-# perfmon counters must grow under each client alone, keep growing when both
-# run together, and the kernel log must stay clean.
+# cache path at the same time: on the LLCC interconnect nodes (qns_llcc,
+# llcc_mc) the CPU client must raise a CPU-side vote above idle, the display
+# path must hold its vote, both must hold together, the provider must
+# aggregate both votes, and the kernel log must stay clean.
 
 SCRIPT_DIR="$(
     cd "$(dirname "$0")" || exit 1
@@ -31,6 +32,8 @@ fi
 # shellcheck disable=SC1090,SC1091
 . "$TOOLS/functestlib.sh"
 # shellcheck disable=SC1091
+. "$TOOLS/lib_interconnect.sh"
+# shellcheck disable=SC1091
 . "$TOOLS/lib_llcc_clients.sh"
 
 TESTNAME="LLCC_Client_Concurrency_Validation"
@@ -49,14 +52,15 @@ usage() {
     cat <<EOF2
 Usage: $0 [options]
 
-  --duration S     Seconds of each phase (cpu only, display only, both),
-                   5 to 300 (default $DURATION).
+  --duration S     Seconds of each phase (idle, cpu only, display only,
+                   both), 5 to 300 (default $DURATION). Votes are sampled
+                   about every 500 ms.
   --mem-mb N|auto  Memory the CPU client locks and tests, auto is 1024 capped
                    at half of MemAvailable (default $MEM_MB).
-  --interface P    LLCC slice status or perfmon file or directory, auto
-                   searches debugfs and sysfs (default $INTERFACE).
-  --required 0|1   1 reports FAIL instead of SKIP when the LLCC slice
-                   interface or the display is missing (default $REQUIRED).
+  --interface P    interconnect_summary file, auto is the debugfs one
+                   (default $INTERFACE).
+  --required 0|1   1 reports FAIL instead of SKIP when the interconnect
+                   summary or the display is missing (default $REQUIRED).
 EOF2
 }
 
@@ -106,14 +110,16 @@ on_interrupt() {
 trap on_interrupt HUP INT TERM
 parse_args "$@"
 mkdir -p "$OUT_DIR" || test_result_finish FAIL "cannot create $OUT_DIR"
-# shellcheck disable=SC2034 # Read by lib_llcc_clients.sh.
-SLICE_LIST="$OUT_DIR/slice_files.txt"
 
 log_info "--------------------------------------------------------------------------"
 log_info "Starting $TESTNAME duration=$DURATION mem-mb=$MEM_MB interface=$INTERFACE required=$REQUIRED"
 log_info "Target: $(uname -srm) cores=$(nproc 2>/dev/null)"
 
-if ! CHECK_DEPS_NO_EXIT=1 check_dependencies find grep awk sort sleep kill; then
+# Seed the clock before the first logged verdict, durations stay monotonic.
+ensure_reasonable_clock || true
+wait_for_time_sync || log_warn "System clock is not synchronized, timestamps in the kernel log window may be off"
+
+if ! CHECK_DEPS_NO_EXIT=1 check_dependencies find grep awk sort sleep kill cat; then
     test_result_finish SKIP "required base utilities are unavailable"
 fi
 
@@ -121,45 +127,57 @@ if ! llcc_prereqs; then
     test_result_finish_unavailable "$LLCC_SKIP_REQ" "$LLCC_SKIP_REASON"
 fi
 
-ensure_reasonable_clock || true
-wait_for_time_sync || log_warn "System clock is not synchronized, timestamps in the kernel log window may be off"
-
 mark=$(kernel_log_mark 2>/dev/null || true)
 
-# The idle phase (no client, Weston present) is the baseline: a counter counts
-# as client-driven only when it grows more than twice its idle growth.
+# The idle phase (no client, Weston present) is the baseline of the CPU rise.
 run_phase idle 0 0 || test_result_finish FAIL "idle phase could not run"
 run_phase cpu 1 0 || test_result_finish FAIL "CPU phase could not run"
 run_phase display 0 1 || test_result_finish FAIL "display phase could not run"
 run_phase both 1 1 || test_result_finish FAIL "concurrent phase could not run"
 
-driven_list cpu >"$OUT_DIR/grown_cpu.txt"
-driven_list display >"$OUT_DIR/grown_display.txt"
-driven_list both >"$OUT_DIR/grown_both.txt"
+cpu_rc=0
+llcc_cpu_raised cpu || cpu_rc=$?
+case "$cpu_rc" in
+    0) test_result_record PASS "CPU client raised a CPU-side LLCC vote above idle:$LLCC_RISE_DETAIL" ;;
+    2) log_warn "every CPU-side LLCC vote sat at its top already at idle, the CPU rise cannot be judged:$LLCC_RISE_DETAIL" ;;
+    *) test_result_record FAIL "CPU client raised no CPU-side LLCC vote above the idle p90:${LLCC_RISE_DETAIL:- no CPU-side consumer sampled} (LLCC-RISE lines above)" ;;
+esac
 
-if [ -s "$OUT_DIR/grown_cpu.txt" ]; then
-    test_result_record PASS "LLCC counters grew above the idle baseline under the CPU client: $(wc -l <"$OUT_DIR/grown_cpu.txt") slice file(s)"
+if disp_votes=$(llcc_disp_voting display); then
+    test_result_record PASS "display path holds its LLCC vote under the display client: $(printf '%s' "$disp_votes" | tr '\n' ' ')"
 else
-    test_result_record FAIL "no LLCC slice counter grew above its idle growth under the CPU memory client alone (deltas in the LLCC-DELTA lines above)"
+    test_result_record FAIL "no display-side consumer (MDSS, DPU or GPU) held a vote on the LLCC nodes under the display client (VOTES lines above)"
 fi
-if [ -s "$OUT_DIR/grown_display.txt" ]; then
-    test_result_record PASS "LLCC counters grew above the idle baseline under the display client: $(wc -l <"$OUT_DIR/grown_display.txt") slice file(s)"
-else
-    test_result_record FAIL "no LLCC slice counter grew above its idle growth under the display client alone (deltas in the LLCC-DELTA lines above)"
+for dc in $(llcc_phase_consumers display "$LLCC_DISP_ERE"); do
+    log_info "LLCC-RISE display $dc (informational, display votes follow the planes, not the client load): $(keyed_samples_rise "$OUT_DIR/votes.txt" idle display "$dc" 2>/dev/null || echo no-idle-sample)"
+done
+
+both_cpu_rc=0
+llcc_cpu_raised both || both_cpu_rc=$?
+both_disp=""
+both_disp=$(llcc_disp_voting both) || both_disp=""
+if [ "$cpu_rc" = 0 ] && [ "$both_cpu_rc" != 0 ]; then
+    test_result_record FAIL "with both clients no CPU-side LLCC vote stayed above idle, the display client starved it:$LLCC_RISE_DETAIL"
+elif [ -z "$both_disp" ]; then
+    test_result_record FAIL "with both clients no display-side consumer held a vote on the LLCC nodes"
+elif [ "$both_cpu_rc" = 0 ] || [ "$cpu_rc" = 2 ]; then
+    test_result_record PASS "CPU-side and display-side LLCC votes held together:$LLCC_RISE_DETAIL display $(printf '%s' "$both_disp" | tr '\n' ' ')"
 fi
 
-starved=""
-cat "$OUT_DIR/grown_cpu.txt" "$OUT_DIR/grown_display.txt" | sort -u >"$OUT_DIR/grown_single.txt"
-while IFS= read -r st_f; do
-    [ -n "$st_f" ] || continue
-    if ! grep -qxF "$st_f" "$OUT_DIR/grown_both.txt"; then
-        starved="$starved $st_f"
+agg_bad=""
+for ph in idle cpu display both; do
+    agg_rc=0
+    llcc_aggregate_check "$ph" || agg_rc=$?
+    if [ "$agg_rc" = 0 ]; then
+        agg_bad="$agg_bad phase $ph: $(head -n 1 "$OUT_DIR/aggregate_$ph.confirmed");"
+    elif [ "$agg_rc" = 2 ]; then
+        agg_bad="$agg_bad phase $ph: snapshots unreadable;"
     fi
-done <"$OUT_DIR/grown_single.txt"
-if [ -n "$starved" ]; then
-    test_result_record FAIL "LLCC slice counter(s) that grew under one client stopped growing with both clients: $starved"
-elif [ -s "$OUT_DIR/grown_both.txt" ]; then
-    test_result_record PASS "every slice counter active under one client kept growing with both clients: $(wc -l <"$OUT_DIR/grown_both.txt") file(s)"
+done
+if [ -n "$agg_bad" ]; then
+    test_result_record FAIL "an LLCC node kept less than its requests in two consecutive snapshots:$agg_bad"
+else
+    test_result_record PASS "every LLCC node aggregated all its requests (peak at least the highest request, average at least their sum) in every phase"
 fi
 
 if [ -n "$mark" ] && kernel_log_since "$mark" "$OUT_DIR/kernel-during-test.log" 2>/dev/null; then
