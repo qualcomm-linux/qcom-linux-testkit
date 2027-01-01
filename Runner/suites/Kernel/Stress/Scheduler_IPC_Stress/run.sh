@@ -97,6 +97,7 @@ parse_args() {
 
 cleanup() {
     managed_timeout_cancel_bounded
+    kernel_log_follow_stop
 }
 # shellcheck disable=SC2034  # Shared result finalizer invokes cleanup.
 TEST_RESULT_CLEANUP=cleanup
@@ -127,7 +128,6 @@ CPUS=$(perf_allowed_cpus "$CPU_LIST") || test_result_finish FAIL "Cannot select 
 taskset -c "$CPUS" true || test_result_finish FAIL "Cannot apply CPU affinity $CPUS"
 CPU_COUNT=$(printf '%s\n' "$CPUS" | awk -F, '{print NF}')
 RUN_DIR=$(test_create_run_directory "$SCRIPT_DIR/logs") || test_result_finish FAIL "Cannot create evidence directory"
-START_UPTIME=$(awk '{print $1}' /proc/uptime)
 ITERATION=1
 
 WORKERS=${WORKERS:-$CPU_COUNT}
@@ -144,6 +144,7 @@ for option in switch futex pipe; do
     grep -Eq -- "--${option}[[:space:]]" "$RUN_DIR/help.log" ||
         test_result_finish SKIP "Installed stress-ng lacks the $option stressor"
 done
+perf_stress_kernel_window_start "$RUN_DIR/kmsg.log"
 while [ "$ITERATION" -le "$REPEAT" ]; do
     LOG="$RUN_DIR/iteration-$ITERATION.log"
     log_info "Iteration=$ITERATION/$REPEAT duration=${DURATION}s CPUs=$CPUS workers=$WORKERS per stressor"
@@ -161,14 +162,17 @@ while [ "$ITERATION" -le "$REPEAT" ]; do
             }
             END {exit !found}' "$LOG" || test_result_finish FAIL "No verified $stressor work in $LOG"
     done
-    perf_stress_kernel_errors "$RUN_DIR/kernel-$ITERATION" "$START_UPTIME"
+    perf_stress_kernel_errors "$RUN_DIR/kernel-$ITERATION" stress-ng
     KERNEL_RC=$?
     case "$KERNEL_RC" in
         0)
-            test_result_finish FAIL "Kernel fault during IPC stress, inspect $RUN_DIR/kernel-$ITERATION"
+            test_result_finish FAIL "Kernel fault during IPC stress: $PERF_STRESS_FAULT_COUNT counted, first: $PERF_STRESS_FIRST_FAULT, inspect $RUN_DIR/kernel-$ITERATION"
             ;;
         2)
             test_result_finish FAIL "Kernel log unavailable for IPC health validation"
+            ;;
+        3)
+            test_result_finish FAIL "Kernel log of IPC stress iteration $ITERATION is incomplete, faults cannot be excluded, inspect $RUN_DIR/kernel-$ITERATION"
             ;;
     esac
     test_result_record PASS "Completed scheduler/IPC iteration $ITERATION"

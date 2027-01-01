@@ -244,6 +244,7 @@ parse_args() {
 }
 
 cleanup() {
+    kernel_log_follow_stop
     managed_timeout_cancel_bounded || return 1
     if [ -n "$LISTENER_PID" ]; then
         BOUNDED_TIMEOUT_PID=$LISTENER_PID
@@ -396,7 +397,19 @@ if [ "$UNCHECKED" -eq 1 ]; then
     log_warn "-F disables checking in several native paths, this run has reduced integrity coverage"
 fi
 : >"$LOG_FILE" || test_result_finish FAIL "Cannot create requested log $LOG_FILE"
-START_UPTIME=$(awk '{print $1}' /proc/uptime)
+if [ "$DRYRUN" -eq 0 ]; then
+    # Seed and settle the wall clock once before the first loop: the JSON
+    # evidence carries wall timestamps, while elapsed times stay monotonic
+    # because NTP can still step the clock afterwards.
+    ensure_reasonable_clock || log_warn "System clock is still invalid, JSON wall timestamps are not reliable"
+    wait_for_time_sync || true
+    perf_stress_kernel_window_start "$RUN_DIR/kmsg.log"
+fi
+# Socket paths are exercised only with a network peer or listener.
+FAULT_SYMBOLS=""
+if [ -n "$PEER" ] || [ "$LISTEN" -eq 1 ]; then
+    FAULT_SYMBOLS=$PERF_STRESS_NET_FAULT_SYMBOLS
+fi
 ITERATION=1
 while [ "$ITERATION" -le "$LOOPS" ]; do
     AVAILABLE=$(perf_available_memory_kb) || test_result_finish FAIL "Cannot determine effective available memory"
@@ -513,12 +526,12 @@ while [ "$ITERATION" -le "$LOOPS" ]; do
             index($0,label) {value=substr($0,index($0,label)+length(label)); if(value+0>0) found=1}
             END {exit !found}' "$LOG" || test_result_finish FAIL "No completed $LABEL work in $LOG"
     done
-    perf_stress_kernel_errors "$RUN_DIR/kernel-$ITERATION" "$START_UPTIME"
+    perf_stress_kernel_errors "$RUN_DIR/kernel-$ITERATION" stressapptest "$FAULT_SYMBOLS"
     KERNEL_RC=$?
     case "$KERNEL_RC" in
         0)
             STRICT_FAILURE=1
-            test_result_finish FAIL "Kernel fault during memory stress, inspect $RUN_DIR/kernel-$ITERATION"
+            test_result_finish FAIL "Kernel fault during memory stress: $PERF_STRESS_FAULT_COUNT counted, first: $PERF_STRESS_FIRST_FAULT, inspect $RUN_DIR/kernel-$ITERATION"
             ;;
         2)
             if [ "$STRICT" -eq 1 ]; then
@@ -526,6 +539,12 @@ while [ "$ITERATION" -le "$LOOPS" ]; do
                 test_result_finish FAIL "Kernel log unavailable for strict memory validation"
             fi
             log_warn "Native memory checks completed, kernel health evidence is unavailable"
+            ;;
+        3)
+            # Like the other stress runners: a lost part of the window may
+            # hold a fault, so the loop is not a PASS.
+            STRICT_FAILURE=1
+            test_result_finish FAIL "Kernel log of memory stress loop $ITERATION is incomplete, faults cannot be excluded, inspect $RUN_DIR/kernel-$ITERATION"
             ;;
     esac
     test_result_record PASS "Completed memory stress iteration $ITERATION"
