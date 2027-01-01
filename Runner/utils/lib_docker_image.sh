@@ -123,21 +123,41 @@ dimg_abort() {
 # dimg_id_of <ref>
 # Print the full image ID (sha256:...) of a local image. Return 0 when found,
 # 1 when the daemon answered that no such image exists and 2 when the inspect
-# itself failed or timed out (daemon not answering): never "absent".
+# itself failed or timed out (daemon not answering): never "absent". On 2 the
+# first error lines (or the timeout) are logged to stderr, as callers capture
+# stdout.
 dimg_id_of() {
     dio_f=$(mktemp "$DIMG_WORK/id.XXXXXX") || return 2
     if ! run_with_bounded_timeout 30 docker image inspect --format '{{.Id}}' "$1" >"$dio_f" 2>"$dio_f.err"; then
         dio_rc=2
         if [ "${BOUNDED_TIMEOUT_EXPIRED:-0}" -eq 0 ] && grep -Eiq 'no such image' "$dio_f.err"; then
             dio_rc=1
+        else
+            dimg_log_inspect_error "$1" "$dio_f.err"
         fi
         rm -f "$dio_f" "$dio_f.err"
         return "$dio_rc"
     fi
     dio_id=$(grep -E '^(sha256:)?[0-9a-f]{64}$' "$dio_f" | head -n 1 | tr -d '\r')
+    if [ -z "$dio_id" ]; then
+        log_warn "docker image inspect $1 exited 0 but printed no image ID: '$(head -n 1 "$dio_f" | tr -d '\r')'" >&2
+        rm -f "$dio_f" "$dio_f.err"
+        return 2
+    fi
     rm -f "$dio_f" "$dio_f.err"
-    [ -n "$dio_id" ] || return 2
     printf '%s\n' "$dio_id"
+}
+
+# dimg_log_inspect_error <ref> <stderr-file>
+# Log the first lines of a failed docker image inspect to stderr.
+dimg_log_inspect_error() {
+    if [ -s "$2" ]; then
+        head -n 5 "$2" | while IFS= read -r dle_l; do
+            log_warn "docker image inspect $1: $dle_l"
+        done >&2
+    else
+        log_warn "docker image inspect $1 failed with no error output" >&2
+    fi
 }
 
 # dimg_id_absent <ref>
