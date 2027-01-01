@@ -18808,15 +18808,91 @@ cpu_cluster_key() {
 # Returns 0 when <output-file> is not empty, 1 when the log is clean.
 # shellcheck disable=SC2317
 cpu_hotplug_scan_kernel_faults() {
-    chskf_stack='cpuhp|_cpu_(up|down)|cpu_(up|down|die)|cpu_startup_entry|takedown_cpu|secondary_start_kernel|__secondary_switched|do_idle|cpuidle|psci|smpboot|sched_cpu_|migration_cpu|multi_cpu_stop|stop_machine|tick_nohz|tick_cpu_dying|hrtimers_(prepare|dead|cpu)|timers_(prepare|dead)_cpu|rcutree_|rcu_report_dead|workqueue_(online|offline)_cpu|irq_migrate|irq_affinity_online|ct_(idle|kernel)_'
-    grep -E 'CPU[0-9]+: failed to (boot|come online)|failed to boot CPU[0-9]+|CPU[0-9]+: failed in unknown state|CPU[0-9]+: died during early boot|may not have shut down cleanly|CPU[0-9]+: is stuck in kernel|CPU[0-9]+: will not boot|CPU[0-9]+ failed to report (dead|alive) state|Failed to offline CPU|CPU [0-9]+ (UP|DOWN) state .* failed|failed to PSCI idle|CPUidle PSCI: .*[Ff]ailed|Error taking CPU[0-9]+ (up|down)|blocked for more than|soft lockup|hard LOCKUP|rcu: INFO: .*stall|detected stalls? on CPUs|self-detected stall|workqueue lockup' \
-        "$1" >"$2" 2>/dev/null
+    chskf_stack=$(cpu_hotplug_fault_stack_ere)
+    grep -E "$(cpu_hotplug_fault_signature_ere)" "$1" >"$2" 2>/dev/null
     kernel_log_filter_faults "$1" "$chskf_stack" >>"$2" 2>/dev/null || true
     if [ -n "${3:-}" ]; then
-        grep -E 'BUG:|WARNING:|Oops|Internal error:|Unable to handle kernel|Kernel panic|kernel BUG at' "$1" 2>/dev/null |
+        grep -E "$(cpu_hotplug_fault_header_ere)" "$1" 2>/dev/null |
             grep -vxF -f "$2" >"$3" 2>/dev/null || true
     fi
     [ -s "$2" ]
+}
+
+# cpu_hotplug_fault_signature_ere
+# Print the extended regex of the one-line hotplug, PSCI, cpuidle, lockup,
+# stall and hung-task reports cpu_hotplug_scan_kernel_faults counts.
+cpu_hotplug_fault_signature_ere() {
+    printf '%s\n' 'CPU[0-9]+: failed to (boot|come online)|failed to boot CPU[0-9]+|CPU[0-9]+: failed in unknown state|CPU[0-9]+: died during early boot|may not have shut down cleanly|CPU[0-9]+: is stuck in kernel|CPU[0-9]+: will not boot|CPU[0-9]+ failed to report (dead|alive) state|Failed to offline CPU|CPU [0-9]+ (UP|DOWN) state .* failed|failed to PSCI idle|CPUidle PSCI: .*[Ff]ailed|Error taking CPU[0-9]+ (up|down)|blocked for more than|soft lockup|hard LOCKUP|rcu: INFO: .*stall|detected stalls? on CPUs|self-detected stall|workqueue lockup'
+}
+
+# cpu_hotplug_fault_stack_ere
+# Print the extended regex of the stack frames that attribute a BUG/WARNING/
+# Oops block to the hotplug, idle or CPU bring-up path.
+cpu_hotplug_fault_stack_ere() {
+    printf '%s\n' 'cpuhp|_cpu_(up|down)|cpu_(up|down|die)|cpu_startup_entry|takedown_cpu|secondary_start_kernel|__secondary_switched|do_idle|cpuidle|psci|smpboot|sched_cpu_|migration_cpu|multi_cpu_stop|stop_machine|tick_nohz|tick_cpu_dying|hrtimers_(prepare|dead|cpu)|timers_(prepare|dead)_cpu|rcutree_|rcu_report_dead|workqueue_(online|offline)_cpu|irq_migrate|irq_affinity_online|ct_(idle|kernel)_'
+}
+
+# cpu_hotplug_fault_header_ere
+# Print the extended regex of the fault headers reported as other faults when
+# their block is not attributed to hotplug.
+cpu_hotplug_fault_header_ere() {
+    printf '%s\n' 'BUG:|WARNING:|Oops|Internal error:|Unable to handle kernel|Kernel panic|kernel BUG at'
+}
+
+# cpu_hotplug_kernel_fault_report <label> <source> <collected> <faults> [other] [ignored] [ignore-ere] [extra-name] [extra-ere]
+# Print a cpu_hotplug_scan_kernel_faults run for the console: its parameters
+# (<source> names where <collected> came from and its window, then the
+# signature, stack, header and optional ignore and extra patterns), each
+# line of [ignored] as benign by --ignore, each line of [other] as benign
+# because its stack is outside the hotplug and idle paths, each line of
+# <faults> with the rule that counted it (signature, <extra-name> for a line
+# matching <extra-ere>, else a fault block with a hotplug or idle stack
+# frame), and "collected=N benign=N counted=N". At most 40 lines per class
+# are printed; the counts cover all. Output: log lines. Returns 0.
+cpu_hotplug_kernel_fault_report() {
+    chkfr_label=$1
+    chkfr_src=$2
+    chkfr_all=$3
+    chkfr_faults=$4
+    chkfr_other=${5:-}
+    chkfr_ign=${6:-}
+    chkfr_ign_ere=${7:-}
+    chkfr_xname=${8:-}
+    chkfr_xere=${9:-}
+    chkfr_sig=$(cpu_hotplug_fault_signature_ere)
+    chkfr_n_all=$(wc -l <"$chkfr_all" 2>/dev/null | tr -d '[:space:]')
+    chkfr_n_cnt=$(wc -l <"$chkfr_faults" 2>/dev/null | tr -d '[:space:]')
+    chkfr_n_ign=0
+    chkfr_n_oth=0
+    [ -n "$chkfr_ign" ] && [ -r "$chkfr_ign" ] && chkfr_n_ign=$(wc -l <"$chkfr_ign" | tr -d '[:space:]')
+    [ -n "$chkfr_other" ] && [ -r "$chkfr_other" ] && chkfr_n_oth=$(wc -l <"$chkfr_other" | tr -d '[:space:]')
+    log_info "[$chkfr_label] scan source: $chkfr_src, ${chkfr_n_all:-0} lines collected"
+    log_info "[$chkfr_label] counted rule signature: $chkfr_sig"
+    log_info "[$chkfr_label] counted rule hotplug/idle stack (BUG/WARNING/Oops block with a frame matching): $(cpu_hotplug_fault_stack_ere)"
+    [ -z "$chkfr_xere" ] || log_info "[$chkfr_label] counted rule $chkfr_xname: $chkfr_xere"
+    log_info "[$chkfr_label] benign rule other-stack (not counted): $(cpu_hotplug_fault_header_ere) without a hotplug/idle frame"
+    log_info "[$chkfr_label] benign rule --ignore: ${chkfr_ign_ere:-<none>}"
+    chkfr_tmp="$chkfr_faults.report"
+    : >"$chkfr_tmp" 2>/dev/null || return 0
+    if [ "$chkfr_n_ign" -gt 0 ]; then
+        head -n 40 "$chkfr_ign" | sed 's/^/benign (--ignore): /' >>"$chkfr_tmp"
+    fi
+    if [ "$chkfr_n_oth" -gt 0 ]; then
+        head -n 40 "$chkfr_other" | sed 's/^/benign (other-stack, not counted): /' >>"$chkfr_tmp"
+    fi
+    head -n 40 "$chkfr_faults" 2>/dev/null | while IFS= read -r chkfr_line; do
+        if printf '%s\n' "$chkfr_line" | grep -Eq -- "$chkfr_sig"; then
+            chkfr_rule=signature
+        elif [ -n "$chkfr_xere" ] && printf '%s\n' "$chkfr_line" | grep -Eq -- "$chkfr_xere"; then
+            chkfr_rule=$chkfr_xname
+        else
+            chkfr_rule="hotplug/idle stack"
+        fi
+        printf 'counted (%s): %s\n' "$chkfr_rule" "$chkfr_line"
+    done >>"$chkfr_tmp"
+    [ -s "$chkfr_tmp" ] && log_file_with_label_escaped "$chkfr_label" "$chkfr_tmp" 130
+    log_info "[$chkfr_label] summary: collected=${chkfr_n_all:-0} benign=$((chkfr_n_ign + chkfr_n_oth)) (--ignore=$chkfr_n_ign other-stack=$chkfr_n_oth) counted=${chkfr_n_cnt:-0}"
+    return 0
 }
 
 # numeric_min_median_max <file>
