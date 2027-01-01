@@ -803,3 +803,67 @@ vdrc_overlap() {
             exit (ls < ee) ? 0 : 1
         }' ARGV_N="$#" -
 }
+
+# vdrc_core_max_fps <WxH>: print the highest frame rate the codec core reports
+# for one <WxH> stream, nothing when no codec node reports one. The iris
+# driver answers VIDIOC_ENUM_FRAMEINTERVALS on its encoder node with
+# max_core_mbps / macroblocks-per-frame (iris_vidc.c iris_enum_frameintervals),
+# and msm_vidc with MAX_MBPS / macroblocks-per-frame capped at its frame-rate
+# limit (msm_vidc.c msm_vidc_enum_frameintervals). Decode and encode sessions
+# share that core budget (iris_check_core_mbps), so the rate over the session
+# frame rate is the number of <WxH> sessions the core admits. Both drivers
+# take the raw NV12 format there (msm_vidc only the raw one). venus reports
+# its firmware frame-rate cap instead of a load budget, so its nodes and any
+# other driver's are not asked. Each query is logged on stderr.
+vdrc_core_max_fps() {
+    command -v v4l2-ctl >/dev/null 2>&1 || {
+        log_info "capacity: v4l2-ctl not on the image, the core frame rate at $1 is not readable" >&2
+        return 0
+    }
+    vcm_best=""
+    for vcm_sys in /sys/class/video4linux/video*; do
+        [ -e "$vcm_sys" ] || continue
+        vcm_node="/dev/${vcm_sys##*/}"
+        [ -c "$vcm_node" ] || continue
+        vcm_drv=$(readlink -f "$vcm_sys/device/driver" 2>/dev/null) || continue
+        vcm_owner=${vcm_drv##*/}
+        if [ -L "$vcm_drv/module" ]; then
+            vcm_mod=$(readlink -f "$vcm_drv/module") && vcm_owner="$vcm_owner/${vcm_mod##*/}"
+        fi
+        case "$vcm_owner" in
+            *iris*|*msm_vidc*|*msm-vidc*) ;;
+            *) continue ;;
+        esac
+        vcm_out=$(gstreamer_run_bounded 10 TERM v4l2-ctl -d "$vcm_node" \
+            "--list-frameintervals=width=${1%x*},height=${1#*x},pixelformat=NV12" 2>&1)
+        vcm_fps=$(printf '%s\n' "$vcm_out" | awk '
+            /Interval:/ {
+                s = $0
+                while (match(s, /[0-9]+(\.[0-9]+)?(-[0-9]+(\.[0-9]+)?)? fps/)) {
+                    t = substr(s, RSTART, RLENGTH)
+                    sub(/ fps/, "", t)
+                    n = split(t, p, "-")
+                    for (i = 1; i <= n; i++) if (p[i] + 0 > m) m = p[i] + 0
+                    s = substr(s, RSTART + RLENGTH)
+                }
+            }
+            END { if (m > 0) printf "%d\n", m }')
+        if [ -z "$vcm_fps" ]; then
+            log_info "capacity: $vcm_node ($vcm_owner) gives no frame interval at $1: $(printf '%s' "$vcm_out" | tr '\n' ' ' | cut -c 1-160)" >&2
+            continue
+        fi
+        log_info "capacity: v4l2-ctl -d $vcm_node --list-frameintervals=width=${1%x*},height=${1#*x},pixelformat=NV12 ($vcm_owner) -> $vcm_fps fps" >&2
+        if [ -z "$vcm_best" ] || [ "$vcm_fps" -gt "$vcm_best" ]; then
+            vcm_best=$vcm_fps
+        fi
+    done
+    [ -n "$vcm_best" ] && printf '%s\n' "$vcm_best"
+    return 0
+}
+
+# vdrc_largest_size <sizes>: print the size with the most pixels.
+vdrc_largest_size() {
+    printf '%s\n' "$@" | tr ' ' '\n' | awk -F x '
+        NF == 2 && $1 * $2 > best { best = $1 * $2; s = $0 }
+        END { if (s != "") print s }'
+}
