@@ -1,0 +1,28 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+metadata:
+  name: gdb_smoke
+  format: "Lava-Test Test Definition 1.0"
+  description: "Verify gdb is installed, identifies itself, logs gdb --version and ptrace_scope and executes a batch command; gdbserver is logged. Base build (packagegroup-qcom-utilities)."
+  maintainer:
+    - "Qualcomm Linux Testkit"
+  level: smoke
+  area: System
+  requirements:
+    - PR77283
+
+params:
+  REQUIRE_GDB: "true"
+  GDB_TIMEOUT: "60"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/GDB_Smoke"
+    - rm -f gdb_smoke.res
+    - ./run.sh --require-gdb "${REQUIRE_GDB}" --timeout "${GDB_TIMEOUT}"  || true
+    - grep -Eq '^gdb_smoke (PASS|FAIL|SKIP)$' gdb_smoke.res
+    - cat gdb_smoke.res
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" gdb_smoke.res --strict --expected-testcase-id gdb_smoke'
+    - if grep -Eq '^gdb_smoke FAIL$' gdb_smoke.res; then lava-test-raise 'gdb_smoke failed'; fi
