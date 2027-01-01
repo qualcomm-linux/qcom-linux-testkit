@@ -814,7 +814,7 @@ dimg_interrupted() {
     test_result_finish FAIL "interrupted by signal $1"
 }
 
-# dimg_cmd_exists <name>
+# dimg_container_exists <name>
 # Succeed when the container named <name> exists.
 dimg_container_exists() {
     run_with_bounded_timeout 30 docker inspect --format '{{.Id}}' "$1" >/dev/null 2>&1

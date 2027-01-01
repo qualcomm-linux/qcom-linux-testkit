@@ -190,7 +190,7 @@ suite_main() {
     id=$DIMG_NEW_ID
     tarf="$DIMG_WORK/kpi.tar"
     size=$(docker image inspect --format '{{.Size}}' "$tag" 2>/dev/null | head -n 1)
-    log_info "KPI workload: image $tag (source $DIMG_SRC), image size ${size:-?} bytes, warmup $WARMUP, samples $SAMPLES, build: base distro image, storage: $(docker info --format '{{.Driver}}' 2>/dev/null)"
+    log_info "KPI workload: image $tag (source $DIMG_SRC), image size ${size:-?} bytes, warmup $WARMUP, samples $SAMPLES, os: $(awk -F= '$1 == "PRETTY_NAME" { gsub(/"/, "", $2); print $2 }' /etc/os-release 2>/dev/null), storage: $(run_with_bounded_timeout 30 docker info --format '{{.Driver}}' 2>/dev/null)"
     : >"$OUT_DIR/$TESTNAME.csv"
     printf '%s\n' "metric,n,min,median,max,unit" >"$OUT_DIR/$TESTNAME.csv"
     : >"$DIMG_WORK/k.save"
