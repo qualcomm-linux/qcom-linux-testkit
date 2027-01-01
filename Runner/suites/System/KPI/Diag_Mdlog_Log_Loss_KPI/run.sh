@@ -157,10 +157,12 @@ cleanup() {
 TEST_RESULT_CLEANUP=cleanup
 trap 'test_result_finish FAIL "$TESTNAME FAIL: interrupted by a signal"' HUP INT TERM
 
-SENT=$((TRAFFIC_ITERATIONS * PACKETS_PER_ITERATION))
+# Requested per session; the sent count of a sample is what test_diag did
+# not refuse (diag_traffic_generate), and the loss is judged against it.
+REQUESTED=$((TRAFFIC_ITERATIONS * PACKETS_PER_ITERATION))
 log_info "--------------------------------------------------------------------------"
 log_info "Starting $TESTNAME"
-log_info "[DLK-POLICY] samples=$SAMPLES traffic=test_diag -s 2 -i $TRAFFIC_ITERATIONS ($SENT log packets 0x$LOG_CODE per session) settle=${SETTLE_SECONDS}s drain_quiet=${DRAIN_QUIET_SECONDS}s drain_timeout=${DRAIN_TIMEOUT}s goals: max_loss_pct=${MAX_LOSS_PCT:-none} min_bytes_per_s=${MIN_BYTES_PER_S:-none} max_stop_ms=${MAX_STOP_MS:-none} evidence=$RESULT_DIR"
+log_info "[DLK-POLICY] samples=$SAMPLES traffic=test_diag -s 2 -i $TRAFFIC_ITERATIONS ($REQUESTED log packets 0x$LOG_CODE requested per session) settle=${SETTLE_SECONDS}s drain_quiet=${DRAIN_QUIET_SECONDS}s drain_timeout=${DRAIN_TIMEOUT}s goals: max_loss_pct=${MAX_LOSS_PCT:-none} min_bytes_per_s=${MIN_BYTES_PER_S:-none} max_stop_ms=${MAX_STOP_MS:-none} evidence=$RESULT_DIR"
 diag_mdlog_preflight test_diag
 case $? in
     0) ;;
@@ -196,7 +198,7 @@ KMARK=$(kernel_log_mark 2>/dev/null) || KMARK=""
 DIAG_FILE_SIZE=200
 # shellcheck disable=SC2034 # Read by diag_start_mdlog_session.
 DIAG_FILE_COUNT=20
-printf 'sample,sent,logged,loss_pct,bytes,traffic_ms,drain_ms,bytes_per_s,stop_ms,status\n' >"$CSV"
+printf 'sample,requested,sent,logged,loss_pct,bytes,traffic_ms,drain_ms,bytes_per_s,stop_ms,status\n' >"$CSV"
 s=1
 while [ "$s" -le "$SAMPLES" ]; do
     # The clients deregister at the SIGINT stop; a router death after the
@@ -217,12 +219,13 @@ while [ "$s" -le "$SAMPLES" ]; do
     t0=$MONOTONIC_MS
     diag_traffic_generate "$TRAFFIC_ITERATIONS" "$TRAFFIC_LOG" $((TRAFFIC_ITERATIONS * 5 + 30)) 2
     t_rc=$DIAG_TRAFFIC_RC
+    SENT=$DIAG_TRAFFIC_LOG_SENT
     monotonic_ms_now
     traffic_ms=$((MONOTONIC_MS - t0))
     if ! diag_pid_alive "$MDLOG_PID"; then
         MDLOG_PID=""
         log_file_tail_with_label diag_mdlog "$s_log" 80
-        printf '%s,%s,-,-,-,%s,-,-,-,FAIL\n' "$s" "$SENT" "$traffic_ms" >>"$CSV"
+        printf '%s,%s,%s,-,-,-,%s,-,-,-,FAIL\n' "$s" "$REQUESTED" "$SENT" "$traffic_ms" >>"$CSV"
         if diag_router_check_alive "$ROUTER_PID" "$ROUTER_OWNED" "$ROUTER_LOG" "$RESULT_DIR/router" "$KMARK"; then
             test_result_record FAIL "sample $s: diag_mdlog exited before or during the test_diag traffic, see its output above"
         else
@@ -232,9 +235,8 @@ while [ "$s" -le "$SAMPLES" ]; do
         fi
         break
     fi
-    # diag-router queues the packets diag_mdlog has not written yet; wait
-    # until the output stops growing before the stop, so the KPI counts
-    # dropped packets, not packets still queued.
+    # Wait until the output stops growing before the stop, so the KPI
+    # counts dropped packets, not packets still on their way.
     diag_wait_output_quiet "$out" "$DRAIN_QUIET_SECONDS" "$DRAIN_TIMEOUT" "$MDLOG_PID"
     q_rc=$?
     drain_ms=$DIAG_QUIET_LAST_MS
@@ -244,7 +246,7 @@ while [ "$s" -le "$SAMPLES" ]; do
     if [ "$q_rc" -eq 2 ]; then
         MDLOG_PID=""
         log_file_tail_with_label diag_mdlog "$s_log" 80
-        printf '%s,%s,-,-,-,%s,%s,-,-,FAIL\n' "$s" "$SENT" "$traffic_ms" "$drain_ms" >>"$CSV"
+        printf '%s,%s,%s,-,-,-,%s,%s,-,-,FAIL\n' "$s" "$REQUESTED" "$SENT" "$traffic_ms" "$drain_ms" >>"$CSV"
         if diag_router_check_alive "$ROUTER_PID" "$ROUTER_OWNED" "$ROUTER_LOG" "$RESULT_DIR/router" "$KMARK"; then
             test_result_record FAIL "sample $s: diag_mdlog exited while it wrote the queued traffic, ${drain_ms} ms after the traffic ended, see its output above"
         else
@@ -267,7 +269,7 @@ while [ "$s" -le "$SAMPLES" ]; do
     # own. Without growth after the traffic the time is the whole traffic
     # time, so the rate is then a lower bound.
     bps=$((block_pk * LOG_LENGTH * 1000 / (traffic_ms + drain_ms > 0 ? traffic_ms + drain_ms : 1)))
-    loss_pct=$(awk -v s="$SENT" -v l="$logged" 'BEGIN { printf "%.3f\n", (s - l) * 100 / s }')
+    loss_pct=$(awk -v s="$SENT" -v l="$logged" 'BEGIN { if (s > 0) printf "%.3f\n", (s - l) * 100 / s; else print "-" }')
     status=PASS
     if ! diag_router_check_alive "$ROUTER_PID" "$ROUTER_OWNED" "$ROUTER_LOG" "$RESULT_DIR/router" "$KMARK"; then
         test_result_record FAIL "sample $s: $DIAG_ROUTER_GONE between the traffic start and the end of the SIGINT stop, see its output above"
@@ -277,6 +279,10 @@ while [ "$s" -le "$SAMPLES" ]; do
     elif [ "$t_rc" != 0 ]; then
         log_file_tail_with_label test_diag "$TRAFFIC_LOG" 20
         test_result_record FAIL "sample $s: test_diag -s 2 -i $TRAFFIC_ITERATIONS did not finish cleanly (rc=$t_rc, 124 is its $((TRAFFIC_ITERATIONS * 5 + 30))s bound), so the sent count is not known"
+        status=FAIL
+    elif [ "$SENT" -le 0 ]; then
+        log_file_tail_with_label test_diag "$TRAFFIC_LOG" 20
+        test_result_record FAIL "sample $s: test_diag sent no stress-test log packet ($DIAG_TRAFFIC_LOG_REFUSED of $DIAG_TRAFFIC_LOG_REQUESTS log requests refused with 'Unable to get test handle' over $DIAG_TRAFFIC_ATTEMPTS runs), so the sample has no loss to measure"
         status=FAIL
     elif [ "$q_rc" -ne 0 ]; then
         test_result_record FAIL "sample $s: the diag_mdlog output still grew ${DRAIN_TIMEOUT}s after the traffic ended ($DIAG_OUTPUT_BYTES bytes), so the queue did not drain"
@@ -299,8 +305,8 @@ while [ "$s" -le "$SAMPLES" ]; do
         test_result_record FAIL "sample $s: $logged stress-test log packets counted, more than the $SENT test_diag sent, so packets were duplicated or another test_diag client ran during the sample"
         status=FAIL
     fi
-    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' "$s" "$SENT" "$logged" "$loss_pct" "$bytes" "$traffic_ms" "$drain_ms" "$bps" "$stop_ms" "$status" >>"$CSV"
-    log_info "[DLK-SAMPLE] sample $s: $logged of $SENT log packets logged (loss ${loss_pct}%), $bytes bytes, ${traffic_ms} ms of traffic, last growth ${drain_ms} ms after it ($block_pk packets in blocks by then, $bps bytes/s of 0x$LOG_CODE records), SIGINT to exit ${stop_ms} ms"
+    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' "$s" "$REQUESTED" "$SENT" "$logged" "$loss_pct" "$bytes" "$traffic_ms" "$drain_ms" "$bps" "$stop_ms" "$status" >>"$CSV"
+    log_info "[DLK-SAMPLE] sample $s: $logged of $SENT log packets sent were logged (loss ${loss_pct}%; $REQUESTED requested, $DIAG_TRAFFIC_LOG_REFUSED of $DIAG_TRAFFIC_LOG_REQUESTS log requests refused by test_diag), $bytes bytes, ${traffic_ms} ms of traffic, last growth ${drain_ms} ms after it ($block_pk packets in blocks by then, $bps bytes/s of 0x$LOG_CODE records), SIGINT to exit ${stop_ms} ms"
     # A failed sample keeps its output for the evidence.
     [ "$status" = PASS ] || break
     rm -rf "$out"
@@ -317,7 +323,7 @@ log_file_with_label DLK-CSV "$CSV" 100
 # kpi_summary <column> <label>
 # Print "<count> <min> <median> <max>" of a CSV column over the PASS rows.
 kpi_summary() {
-    awk -F ',' -v c="$1" 'NR > 1 && $10 == "PASS" { print $c }' "$CSV" >"$RESULT_DIR/kpi_$2.txt"
+    awk -F ',' -v c="$1" 'NR > 1 && $11 == "PASS" { print $c }' "$CSV" >"$RESULT_DIR/kpi_$2.txt"
     numeric_min_median_max "$RESULT_DIR/kpi_$2.txt"
 }
 
@@ -332,12 +338,12 @@ kpi_goal() {
     fi
 }
 
-passed=$(awk -F ',' 'NR > 1 && $10 == "PASS"' "$CSV" | wc -l | tr -d ' ')
+passed=$(awk -F ',' 'NR > 1 && $11 == "PASS"' "$CSV" | wc -l | tr -d ' ')
 if [ "$passed" -eq "$SAMPLES" ]; then
-    ls=$(kpi_summary 4 loss_pct)
-    dr=$(kpi_summary 7 drain_ms)
-    th=$(kpi_summary 8 bytes_per_s)
-    sp=$(kpi_summary 9 stop_ms)
+    ls=$(kpi_summary 5 loss_pct)
+    dr=$(kpi_summary 8 drain_ms)
+    th=$(kpi_summary 9 bytes_per_s)
+    sp=$(kpi_summary 10 stop_ms)
     log_info "[DLK-KPI] loss_pct count/min/median/max=$ls"
     log_info "[DLK-KPI] drain_ms count/min/median/max=$dr"
     log_info "[DLK-KPI] bytes_per_s count/min/median/max=$th"

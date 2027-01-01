@@ -8,20 +8,24 @@ Each session:
    (default 2), which must cover the start-up and the mask requests: a
    packet sent before the masks took effect counts as lost;
 2. runs `test_diag -s 2 -i N` (`--traffic-iterations`, 2 to 100), which
-   sends 256 `LOG_DIAG_STRESS_TEST_C` (0x115F) log packets per iteration;
+   requests 256 `LOG_DIAG_STRESS_TEST_C` (0x115F) log packets per
+   iteration. `test_diag` refuses a request while the previous one still
+   runs and sends nothing for it, so the packets sent are the accepted
+   requests x 256, counted from its output (on the lab boards 512 of the
+   1024 requested with `-i 4`). The loss is judged against the packets
+   sent, not the packets requested;
 3. waits until the output has not grown for `--drain-quiet-seconds`
    (default 5; growth later than `--drain-timeout`, by default 2 s per
-   iteration plus 30 s, FAILs the session): diag-router
-   queues what `diag_mdlog` has not written yet, so stopping right after
-   the burst would count queued packets as lost. The time from the end of
-   the traffic to the last growth is the drain time;
+   iteration plus 30 s, FAILs the session), so a packet still on its way
+   is not counted as lost. The time from the end of the traffic to the
+   last growth is the drain time;
 4. stops `diag_mdlog` with SIGINT, which writes the block libdiag still
    holds;
 5. counts the 0x115F packets in the output (`diag_count_log_packets`: the
    HDLC escapes are undone and every `10 00 0c 02 0c 02 5f 11` log header
    counts once).
 
-The per-session values are the packets sent and logged, the loss in
+The per-session values are the packets requested, sent and logged, the loss in
 percent, the bytes written, the traffic and drain times, the write rate
 (the 0x115F record bytes, 524 per packet, in the whole 140 KB blocks on
 disk at the last growth, per second from the traffic start to that
@@ -35,7 +39,8 @@ count/min/median/max of the loss, drain time, bytes/s and stop time go to
 console.
 
 A session FAILs when `test_diag` does not finish cleanly (the sent count
-is then unknown), when `diag_mdlog` exits early (also between the traffic
+is then unknown), when it refused every log request, even after two
+repeats (no packet was sent, so there is no loss to measure), when `diag_mdlog` exits early (also between the traffic
 and the stop) or does not stop on SIGINT, when the output still grows
 `--drain-timeout` seconds after the traffic, when no 0x115F packet was logged
 (the first 64 bytes of the output are printed), or when more packets are
@@ -76,21 +81,29 @@ but no `diag-router`, the suite FAILs.
   concurrent-client and SSR-under-load suites use `test_diag -s 7 -i N`
   (events, log packets and F3 messages, 256 of each type per iteration,
   about 4 s per iteration). The KPI, start/stop, rotation and load suites
-  use `test_diag -s 2` (log packets only, 256 per second). A traffic loop
+  use `test_diag -s 2` (log packets only, one 256-packet request per second). A traffic loop
   is stopped after its current run, so suites that run one take at most
   100 iterations per run. The all-masks file holds three HDLC-framed DIAG
   requests: "set all message masks" (0x7D op 5), "event report on" (0x60),
   and "set log mask" (0x73 op 3) for equipment 1 with only
   `LOG_DIAG_STRESS_TEST_C` (0x115F) enabled, the 524-byte log record that
   `test_diag` sends.
-- `test_diag -s 2` sends log packets faster than `diag_mdlog` writes them
-  (about 128 per second on the lab boards), and diag-router queues the
-  rest. A burst is therefore still being written after `test_diag` exits;
-  the start/stop and KPI suites wait until the output has not grown for a
-  quiet period (`diag_wait_output_quiet`, longer than one block's write
-  time) before the SIGINT stop. A packet still queued at the stop is lost.
-  The load suite's traffic loop sleeps 2 s per iteration after each run,
-  so it sends below the write rate and that queue stays bounded.
+- `test_diag` runs each request as a stress test that holds a test handle
+  until its packets are sent, about 2 s for 256 log packets on the lab
+  boards. A request that finds no free handle is refused (`Unable to get
+  test handle, i: 1. Try after sometime`) and sends nothing, and
+  `test_diag` still exits 0. With `-s 2` the requests come 1 s apart, so
+  on the lab boards every second one was refused: `-i 4` sent 512 packets,
+  not 1024. The
+  suites count the log requests and refusals in the output of each run
+  (`diag_traffic_count_requests`), judge the logged packets against the
+  packets sent, and print a `[DIAG-TRAFFIC]` line when requests were
+  refused. A run in which every log request was refused is repeated after
+  3 s, at most twice; when still nothing was sent, the check FAILs naming
+  `test_diag`, not the mask file or `diag_mdlog`. The start/stop and KPI
+  suites also wait until the output has not grown for a quiet period
+  (`diag_wait_output_quiet`) before the SIGINT stop. The load suite's
+  traffic loop sleeps 2 s per iteration after each run.
 - libdiag writes the log in 140 KB blocks, and its SIGINT handler writes
   the block it still holds. Output on disk therefore grows in 140 KB steps
   while `diag_mdlog` runs, and checks that only need "this session logged"

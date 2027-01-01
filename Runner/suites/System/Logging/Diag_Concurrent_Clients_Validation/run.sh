@@ -173,7 +173,12 @@ require_growth() {
             test_result_finish FAIL "$TESTNAME FAIL: $1: diag_mdlog session A exited, see its output above"
             ;;
         *)
-            test_result_record FAIL "$1: diag_mdlog session A logged nothing of a test_diag run in ${GROWTH_TIMEOUT}s ($rg_before -> $DIAG_OUTPUT_BYTES bytes)"
+            if [ "$DIAG_TRAFFIC_LOG_SENT" -le 0 ] && [ "$DIAG_TRAFFIC_REFUSED" -gt 0 ]; then
+                log_file_tail_with_label test_diag "$RESULT_DIR/test_diag_probe.log" 20
+                test_result_record FAIL "$1: the probe test_diag had $DIAG_TRAFFIC_REFUSED requests refused ('Unable to get test handle') and sent no log packet, so session A had no traffic to log ($rg_before -> $DIAG_OUTPUT_BYTES bytes)"
+            else
+                test_result_record FAIL "$1: diag_mdlog session A logged nothing of a test_diag run in ${GROWTH_TIMEOUT}s ($rg_before -> $DIAG_OUTPUT_BYTES bytes)"
+            fi
             ;;
     esac
     return 1

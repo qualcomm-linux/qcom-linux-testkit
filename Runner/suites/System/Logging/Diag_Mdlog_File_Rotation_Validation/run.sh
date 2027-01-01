@@ -189,9 +189,11 @@ expect_rejected() {
 # expect_default_size <label> <value>
 # diag_mdlog replaces a -s value that atol reads as 0 or less with the
 # 100 MB default instead of rejecting it, so it must keep logging and stop
-# cleanly on SIGINT. Two test_diag -s 2 iterations send 512 stress-test log
-# packets (0x115F); libdiag writes in 140 KB blocks and flushes the rest on
-# SIGINT, so the output is judged after the stop by the logged packets.
+# cleanly on SIGINT. Two test_diag -s 2 iterations request 512 stress-test
+# log packets (0x115F); test_diag refuses a log request while the previous
+# one still runs, so the sent count is taken from its output. libdiag writes
+# in 140 KB blocks and flushes the rest on SIGINT, so the output is judged
+# after the stop by the logged packets.
 expect_default_size() {
     eds_dir="$RESULT_DIR/case_$1"
     diag_start_mdlog_session normal "$eds_dir" "$eds_dir.log" -f "$MASK_FILE" -s "$2" ||
@@ -219,12 +221,15 @@ expect_default_size() {
     eds_pk=$(diag_count_log_packets "$eds_dir" 115f 524) || eds_pk=0
     if [ "$eds_rc" -ne 0 ]; then
         test_result_record FAIL "$1: diag_mdlog -s $2 did not stop on SIGINT (rc=$eds_rc)"
+    elif [ "$DIAG_TRAFFIC_LOG_SENT" -le 0 ]; then
+        log_file_tail_with_label test_diag "$TRAFFIC_LOG" 20
+        test_result_record FAIL "$1: test_diag sent no stress-test log packet ($DIAG_TRAFFIC_LOG_REFUSED of $DIAG_TRAFFIC_LOG_REQUESTS log requests refused with 'Unable to get test handle' over $DIAG_TRAFFIC_ATTEMPTS runs, rc=$DIAG_TRAFFIC_RC), so diag_mdlog -s $2 has no traffic to log"
     elif [ "$eds_pk" -le 0 ]; then
         log_file_tail_with_label "diag_mdlog $1" "$eds_dir.log" 80
         log_file_tail_with_label test_diag "$TRAFFIC_LOG" 20
-        test_result_record FAIL "$1: diag_mdlog -s $2 stayed up but logged none of the 512 test_diag stress-test log packets (0x115F) by its SIGINT flush, $eds_bytes bytes written (test_diag rc=$DIAG_TRAFFIC_RC)"
+        test_result_record FAIL "$1: diag_mdlog -s $2 stayed up but logged none of the $DIAG_TRAFFIC_LOG_SENT test_diag stress-test log packets (0x115F) sent by its SIGINT flush, $eds_bytes bytes written (test_diag rc=$DIAG_TRAFFIC_RC)"
     else
-        test_result_record PASS "$1: diag_mdlog -s $2 kept logging with the 100 MB default size ($eds_pk of 512 stress-test log packets, $eds_bytes bytes) and stopped on SIGINT"
+        test_result_record PASS "$1: diag_mdlog -s $2 kept logging with the 100 MB default size ($eds_pk of $DIAG_TRAFFIC_LOG_SENT stress-test log packets sent, $eds_bytes bytes) and stopped on SIGINT"
     fi
 }
 

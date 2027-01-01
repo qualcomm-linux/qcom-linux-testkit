@@ -126,7 +126,8 @@ trap 'test_result_finish FAIL "$TESTNAME FAIL: interrupted by a signal"' HUP INT
 # same test_diag traffic, stop it on SIGINT. Sets V_ALIVE (1 when it was
 # still running at the stop), V_STOP_RC, V_RUN (bytes on disk before the
 # stop), V_BYTES (bytes after the stop), V_PACKETS (test_diag stress-test
-# log packets in the output) and V_LOG. libdiag writes in 140 KB
+# log packets in the output), V_SENT (the stress-test log packets test_diag
+# sent: the log requests it did not refuse, x 256) and V_LOG. libdiag writes in 140 KB
 # blocks and its SIGINT handler writes the rest, so V_BYTES is the
 # session's whole output.
 run_variant() {
@@ -139,11 +140,13 @@ run_variant() {
     V_BYTES=0
     V_RUN=0
     V_PACKETS=0
+    V_SENT=0
     diag_start_mdlog_session normal "$rv_dir" "$V_LOG" "$@" || return 1
     MDLOG_PID=$DIAG_LAST_PID
     sleep "$SETTLE_SECONDS"
     diag_traffic_generate "$TRAFFIC_ITERATIONS" "$TRAFFIC_LOG" $((TRAFFIC_ITERATIONS * 5 + 30)) ||
         log_warn "$rv_name: test_diag rc=$DIAG_TRAFFIC_RC"
+    V_SENT=$DIAG_TRAFFIC_LOG_SENT
     sleep "$SETTLE_SECONDS"
     V_RUN=$(diag_output_bytes "$rv_dir")
     if diag_pid_alive "$MDLOG_PID"; then
@@ -164,7 +167,7 @@ run_variant() {
         ROUTER_OWNED=0
         test_result_finish FAIL "$TESTNAME FAIL: $rv_name: $DIAG_ROUTER_GONE during this variant session, see its output above"
     fi
-    log_info "[DMV-VARIANT] $rv_name: diag_mdlog $* alive_until_stop=$V_ALIVE stop_rc=$V_STOP_RC bytes_before_stop=$V_RUN bytes_after_stop=$V_BYTES log_packets_0x115f=$V_PACKETS"
+    log_info "[DMV-VARIANT] $rv_name: diag_mdlog $* alive_until_stop=$V_ALIVE stop_rc=$V_STOP_RC bytes_before_stop=$V_RUN bytes_after_stop=$V_BYTES log_packets_0x115f=$V_PACKETS sent_0x115f=$V_SENT"
     log_file_tail_with_label "diag_mdlog $rv_name" "$V_LOG" 80
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$rv_name" "$V_ALIVE" "$V_STOP_RC" "$V_RUN" "$V_BYTES" "$V_PACKETS" >>"$TABLE"
     return 0
@@ -277,17 +280,21 @@ clear_log_mask() {
         test_result_record FAIL "$1: diag_mdlog -f $NOLOG did not keep logging until a SIGINT stop (alive=$V_ALIVE rc=$V_STOP_RC)"
     elif grep -qF "Error reading mask file" "$V_LOG"; then
         test_result_record FAIL "$1: diag_mdlog could not read the nolog mask file $NOLOG, see its output above"
+    elif [ "$V_SENT" -le 0 ]; then
+        log_file_tail_with_label test_diag "$TRAFFIC_LOG" 20
+        test_result_record FAIL "$1: test_diag sent no stress-test log packet ($DIAG_TRAFFIC_LOG_REFUSED of $DIAG_TRAFFIC_LOG_REQUESTS log requests refused with 'Unable to get test handle' over $DIAG_TRAFFIC_ATTEMPTS runs), so the nolog control has nothing to keep out"
     elif [ "$V_PACKETS" -ne 0 ]; then
         test_result_record FAIL "$1: diag_mdlog -f with a log mask that enables no item still logged $V_PACKETS stress-test log packets (0x115F), so the log mask request did not take effect and the valid variants cannot prove theirs"
     else
-        test_result_record PASS "$1: diag_mdlog -f with a log mask that enables no item logged none of the $((TRAFFIC_ITERATIONS * 256)) stress-test log packets, $V_BYTES bytes"
+        test_result_record PASS "$1: diag_mdlog -f with a log mask that enables no item logged none of the $V_SENT stress-test log packets test_diag sent, $V_BYTES bytes"
     fi
 }
 
 # Valid mask through -f and through a -l list: the traffic must be logged.
-# Every test_diag iteration sends 256 stress-test log packets (0x115F),
-# which only the log mask request of the all-masks file enables, so a
-# variant that applied it logs at least one iteration of them.
+# Every log request test_diag accepts sends 256 stress-test log packets
+# (0x115F), which only the log mask request of the all-masks file enables,
+# so a variant that applied it logs at least one request of them. A run in
+# which test_diag refused every log request is no evidence either way.
 NEED_PACKETS=256
 clear_log_mask nolog_before_file
 if run_variant file -f "$VALID"; then
@@ -295,11 +302,14 @@ if run_variant file -f "$VALID"; then
         test_result_record FAIL "file: diag_mdlog -f $VALID did not keep logging until a SIGINT stop (alive=$V_ALIVE rc=$V_STOP_RC)"
     elif grep -qF "Error reading mask file" "$V_LOG"; then
         test_result_record FAIL "file: diag_mdlog could not read the all-masks file $VALID, see its output above"
+    elif [ "$V_SENT" -le 0 ]; then
+        log_file_tail_with_label test_diag "$TRAFFIC_LOG" 20
+        test_result_record FAIL "file: test_diag sent no stress-test log packet ($DIAG_TRAFFIC_LOG_REFUSED of $DIAG_TRAFFIC_LOG_REQUESTS log requests refused with 'Unable to get test handle' over $DIAG_TRAFFIC_ATTEMPTS runs), so the mask file cannot be judged"
     elif [ "$V_PACKETS" -lt "$NEED_PACKETS" ]; then
         log_file_tail_with_label test_diag "$TRAFFIC_LOG" 20
-        test_result_record FAIL "file: diag_mdlog -f with the all-masks file logged $V_PACKETS stress-test log packets (0x115F) of $((TRAFFIC_ITERATIONS * 256)) sent, below one iteration ($NEED_PACKETS), so the mask file did not take effect ($V_BYTES bytes written)"
+        test_result_record FAIL "file: diag_mdlog -f with the all-masks file logged $V_PACKETS stress-test log packets (0x115F) of $V_SENT sent, below one request ($NEED_PACKETS), so the mask file did not take effect ($V_BYTES bytes written)"
     else
-        test_result_record PASS "file: diag_mdlog -f with the all-masks file logged $V_PACKETS of $((TRAFFIC_ITERATIONS * 256)) stress-test log packets, $V_BYTES bytes"
+        test_result_record PASS "file: diag_mdlog -f with the all-masks file logged $V_PACKETS of $V_SENT sent stress-test log packets, $V_BYTES bytes"
     fi
 else
     test_result_record FAIL "file: cannot prepare the variant directory"
@@ -311,11 +321,14 @@ if run_variant list -l "$LIST"; then
         test_result_record FAIL "list: diag_mdlog -l $LIST did not keep logging until a SIGINT stop (alive=$V_ALIVE rc=$V_STOP_RC)"
     elif ! grep -qE 'Successfully read [1-9][0-9]* files' "$V_LOG"; then
         test_result_record FAIL "list: diag_mdlog -l $LIST did not report reading the listed mask file, see its output above"
+    elif [ "$V_SENT" -le 0 ]; then
+        log_file_tail_with_label test_diag "$TRAFFIC_LOG" 20
+        test_result_record FAIL "list: test_diag sent no stress-test log packet ($DIAG_TRAFFIC_LOG_REFUSED of $DIAG_TRAFFIC_LOG_REQUESTS log requests refused with 'Unable to get test handle' over $DIAG_TRAFFIC_ATTEMPTS runs), so the mask file cannot be judged"
     elif [ "$V_PACKETS" -lt "$NEED_PACKETS" ]; then
         log_file_tail_with_label test_diag "$TRAFFIC_LOG" 20
-        test_result_record FAIL "list: diag_mdlog -l with the all-masks file listed logged $V_PACKETS stress-test log packets (0x115F) of $((TRAFFIC_ITERATIONS * 256)) sent, below one iteration ($NEED_PACKETS), so the listed mask file did not take effect ($V_BYTES bytes written)"
+        test_result_record FAIL "list: diag_mdlog -l with the all-masks file listed logged $V_PACKETS stress-test log packets (0x115F) of $V_SENT sent, below one request ($NEED_PACKETS), so the listed mask file did not take effect ($V_BYTES bytes written)"
     else
-        test_result_record PASS "list: diag_mdlog -l read the listed mask file and logged $V_PACKETS of $((TRAFFIC_ITERATIONS * 256)) stress-test log packets, $V_BYTES bytes (-f logged $FILE_PACKETS)"
+        test_result_record PASS "list: diag_mdlog -l read the listed mask file and logged $V_PACKETS of $V_SENT sent stress-test log packets, $V_BYTES bytes (-f logged $FILE_PACKETS)"
     fi
 else
     test_result_record FAIL "list: cannot prepare the variant directory"

@@ -194,10 +194,11 @@ while [ "$cycle" -le "$CYCLES" ] && [ "$FAILED" -eq 0 ]; do
         { test_result_record FAIL "$label: cannot prepare $out"; FAILED=1; break; }
     MDLOG_PID=$DIAG_LAST_PID
     sleep "$SETTLE_SECONDS"
-    # A burst after the masks are set, then the drain: diag-router queues
-    # the packets diag_mdlog has not written yet.
+    # A burst after the masks are set, then the wait until the output stops
+    # growing. The packets sent are the log requests test_diag accepted.
     diag_traffic_generate "$TRAFFIC_ITERATIONS" "$TRAFFIC_LOG" $((TRAFFIC_ITERATIONS * 5 + 30)) 2
     t_rc=$DIAG_TRAFFIC_RC
+    t_sent=$DIAG_TRAFFIC_LOG_SENT
     q_rc=2
     diag_pid_alive "$MDLOG_PID" && { diag_wait_output_quiet "$out/diag" "$DRAIN_QUIET_SECONDS" "$DRAIN_TIMEOUT" "$MDLOG_PID"; q_rc=$?; }
     b1=$(diag_output_bytes "$out/diag")
@@ -248,11 +249,15 @@ while [ "$cycle" -le "$CYCLES" ] && [ "$FAILED" -eq 0 ]; do
     # was logged, not only the mask responses.
     b2=$(diag_output_bytes "$out/diag")
     pk=$(diag_count_log_packets "$out/diag" 115f 524) || pk=0
-    if [ "$pk" -le 0 ]; then
+    if [ "$t_sent" -le 0 ]; then
+        log_file_tail_with_label test_diag "$TRAFFIC_LOG" 20
+        test_result_record FAIL "$label: test_diag sent no stress-test log packet ($DIAG_TRAFFIC_LOG_REFUSED of $DIAG_TRAFFIC_LOG_REQUESTS log requests refused with 'Unable to get test handle' over $DIAG_TRAFFIC_ATTEMPTS runs), so the cycle has no traffic to judge diag_mdlog by"
+        FAILED=1
+    elif [ "$pk" -le 0 ]; then
         log_file_tail_with_label diag_mdlog "$stdout_log" 80
         log_file_tail_with_label test_diag "$TRAFFIC_LOG" 20
         log_info "[DSS-FILES] $(find "$out/diag" -type f -exec ls -ln {} + 2>/dev/null | awk '{ printf "%s:%s %s %s; ", $3, $4, $5, $NF }')"
-        test_result_record FAIL "$label: diag_mdlog logged none of the $((TRAFFIC_ITERATIONS * 256)) test_diag stress-test log packets (0x115F) sent ${SETTLE_SECONDS}s after its start with the all-masks file, not even at its SIGINT flush ($b1 bytes before the stop, $b2 after)"
+        test_result_record FAIL "$label: diag_mdlog logged none of the $t_sent test_diag stress-test log packets (0x115F) sent ${SETTLE_SECONDS}s after its start with the all-masks file, not even at its SIGINT flush ($b1 bytes before the stop, $b2 after)"
         FAILED=1
     elif [ "$b2" -lt "$b1" ]; then
         test_result_record FAIL "$label: diag_mdlog output shrank at the stop, $b1 -> $b2 bytes"
@@ -276,7 +281,7 @@ while [ "$cycle" -le "$CYCLES" ] && [ "$FAILED" -eq 0 ]; do
     r_socks=$(diag_pid_socket_count "$ROUTER_PID" || echo 0)
     if [ "$FAILED" -eq 0 ]; then
         status=PASS
-        log_info "[DSS-CYCLE] $label: $b1 bytes on disk after the drain (last growth ${DIAG_QUIET_LAST_MS} ms after the burst), $b2 after the SIGINT stop with $pk of $((TRAFFIC_ITERATIONS * 256)) stress-test log packets, router fds=$r_fds sockets=$r_socks"
+        log_info "[DSS-CYCLE] $label: $b1 bytes on disk after the drain (last growth ${DIAG_QUIET_LAST_MS} ms after the burst), $b2 after the SIGINT stop with $pk of $t_sent sent stress-test log packets, router fds=$r_fds sockets=$r_socks"
     else
         status=FAIL
     fi

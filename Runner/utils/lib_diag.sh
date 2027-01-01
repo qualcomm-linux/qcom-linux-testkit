@@ -1840,44 +1840,121 @@ diag_write_mask_file() {
 # diag_traffic_generate <iterations> <log-file> [timeout-s] [type-mask] [nice]
 # Run the image's test_diag self-generation once: test_diag -s <type-mask>
 # (default 7: 0x1 events, 0x2 log packets, 0x4 F3 messages) -i
-# <iterations>, each iteration 256 packets of each type and about 4 s
-# (test_diag sleeps 1 s after each request), appending its output to
-# <log-file>, at niceness [nice] when given and nice is installed (root
-# may pass a negative value, so a CPU load does not starve the traffic). The packets reach a
-# diag_mdlog session only for the masks it enabled. Bounded by [timeout-s] (default 60) through
-# wait_pids_bounded. Sets DIAG_TRAFFIC_RC, and DIAG_TRAFFIC_PID while
-# test_diag runs, so a cleanup trap that interrupts the wait can kill it.
+# <iterations>, each iteration one request of 256 packets per type and
+# about 1 s per request (test_diag sleeps 1 s after each request),
+# appending its output to <log-file>, at niceness [nice] when given and
+# nice is installed (root may pass a negative value, so a CPU load does not
+# starve the traffic). The packets reach a diag_mdlog session only for the
+# masks it enabled. Bounded by [timeout-s] (default 60) through
+# wait_pids_bounded.
+# test_diag runs each request as a stress test that holds a test handle
+# until its packets are sent; a request that finds no free handle is
+# refused ("Unable to get test handle, i: <n>. Try after sometime"), sends
+# nothing, and test_diag still exits 0. Back-to-back log requests (-s 2)
+# are refused every second time this way, so the exit status says nothing
+# about the traffic. The requests and refusals in this run's output are
+# counted (diag_traffic_count_requests), and a run in which every log
+# request was refused is repeated after a 3 s pause, up to
+# DIAG_TRAFFIC_RETRIES (default 2) more times.
+# Sets DIAG_TRAFFIC_RC (of the last run), DIAG_TRAFFIC_LOG_REQUESTS,
+# DIAG_TRAFFIC_LOG_REFUSED and DIAG_TRAFFIC_REFUSED (over all runs),
+# DIAG_TRAFFIC_LOG_SENT (accepted log requests x 256: the 0x115F packets
+# sent) and DIAG_TRAFFIC_ATTEMPTS, and DIAG_TRAFFIC_PID while test_diag
+# runs, so a cleanup trap that interrupts the wait can kill it. Each run
+# appends a "diag_traffic attempt=..." line with its counts to <log-file>,
+# and the console line is left out when DIAG_TRAFFIC_QUIET is 1.
 # Returns 0 when test_diag exited 0, 1 when it failed or was stopped at the
 # deadline (rc 124) and 2 when test_diag is not installed.
 # shellcheck disable=SC2034 # DIAG_TRAFFIC_* are read by callers.
 diag_traffic_generate() {
     DIAG_TRAFFIC_RC=-
     DIAG_TRAFFIC_PID=""
+    DIAG_TRAFFIC_LOG_REQUESTS=0
+    DIAG_TRAFFIC_LOG_REFUSED=0
+    DIAG_TRAFFIC_REFUSED=0
+    DIAG_TRAFFIC_LOG_SENT=0
+    DIAG_TRAFFIC_ATTEMPTS=0
     dtg_tool=$(command -v test_diag 2>/dev/null) || return 2
-    if [ -n "${5:-}" ] && command -v nice >/dev/null 2>&1; then
-        nice -n "$5" "$dtg_tool" -s "${4:-7}" -i "$1" >>"$2" 2>&1 &
-    else
-        "$dtg_tool" -s "${4:-7}" -i "$1" >>"$2" 2>&1 &
+    dtg_mask=${4:-7}
+    dtg_retries=${DIAG_TRAFFIC_RETRIES:-2}
+    while :; do
+        DIAG_TRAFFIC_ATTEMPTS=$((DIAG_TRAFFIC_ATTEMPTS + 1))
+        dtg_from=$(wc -c <"$2" 2>/dev/null | tr -d ' ')
+        if [ -n "${5:-}" ] && command -v nice >/dev/null 2>&1; then
+            nice -n "$5" "$dtg_tool" -s "$dtg_mask" -i "$1" >>"$2" 2>&1 &
+        else
+            "$dtg_tool" -s "$dtg_mask" -i "$1" >>"$2" 2>&1 &
+        fi
+        dtg_pid=$!
+        DIAG_TRAFFIC_PID=$dtg_pid
+        wait_pids_bounded "${3:-60}" "$2.status" "$dtg_pid" || true
+        DIAG_TRAFFIC_PID=""
+        DIAG_TRAFFIC_RC=$(awk 'NR == 1 { print $2 }' "$2.status" 2>/dev/null)
+        rm -f "$2.status"
+        diag_traffic_count_requests "$2" "${dtg_from:-0}" "$dtg_mask" "$1"
+        DIAG_TRAFFIC_LOG_REQUESTS=$((DIAG_TRAFFIC_LOG_REQUESTS + DTC_LOG_REQUESTS))
+        DIAG_TRAFFIC_LOG_REFUSED=$((DIAG_TRAFFIC_LOG_REFUSED + DTC_LOG_REFUSED))
+        DIAG_TRAFFIC_REFUSED=$((DIAG_TRAFFIC_REFUSED + DTC_REFUSED))
+        DIAG_TRAFFIC_LOG_SENT=$(((DIAG_TRAFFIC_LOG_REQUESTS - DIAG_TRAFFIC_LOG_REFUSED) * 256))
+        printf 'diag_traffic attempt=%s rc=%s log_requests=%s log_refused=%s refused=%s\n' \
+            "$DIAG_TRAFFIC_ATTEMPTS" "$DIAG_TRAFFIC_RC" "$DTC_LOG_REQUESTS" "$DTC_LOG_REFUSED" "$DTC_REFUSED" >>"$2"
+        # Only a run whose every log request was refused is repeated; a
+        # partly refused run keeps its count, and callers judge what was sent.
+        if [ "${DIAG_TRAFFIC_RC:-1}" != 0 ] || [ "$DTC_LOG_REQUESTS" -eq 0 ] ||
+           [ "$DTC_LOG_REFUSED" -lt "$DTC_LOG_REQUESTS" ] ||
+           [ "$DIAG_TRAFFIC_ATTEMPTS" -gt "$dtg_retries" ]; then
+            break
+        fi
+        sleep 3
+    done
+    if [ "$DIAG_TRAFFIC_REFUSED" -gt 0 ] && [ "${DIAG_TRAFFIC_QUIET:-0}" != 1 ]; then
+        log_info "[DIAG-TRAFFIC] test_diag -s $dtg_mask -i $1: $DIAG_TRAFFIC_ATTEMPTS run(s), $DIAG_TRAFFIC_REFUSED request(s) refused ('Unable to get test handle'), $DIAG_TRAFFIC_LOG_REFUSED of $DIAG_TRAFFIC_LOG_REQUESTS log requests, so $DIAG_TRAFFIC_LOG_SENT stress-test log packets (0x115F) sent"
     fi
-    dtg_pid=$!
-    DIAG_TRAFFIC_PID=$dtg_pid
-    wait_pids_bounded "${3:-60}" "$2.status" "$dtg_pid" || true
-    DIAG_TRAFFIC_PID=""
-    DIAG_TRAFFIC_RC=$(awk 'NR == 1 { print $2 }' "$2.status" 2>/dev/null)
-    rm -f "$2.status"
     [ "${DIAG_TRAFFIC_RC:-1}" = 0 ]
+}
+
+# diag_traffic_count_requests <log-file> <byte-offset> <type-mask> <iterations>
+# Count, in the test_diag output appended to <log-file> after <byte-offset>,
+# the log stress requests ("Sending log packets") and the refused requests
+# ("Unable to get test handle"). A refusal is charged to the type of the
+# last "Sending ... packets" line before it, and with a log-only mask (2)
+# every refusal is a log one. When the output names no log request although
+# <type-mask> has the log bit (0x2), <iterations> log requests are assumed.
+# Sets DTC_LOG_REQUESTS, DTC_LOG_REFUSED and DTC_REFUSED.
+diag_traffic_count_requests() {
+    dtc_counts=$(tail -c +"$((${2:-0} + 1))" "$1" 2>/dev/null | awk -v mask="${3:-7}" '
+        /Sending log packets/ { cur = "log"; lr++ }
+        /Sending msg packets/ { cur = "msg" }
+        /Sending event/ { cur = "event" }
+        /Unable to get test handle/ {
+            all++
+            if (cur == "log" || mask + 0 == 2) lf++
+        }
+        END { printf "%d %d %d\n", lr, lf, all }')
+    DTC_LOG_REQUESTS=${dtc_counts%% *}
+    dtc_rest=${dtc_counts#* }
+    DTC_LOG_REFUSED=${dtc_rest%% *}
+    DTC_REFUSED=${dtc_rest#* }
+    case "$DTC_LOG_REQUESTS$DTC_LOG_REFUSED$DTC_REFUSED" in
+        ''|*[!0-9]*) DTC_LOG_REQUESTS=0; DTC_LOG_REFUSED=0; DTC_REFUSED=0 ;;
+    esac
+    if [ "$DTC_LOG_REQUESTS" -eq 0 ] && [ $((${3:-7} & 2)) -ne 0 ]; then
+        DTC_LOG_REQUESTS=${4:-0}
+    fi
+    [ "$DTC_LOG_REFUSED" -le "$DTC_LOG_REQUESTS" ] || DTC_LOG_REFUSED=$DTC_LOG_REQUESTS
 }
 
 # diag_traffic_loop_start <log-file> <iterations-per-run> [type-mask] [pause-s] [nice]
 # Start a background loop that repeats diag_traffic_generate (bound per
 # run: 5 s per iteration plus 30 s) until diag_traffic_loop_stop, logging
-# one "diag_traffic run=<n> ms=<run time> rc=<rc>" line per run to
-# <log-file>; a run much longer than its iterations shows a starved
-# test_diag. Every run is a new DIAG client registration, so the loop also
-# churns diag-router clients. [pause-s] (default 0) is a sleep after each
-# successful run: test_diag -s 2 sends 256 log packets per second, faster
-# than diag_mdlog writes them, and diag-router queues the rest, so a long
-# loop paces the runs below the write rate to keep that queue bounded.
+# one "diag_traffic run=<n> ms=<run time> log_sent=<packets>
+# log_refused=<requests> rc=<rc>" line per run to <log-file>; a run much
+# longer than its iterations shows a starved test_diag. Every run is a new
+# DIAG client registration, so the loop also churns diag-router clients.
+# A loop run is not repeated when test_diag refuses its requests (the stop
+# waits for one run's bound). [pause-s] (default 0) is a sleep after each
+# successful run, so a long loop keeps the traffic rate bounded and the
+# next run finds the previous stress test finished.
 # [nice] is passed to diag_traffic_generate.
 # Sets DIAG_TRAFFIC_LOOP_PID. Returns 2 when test_diag is not installed and
 # 1 when the loop exited at once.
@@ -1894,9 +1971,12 @@ diag_traffic_loop_start() {
             dtl_run=$((dtl_run + 1))
             monotonic_ms_now
             dtl_t0=$MONOTONIC_MS
-            diag_traffic_generate "$2" "$1" "$DIAG_TRAFFIC_LOOP_BOUND" "${3:-7}" "${5:-}"
+            # No repeat inside a loop run (the stop waits for one run's
+            # bound) and no console line per run: the run line below counts.
+            DIAG_TRAFFIC_RETRIES=0 DIAG_TRAFFIC_QUIET=1 diag_traffic_generate "$2" "$1" "$DIAG_TRAFFIC_LOOP_BOUND" "${3:-7}" "${5:-}"
             monotonic_ms_now
-            printf 'diag_traffic run=%s ms=%s rc=%s\n' "$dtl_run" "$((MONOTONIC_MS - dtl_t0))" "$DIAG_TRAFFIC_RC" >>"$1"
+            printf 'diag_traffic run=%s ms=%s log_sent=%s log_refused=%s rc=%s\n' "$dtl_run" "$((MONOTONIC_MS - dtl_t0))" \
+                "$DIAG_TRAFFIC_LOG_SENT" "$DIAG_TRAFFIC_LOG_REFUSED" "$DIAG_TRAFFIC_RC" >>"$1"
             if [ "$DIAG_TRAFFIC_RC" = 0 ]; then
                 [ "${4:-0}" -gt 0 ] && sleep "$4"
             else
