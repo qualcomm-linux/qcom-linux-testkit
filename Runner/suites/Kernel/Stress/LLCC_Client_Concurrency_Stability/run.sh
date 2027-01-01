@@ -31,6 +31,8 @@ fi
 # shellcheck disable=SC1090,SC1091
 . "$TOOLS/functestlib.sh"
 # shellcheck disable=SC1091
+[ -f "$TOOLS/lib_display.sh" ] && . "$TOOLS/lib_display.sh"
+# shellcheck disable=SC1091
 . "$TOOLS/lib_interconnect.sh"
 # shellcheck disable=SC1091
 . "$TOOLS/lib_llcc_clients.sh"
