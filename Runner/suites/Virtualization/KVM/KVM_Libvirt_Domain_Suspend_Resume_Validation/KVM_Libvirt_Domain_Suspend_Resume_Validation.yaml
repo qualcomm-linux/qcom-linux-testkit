@@ -1,0 +1,32 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: KVM_Libvirt_Domain_Suspend_Resume_Validation
+    description: "Functional virsh suspend/resume on a KVM libvirt domain: domstate paused and running, dominfo and list agreement, vCPU thread utime/stime frozen while paused and accumulating again after resume, repeated suspend, resume of a running domain, destroy of a paused domain and a clean KVM kernel log. Frozen-time and accumulation checks need a guest that burns CPU and are reported as SKIP for an idle guest. Needs a base image with libvirt/virsh, /dev/kvm and guest kernel/rootfs assets; SKIP when virsh, libvirtd, assets or KVM (for example Gunyah) are absent."
+    maintainer:
+        - smuppand@qualcomm.com
+    os:
+        - openembedded
+    scope:
+        - functional
+    level: functional
+    area: Virtualization/KVM
+    requirements:
+        - PR63162
+params:
+    GUEST_KERNEL: ""
+    GUEST_ROOTFS: ""
+    GUEST_CMDLINE: ""
+    LV_URI: "qemu:///system"
+    GUEST_MEM_MB: "128"
+    GUEST_VCPUS: "1"
+    RUNNING_TIMEOUT: "30"
+    HOLD_SEC: "2"
+    FREEZE_SEC: "3"
+    FROZEN_MAX_TICKS: "1"
+    MIN_RUN_TICKS: "1"
+run:
+    steps:
+        - REPO_PATH=$(pwd)
+        - cd "$REPO_PATH/Runner/suites/Virtualization/KVM/KVM_Libvirt_Domain_Suspend_Resume_Validation"
+        - ./run.sh ${GUEST_KERNEL:+--kernel "${GUEST_KERNEL}"} ${GUEST_ROOTFS:+--rootfs "${GUEST_ROOTFS}"} ${GUEST_CMDLINE:+--cmdline "${GUEST_CMDLINE}"} --uri "${LV_URI}" --mem-mb "${GUEST_MEM_MB}" --vcpus "${GUEST_VCPUS}" --running-timeout "${RUNNING_TIMEOUT}" --hold-sec "${HOLD_SEC}" --freeze-sec "${FREEZE_SEC}" --frozen-max-ticks "${FROZEN_MAX_TICKS}" --min-run-ticks "${MIN_RUN_TICKS}" || true
+        - '"$REPO_PATH/Runner/utils/send-to-lava.sh" "KVM_Libvirt_Domain_Suspend_Resume_Validation.res"'
