@@ -447,6 +447,8 @@ def tested_paths(manifest):
     directories = set()
     for entry in manifest.get("jobs", []):
         for definition in entry.get("definitions", []):
+            if definition.get("inline"):
+                continue
             parent = PurePosixPath(definition["path"]).parent
             if str(parent) not in {".", ""}:
                 directories.add(str(parent))
@@ -933,7 +935,9 @@ def validate_jobs(api, folder, manifest):
     if manifest.get("lava_url") != LAVA:
         raise ValueError("This request belongs to another LAVA instance, start a new workflow run")
     check_artifact_token(api, manifest["artifact_token_name"])
-    paths = {definition["path"] for entry in manifest["jobs"] for definition in entry["definitions"]}
+    # The job validation below checks the controller's inline definitions.
+    paths = {definition["path"] for entry in manifest["jobs"] for definition in entry["definitions"]
+             if not definition.get("inline")}
     definition_errors = {}
     for path in sorted(paths):
         try:
@@ -1442,12 +1446,58 @@ def collect_results(api, job, entry):
         infrastructure = [case for case in infrastructure
                           if str(case_metadata(case).get("level", "")).split(".", 1)[0] not in levels and
                           re.sub(r"^\d+_", "", case["name"]) not in runs]
+    dtb_overlay_unit_error(job, entry, rows)
     if job["state"] != "Finished" or job["health"] != "Complete" or infrastructure:
         rows.append(dict(target=result_target(entry), group=entry["group"], coverage="Job",
                          name="Deploy/boot/execution", counts={}, job=job["id"],
                          errors=[f"{job['state']}/{job['health']}"] +
                          [case["name"] for case in infrastructure]))
     return rows, observed
+
+
+# Result names of the lava_pr_prepare.DTB_OVERLAY_PHASES that gate the selected DTB.
+DTB_OVERLAY_RESULTS = {"select": "DTB_Overlays_Select", "active": "DTB_Overlays_Active"}
+
+
+def dtb_overlay_unit_error(job, entry, rows):
+    """Flag results not taken on the selected DTB, and name the unit when check did not pass.
+
+    The active phase writes VendorDtbOverlays back once the selected boot is
+    confirmed, so only a selected DTB that never reached the login leaves the
+    unit booting it in every later job (lava_pr_prepare.dtb_overlay_layout).
+    """
+    inline = {definition["name"].rsplit("-", 1)[-1]: definition["name"]
+              for definition in entry["definitions"] if definition.get("inline")}
+    if "check" not in inline:
+        return
+    by_name = {row["name"]: row for row in rows}
+    # The definitions between active and restore ran on the selected DTB only
+    # when select and active passed; otherwise their own rows say so.
+    names = [definition["name"] for definition in entry["definitions"]]
+    failed = next((phase for phase in ("select", "active")
+                   if not by_name.get(inline.get(phase), {}).get("counts", {}).get("pass")), None)
+    if failed and "active" in inline and "restore" in inline:
+        result = DTB_OVERLAY_RESULTS[failed]
+        for name in names[names.index(inline["active"]) + 1:names.index(inline["restore"])]:
+            # A definition that never ran already reports its missing results.
+            if by_name.get(name, {}).get("tests"):
+                by_name[name]["errors"].append(
+                    f"Not run on the requested DTB: {result} did not pass, so this result comes from the "
+                    "board's default device tree (see the [dtb_overlays] lines of that phase)")
+    check = by_name.get(inline["check"])
+    if not check or check["counts"].get("pass"):
+        return
+    device = job.get("actual_device") or "the LAVA device of job %s" % job["id"]
+    select = by_name.get(inline.get("select"), {})
+    active = by_name.get(inline.get("active"), {})
+    if select.get("counts", {}).get("pass") and not active.get("tests"):
+        check["errors"].append(
+            f"The board did not reboot after DTB_Overlays_Select or did not reach the login: {device} may keep "
+            "the selected VendorDtbOverlays value, write back the original value the select phase printed")
+    else:
+        check["errors"].append(
+            f"DTB_Overlays_Check did not pass: confirm that VendorDtbOverlays on {device} is the original "
+            "value the select phase printed")
 
 
 def result_issues(row):

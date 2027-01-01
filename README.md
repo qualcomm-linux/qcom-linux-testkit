@@ -182,6 +182,53 @@ lists the arm phase as `<test>_Arm`. `STATE_DIR` is a persistent directory
 beside the LAVA test workspace, and selections cannot override `PHASE`,
 `STATE_DIR` or the isolated job.
 
+Some device tree nodes exist only in a FIT DTB configuration that the board
+boots when its UEFI `VendorDtbOverlays` variable carries a token, for example
+`staging` for the `qcom,qcs9075-iot-staging` configuration. A `fresh_boot`
+selection can ask for one with `"dtb_overlays": "<token>"`, for example
+`{"Runner/suites/Kernel/DEBUG/TGU_Interface_Validation": {"path":
+"Runner/suites/Kernel/DEBUG/TGU_Interface_Validation/TGU_Interface_Validation.yaml",
+"group": "pre-merge-basic", "fresh_boot": true, "dtb_overlays": "staging"}}`.
+The token is one word of `a-z`, `0-9`, `_` or `-`. The controller accepts it
+only with `fresh_boot: true`, for suites without a `testkit.reboot`
+declaration, and for a target and token pair listed in `dtb_overlay_targets`
+in `.github/ci/lava-pr-validation.json`, for example
+`{"iq-9075-evk": {"staging": "qcom,tgu"}}`. It refuses the run otherwise. Each
+pair names a compatible that the token's configuration adds. Add a pair only
+after a supervised run shows that configuration booting on that target: a
+configuration that does not reach the login leaves the shared unit on it. In
+the suite's own job the controller adds four inline phases around the
+selected YAML:
+
+1. `select` records the variable and the booted device tree's node set, then
+   writes `<token>,<original>`. If the original already carries the token, it
+   is left unchanged. The board then reboots and LAVA logs in again.
+2. `active` checks that the board rebooted with the requested value, that its
+   device tree node set differs from the one booted before `select` (the model
+   and root compatible are the same in both configurations), and that nodes
+   with the pair's compatible appeared. UEFI reads the variable only at boot,
+   so `active` then writes the original value back: the test keeps the
+   selected device tree, and every later boot is the original configuration.
+3. The selected YAML runs under its usual `pr-<stem>-<digest>` name.
+4. After a power-cycle login, `restore` confirms the original value, writing
+   it again if needed. The board reboots again, and `check` confirms the new
+   boot, the value and the original count of nodes with the pair's
+   compatible.
+
+The phases compare the value byte for byte, so a trailing NUL is kept. The
+reboot after `select` and `restore` logs its commands and exit status on the
+console, and falls back to the sysrq reboot trigger when the reboot command
+fails. `check` decides by the nodes with the pair's compatible, and prints any
+other node-set difference as a warning. The phases report
+`DTB_Overlays_Select`, `_Active`, `_Restore` and `_Check` as setup results.
+When `select` or `active` does not pass, the selected YAML's own result is
+flagged as not taken on the requested DTB. Every test action before `check`
+may skip its timeout. A test that fails, hangs or times out therefore still
+reaches the power-cycle login and the restore. A job that ends between
+`select` and `active` (the selected device tree not reaching the login, a boot
+timeout, a lab error or a cancellation) leaves the value changed; the result
+then names the LAVA device, and the original value is in the `select` output.
+
 A suite that installs a published OSTree commit declares
 `testkit: {ostree_commit: {variants: [base, proprietary]}}` (one or both) and
 passes one `OSTREE_COMMIT_BASE` / `OSTREE_COMMIT_PROPRIETARY` param per variant
