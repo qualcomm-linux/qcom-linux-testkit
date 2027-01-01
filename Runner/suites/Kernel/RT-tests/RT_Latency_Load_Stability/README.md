@@ -28,9 +28,15 @@ The CI default (`DURATION: "180"`) is three minutes; use a longer
 - Resource health against the baseline taken once the load is up, judged by
   `system_resource_growth`: threads outside the load sessions (the load
   itself keeps spawning and reaping hackbench and dd workers) may grow by at
-  most 64, allocated file handles by 1024, slab by 32 MiB and kernel-held
-  memory (`kernel_kb`) by 64 MiB; `MemAvailable` may fall by at most 20%.
+  most 64, allocated file handles by 1024 and slab by 32 MiB; `MemAvailable`
+  may fall by at most 20%. Kernel-held memory (`kernel_kb`) is logged for
+  each interval but not judged there: under the load it swings by tens of MB
+  both ways (per-CPU page lists, loopback TCP socket pages, pages in flight).
 - With `--max-latency-goal-us`, the interval maximum must not exceed it.
+
+After the load is stopped and 2 s have passed, `kernel_kb` may be at most
+64 MiB above the value taken before the load started; this finds memory the
+kernel keeps after the load, not the churn while it runs.
 
 After the load is stopped, its tools' own reports are checked
 (`rt_mixed_load_verify`). `stress-ng --vm` runs with `--verify --metrics-brief`,
