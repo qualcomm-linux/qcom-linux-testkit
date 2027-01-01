@@ -1,0 +1,31 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: KVM_QEMU_Guest_RT_Latency_KPI
+    description: "PREEMPT_RT guest latency KPI under QEMU/KVM: launch GUEST_KERNEL (default the host kernel) with the host cyclictest in the guest initramfs, require the guest uname -v to be PREEMPT_RT, run cyclictest (-m -p 80 -i 1000, one thread per vCPU, GUEST_SECONDS each) WARMUP plus SAMPLES times in the guest and report min, median and max of the per-run max latency in us; MAX_LATENCY_US is an optional goal (0 = none). cyclictest comes from rt-tests, which the Yocto images install only with the linux-qcom-rt kernel (qcom-minimal-image.bb), so the KPI runs on the RT distro image (qcom-distro_linux-qcom-rt-6.18) and SKIPs elsewhere citing that packaging; a guest that is not PREEMPT_RT SKIPs with its uname -v."
+    maintainer:
+        - smuppand@qualcomm.com
+    os:
+        - openembedded
+    scope:
+        - performance
+        - preempt-rt
+    level: kpi
+    area: Virtualization/KVM
+    requirements:
+        - FR98275
+    build_requirement: rt
+params:
+    GUEST_KERNEL: ""
+    CYCLICTEST: ""
+    SAMPLES: "5"
+    WARMUP: "1"
+    GUEST_SECONDS: "10"
+    VCPUS: "2"
+    MAX_LATENCY_US: "0"
+    GUEST_TIMEOUT: "120"
+run:
+    steps:
+        - REPO_PATH=$(pwd)
+        - cd "$REPO_PATH/Runner/suites/Virtualization/KVM/KVM_QEMU_Guest_RT_Latency_KPI"
+        - ./run.sh ${GUEST_KERNEL:+--guest-kernel "$GUEST_KERNEL"} ${CYCLICTEST:+--cyclictest "$CYCLICTEST"} --samples "$SAMPLES" --warmup "$WARMUP" --guest-seconds "$GUEST_SECONDS" --vcpus "$VCPUS" --max-latency-us "$MAX_LATENCY_US" --guest-timeout "$GUEST_TIMEOUT" || true
+        - '"$REPO_PATH/Runner/utils/send-to-lava.sh" "KVM_QEMU_Guest_RT_Latency_KPI.res"'
