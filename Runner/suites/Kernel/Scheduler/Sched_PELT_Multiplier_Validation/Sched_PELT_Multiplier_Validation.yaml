@@ -1,0 +1,30 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: sched-pelt-multiplier-validation
+    description: "Functional validation of the downstream PELT multiplier: on the runtime sysctl, valid values (1, 2, 4) accepted and read back, invalid values rejected without changing the setting, original value restored; on the read-only kernel.sched_pelt_multiplier boot parameter, booted value valid and equal to the command line, runtime write refused; value persistence under CPU load on both. SKIP when neither interface exists. Default (base) build."
+    os:
+        - linux
+    scope:
+        - functional
+    level: functional
+    area: Kernel/Scheduler
+    requirements:
+        - PR54687
+
+params:
+    VALUES: "1 2 4"
+    INVALID: "3 0 abc"
+    HOLD_SECONDS: "3"
+    READS: "5"
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Scheduler/Sched_PELT_Multiplier_Validation
+        - OPTS=""
+        - OPTS="$OPTS --values \"${VALUES}\""
+        - OPTS="$OPTS --invalid \"${INVALID}\""
+        - OPTS="$OPTS --hold-seconds \"${HOLD_SECONDS}\""
+        - OPTS="$OPTS --reads \"${READS}\""
+        - eval "./run.sh $OPTS" || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Sched_PELT_Multiplier_Validation.res || true
