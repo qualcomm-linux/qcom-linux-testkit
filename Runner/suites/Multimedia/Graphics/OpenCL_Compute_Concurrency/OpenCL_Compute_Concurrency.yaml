@@ -13,6 +13,9 @@ metadata:
     - PR39486
 params:
   PROCS: "2"
+  # Chosen load, not target-dependent: OpenCL sets no host command-queue limit
+  # per context (CL_DEVICE_MAX_ON_DEVICE_QUEUES covers device-side queues only);
+  # the runner caps it at 32.
   QUEUES: "4"
   REPS: "16"
   SIZE: "128"
