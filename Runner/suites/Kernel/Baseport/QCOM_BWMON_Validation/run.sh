@@ -192,6 +192,12 @@ log_info "----------------------------------------------------------------------
 log_info "Starting $TESTNAME"
 log_info "Configuration: load_seconds=$LOAD_SECONDS"
 
+# Seed the wall clock before the first step (RTC or the kernel build time,
+# then a running time sync), so the log timestamps can be correlated; the
+# clock can still step at NTP sync, so no duration uses it.
+ensure_reasonable_clock || log_warn "The system clock could not be set past 2020, wall-clock timestamps in this log are not reliable"
+wait_for_time_sync || true
+
 if ! CHECK_DEPS_NO_EXIT=1 check_dependencies awk grep find sort readlink dirname basename tr sed mktemp cat sleep; then
     test_result_finish "SKIP" "$TESTNAME SKIP: required base utilities are unavailable"
 fi

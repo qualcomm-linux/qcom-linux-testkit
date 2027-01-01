@@ -393,6 +393,12 @@ log_info "Starting $TESTNAME"
 log_info "Mode: $MODE"
 log_info "Requested cache options: $CACHE_OPTIONS"
 
+# Seed the wall clock before the first step (RTC or the kernel build time,
+# then a running time sync), so the log timestamps can be correlated; the
+# clock can still step at NTP sync, so no duration uses it.
+ensure_reasonable_clock || log_warn "The system clock could not be set past 2020, wall-clock timestamps in this log are not reliable"
+wait_for_time_sync || true
+
 if ! CHECK_DEPS_NO_EXIT=1 check_dependencies grep tr date mkdir; then
     test_result_finish "SKIP" \
         "$TESTNAME SKIP: required base utilities are unavailable"
