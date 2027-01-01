@@ -211,7 +211,7 @@ suite_main() {
             rmi_ms=$DIMG_MS
             rmi_rc=$DIMG_RC
             gone=0
-            dimg_listed "$tag" || gone=1
+            if dimg_absent "$tag"; then gone=1; fi
             dimg_run docker load -i "$tarf"
             load_ms=$DIMG_MS
             load_rc=$DIMG_RC

@@ -300,7 +300,7 @@ suite_main() {
     i=1
     while [ "$i" -le "$CLIENTS" ]; do
         eval "t=\$TAG_$i"
-        if dimg_listed "$t"; then
+        if ! dimg_absent "$t"; then
             left=$((left + 1))
         fi
         i=$((i + 1))
@@ -365,7 +365,7 @@ suite_main() {
     i=1
     while [ "$i" -le "$CLIENTS" ]; do
         eval "t=\$SPARE_$i"
-        if dimg_listed "$t"; then
+        if ! dimg_absent "$t"; then
             left=$((left + 1))
         fi
         i=$((i + 1))

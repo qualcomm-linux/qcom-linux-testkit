@@ -170,7 +170,7 @@ suite_main() {
         test_result_record FAIL "docker image rm with a stopped container: rc=$DIMG_RC, expected a refusal"
     fi
     dimg_run docker rmi -f "$tag"
-    if [ "$DIMG_RC" -eq 0 ] && ! dimg_listed "$tag" && dimg_container_exists "$cname"; then
+    if [ "$DIMG_RC" -eq 0 ] && dimg_absent "$tag" && dimg_container_exists "$cname"; then
         test_result_record PASS "rmi -f removed $tag, the stopped container $cname still exists"
     else
         test_result_record FAIL "rmi -f with a stopped container: rc=$DIMG_RC, expected the tag removed and the container kept"
@@ -214,7 +214,7 @@ suite_main() {
         test_result_record FAIL "rmi by ID with two tags: rc=$DIMG_RC, expected a refusal and both tags kept"
     fi
     dimg_run docker rmi "$tag2"
-    if [ "$DIMG_RC" -eq 0 ] && ! dimg_listed "$tag2" && dimg_listed "$tag" && [ "$(dimg_id_of "$tag")" = "$id" ]; then
+    if [ "$DIMG_RC" -eq 0 ] && dimg_absent "$tag2" && dimg_listed "$tag" && [ "$(dimg_id_of "$tag")" = "$id" ]; then
         test_result_record PASS "rmi of one of two tags only untags it, the other tag keeps ID $id"
     else
         test_result_record FAIL "rmi of one of two tags: rc=$DIMG_RC, expected only that tag removed"
@@ -253,7 +253,7 @@ suite_main() {
         dimg_run docker rmi "$tag"
         dimg_all_ids "$DIMG_WORK/ids.base"
         dimg_run docker load -i "$half"
-        if [ "$DIMG_RC" -ne 0 ] && ! dimg_listed "$tag"; then
+        if [ "$DIMG_RC" -ne 0 ] && dimg_absent "$tag"; then
             test_result_record PASS "a half-size archive is rejected (rc=$DIMG_RC) and $tag does not reappear"
         else
             test_result_record FAIL "half-size archive: load rc=$DIMG_RC, $tag listed=$(dimg_listed "$tag" && echo yes || echo no), expected a rejection"

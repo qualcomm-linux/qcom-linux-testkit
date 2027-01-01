@@ -239,7 +239,7 @@ suite_main() {
     # Removing one tag of an image only untags: the other tag and ID stay.
     dimg_run docker rmi "$tc"
     if [ "$DIMG_RC" -eq 0 ] && dimg_out_has '^Untagged:' && ! dimg_out_has '^Deleted:' &&
-       ! dimg_listed "$tc" && dimg_listed "$ta" && [ "$(dimg_id_of "$ta")" = "$ia" ]; then
+       dimg_absent "$tc" && dimg_listed "$ta" && [ "$(dimg_id_of "$ta")" = "$ia" ]; then
         test_result_record PASS "rmi of the second tag untagged it only, $ta and ID $a12 remain listed"
     else
         test_result_record FAIL "rmi $tc: rc=$DIMG_RC, expected Untagged without Deleted and $ta still listed"

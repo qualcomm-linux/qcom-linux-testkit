@@ -157,10 +157,10 @@ suite_main() {
     else
         test_result_record FAIL "docker rmi $tag: rc=$rmi_rc, expected rc 0 with an Untagged: line"
     fi
-    if dimg_listed "$tag"; then
-        test_result_record FAIL "$tag is still listed by docker images after rmi"
-    else
+    if dimg_absent "$tag"; then
         test_result_record PASS "$tag is absent from docker images after rmi"
+    else
+        test_result_record FAIL "$tag is still listed by docker images after rmi, or docker images failed"
     fi
     if dimg_id_of "$id" >/dev/null; then
         test_result_record FAIL "image ID $id still exists after rmi of its only tag"
@@ -217,7 +217,7 @@ suite_main() {
     # Step 7: final cleanup, container first, then the image.
     dimg_run docker rm "$cname"
     dimg_run docker rmi "$tag"
-    if [ "$DIMG_RC" -eq 0 ] && ! dimg_listed "$tag" && ! dimg_id_of "$id" >/dev/null; then
+    if [ "$DIMG_RC" -eq 0 ] && dimg_absent "$tag" && ! dimg_id_of "$id" >/dev/null; then
         test_result_record PASS "final rmi removed $tag and image $id after the container was removed"
     else
         test_result_record FAIL "final rmi: rc=$DIMG_RC, image still present or listed"

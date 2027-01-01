@@ -150,17 +150,26 @@ dimg_refs_file() {
 }
 
 # dimg_listed <ref>
-# Succeed when `docker images` lists the repo:tag.
+# Return 0 when `docker images` lists the repo:tag, 1 when it does not and 2
+# when the query itself failed (daemon not answering): never "absent".
 dimg_listed() {
-    dl_f=$(mktemp "$DIMG_WORK/list.XXXXXX") || return 1
+    dl_f=$(mktemp "$DIMG_WORK/list.XXXXXX") || return 2
     if ! dimg_refs_file "$dl_f"; then
         rm -f "$dl_f"
-        return 1
+        return 2
     fi
     awk -v r="$1" '$1 == r { found = 1 } END { exit !found }' "$dl_f"
     dl_rc=$?
     rm -f "$dl_f"
     return "$dl_rc"
+}
+
+# dimg_absent <ref>
+# Succeed only when `docker images` answered and does not list the repo:tag.
+dimg_absent() {
+    dimg_listed "$1"
+    da_rc=$?
+    [ "$da_rc" -eq 1 ]
 }
 
 # dimg_all_ids <out-file>
