@@ -487,8 +487,9 @@ def base_change_notice(gh, manifest, current_base):
     return f"The base branch has changed by {count}, touching files these tests use: {listed}. " + review
 
 
-VALIDATION_SLOTS = 3
-VALIDATE_JOB = re.compile(r"validate(?: \(slot ([1-9])\))?")
+# Hosted validation queues, named testkit-lava-foundries-slot-N in lava-pr-validation.yml.
+VALIDATION_SLOTS = 6
+VALIDATE_JOB = re.compile(r"validate(?: \(slot ([1-9][0-9]?)\))?")
 # Workflow run statuses that may still wait on or hold a validation queue.
 ACTIVE_RUN_STATUSES = ("requested", "queued", "pending", "waiting", "in_progress")
 
@@ -547,9 +548,9 @@ def begin_request(folder):
         raise ValueError("revision must be a full lowercase commit SHA")
     if previous and previous["pr"] != int(number):
         raise ValueError("Rerun PR differs from the saved request")
-    # A new request takes the shortest of three queues, lowest on a tie. A rerun keeps its
-    # saved queue, older requests used the run-number queue. GitHub holds
-    # each queue's lock for the entire validation job.
+    # A new request takes the shortest of the VALIDATION_SLOTS queues, lowest on a tie.
+    # A rerun keeps its saved queue, older requests used the run-number queue. GitHub
+    # holds each queue's lock for the entire validation job.
     validation_slot = previous.get("validation_slot") if previous else None
     if previous and validation_slot not in range(1, VALIDATION_SLOTS + 1):
         validation_slot = (int(run_number) - 1) % VALIDATION_SLOTS + 1
@@ -583,7 +584,7 @@ def begin_request(folder):
         output.write(f"sha={sha}\ncontext_attempt={attempt}\n")
         output.write(f"include_meta_qcom={str(include_meta_qcom).lower()}\n")
         output.write(f"validation_slot={validation_slot}\n")
-    message = f"Waiting for hosted validation slot {validation_slot}/3 to prepare the selected LAVA tests."
+    message = f"Waiting for hosted validation slot {validation_slot}/{VALIDATION_SLOTS} to prepare the selected LAVA tests."
     print(message)
     update_validation_status(gh, context, "queued", message)
 

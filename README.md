@@ -254,11 +254,14 @@ re-runs on approval. Stale approvals and changes with no suite or
 configured association do not submit jobs. The repository Actions variable
 `LAVA_APPROVAL_IMAGE_TYPE` can select `base`, `overlay` or `both` (default).
 Shared-only changes and tests needing explicit parameters use the manual workflow.
-Up to three validation jobs run concurrently on GitHub-hosted `ubuntu-latest`
-runners. Requests enter three queues in round-robin order, with up to 100 pending
-jobs per queue. A request waits for its assigned queue, even if another queue is
-idle. Runs for the same PR remain serialized. Short request, reporting and
-recovery jobs run separately, and LAVA schedules the selected board jobs.
+Up to six validation jobs run concurrently on GitHub-hosted `ubuntu-latest`
+runners, one per queue (`VALIDATION_SLOTS` in `lava_pr_validation.py`). A new
+request takes the queue with the fewest active and pending validations, the
+lowest number on a tie, and a rerun keeps its queue. Each queue holds up to 100
+pending jobs. A request waits for its assigned queue, even if another queue
+becomes idle meanwhile. Runs for the same PR remain serialized. Short request,
+reporting and recovery jobs run separately, and LAVA schedules the selected
+board jobs.
 
 New current-head requests test the exact GitHub merge candidate, combining the
 PR's runners, YAML and shared libraries with its captured base branch. GitHub
