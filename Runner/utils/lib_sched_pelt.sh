@@ -330,6 +330,10 @@ pelt_dmesg_baseline() {
 # Judge only the window since pelt_dmesg_baseline. FAIL, printing the blocks,
 # when a fault block attributed to the exercised scheduler symbols appears;
 # other faults are printed as a warning. An unreadable log is a warning.
+# Console: [PELT-SCAN] parameters (source, window, regex), each counted block
+# head with the rule that matched it ([PELT-FAULT]), each block left out with
+# its rule ([PELT-BENIGN]) and a collected/benign/counted summary; the FAIL
+# names the first counted line.
 pelt_dmesg_check() {
     mkdir -p "$2" 2>/dev/null
     if [ -z "${PELT_LOG_MARK:-}" ] || ! kernel_log_since "$PELT_LOG_MARK" "$2/window.log"; then
@@ -337,17 +341,35 @@ pelt_dmesg_check() {
         return 0
     fi
     pd_n=$(wc -l <"$2/window.log" 2>/dev/null | tr -d ' ')
-    kernel_log_filter_faults "$2/window.log" "$PELT_FAULT_REGEX" >"$2/kernel-faults.log" 2>/dev/null
+    log_info "[PELT-SCAN] $1: source=dmesg window=after mark $PELT_LOG_MARK (${KERNEL_LOG_SINCE_STATUS:-unknown}) lines=$pd_n file=$2/window.log"
+    log_info "[PELT-SCAN] count rule: fault block (kernel_log_filter_faults headers) whose stack, header or work function matches PELT_FAULT_REGEX=$PELT_FAULT_REGEX"
+    log_info "[PELT-SCAN] benign rule: fault block not attributed to PELT_FAULT_REGEX (printed, not judged); non-fault lines are not collected"
+    : >"$2/kernel-fault-heads.log"
+    : >"$2/kernel-all-heads.log"
+    kernel_log_filter_faults "$2/window.log" "$PELT_FAULT_REGEX" "" "" "" "$2/kernel-fault-heads.log" >"$2/kernel-faults.log" 2>/dev/null
+    kernel_log_filter_faults "$2/window.log" '.*' "" "" "" "$2/kernel-all-heads.log" >"$2/kernel-all-faults.log" 2>/dev/null
+    pd_all=$(wc -l <"$2/kernel-all-heads.log" 2>/dev/null | tr -d ' ')
+    pd_cnt=$(wc -l <"$2/kernel-fault-heads.log" 2>/dev/null | tr -d ' ')
+    pd_ben=0
+    while IFS= read -r pd_head; do
+        if grep -qxF -- "$pd_head" "$2/kernel-fault-heads.log" 2>/dev/null; then
+            log_info "[PELT-FAULT] rule=PELT_FAULT_REGEX: $pd_head"
+        else
+            pd_ben=$((pd_ben + 1))
+            log_info "[PELT-BENIGN] rule=not attributed to PELT_FAULT_REGEX: $pd_head"
+        fi
+    done <"$2/kernel-all-heads.log"
+    log_info "[PELT-SCAN] $1: collected=${pd_all:-0} fault blocks, benign=$pd_ben, counted=${pd_cnt:-0}"
     if [ -s "$2/kernel-faults.log" ]; then
+        pd_first=$(head -n 1 "$2/kernel-fault-heads.log" 2>/dev/null)
         log_info "kernel faults attributed to the scheduler paths in the window:"
         head -n 60 "$2/kernel-faults.log"
-        test_result_record FAIL "$1: kernel fault block in scheduler paths during the run (window $pd_n lines, see $2/kernel-faults.log)"
+        test_result_record FAIL "$1: kernel fault block in scheduler paths during the run, first: ${pd_first:-see $2/kernel-faults.log} (window $pd_n lines)"
         return 0
     fi
-    kernel_log_filter_faults "$2/window.log" '.*' >"$2/kernel-other-faults.log" 2>/dev/null
-    if [ -s "$2/kernel-other-faults.log" ]; then
+    if [ "$pd_ben" -gt 0 ]; then
         log_warn "$1: fault blocks outside the scheduler paths (not judged):"
-        head -n 20 "$2/kernel-other-faults.log"
+        head -n 20 "$2/kernel-all-faults.log"
     fi
     log_info "kernel log window $pd_n lines, no scheduler fault"
     test_result_record PASS "$1: no kernel fault in scheduler paths"
