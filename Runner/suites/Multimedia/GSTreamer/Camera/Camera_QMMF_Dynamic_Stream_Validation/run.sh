@@ -188,19 +188,28 @@ case "$BASE_MODE:$STREAMS_MODE" in
     if ! gstreamer_qmmf_fit_streams explicit 0 "$STREAMS"; then
       test_result_finish_unavailable "$REQUIRE" "--streams: $GSTREAMER_QMMF_FIT_REASON"
     fi
-    # The explicit streams claim their sizes first, the base takes a free one.
+    STREAMS=$GSTREAMER_QMMF_STREAMS
+    # The explicit streams claim their sizes first (one entry per size), the
+    # base takes a size none of them uses.
+    explicit_sizes=""
+    for spec in $STREAMS; do
+      case " $explicit_sizes " in
+        *" ${spec%@*}@"*) ;;
+        *) explicit_sizes="${explicit_sizes:+$explicit_sizes }$spec" ;;
+      esac
+    done
     fitted_base=""
-    if gstreamer_qmmf_fit_streams auto 1 "$STREAMS $BASE_STREAM"; then
+    if gstreamer_qmmf_fit_streams auto 1 "$explicit_sizes $BASE_STREAM"; then
       head=""
       last=""
       for spec in $GSTREAMER_QMMF_STREAMS; do
         [ -n "$last" ] && head="${head:+$head }$last"
         last=$spec
       done
-      [ "$head" = "$STREAMS" ] && fitted_base=$last
+      [ "$head" = "$explicit_sizes" ] && fitted_base=$last
     fi
     if [ -z "$fitted_base" ]; then
-      # No free size (or the explicit streams repeat one): the base may share.
+      # Every size of the range is taken by an explicit stream: the base shares.
       if ! gstreamer_qmmf_fit_streams auto 0 "$BASE_STREAM"; then
         test_result_finish_unavailable "$REQUIRE" "--base-stream: $GSTREAMER_QMMF_FIT_REASON"
       fi
@@ -214,7 +223,10 @@ case "$BASE_MODE:$STREAMS_MODE" in
   *)
     # The base comes first and keeps its size. With --streams auto, a camera
     # too small for that many different sizes runs fewer added streams (at
-    # least one) instead of none.
+    # least one), and the last one shares the base size when no other fits.
+    if [ "$BASE_MODE" = explicit ] && ! gstreamer_qmmf_fit_streams explicit 0 "$BASE_STREAM"; then
+      test_result_finish_unavailable "$REQUIRE" "--base-stream: $GSTREAMER_QMMF_FIT_REASON"
+    fi
     while ! gstreamer_qmmf_fit_streams auto 1 "$BASE_STREAM $STREAMS"; do
       kept=""
       last=""
@@ -223,6 +235,10 @@ case "$BASE_MODE:$STREAMS_MODE" in
         last=$spec
       done
       if [ -z "$kept" ]; then
+        if gstreamer_qmmf_fit_streams auto 0 "$BASE_STREAM $STREAMS"; then
+          log_info "the qtiqmmfsrc video range has no second size, the added stream shares the base stream size"
+          break
+        fi
         test_result_finish_unavailable "$REQUIRE" "--base-stream/--streams: $GSTREAMER_QMMF_FIT_REASON"
       fi
       log_info "the qtiqmmfsrc video range has no distinct size for $last next to $BASE_STREAM $kept, leaving it out"
@@ -237,12 +253,6 @@ case "$BASE_MODE:$STREAMS_MODE" in
         fitted_streams="${fitted_streams:+$fitted_streams }$spec"
       fi
     done
-    if [ "$BASE_MODE" = explicit ] && [ "$fitted_base" != "$BASE_STREAM" ]; then
-      if ! gstreamer_qmmf_fit_streams explicit 0 "$BASE_STREAM"; then
-        test_result_finish_unavailable "$REQUIRE" "--base-stream: $GSTREAMER_QMMF_FIT_REASON"
-      fi
-      test_result_finish_unavailable "$REQUIRE" "--base-stream: $BASE_STREAM leaves no size of the qtiqmmfsrc video range for the added streams"
-    fi
     if [ "$fitted_base $fitted_streams" != "$BASE_STREAM $STREAMS" ]; then
       log_info "streams fitted to the qtiqmmfsrc video range: base $BASE_STREAM -> $fitted_base, added $STREAMS -> $fitted_streams"
       BASE_STREAM=$fitted_base
