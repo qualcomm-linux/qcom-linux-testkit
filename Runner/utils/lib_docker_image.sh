@@ -407,11 +407,15 @@ dimg_init_run() {
 # root (DockerRootDir, else /var/lib/docker) and, when the daemon uses the
 # containerd image store (driver overlayfs or cfs, or a DriverStatus naming an
 # io.containerd.snapshotter), the containerd root ('root' of containerd
-# config dump, else /var/lib/containerd). Return 1 when none exists.
+# config dump, else /var/lib/containerd) and, for the cfs driver, the cfs
+# snapshotter and ocicfs roots. Return 1 when none exists, or when the
+# containerd store is in use but its root cannot be found: the docker root
+# alone does not hold the layers then.
 dimg_store_dirs() {
     dsd_out=$1
     : >"$dsd_out"
     dsd_root=""
+    dsd_rc=0
     if run_with_bounded_timeout 30 docker info --format '{{.DockerRootDir}}' >"$dsd_out.r" 2>/dev/null; then
         dsd_root=$(head -n 1 "$dsd_out.r" | tr -d '\r')
     fi
@@ -428,17 +432,31 @@ dimg_store_dirs() {
             dsd_croot=""
             if command -v containerd >/dev/null 2>&1 &&
                run_with_bounded_timeout 30 containerd config dump >"$dsd_out.c" 2>/dev/null; then
-                dsd_croot=$(awk -F'"' '/^root[ \t]*=/ { print $2; exit }' "$dsd_out.c")
+                # containerd 2.x writes root = '...', 1.x root = "..."
+                dsd_croot=$(awk -F"[\"']" '/^root[ \t]*=/ { print $2; exit }' "$dsd_out.c")
             fi
             [ -n "$dsd_croot" ] && [ -d "$dsd_croot" ] || dsd_croot=/var/lib/containerd
-            if [ -d "$dsd_croot" ] && [ "$dsd_croot" != "$dsd_root" ]; then
+            if [ ! -d "$dsd_croot" ]; then
+                log_warn "docker uses the containerd image store but no containerd root was found (config dump root or /var/lib/containerd), the docker root alone does not hold the layers"
+                dsd_rc=1
+            elif [ "$dsd_croot" != "$dsd_root" ]; then
                 printf '%s\n' "$dsd_croot" >>"$dsd_out"
             fi
+            case "$dsd_drv" in
+                cfs|cfs\ *)
+                    for dsd_c in /var/lib/containerd-cfs-grpc /var/lib/ocicfs; do
+                        if [ -d "$dsd_c" ]; then
+                            printf '%s\n' "$dsd_c" >>"$dsd_out"
+                        fi
+                    done
+                    ;;
+            esac
             ;;
     esac
     log_info "image store: driver '${dsd_drv:-unknown}', directories: $(tr '\n' ' ' <"$dsd_out")"
     rm -f "$dsd_out.r" "$dsd_out.d" "$dsd_out.c"
-    [ -s "$dsd_out" ]
+    [ -s "$dsd_out" ] || dsd_rc=1
+    return "$dsd_rc"
 }
 
 # dimg_store_kb <dirs-file> <out-file>

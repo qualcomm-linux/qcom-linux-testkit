@@ -196,7 +196,7 @@ suite_main() {
     STORE_OK=1
     if ! dimg_store_dirs "$DIMG_WORK/store.dirs"; then
         STORE_OK=0
-        log_info "no image store directory found, the store size check is not part of the verdict"
+        log_info "the image store directories could not be determined (see above), the store size check is not part of the verdict"
     fi
     root=$(tr '\n' ' ' <"$DIMG_WORK/store.dirs")
     dpid=$(dockerd_pid)

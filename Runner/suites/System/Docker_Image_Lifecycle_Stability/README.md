@@ -35,7 +35,7 @@ Packaging evidence: meta-qcom-distro `recipes-products/images/qcom-multimedia-im
 | ITERATIONS | `--iterations` | 10 | cycles |
 | DURATION | `--duration` | 0 | seconds to keep cycling, 0 uses ITERATIONS only |
 | FD_GROWTH_MAX | `--fd-growth-max` | 32 | allowed growth of dockerd open files after the first cycle |
-| SPACE_GROWTH_KB | `--space-growth-kb` | 65536 | allowed growth of the docker and containerd image store size (du, kB) after cycle 1 |
+| SPACE_GROWTH_KB | `--space-growth-kb` | 65536 | allowed growth of the image store size (du, kB) after cycle 1: the docker root, plus the containerd root with the containerd image store, plus the cfs snapshotter and ocicfs roots with the cfs driver |
 | MEM_GROWTH_KB | `--mem-growth-kb` | 65536 | allowed dockerd+containerd VmRSS growth after cycle 1, kB |
 
 ## SKIP conditions
