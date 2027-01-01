@@ -222,8 +222,9 @@ suite_main() {
         log_info "filter result: $(tr '\n' ';' <"$DIMG_WORK/f.ref")"
         test_result_record FAIL "filter reference returned $n entries, expected 3"
     fi
-    dimg_refs_file "$DIMG_WORK/f.dangling" --filter dangling=true
-    if grep -Fq "$DIMG_RUN_ID" "$DIMG_WORK/f.dangling"; then
+    if ! dimg_refs_file "$DIMG_WORK/f.dangling" --filter dangling=true; then
+        test_result_record FAIL "docker images --filter dangling=true failed, the dangling check did not run"
+    elif grep -Fq "$DIMG_RUN_ID" "$DIMG_WORK/f.dangling"; then
         test_result_record FAIL "a tagged scratch image is listed as dangling"
     else
         test_result_record PASS "no tagged scratch image is listed as dangling"

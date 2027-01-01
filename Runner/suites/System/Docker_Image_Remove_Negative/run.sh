@@ -114,7 +114,10 @@ suite_opt() { return 1; }
 
 ids_unchanged() {
     # ids_unchanged <before-file> <what>
-    dimg_all_ids "$DIMG_WORK/ids.after" || return 1
+    if ! dimg_all_ids "$DIMG_WORK/ids.after"; then
+        test_result_record FAIL "$2: docker images -q failed, the image-ID comparison did not run"
+        return 1
+    fi
     if cmp -s "$1" "$DIMG_WORK/ids.after"; then
         test_result_record PASS "$2: the set of image IDs is unchanged"
     else
@@ -221,7 +224,7 @@ suite_main() {
     fi
 
     # load of bad input.
-    dimg_all_ids "$DIMG_WORK/ids.base"
+    dimg_all_ids "$DIMG_WORK/ids.base" || test_result_record FAIL "docker images -q failed, the image-ID baseline before the bad-input loads was not taken"
     garbage="$DIMG_WORK/garbage.tar"
     head -c 8192 /dev/urandom >"$garbage" 2>/dev/null || dd if=/dev/zero of="$garbage" bs=1024 count=8 2>/dev/null
     dimg_run docker load -i "$garbage"
@@ -251,7 +254,7 @@ suite_main() {
         half="$DIMG_WORK/half.tar"
         head -c $((tsize / 2)) "$tarf" >"$half"
         dimg_run docker rmi "$tag"
-        dimg_all_ids "$DIMG_WORK/ids.base"
+        dimg_all_ids "$DIMG_WORK/ids.base" || test_result_record FAIL "docker images -q failed, the image-ID baseline before the truncated load was not taken"
         dimg_run docker load -i "$half"
         if [ "$DIMG_RC" -ne 0 ] && dimg_absent "$tag"; then
             test_result_record PASS "a half-size archive is rejected (rc=$DIMG_RC) and $tag does not reappear"
