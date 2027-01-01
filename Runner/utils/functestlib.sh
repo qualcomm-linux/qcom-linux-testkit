@@ -13639,6 +13639,33 @@ kernel_log_split_faults() {
     return 1
 }
 
+# kernel_log_scan_params <label> <source-log> <rules>
+# Print, before a kernel log scan that feeds a verdict reports its lines, what
+# it reads and how it judges: the source file, the lines it holds and the
+# counting and benign <rules> as the caller states them. Output only.
+# shellcheck disable=SC2317
+kernel_log_scan_params() {
+    klsp_lines=$(awk 'END { print NR }' "$2" 2>/dev/null) || klsp_lines=unreadable
+    log_info "[$1] kernel log scan: source=$2 lines_read=${klsp_lines:-0}; $3"
+}
+
+# kernel_log_scan_summary <label> <source-log> <benign-file> <counted-file>
+# Print the collected/benign/counted summary of a kernel log scan: the lines
+# read from <source-log>, the lines the scan kept as benign (not counted) in
+# <benign-file> and the lines it counted in <counted-file>, with the first
+# counted line. A missing file counts as empty. Output only.
+# shellcheck disable=SC2317
+kernel_log_scan_summary() {
+    klss_read=$(awk 'END { print NR }' "$2" 2>/dev/null) || klss_read=0
+    klss_benign=0
+    [ ! -r "$3" ] || klss_benign=$(awk 'END { print NR }' "$3" 2>/dev/null) || klss_benign=0
+    klss_counted=0
+    [ ! -r "$4" ] || klss_counted=$(awk 'END { print NR }' "$4" 2>/dev/null) || klss_counted=0
+    klss_first=""
+    [ "${klss_counted:-0}" -eq 0 ] || klss_first=$(head -n 1 "$4" 2>/dev/null | cut -c1-200)
+    log_info "[$1] kernel log scan summary: collected=${klss_read:-0} benign=${klss_benign:-0} counted=${klss_counted:-0}${klss_first:+, first counted: $klss_first}"
+}
+
 # kernel_fault_report <kernel-log> <module-regex> <out-dir> [what] [exclude-regex] [task-regex]
 # Split the fault blocks of <kernel-log> into <out-dir>/kernel-faults.log
 # (attributed to <module-regex>, or raised by a [task-regex] task) and
@@ -13657,6 +13684,7 @@ kernel_fault_report() {
         log_warn "Kernel fault blocks during $kfr_what could not be checked: $1 is unreadable"
         return 2
     fi
+    kernel_log_scan_params KERNEL-SCAN "$1" "window: $kfr_what; counted (KERNEL-FAULT): fault blocks whose header, stack or work function matches /$2/${6:+ or raised by a task matching /$6/}; benign (KERNEL-OTHER-FAULT): every other fault block${5:+ not dropped by /$5/}; fault headers: /$KERNEL_FAULT_HEADER_ERE/"
     if [ -s "$3/kernel-other-faults.log" ]; then
         kfr_n=$(grep -c -E "$KERNEL_FAULT_HEADER_ERE" "$3/kernel-other-faults.log" 2>/dev/null) || kfr_n=0
         kfr_first=$(grep -m 1 -E "$KERNEL_FAULT_HEADER_ERE" "$3/kernel-other-faults.log" 2>/dev/null | cut -c1-200)
@@ -13665,8 +13693,10 @@ kernel_fault_report() {
     fi
     if [ "$kfr_rc" -eq 0 ]; then
         log_file_with_label_escaped KERNEL-FAULT "$3/kernel-faults.log" 60
+        kernel_log_scan_summary KERNEL-SCAN "$1" "$3/kernel-other-faults.log" "$3/kernel-faults.log"
         return 0
     fi
+    kernel_log_scan_summary KERNEL-SCAN "$1" "$3/kernel-other-faults.log" "$3/kernel-faults.log"
     log_info "No kernel fault was attributed to $kfr_what"
     return 1
 }
