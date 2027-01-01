@@ -41,6 +41,31 @@ lv_virsh() {
     virsh -c "$LV_URI" "$@"
 }
 
+# lv_cmd_line <label> <virsh arguments...>
+# Print the rerunnable virsh command line of a step before it runs.
+lv_cmd_line() {
+    lv_cl_label="$1"
+    shift
+    log_info "cmd[$lv_cl_label]: virsh -c $LV_URI $*"
+}
+
+# lv_try <log> <virsh arguments...>
+# Run virsh with its output kept in <log>, printing nothing (for loops whose
+# command line is printed once with lv_cmd_line). Sets LV_RC and, on a
+# non-zero status, LV_ERR to "rc=N: <first output line>"; returns LV_RC.
+lv_try() {
+    lv_try_log="$1"
+    shift
+    lv_virsh "$@" >"$lv_try_log" 2>&1
+    LV_RC=$?
+    LV_ERR=""
+    if [ "$LV_RC" -ne 0 ]; then
+        LV_ERR=$(sed -n '/[^[:space:]]/{p;q;}' "$lv_try_log" | cut -c1-200)
+        LV_ERR="rc=$LV_RC${LV_ERR:+: $LV_ERR}"
+    fi
+    return "$LV_RC"
+}
+
 # lv_now_ms
 # Print milliseconds from /proc/uptime (builtins only, no fork per sample).
 lv_now_ms() {
@@ -376,7 +401,10 @@ lv_dmesg_mark() {
 
 # lv_dmesg_check <evidence-dir>
 # Scan only kernel log lines added since the mark, and only KVM/vGIC/EL2 lines
-# carrying a fault word. Returns 0 clean, 1 faults found, 2 log unreadable.
+# carrying a fault word. Prints the window, the patterns, every benign and
+# counted line (bounded) and the collected/benign/counted summary; sets
+# LV_DMESG_FIRST to the first counted line. Returns 0 clean, 1 faults found,
+# 2 log unreadable.
 lv_dmesg_check() {
     mkdir -p "$1" || return 2
     if ! dmesg >"$1/dmesg_after.log" 2>"$1/dmesg_access.log"; then
@@ -398,13 +426,44 @@ lv_dmesg_check() {
         tail -n +"$((LV_DMESG_BASE + 1))" "$1/dmesg_after.log" >"$1/dmesg_new.log"
     fi
     echo "dmesg window: marker=${LV_DMESG_MARKER:-none} marker_line=${lv_mline:-none} base=$LV_DMESG_BASE new_lines=$(wc -l <"$1/dmesg_new.log" | tr -d '[:space:]')"
-    grep -Ei '(^|[^[:alnum:]_])(kvm|vgic|gicv[0-9]*|el2)([^[:alnum:]_]|$)' "$1/dmesg_new.log" |
-        grep -Ei 'error|fail|warn|bug|oops|unhandled|panic|call trace|abort' >"$1/dmesg_faults.log" || true
+    lv_scope='(^|[^[:alnum:]_])(kvm|vgic|gicv[0-9]*|el2)([^[:alnum:]_]|$)'
+    lv_fault='error|fail|warn|bug|oops|unhandled|panic|call trace|abort'
+    echo "dmesg scan: source=dmesg (lines added in the window above) collect='$lv_scope' count='$lv_fault' (case-insensitive); collected lines without a fault word are benign"
+    grep -Ei "$lv_scope" "$1/dmesg_new.log" >"$1/dmesg_scope.log" || true
+    grep -Ei "$lv_fault" "$1/dmesg_scope.log" >"$1/dmesg_faults.log" || true
+    grep -viE "$lv_fault" "$1/dmesg_scope.log" >"$1/dmesg_benign.log" || true
+    lv_n_all=$(wc -l <"$1/dmesg_scope.log" | tr -d '[:space:]')
+    lv_n_benign=$(wc -l <"$1/dmesg_benign.log" | tr -d '[:space:]')
+    lv_n_counted=$(wc -l <"$1/dmesg_faults.log" | tr -d '[:space:]')
+    sed -n '1,20p' "$1/dmesg_benign.log" | sed 's/^/    benign (KVM line, no fault word): /'
+    if [ "$lv_n_benign" -gt 20 ]; then
+        echo "    ... $((lv_n_benign - 20)) more benign line(s) not shown"
+    fi
+    sed -n '1,40p' "$1/dmesg_faults.log" | sed 's/^/    counted (KVM line with a fault word): /'
+    if [ "$lv_n_counted" -gt 40 ]; then
+        echo "    ... $((lv_n_counted - 40)) more counted line(s) not shown"
+    fi
+    echo "dmesg scan summary: collected=$lv_n_all benign=$lv_n_benign counted=$lv_n_counted"
+    LV_DMESG_FIRST=$(sed -n '1p' "$1/dmesg_faults.log" | cut -c1-200)
     if [ -s "$1/dmesg_faults.log" ]; then
-        head -n 40 "$1/dmesg_faults.log"
         return 1
     fi
     return 0
+}
+
+# lv_record_dmesg <evidence-dir>
+# Scan the kernel log added since lv_dmesg_mark and record one PASS, FAIL
+# (naming the first counted line) or SKIP (log unreadable) result.
+lv_record_dmesg() {
+    lv_dmesg_check "$1/dmesg"
+    lv_rd_rc=$?
+    if [ "$lv_rd_rc" -eq 0 ]; then
+        test_result_record PASS "no KVM/vGIC/EL2 faults in kernel log lines added during the test"
+    elif [ "$lv_rd_rc" -eq 1 ]; then
+        test_result_record FAIL "KVM/vGIC/EL2 fault line(s) in dmesg added during the test, first: $LV_DMESG_FIRST"
+    else
+        test_result_record SKIP "kernel log unreadable, KVM fault scan not performed"
+    fi
 }
 
 # lv_stats <file-with-one-number-per-line>
@@ -429,11 +488,19 @@ lv_define_start() {
 }
 
 # lv_step <label> <command...>
-# Run a command, keep its output under $LV_EVID/<label>.log and print the exit
-# status with the first output lines. Sets LV_RC and returns it.
+# Print the command line, run it, keep its output under $LV_EVID/<label>.log
+# and print the exit status with the first output lines. Sets LV_RC and
+# returns it.
 lv_step() {
     lv_label="$1"
     shift
+    if [ "$1" = lv_virsh ]; then
+        shift
+        log_info "cmd[$lv_label]: virsh -c $LV_URI $*"
+        set -- lv_virsh "$@"
+    else
+        log_info "cmd[$lv_label]: $*"
+    fi
     "$@" >"$LV_EVID/$lv_label.log" 2>&1
     LV_RC=$?
     log_info "step $lv_label: rc=$LV_RC"
