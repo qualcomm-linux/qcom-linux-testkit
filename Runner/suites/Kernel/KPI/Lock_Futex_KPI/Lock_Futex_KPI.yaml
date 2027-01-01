@@ -1,0 +1,29 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: Lock_Futex_KPI
+    description: "Futex lock KPIs on every image over REPEATS measurements: uncontended lock/unlock pairs per second, contended handoff throughput with CONTENDERS processes on one lock word, and FUTEX_WAKE to waiter-return latency p50 and p99; median, min and max in kpi.tsv. Goals are optional parameters (null: reported only until a baseline exists). Needs python3 with ctypes."
+    os:
+        - linux
+    scope:
+        - performance
+    level: kpi
+    area: Kernel/KPI
+    requirements:
+        - PR40242
+
+params:
+    REPEATS: "5"  # measurements of each KPI
+    MEASURE_SECONDS: "5"  # length of each throughput measurement
+    CONTENDERS: "auto"  # processes in the contended measurement, auto = online CPUs
+    WAKE_ROUNDS: "2000"  # wake latency samples per measurement
+    MIN_UNCONTENDED_OPS: null  # optional goal, median uncontended pairs per second
+    MIN_CONTENDED_OPS: null  # optional goal, median contended handoffs per second
+    MAX_WAKE_P50_US: null  # optional goal, median wake latency p50 in microseconds
+    MAX_WAKE_P99_US: null  # optional goal, median wake latency p99 in microseconds
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/KPI/Lock_Futex_KPI
+        - ./run.sh ${REPEATS:+--repeats "${REPEATS}"} ${MEASURE_SECONDS:+--seconds "${MEASURE_SECONDS}"} ${CONTENDERS:+--contenders "${CONTENDERS}"} ${WAKE_ROUNDS:+--wake-rounds "${WAKE_ROUNDS}"} ${MIN_UNCONTENDED_OPS:+--min-uncontended-ops "${MIN_UNCONTENDED_OPS}"} ${MIN_CONTENDED_OPS:+--min-contended-ops "${MIN_CONTENDED_OPS}"} ${MAX_WAKE_P50_US:+--max-wake-p50-us "${MAX_WAKE_P50_US}"} ${MAX_WAKE_P99_US:+--max-wake-p99-us "${MAX_WAKE_P99_US}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Lock_Futex_KPI.res || true
