@@ -154,6 +154,11 @@ if ! parse_args "$@"; then
     usage
     test_result_finish FAIL "invalid command line option: $*, see --help for the ranges"
 fi
+# Seed the wall clock before the first step, so the evidence directory name
+# and the console timestamps are not 1970; all durations stay monotonic.
+CLOCK_BEFORE=$(date -u '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null)
+ensure_reasonable_clock || log_warn "System clock is still before 2020 (no usable RTC or kernel build time); durations stay monotonic"
+log_info "Clock: before seeding ${CLOCK_BEFORE:-unreadable}, now $(date -u '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null)"
 OUT_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") ||
     test_result_finish FAIL "cannot create the evidence directory under $PWD/results/$TESTNAME"
 log_info "Evidence: $OUT_DIR"
@@ -204,6 +209,9 @@ else
     log_warn "No sched_migrate_task trace ($(cat "$OUT_DIR/trace.err" 2>/dev/null || printf 'not root')): migration times come from the task's own CPU samples only"
 fi
 
+# Let a pending NTP step land before the workload, not during it (the
+# verdicts use monotonic time; this keeps the console timestamps steady).
+wait_for_time_sync || log_info "System clock is not synchronized; durations stay monotonic"
 seen=""
 for c in $(printf '%s' "$MIN_CPUS" | tr ',' ' '); do
     if ! pol=$(cpufreq_policy_of_cpu "$c"); then
