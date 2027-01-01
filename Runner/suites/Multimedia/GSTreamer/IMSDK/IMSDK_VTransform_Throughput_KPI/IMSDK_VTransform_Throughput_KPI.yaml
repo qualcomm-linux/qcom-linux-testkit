@@ -1,0 +1,34 @@
+metadata:
+  name: imsdk-vtransform-throughput-kpi
+  format: "Lava-Test Test Definition 1.0"
+  description: "KPI of qtivtransform throughput in fps for real-time cases: 1080p NV12 rotation by 180 and 90 degrees (preview), 1080p NV12 to RGBA conversion and 4K to 1080p downscale. A free-running source feeds the transform, every frame must reach the sink, and the median of several samples after a warm-up pass is compared with the goal rate. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: kpi
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - PR77262
+    - FR72847
+    - PR77259
+    - FR62317
+    - FR62496
+
+params:
+  IMSDK_VT_CASES: "NV12:1920x1080:180:NV12 NV12:1920x1080:90CW:NV12 NV12:1920x1080:none:RGBA NV12:3840x2160:none:NV12@1920x1080" # IN:WxH:OP:OUT[@WxH] cases
+  IMSDK_VT_FRAMES: "300" # frames per sample
+  IMSDK_VT_SAMPLES: "3" # measured samples per case
+  IMSDK_VT_WARMUP: "1" # unmeasured passes before the samples
+  IMSDK_VT_MIN_FPS: "30" # goal for the median rate in fps, 0 = report only
+  IMSDK_VT_PATTERN: "black" # videotestsrc pattern
+  IMSDK_VT_ENGINE: null # optional qtivtransform engine, null keeps the element default
+  IMSDK_VT_TIMEOUT: "120" # seconds per pipeline
+  IMSDK_VT_REQUIRE: "0" # 1 = FAIL instead of SKIP when qtivtransform is not installed
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_VTransform_Throughput_KPI
+    - ./run.sh --cases "${IMSDK_VT_CASES:-NV12:1920x1080:180:NV12 NV12:1920x1080:90CW:NV12 NV12:1920x1080:none:RGBA NV12:3840x2160:none:NV12@1920x1080}" --frames "${IMSDK_VT_FRAMES:-300}" --samples "${IMSDK_VT_SAMPLES:-3}" --warmup "${IMSDK_VT_WARMUP:-1}" --min-fps "${IMSDK_VT_MIN_FPS:-30}" --pattern "${IMSDK_VT_PATTERN:-black}" --timeout "${IMSDK_VT_TIMEOUT:-120}" --require "${IMSDK_VT_REQUIRE:-0}" ${IMSDK_VT_ENGINE:+--engine "$IMSDK_VT_ENGINE"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_VTransform_Throughput_KPI.res || true

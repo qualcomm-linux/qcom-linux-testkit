@@ -1,0 +1,31 @@
+metadata:
+  name: imsdk-mlvconverter-normalization-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional test of the qtimlvconverter FLOAT32 and INT8 conversion with the mean and sigma properties. A solid colour video is converted to FLOAT32 tensors with default and per-channel mean and sigma values and to INT8 tensors. Every value must match the conversion the element implements, (x / 255 - mean) * sigma for FLOAT32 and x - 128 for INT8, for an input channel value x from 0 to 255. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - PR77192
+    - FR73705
+    - FR79415
+    - FR101689
+
+params:
+  IMSDK_MLC_CASES: "f32 f32:0.5/0.5/0.5:2/2/2 f32:0.1/0.2/0.3:1/2/4 i8" # TYPE[:MEAN:SIGMA] entries
+  IMSDK_MLC_FORMATS: "RGBA" # raw input formats
+  IMSDK_MLC_FRAMES: "4" # frames, and so tensors, per pipeline
+  IMSDK_MLC_TOLERANCE: "2" # largest difference on the 0-255 input scale
+  IMSDK_MLC_TIMEOUT: "60" # seconds per pipeline
+  IMSDK_MLC_REQUIRE: "0" # 1 = FAIL instead of SKIP when qtimlvconverter is not installed
+  IMSDK_MLC_ENGINE: null # optional qtimlvconverter engine, null keeps the element default
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_MLVConverter_Normalization_Validation
+    - ./run.sh --cases "${IMSDK_MLC_CASES:-f32 f32:0.5/0.5/0.5:2/2/2 f32:0.1/0.2/0.3:1/2/4 i8}" --formats "${IMSDK_MLC_FORMATS:-RGBA}" --frames "${IMSDK_MLC_FRAMES:-4}" --tolerance "${IMSDK_MLC_TOLERANCE:-2}" --timeout "${IMSDK_MLC_TIMEOUT:-60}" --require "${IMSDK_MLC_REQUIRE:-0}" ${IMSDK_MLC_ENGINE:+--engine "$IMSDK_MLC_ENGINE"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_MLVConverter_Normalization_Validation.res || true

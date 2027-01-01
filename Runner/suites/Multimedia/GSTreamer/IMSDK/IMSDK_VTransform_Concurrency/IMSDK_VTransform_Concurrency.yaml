@@ -1,0 +1,34 @@
+metadata:
+  name: imsdk-vtransform-concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Concurrency test of qtivtransform. Several pipelines run at the same time in separate processes on live 30 fps sources, each a different operation (rotation, mirroring, NV12 to RGBA scaling, crop). Every instance must overlap the others, negotiate its output size and write every frame with the content of its software reference, and the kernel log must stay free of GPU and dma-buf faults. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: concurrency
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - PR77259
+    - FR62317
+    - FR62496
+
+params:
+  # Concurrent pipelines, 2 to 16. The default 4 runs each operation (rotation,
+  # mirroring, scaling, crop) once: a chosen test matrix, not target-dependent.
+  IMSDK_VT_INSTANCES: "4"
+  IMSDK_VT_WIDTH: "640" # input width, multiple of 16
+  IMSDK_VT_HEIGHT: "480" # input height, multiple of 16
+  IMSDK_VT_FRAMES: "150" # frames per pipeline at 30 fps
+  IMSDK_VT_PATTERN: "smpte-rp-219" # static, asymmetric videotestsrc pattern
+  IMSDK_VT_MAX_MAD: "8" # largest mean absolute byte difference to the reference
+  IMSDK_VT_ENGINE: null # optional qtivtransform engine, null keeps the element default
+  IMSDK_VT_TIMEOUT: "120" # seconds per pipeline
+  IMSDK_VT_REQUIRE: "0" # 1 = FAIL instead of SKIP when qtivtransform is not installed
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_VTransform_Concurrency
+    - ./run.sh --instances "${IMSDK_VT_INSTANCES:-4}" --width "${IMSDK_VT_WIDTH:-640}" --height "${IMSDK_VT_HEIGHT:-480}" --frames "${IMSDK_VT_FRAMES:-150}" --pattern "${IMSDK_VT_PATTERN:-smpte-rp-219}" --max-mad "${IMSDK_VT_MAX_MAD:-8}" --timeout "${IMSDK_VT_TIMEOUT:-120}" --require "${IMSDK_VT_REQUIRE:-0}" ${IMSDK_VT_ENGINE:+--engine "$IMSDK_VT_ENGINE"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_VTransform_Concurrency.res || true

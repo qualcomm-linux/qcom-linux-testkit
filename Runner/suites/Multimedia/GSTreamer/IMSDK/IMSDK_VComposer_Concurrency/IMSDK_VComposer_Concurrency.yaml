@@ -1,0 +1,33 @@
+metadata:
+  name: imsdk-vcomposer-concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Concurrency test of qtivcomposer. Several composing pipelines run at the same time in separate processes on sources played at 30 fps, each a different composition (scaled two-input grid, zorder overlay, alpha blend, background fill). Every instance must overlap the others, negotiate its output size and write every frame with the content of its software reference, and the kernel log must stay free of GPU and dma-buf faults. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: concurrency
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - FR62320
+    - FR62399
+
+params:
+  # Concurrent pipelines, 2 to 16. The default 4 runs each composition (grid,
+  # zorder overlay, alpha blend, background fill) once: a chosen test matrix,
+  # not target-dependent.
+  IMSDK_VC_INSTANCES: "4"
+  IMSDK_VC_WIDTH: "640" # input width, multiple of 32
+  IMSDK_VC_HEIGHT: "480" # input height, multiple of 32
+  IMSDK_VC_FRAMES: "150" # frames per pipeline at 30 fps
+  IMSDK_VC_MAX_MAD: "8" # largest mean absolute byte difference to the reference
+  IMSDK_VC_ENGINE: null # optional qtivcomposer engine, null keeps the element default
+  IMSDK_VC_TIMEOUT: "120" # seconds per pipeline
+  IMSDK_VC_REQUIRE: "0" # 1 = FAIL instead of SKIP when qtivcomposer is not installed
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_VComposer_Concurrency
+    - ./run.sh --instances "${IMSDK_VC_INSTANCES:-4}" --width "${IMSDK_VC_WIDTH:-640}" --height "${IMSDK_VC_HEIGHT:-480}" --frames "${IMSDK_VC_FRAMES:-150}" --max-mad "${IMSDK_VC_MAX_MAD:-8}" --timeout "${IMSDK_VC_TIMEOUT:-120}" --require "${IMSDK_VC_REQUIRE:-0}" ${IMSDK_VC_ENGINE:+--engine "$IMSDK_VC_ENGINE"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_VComposer_Concurrency.res || true
