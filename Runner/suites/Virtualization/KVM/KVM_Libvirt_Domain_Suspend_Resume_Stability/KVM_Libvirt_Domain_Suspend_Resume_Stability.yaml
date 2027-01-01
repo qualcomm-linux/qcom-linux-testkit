@@ -1,0 +1,36 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: KVM_Libvirt_Domain_Suspend_Resume_Stability
+    description: "Stability of repeated virsh suspend/resume on one running KVM libvirt guest: every cycle checks paused and running states, virsh list, vCPU thread count, qemu pid, paused vCPU time and qemu fd/thread/RSS growth; suspend and resume latencies are reported. Needs a base image with libvirt/virsh, /dev/kvm and guest kernel/rootfs assets; SKIP when virsh, libvirtd, assets or KVM (for example Gunyah) are absent."
+    maintainer:
+        - smuppand@qualcomm.com
+    os:
+        - openembedded
+    scope:
+        - stability
+    level: stability
+    area: Virtualization/KVM
+    requirements:
+        - PR63162
+params:
+    GUEST_KERNEL: ""
+    GUEST_ROOTFS: ""
+    GUEST_CMDLINE: ""
+    LV_URI: "qemu:///system"
+    GUEST_MEM_MB: "128"
+    GUEST_VCPUS: "1"
+    RUNNING_TIMEOUT: "30"
+    HOLD_SEC: "2"
+    ITERATIONS: "10"
+    DURATION: "0"
+    PAUSE_SEC: "1"
+    FROZEN_MAX_TICKS: "1"
+    FD_SLACK: "8"
+    THREAD_SLACK: "8"
+    RSS_LEAK_KB: "0"
+run:
+    steps:
+        - REPO_PATH=$(pwd)
+        - cd "$REPO_PATH/Runner/suites/Virtualization/KVM/KVM_Libvirt_Domain_Suspend_Resume_Stability"
+        - ./run.sh ${GUEST_KERNEL:+--kernel "${GUEST_KERNEL}"} ${GUEST_ROOTFS:+--rootfs "${GUEST_ROOTFS}"} ${GUEST_CMDLINE:+--cmdline "${GUEST_CMDLINE}"} --uri "${LV_URI}" --mem-mb "${GUEST_MEM_MB}" --vcpus "${GUEST_VCPUS}" --running-timeout "${RUNNING_TIMEOUT}" --hold-sec "${HOLD_SEC}" --iterations "${ITERATIONS}" --duration "${DURATION}" --pause-sec "${PAUSE_SEC}" --frozen-max-ticks "${FROZEN_MAX_TICKS}" --fd-slack "${FD_SLACK}" --thread-slack "${THREAD_SLACK}" --rss-leak-kb "${RSS_LEAK_KB}" || true
+        - '"$REPO_PATH/Runner/utils/send-to-lava.sh" "KVM_Libvirt_Domain_Suspend_Resume_Stability.res"'
