@@ -1,0 +1,27 @@
+metadata:
+  name: kubernetes-worker-join-negative-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Container orchestration image (qcom-container-orchestration-image, kubeadm and kubelet installed). Checks that kubeadm join rejects an unreachable endpoint, an unknown token, a malformed CA hash and a wrong CA hash with its own rejection message inside a bound and leaves no kubelet.conf or active kubelet behind. Only the unreachable endpoint case runs without a control plane."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR78566
+
+params:
+  KUBE_JOIN_ENDPOINT: ""
+  KUBE_JOIN_TOKEN: ""
+  KUBE_NODE_NAME: ""
+  KUBEADM_EXTRA_ARGS: ""
+  NEG_TIMEOUT: "120"
+  NEG_KUBEADM_TIMEOUT: "30"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Kubernetes_Worker_Join_Negative_Validation
+    - ./run.sh ${KUBE_JOIN_ENDPOINT:+--endpoint "${KUBE_JOIN_ENDPOINT}"} ${KUBE_JOIN_TOKEN:+--token "${KUBE_JOIN_TOKEN}"} ${KUBE_NODE_NAME:+--node-name "${KUBE_NODE_NAME}"} ${KUBEADM_EXTRA_ARGS:+--kubeadm-args "${KUBEADM_EXTRA_ARGS}"} ${NEG_TIMEOUT:+--neg-timeout "${NEG_TIMEOUT}"} ${NEG_KUBEADM_TIMEOUT:+--neg-kubeadm-timeout "${NEG_KUBEADM_TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Kubernetes_Worker_Join_Negative_Validation.res
