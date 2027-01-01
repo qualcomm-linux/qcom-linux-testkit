@@ -1,0 +1,30 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+metadata:
+  name: gdb_attach_latency_kpi
+  format: "Lava-Test Test Definition 1.0"
+  description: "Measure gdb attach plus pc read plus detach latency in ms with a discarded warm-up and SAMPLES samples; report min/median/max; optional MAX_MS goal. Base build (packagegroup-qcom-utilities)."
+  maintainer:
+    - "Qualcomm Linux Testkit"
+  level: kpi
+  area: System
+  requirements:
+    - PR77283
+
+params:
+  REQUIRE_GDB: "true"
+  GDB_TIMEOUT: "60"
+  SAMPLES: "5"
+  MAX_MS: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/GDB_Attach_Latency_KPI"
+    - rm -f gdb_attach_latency_kpi.res
+    - ./run.sh --require-gdb "${REQUIRE_GDB}" --timeout "${GDB_TIMEOUT}" ${SAMPLES:+--samples "${SAMPLES}"} ${MAX_MS:+--max-ms "${MAX_MS}"} || true
+    - grep -Eq '^gdb_attach_latency_kpi (PASS|FAIL|SKIP)$' gdb_attach_latency_kpi.res
+    - cat gdb_attach_latency_kpi.res
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" gdb_attach_latency_kpi.res --strict --expected-testcase-id gdb_attach_latency_kpi'
+    - if grep -Eq '^gdb_attach_latency_kpi FAIL$' gdb_attach_latency_kpi.res; then lava-test-raise 'gdb_attach_latency_kpi failed'; fi
