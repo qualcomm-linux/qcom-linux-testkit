@@ -60,8 +60,9 @@ trace, and repeated once with a workload sized below the sink capacity; that
 repeat must hold the synchronization packet. When a baseline needed the
 repeat, the cycles of that CPU use the smaller workload.
 
-The cpuidle states are restored after each cycle. The boot CPU0 is cycled
-last, after every other CPU, because its online can fail or reset the SoC
+The cpuidle states are restored after each cycle. The boot CPU0 is not
+cycled by default (see below). When it is selected, it is cycled last,
+after every other CPU, because its online can fail or reset the SoC
 (qualcomm-linux/kernel#1744). The other CPUs' results are then logged
 first. A reset still ends the run without a result file. A CPU that cannot
 be brought back online ends the cycling: the CPUs not cycled yet are listed
@@ -89,15 +90,22 @@ CPU counts toward PASS only when all its cycles ran, and a FAIL in any cycle
 that ran stays FAIL, so a verdict is published within a 20 min LAVA test
 action.
 
-## Known issue: boot CPU0
+## Boot CPU0 and a known issue
 
-The boot CPU0 is cycled last. On a board with qualcomm-linux/kernel#1744
-(glymur, CPU0 does not come back online: `CPU0: failed in unknown state`
-on the first attempt, PSCI -22 on a retry) its online can panic or reset the
+The boot CPU0 is left out of the `all` and `policy` selections by default,
+as in `CPU_Hotplug_Latency_KPI`: a boot CPU that does not come back online,
+or panics doing so, takes the rest of the boot with it, so the later suites
+of the same boot publish no result. Its source still serves as the
+concurrent peer of the other CPUs. Cycle it with `--include-boot-cpu 1`
+(`INCLUDE_BOOT_CPU`), or list it in `--cpus`; it is then cycled last.
+
+On a board with qualcomm-linux/kernel#1744 (glymur, CPU0 does not come back
+online: `CPU0: failed in unknown state` on the first attempt, PSCI -22 on a
+retry, or a NULL pointer dereference in the idle tick path right after
+`CPU0: Booted secondary processor`) the CPU0 online can panic or reset the
 SoC, and no result file is then published. The suite prints a warning before
-CPU0 is cycled; a reset at that point is the known defect, and the verdicts of
-the other CPUs are already in the log. Use `--cpus policy` or a CPU list
-without 0 to avoid it.
+CPU0 is cycled; a reset at that point is the known defect, and the verdicts
+of the other CPUs are already in the log.
 
 ## Known issue: a source that stays enabled
 
@@ -116,13 +124,15 @@ not cycled, the other CPUs are.
 cd Runner/suites/Kernel/DEBUG/CoreSight-ETM-Hotplug-Trace
 ./run.sh
 ./run.sh --cycles 10 --cpus 2,3 --sink tmc_etf0
+./run.sh --include-boot-cpu 1
 ./run.sh --cpus policy
 ```
 
 | YAML param | Option | Default |
 |---|---|---|
 | CYCLES | `--cycles` (1-1000) | 3 |
-| CPUS | `--cpus` `all`, `policy` or a list | every hot-pluggable traced CPU (`all`) |
+| CPUS | `--cpus` `all`, `policy` or a list | every hot-pluggable traced CPU but the boot CPU0 (`all`) |
+| INCLUDE_BOOT_CPU | `--include-boot-cpu` 0/1 | unset: 0, the boot CPU0 is not cycled |
 | MAX_SECONDS | `--max-seconds` (0-86400, 0: none) | 900 |
 | CONCURRENT | `--concurrent` 0/1 | 0 |
 | SINK | `--sink` | first readable sink per source |
