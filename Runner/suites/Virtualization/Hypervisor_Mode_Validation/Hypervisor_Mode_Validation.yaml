@@ -1,0 +1,23 @@
+metadata:
+  name: Hypervisor_Mode_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Verify that the booted hypervisor mode equals EXPECTED_MODE (kvm: EL2 and /dev/kvm; gunyah: /dev/gunyah). The job flashes xbl_config_kvm or xbl_config_gunyah and erases RPMB in its deploy step; this suite only verifies the result after boot. When EXPECTED_MODE is unset the expected mode comes from the boot exception level the kernel reports (EL2: kvm; EL1: gunyah, SKIP when the kernel has no /dev/gunyah). Base build."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Virtualization
+  requirements:
+    - PR63162
+    - FR94995
+
+params:
+  EXPECTED_MODE: null  # kvm, gunyah or auto; unset means auto (mode from the boot exception level)
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Virtualization/Hypervisor_Mode_Validation
+    - ./run.sh ${EXPECTED_MODE:+--expected-mode "${EXPECTED_MODE}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Hypervisor_Mode_Validation.res || true
