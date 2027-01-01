@@ -10,6 +10,7 @@ import io
 from pathlib import Path, PurePosixPath
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -385,7 +386,8 @@ class PreparationTests(OfflineTest):
             suite = self.repo / "Runner/suites/Kernel" / name
             suite.mkdir(parents=True)
             # This would leave proof if PR code were ever accidentally executed.
-            (suite / "run.sh").write_text("#!/bin/sh\ntouch SHOULD_NOT_RUN\n")
+            (suite / "run.sh").write_text("#!/bin/sh\ntouch SHOULD_NOT_RUN\n" +
+                                          ('"$SCRIPT_DIR/../Unrelated/run.sh"\n' if name == "Example" else ""))
             (suite / f"{name}.yaml").write_text(yaml.safe_dump({
                 "metadata": {"name": name, "format": "Lava-Test Test Definition 1.0"},
                 "run": {"steps": ["./run.sh"]},
@@ -504,6 +506,9 @@ class PreparationTests(OfflineTest):
                 job = yaml.safe_load((output / manifest["jobs"][0]["file"]).read_text())
                 definitions = preparation.entries(job)
                 self.assertEqual([item["path"] for item in definitions], [DEFINITION])
+                # The summary counts the other suite the runner calls as used by the run.
+                self.assertEqual([item.get("uses") for item in manifest["jobs"][0]["definitions"]],
+                                 [["Runner/suites/Kernel/Unrelated"]])
                 self.assertEqual(job["metadata"]["testkit-sha"], self.head)
                 if mode == "base-plus-pr":
                     self.assertEqual(job["metadata"]["testkit-tested-sha"], self.merge)
@@ -1239,7 +1244,8 @@ class ReportingTests(OfflineTest):
         gh = Mock()
         pr = pull_request()
         pr["base"]["sha"], pr["head"]["sha"] = "f" * 40, "f" * 40
-        gh.get.side_effect = [pr, {"object": {"sha": "f" * 40}}]
+        gh.get.side_effect = [pr, {"object": {"sha": "f" * 40}},
+                              {"status": "ahead", "ahead_by": 2, "files": [{"filename": "Runner/utils/functestlib.sh"}]}]
         gh.pages.return_value = []
         manifest = dict(pr=42, sha=HEAD, base_sha=BASE, tested_sha=MERGE, controller_sha=CONTROLLER,
                         source_mode="base-plus-pr", lava_url=controller.LAVA, run_id="123",
@@ -1257,13 +1263,109 @@ class ReportingTests(OfflineTest):
             self.assertEqual(controller.finish_jobs(self.folder, manifest, lifecycle=False), 1)
         report = (self.folder / "pr-summary.md").read_text()
         for expected in (BASE, HEAD, MERGE, CONTROLLER, "base branch has changed", "PR head has changed",
-                         "PASS", "FAIL", "SKIP", "ERROR"):
+                         "PASS", "FAIL", "SKIP", "ERROR", "touching files these tests use: `Runner/utils/functestlib.sh`",
+                         "review affected changes before requesting another hardware run"):
             self.assertIn(expected, report)
+        gh.get.assert_any_call(f"/repos/{controller.REPOSITORY}/compare/{BASE}...{'f' * 40}")
         self.assertIn("fixture error", (self.folder / "diagnostics.md").read_text())
         self.assertEqual(gh.request.call_args.kwargs["json"]["body"], report.rstrip())
         changed = manifest | {"tested_sha": HEAD}
         with self.assertRaisesRegex(ValueError, "immutable request"):
             controller.finish_jobs(self.folder, changed, lifecycle=False)
+
+
+class BaseChangeReportTests(OfflineTest):
+    def test_report_says_unrelated_base_commits_keep_the_results(self):
+        gh = Mock()
+        pr = pull_request()
+        pr["head"]["sha"] = HEAD
+        gh.get.side_effect = [pr, {"object": {"sha": "f" * 40}},
+                              {"status": "ahead", "ahead_by": 2, "files": [{"filename": "README.md"}]}]
+        gh.pages.return_value = []
+        manifest = dict(pr=42, sha=HEAD, base_sha=BASE, tested_sha=MERGE, controller_sha=CONTROLLER,
+                        source_mode="base-plus-pr", lava_url=controller.LAVA, run_id="123",
+                        run_attempt="1", submit_requested=True, jobs=[dict(
+                            key="fixture", target="fixture-board", group="basic",
+                            definitions=[dict(name="pass", path="Runner/suites/Kernel/Example/Example.yaml")])])
+        rows = [dict(target="fixture-board", group="basic", name="pass", coverage="PR addition",
+                     counts={"pass": 1}, job=12, errors=[], tests=[])]
+        controller.save_json(self.folder / "results.json", dict(
+            run_id="123", run_attempt="1", sha=HEAD, request_digest=controller.digest(manifest),
+            rows=rows, evidence=[], cleanup_complete=True))
+        with patch.object(controller, "github", return_value=gh):
+            controller.finish_jobs(self.folder, manifest, lifecycle=False)
+        report = (self.folder / "pr-summary.md").read_text()
+        self.assertIn("Base moved by 2 commits; none touch the files these tests use, so the results stand.", report)
+        self.assertNotIn("review affected changes", report)
+        self.assertNotIn("PR head has changed", report)
+        gh.get.assert_any_call(f"/repos/{controller.REPOSITORY}/compare/{BASE}...{'f' * 40}")
+
+
+class BaseChangeNoticeTests(unittest.TestCase):
+    MAIN = "e" * 40
+
+    @staticmethod
+    def manifest():
+        return dict(base_sha=BASE, changes=[{"status": "M", "path": "Runner/suites/Kernel/Example/run.sh"}],
+                    jobs=[dict(key="fixture", definitions=[
+                        dict(name="Example", path="Runner/suites/Kernel/Example/Example.yaml", coverage="PR change",
+                             uses=["Runner/suites/Kernel/Shared_Client", "Runner/suites/Kernel/kernel_common.sh"]),
+                        dict(name="Other", path="Runner/suites/Audio/Other/Other.yaml", coverage="Baseline")])])
+
+    def notice(self, comparison):
+        gh = Mock()
+        gh.get.side_effect = comparison if isinstance(comparison, Exception) else [comparison]
+        text = controller.base_change_notice(gh, self.manifest(), self.MAIN)
+        gh.get.assert_called_once_with(f"/repos/{controller.REPOSITORY}/compare/{BASE}...{self.MAIN}")
+        return text
+
+    def test_unrelated_base_commits_keep_the_results(self):
+        for commits, label in ((1, "1 commit"), (7, "7 commits")):
+            with self.subTest(commits=commits):
+                text = self.notice({"status": "ahead", "ahead_by": commits, "files": [
+                    {"filename": "Runner/suites/Kernel/Unrelated/run.sh"},
+                    {"filename": "README.md"},
+                    {"filename": "Runnerx/utils/new.sh"},
+                    {"filename": "Runner/suites/Kernel/Example2/run.sh"},
+                    {"filename": "Runner/suites/Kernel/Shared_Client2/run.sh"},
+                    {"filename": "Runner/suites/Kernel/kernel_common.sh.bak"},
+                    {"filename": "Runner/suites/Kernel/kernel_other.sh"}]})
+                self.assertEqual(text, f"Base moved by {label}; none touch the files these tests use, "
+                                       "so the results stand.")
+
+    def test_base_commits_touching_used_files_keep_the_review_notice(self):
+        for touched in ("Runner/suites/Kernel/Example/run.sh", "Runner/suites/Kernel/Example/README.md",
+                        "Runner/suites/Audio/Other/run.sh", "Runner/utils/functestlib.sh", "Runner/init_env",
+                        "Runner/config/pkg_command_map.conf", "Runner/run-test.sh",
+                        "Runner/suites/Kernel/Shared_Client/client.py", "Runner/suites/Kernel/kernel_common.sh",
+                        ".github/workflows/lava_pr_prepare.py", ".github/ci/lava-pr-validation.json"):
+            with self.subTest(touched=touched):
+                text = self.notice({"status": "ahead", "ahead_by": 3, "files": [
+                    {"filename": "docs/unrelated.md"}, {"filename": touched}]})
+                self.assertIn(f"changed by 3 commits, touching files these tests use: `{touched}`.", text)
+                self.assertIn("review affected changes before requesting another hardware run", text)
+                self.assertNotIn("unrelated", text)
+        # A rename out of a used directory counts, and a long list is cut short.
+        text = self.notice({"status": "ahead", "ahead_by": 2, "files": [
+            {"filename": "Runner/suites/Kernel/Moved/run.sh", "previous_filename": "Runner/suites/Kernel/Example/a.sh"}]})
+        self.assertIn("`Runner/suites/Kernel/Example/a.sh`", text)
+        files = [{"filename": f"Runner/utils/lib_{index:02}.sh"} for index in range(12)]
+        text = self.notice({"status": "ahead", "ahead_by": 12, "files": files})
+        self.assertIn("`Runner/utils/lib_09.sh` and 2 more.", text)
+        self.assertNotIn("lib_10", text)
+
+    def test_unknown_comparisons_keep_the_review_notice(self):
+        many = [{"filename": f"docs/{index}.md"} for index in range(controller.COMPARE_FILES_MAX)]
+        for comparison in (RuntimeError("GET compare: HTTP 404"),
+                           {"status": "diverged", "ahead_by": 2, "behind_by": 1, "files": []},
+                           {"status": "ahead", "ahead_by": 2},
+                           {"status": "ahead", "ahead_by": True, "files": []},
+                           {"status": "ahead", "ahead_by": 300, "files": many}):
+            with self.subTest(comparison=str(comparison)[:60]):
+                text = self.notice(comparison)
+                self.assertTrue(text.startswith("The base branch has changed"), text)
+                self.assertIn("review affected changes before requesting another hardware run", text)
+                self.assertNotIn("results stand", text)
 
 
 class SchedulingTests(OfflineTest):
@@ -1394,6 +1496,28 @@ def template_jobs():
                   "auto_login": {"login_prompt": "login:", "username": "root", "login_commands": ["true"]}}},
         {"test": {"timeout": {"minutes": 10}, "definitions": [
             {"name": "Baseline", "path": DEFINITION, "repository": SOURCE_URL, "from": "url"}]}}]}}
+
+
+def native_jobs(distro):
+    """A rendered native job: the template's first login as lava-test-plans renders it for the distro."""
+    user, host = {"debian": ("debian", "debian"), "centos": ("qcom", "centos"), "ubuntu": ("qcom", "qcom")}[distro]
+    prompts = [f"{user}@{host}", f"root@{host}"]
+    if distro == "ubuntu":
+        # No forced change; sudo asks for the user's password.
+        commands = ["sudo -i", user]
+        prompts.append(f"password for {user}:")
+    else:
+        new = preparation.NATIVE_NEW_PASSWORD
+        commands = [user, new, new, "sudo -i"]
+        prompts += list(preparation.NATIVE_PASSWORD_CHANGE_PROMPTS)
+    prompts.append("root@(.*):[/~]#")
+    jobs = template_jobs()
+    jobs["pre-merge-basic"]["context"] = {"lava_test_results_dir": "/home/lava-%s"}
+    jobs["pre-merge-basic"]["actions"][2] = {"boot": {
+        "method": "minimal", "prompts": prompts, "timeout": {"minutes": 15},
+        "auto_login": {"login_prompt": "login:", "username": user, "password_prompt": "Password",
+                       "password": user, "login_commands": commands}}}
+    return jobs
 
 
 def suite_documents(mode=None, params=("PHASE", "STATE_DIR")):
@@ -1547,6 +1671,65 @@ class RebootPreparationTests(unittest.TestCase):
         self.assertEqual([next(iter(action)) for action in fresh["actions"]], ["deploy", "boot", "boot", "test"])
         self.assertNotIn("skip", fresh["actions"][3]["test"]["timeout"])
 
+    def test_native_login_after_a_reset_uses_the_changed_password(self):
+        new = preparation.NATIVE_NEW_PASSWORD
+        expected = {
+            # The first login changed the expired password; later logins send the new one.
+            "debian": ("debian", new, ["sudo -i"], ["debian@debian", "root@debian", "root@(.*):[/~]#"]),
+            "centos": ("qcom", new, ["sudo -i"], ["qcom@centos", "root@centos", "root@(.*):[/~]#"]),
+            # Ubuntu forces no change, so every login matches the first.
+            "ubuntu": ("qcom", "qcom", ["sudo -i", "qcom"],
+                       ["qcom@qcom", "root@qcom", "password for qcom:", "root@(.*):[/~]#"]),
+        }
+        documents = suite_documents("power-cycle", params=("PHASE", "STATE_DIR", "CYCLES"))
+        documents[REBOOT_YAML]["params"]["CYCLES"] = "2"
+        documents[REBOOT_YAML]["testkit"]["reboot"]["cycles"] = "CYCLES"
+        for distro, (user, password, commands, prompts) in expected.items():
+            for mode, document in (("warm", suite_documents("warm")), ("power-cycle", documents)):
+                with self.subTest(distro=distro, mode=mode):
+                    jobs = native_jobs(distro)
+                    first = deepcopy(jobs["pre-merge-basic"]["actions"][2]["boot"])
+                    preparation.append_tests(jobs, {REBOOT_SUITE: [f"{REBOOT_SUITE}/run.sh", REBOOT_YAML]},
+                                             document, {REBOOT_SUITE: [REBOOT_YAML]}, {}, self.config,
+                                             SOURCE_URL, include_meta_qcom=False)
+                    job = next(iter(jobs.values()))
+                    boots = [action["boot"] for action in job["actions"]
+                             if action.get("boot", {}).get("method") == "minimal"]
+                    # The first login is the template's, change exchange included.
+                    self.assertEqual(boots[0], first)
+                    self.assertEqual(len(boots), 1 + (2 if mode == "power-cycle" else 1))
+                    for boot in boots[1:]:
+                        self.assertEqual(boot["reset"], mode == "power-cycle")
+                        self.assertEqual(boot["auto_login"], {
+                            "login_prompt": "login:", "username": user, "password_prompt": "Password",
+                            "password": password, "login_commands": commands})
+                        self.assertEqual(boot["prompts"], prompts)
+                        self.assertEqual(boot["timeout"], first["timeout"])
+
+    def test_reset_login_refuses_an_unknown_change_exchange(self):
+        boot = native_jobs("debian")["pre-merge-basic"]["actions"][2]["boot"]
+        for commands in (["sudo -i"], ["debian", "a", "b", "sudo -i"], ["other", "x", "x"],
+                         ["debian", "debian", "debian"]):
+            changed = deepcopy(boot)
+            changed["auto_login"]["login_commands"] = commands
+            with self.subTest(commands=commands), self.assertRaisesRegex(ValueError, "password change"):
+                preparation.reset_login(changed)
+        # The reboot layout names the suite it was preparing.
+        jobs = native_jobs("debian")
+        jobs["pre-merge-basic"]["actions"][2]["boot"]["auto_login"]["login_commands"] = ["sudo -i"]
+        with self.assertRaisesRegex(ValueError, "^" + re.escape(REBOOT_YAML) + ": the template login"):
+            preparation.append_tests(jobs, {REBOOT_SUITE: [f"{REBOOT_SUITE}/run.sh", REBOOT_YAML]},
+                                     suite_documents("warm"), {REBOOT_SUITE: [REBOOT_YAML]}, {}, self.config,
+                                     SOURCE_URL, include_meta_qcom=False)
+        # A change exchange with nothing after it leaves no login commands.
+        bare = deepcopy(boot)
+        bare["auto_login"]["login_commands"] = bare["auto_login"]["login_commands"][:3]
+        self.assertNotIn("login_commands", preparation.reset_login(bare)["auto_login"])
+        # Yocto's template login has no change prompts and is kept as is.
+        yocto = template_jobs()["pre-merge-basic"]["actions"][2]["boot"]
+        self.assertEqual(preparation.reset_login(yocto), yocto)
+        self.assertIsNot(preparation.reset_login(yocto), yocto)
+
     def test_state_directory_follows_the_job_workspace(self):
         job = template_jobs()["pre-merge-basic"]
         self.assertEqual(preparation.reboot_state_dir(job, "x"), "/var/lib/lava-testkit/testkit-state/x")
@@ -1554,6 +1737,57 @@ class RebootPreparationTests(unittest.TestCase):
         self.assertEqual(preparation.reboot_state_dir(job, "x"), "/home/testkit-state/x")
         job = {"actions": [{"boot": {"method": "minimal"}}]}
         self.assertEqual(preparation.reboot_state_dir(job, "x"), "/testkit-state/x")
+
+
+class SuiteReferenceTests(unittest.TestCase):
+    def test_other_suite_paths_named_by_a_suite_are_recorded(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder)
+            files = {
+                "Runner/suites/Kernel/KPI/KPI.yaml": "run:\n  steps:\n    - cd Runner/suites/Kernel/KPI\n",
+                "Runner/suites/Kernel/KPI/run.sh": (
+                    '. "$SCRIPT_DIR/../../../init_env"\n'
+                    'python3 "$SCRIPT_DIR/../Base/client.py"\n'
+                    '"$SCRIPT_DIR/../Base/run.sh" > "$SCRIPT_DIR/../Base/logs_Base/iter_1"\n'
+                    'CONFIG=${CONFIG:-$TOOLS/../suites/Multimedia/Video/Runner/$case_name}\n'
+                    'ls "$SCRIPT_DIR/../../testdata" "$SCRIPT_DIR/../KPI/self" "$SCRIPT_DIR/.."\n'),
+                "Runner/suites/Kernel/KPI/README.md": "See ../Other/README.md.\n",
+                "Runner/suites/Kernel/Base/client.py": "",
+                "Runner/suites/Kernel/Base/run.sh": "",
+                "Runner/suites/Multimedia/Video/Runner/case.json": "",
+            }
+            for name, text in files.items():
+                (source / name).parent.mkdir(parents=True, exist_ok=True)
+                (source / name).write_text(text, encoding="utf-8")
+            self.assertEqual(preparation.suite_references(source, "Runner/suites/Kernel/KPI/KPI.yaml"), [
+                "Runner/suites/Kernel/Base", "Runner/suites/Kernel/Other", "Runner/suites/Multimedia/Video/Runner",
+                "Runner/suites/testdata"])
+            self.assertEqual(preparation.suite_references(source, "Runner/suites/Kernel/Base/Base.yaml"), [])
+            # A shared helper in the area directory stands for itself, and a
+            # file in a suite subdirectory resolves from its own directory.
+            files = {
+                "Runner/suites/Multimedia/Camera/camera_common.sh": "",
+                "Runner/suites/Multimedia/Camera/Foo/Foo.yaml": "",
+                "Runner/suites/Multimedia/Camera/Foo/run.sh": '. "$SCRIPT_DIR/../camera_common.sh"\n',
+                "Runner/suites/Multimedia/Camera/Foo/profiles/p.sh": '. "$HERE/../../Bar/lib.sh"\n. ../own.sh\n',
+                "Runner/suites/Multimedia/Camera/Foo/own.sh": "",
+                "Runner/suites/Multimedia/Camera/Foo/README.md": "See [the area](../README.md).\n",
+                "Runner/suites/Multimedia/Camera/README.md": "",
+                "Runner/suites/Multimedia/Camera/Bar/lib.sh": "",
+            }
+            for name, text in files.items():
+                (source / name).parent.mkdir(parents=True, exist_ok=True)
+                (source / name).write_text(text, encoding="utf-8")
+            self.assertEqual(preparation.suite_references(source, "Runner/suites/Multimedia/Camera/Foo/Foo.yaml"),
+                             ["Runner/suites/Multimedia/Camera/Bar", "Runner/suites/Multimedia/Camera/camera_common.sh"])
+            # A suite directory too large to read stands for the area above it.
+            data = source / "Runner/suites/Multimedia/Camera/Foo/data"
+            data.mkdir()
+            for index in range(preparation.SUITE_REFERENCE_FILES):
+                (data / f"f{index:04}.bin").write_bytes(b"")
+            self.assertEqual(preparation.suite_references(source, "Runner/suites/Multimedia/Camera/Foo/Foo.yaml"),
+                             ["Runner/suites/Multimedia/Camera"])
+            self.assertEqual(preparation.suite_references(source, "Runner/suites/Kernel/Absent/Absent.yaml"), [])
 
 
 PRE_SUITE = "Runner/suites/Kernel/Baseport/Pre_Suspend_Check"
