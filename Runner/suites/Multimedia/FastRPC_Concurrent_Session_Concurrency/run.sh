@@ -51,7 +51,7 @@ cd "$test_path" || exit 1
 
 # --- Tunables (override via env or CLI) ----------------------------------------
 MODE="${MODE:-all}" # same-domain, cross-domain or all (both)
-SESSIONS="${SESSIONS:-4}" # concurrent sessions per round, capped by the enabled compute-cb nodes
+SESSIONS="${SESSIONS:-auto}" # concurrent sessions per round, auto = the enabled compute-cb nodes of the domain; a number is capped by them
 ITERATIONS="${ITERATIONS:-3}" # rounds per step
 DOMAIN_NAME="${DOMAIN_NAME:-}" # domain to test, adsp or cdsp, empty selects the first runnable one
 DEADLINE="${DEADLINE:-600}" # time budget of the whole run (s), no new round starts after it, 0 for none
@@ -62,7 +62,7 @@ usage() {
     cat >&2 <<EOF
 Usage: $0 [options]
   --mode VAL       same-domain, cross-domain or all (default: $MODE)
-  --sessions N     concurrent sessions per round, capped by the enabled compute-cb nodes (default: $SESSIONS)
+  --sessions N|auto concurrent sessions per round (default: $SESSIONS, the enabled compute-cb nodes; a number is capped by them)
   --iterations N   rounds per step (default: $ITERATIONS)
   --domain-name VAL domain to test, adsp or cdsp, empty selects the first runnable one (default: $DOMAIN_NAME)
   --deadline N  time budget of the whole run in seconds, no new round starts after it, 0 for none (default: $DEADLINE)
@@ -156,7 +156,7 @@ TEST_RESULT_CLEANUP=fcs_cleanup_children
 trap 'test_result_finish FAIL "$TESTNAME interrupted"' HUP INT TERM
 
 fcs_check_count --iterations "$ITERATIONS" 1 1000
-fcs_check_count --sessions "$SESSIONS" 2 64
+[ "$SESSIONS" = auto ] || fcs_check_count --sessions "$SESSIONS" 2 64
 fcs_check_count --timeout "$TIMEOUT" 1 3600
 fcs_check_count --deadline "$DEADLINE" 0 86400
 case "$MODE" in

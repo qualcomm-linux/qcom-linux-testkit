@@ -7,6 +7,8 @@ Not destructive: the DSP is never restarted by this suite.
 
 Starts SESSIONS fastrpc_test processes at once (each is its own remote session) and checks every one. Steps (`--mode`): `same-domain` (n sessions, at least n-1 must pass because a daemon may own one context bank; signed PD, then unsigned PD where the domain supports it), `cross-domain` (one session per runnable domain at once); `all` runs both. Starting more sessions than there are compute context banks is FastRPC_Concurrent_Session_Oversubscribe_Validation. Each of ITERATIONS rounds also requires no fastrpc_test process holding /dev/fastrpc-*, no kernel fault block in the FastRPC/remoteproc paths, no DSP crash or recovery message, no FastRPC driver error and the remoteproc still running.
 
+With the default `--sessions auto` the round size is the number of enabled compute-cb nodes below the domain's fastrpc node in the running device tree, so the banks are used up to the capacity the DT describes (at most 64, a generic bound; 2 when the DT describes none). A number is capped by the same count. The count and how it was chosen are printed.
+
 Shared logic is in `Runner/utils/lib_fastrpc_session.sh`, domain discovery and the
 runtime layout in `Runner/utils/lib_fastrpc.sh`. The DT compute-cb count comes from
 the `compute-cb` nodes below the fastrpc node whose `label` is the domain.

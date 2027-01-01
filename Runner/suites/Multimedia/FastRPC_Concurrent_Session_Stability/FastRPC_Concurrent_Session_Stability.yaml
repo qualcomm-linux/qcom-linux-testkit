@@ -16,7 +16,7 @@ metadata:
 params:
   ITERATIONS: "30"
   DURATION: "0"
-  SESSIONS: "4"
+  SESSIONS: "auto"  # auto: the enabled compute-cb nodes of the domain less one for its daemon; a number is capped by them
   WARMUP: "3"
   LEAK_LIMIT_KB: "32768"
   DOMAIN_NAME: ""

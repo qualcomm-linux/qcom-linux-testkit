@@ -15,7 +15,7 @@ metadata:
 
 params:
   MODE: "all"
-  SESSIONS: "4"
+  SESSIONS: "auto"  # auto: the enabled compute-cb nodes of the domain; a number is capped by them
   ITERATIONS: "3"
   DOMAIN_NAME: ""
   DEADLINE: "600"

@@ -51,7 +51,7 @@ cd "$test_path" || exit 1
 # --- Tunables (override via env or CLI) ----------------------------------------
 ITERATIONS="${ITERATIONS:-30}" # rounds, 0 only together with --duration
 DURATION="${DURATION:-0}" # stop after this many seconds, 0 for no time limit
-SESSIONS="${SESSIONS:-4}" # concurrent sessions per round, capped by the enabled compute-cb nodes
+SESSIONS="${SESSIONS:-auto}" # concurrent sessions per round, auto = the enabled compute-cb nodes of the domain less one for its daemon; a number is capped by them
 WARMUP="${WARMUP:-3}" # rounds before the resource trend starts
 LEAK_LIMIT_KB="${LEAK_LIMIT_KB:-32768}" # steady kernel memory growth over the run that fails (kB)
 DOMAIN_NAME="${DOMAIN_NAME:-}" # domain to test, adsp or cdsp, empty selects the first runnable one
@@ -64,7 +64,7 @@ usage() {
 Usage: $0 [options]
   --iterations N   rounds, 0 only together with --duration (default: $ITERATIONS)
   --duration N   stop after this many seconds, 0 for no time limit (default: $DURATION)
-  --sessions N   concurrent sessions per round, capped by the enabled compute-cb nodes (default: $SESSIONS)
+  --sessions N|auto concurrent sessions per round (default: $SESSIONS, the enabled compute-cb nodes less one left for the daemon; a number is capped by them)
   --warmup N   rounds before the resource trend starts (default: $WARMUP)
   --leak-limit-kb N   steady kernel memory growth over the run that fails (kB) (default: $LEAK_LIMIT_KB)
   --domain-name VAL   domain to test, adsp or cdsp, empty selects the first runnable one (default: $DOMAIN_NAME)
@@ -170,7 +170,7 @@ trap 'test_result_finish FAIL "$TESTNAME interrupted"' HUP INT TERM
 
 fcs_check_count --iterations "$ITERATIONS" 0 100000
 fcs_check_count --duration "$DURATION" 0 86400
-fcs_check_count --sessions "$SESSIONS" 2 64
+[ "$SESSIONS" = auto ] || fcs_check_count --sessions "$SESSIONS" 2 64
 fcs_check_count --warmup "$WARMUP" 0 1000
 fcs_check_count --leak-limit-kb "$LEAK_LIMIT_KB" 0 100000000
 fcs_check_count --timeout "$TIMEOUT" 1 3600
@@ -185,9 +185,9 @@ fcs_prereq "$BIN_DIR" "$INVOCATION_CWD/results/$TESTNAME" "$TIMEOUT"
 fcs_deadline_set "$DEADLINE"
 
 fcs_select_domain "$DOMAIN_NAME"
-n=$(fcs_effective_sessions "$FCS_DOMAIN" "$SESSIONS")
+n=$(fcs_effective_sessions "$FCS_DOMAIN" "$SESSIONS" 1)
 if [ "$n" -lt 2 ]; then
-    test_result_finish SKIP "$(domain_to_name "$FCS_DOMAIN") exposes only $n enabled compute-cb node, two overlapping sessions need two"
+    test_result_finish SKIP "$(domain_to_name "$FCS_DOMAIN") leaves $n compute-cb node for the test sessions (compute-cb line above: the banks the DT enables, less the daemon's with auto), two overlapping sessions need two"
 fi
 pds=$(domain_supported_pds "$FCS_DOMAIN")
 if [ -z "$pds" ]; then

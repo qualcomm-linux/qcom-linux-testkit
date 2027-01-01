@@ -7,6 +7,8 @@ Not destructive: the DSP is never restarted by this suite.
 
 Runs rounds of SESSIONS overlapping sessions on one domain, alternating signed and unsigned PD, until ITERATIONS or DURATION is reached. Every round is judged like the concurrency suite, no fastrpc_test process may remain, and after WARMUP rounds the kernel_kb and sunreclaim_kb series must show no steady growth above LEAK_LIMIT_KB (median and trimmed mean of the increments, `system_resource_trend_growth`). The limit is provisional and has no cross-board data yet.
 
+With the default `--sessions auto` the round size is the number of enabled compute-cb nodes below the domain's fastrpc node in the running device tree less one, the bank the domain's daemon holds, since every session of a stability round must pass (at most 64, a generic bound; 2 when the DT describes none). A number is capped by the compute-cb count. The count and how it was chosen are printed.
+
 Shared logic is in `Runner/utils/lib_fastrpc_session.sh`, domain discovery and the
 runtime layout in `Runner/utils/lib_fastrpc.sh`. The DT compute-cb count comes from
 the `compute-cb` nodes below the fastrpc node whose `label` is the domain.
