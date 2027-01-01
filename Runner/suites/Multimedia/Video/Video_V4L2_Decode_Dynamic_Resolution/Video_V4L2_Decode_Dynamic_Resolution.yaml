@@ -1,0 +1,28 @@
+metadata:
+  name: video-v4l2-decode-dynamic-resolution
+  format: "Lava-Test Test Definition 1.0"
+  description: "Dynamic resolution change functional validation: one V4L2 stateful decoder instance decodes AVC and HEVC streams built on target with the HW encoder that change resolution mid-stream (ladder 1080p-720p-2160p-480p and a small shrink); checks SOURCE_CHANGE events, capture format, per-segment reference match and frame totals. Optional VP9 IVF clip. Base and overlay image."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/Video
+  requirements: [PR03151, PR03154, PR03182, PR41683]
+
+params:
+  DEV: ""
+  CODECS: "h264 hevc"
+  SCENARIOS: "ladder shrink"
+  SEG_FRAMES: "10"
+  TIMEOUT: "20"
+  VP9_CLIP: ""
+  VP9_EXPECT_CHANGES: "1"
+  REQUIRE: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_V4L2_Decode_Dynamic_Resolution
+    - ./run.sh ${DEV:+--dev "${DEV}"} ${CODECS:+--codecs "${CODECS}"} ${SCENARIOS:+--scenarios "${SCENARIOS}"} ${SEG_FRAMES:+--seg-frames "${SEG_FRAMES}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${VP9_CLIP:+--vp9-clip "${VP9_CLIP}"} ${VP9_EXPECT_CHANGES:+--vp9-expect-changes "${VP9_EXPECT_CHANGES}"} ${REQUIRE:+--require "${REQUIRE}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_V4L2_Decode_Dynamic_Resolution.res || true
