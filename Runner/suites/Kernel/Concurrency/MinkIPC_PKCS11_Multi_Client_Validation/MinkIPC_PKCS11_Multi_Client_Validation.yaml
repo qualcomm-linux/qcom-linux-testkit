@@ -12,6 +12,7 @@ metadata:
 params:
   CLIENT: ""
   TEE_ID: ""
+  # Chosen client load, not target-dependent: 2 through 8 concurrent PKCS#11 sessions
   CLIENTS: "2"
   TIMEOUT: "300"
   BUSY_RETRIES: "5"

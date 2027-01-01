@@ -8,6 +8,7 @@ metadata:
     - functional
 
 params:
+  # Multiplier, not target-dependent: the worker count follows the online CPUs of the DUT
   WORKERS_PER_CPU: "1"
   ITERATIONS: "1000000"
   FUTEX_ITERATIONS: "50000"

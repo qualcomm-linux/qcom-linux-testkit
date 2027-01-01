@@ -12,6 +12,7 @@ params:
   ITERATIONS: "5"  # offline/online cycles per CPU
   DURATION: null  # seconds to keep iterating instead of a fixed count, must be below HOTPLUG_TIMEOUT
   HOTPLUG_CPUS: null  # Linux CPU list to cycle, default every hot-pluggable CPU except the boot CPU0
+  # 0/1 switch, not target-dependent
   INCLUDE_BOOT_CPU: "0"  # 1 adds the boot CPU0 to the default selection, cycled last; run it in its own boot
   HOTPLUG_TIMEOUT: "1200"  # bound for the whole run, in seconds, raise it above DURATION plus one iteration
 

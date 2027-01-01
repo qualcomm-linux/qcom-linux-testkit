@@ -12,6 +12,7 @@ metadata:
     - PR40232
 
 params:
+  # Chosen client load, not target-dependent: parallel CMA clients, capped at 16
   WORKERS: "4"
   PAGES: "16"
   AREA: ""

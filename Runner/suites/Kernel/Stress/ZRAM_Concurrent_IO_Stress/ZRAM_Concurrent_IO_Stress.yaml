@@ -9,7 +9,9 @@ metadata:
     - stress
 
 params:
+  # Test-owned zram devices, chosen load, not target-dependent: 1 to 16, created with hot_add
   DEVICES: "4"
+  # Workers per device, chosen load, not target-dependent: 1 to 16
   WORKERS: "2"
   ITERATIONS: "10"
   DURATION: "180"

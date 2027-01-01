@@ -8,6 +8,7 @@ metadata:
     - functional
 
 params:
+  # Multiplier, not target-dependent: the worker count follows the online CPUs of the DUT
   WORKERS_PER_CPU: "2"  # Concurrent workers per online CPU
   LAUNCHES: "256"  # Fresh executions per worker
   RNG_LOAD: "1"  # 1 reads /dev/urandom in the background

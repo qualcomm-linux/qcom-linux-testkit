@@ -9,6 +9,7 @@ metadata:
 
 params:
   REQUIRE: 0 # 1 = FAIL instead of SKIP when no ADSP remoteproc exists
+  # Chosen reader load, not target-dependent: the runner caps it at 2 x the online CPUs
   WORKERS: 4 # capped at 2 x nproc
   ITERATIONS: 200 # passes per worker
   LOAD: 1 # 1 = nproc busy loops in the background

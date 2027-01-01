@@ -12,6 +12,7 @@ metadata:
     - PR3205819
 
 params:
+  # Chosen writer load, not target-dependent: 2 through 16
   WORKERS: "4"  # Concurrent writers
   ROUNDS: "200"  # Write and read rounds per worker
 

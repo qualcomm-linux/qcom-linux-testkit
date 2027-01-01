@@ -9,6 +9,7 @@ metadata:
     - stress
 
 params:
+  # Chosen load, not target-dependent: bounded by the safe lines found on the DUT
   WORKERS: "4"
   CYCLES: "100"
   RACERS: "4"

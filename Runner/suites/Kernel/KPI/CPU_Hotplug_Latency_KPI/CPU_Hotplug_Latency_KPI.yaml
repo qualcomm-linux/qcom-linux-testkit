@@ -11,6 +11,7 @@ params:
   KPI_SAMPLES: "5"  # measured offline/online cycles per CPU
   KPI_WARMUP: "1"  # unmeasured cycles per CPU first
   HOTPLUG_CPUS: null  # Linux CPU list to measure, default every hot-pluggable CPU except the boot CPU0
+  # 0/1 switch, not target-dependent
   INCLUDE_BOOT_CPU: "0"  # 1 adds the boot CPU0 to the default selection, measured last
   MAX_OFFLINE_MS: null  # fail a CPU whose median offline latency is above this, in ms
   MAX_ONLINE_MS: null  # fail a CPU whose median online latency is above this, in ms

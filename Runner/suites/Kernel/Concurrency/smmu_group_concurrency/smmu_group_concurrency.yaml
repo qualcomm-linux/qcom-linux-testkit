@@ -8,6 +8,7 @@ metadata:
     - concurrency
 
 params:
+  # Not target-dependent: 0 lets the runner derive two readers per online CPU
   WORKERS: "0"  # Concurrent readers, 0 for two per online CPU
   ROUNDS: "20"  # Full IOMMU group state snapshots per reader
   CPU_LOAD: "1"  # 1 keeps a busy loop on every online CPU
