@@ -345,12 +345,11 @@ if [ "$SAFE" -eq 1 ] && [ "$THREADS" -gt 0 ]; then
         {for (i=1; i<=NF && i<=count; i++) printf "%s%s", (i>1 ? "," : ""), $i; print ""}')
 fi
 taskset -c "$CPUS" true || test_result_finish FAIL "Cannot apply CPU affinity $CPUS"
-if ! run_with_managed_timeout 10 "$RUN_DIR" tool-help "$STRESS_BIN" --help >"$RUN_DIR/help.log" 2>&1; then
-    cat "$RUN_DIR/help.log"
-    test_result_finish FAIL "Selected binary $STRESS_BIN could not report capabilities, check architecture, loader and permissions"
-fi
+perf_tool_help_probe "$RUN_DIR" "$STRESS_BIN" "$CPUS" ||
+    test_result_finish FAIL "Selected binary $STRESS_BIN could not report capabilities, $PERF_TOOL_PROBE_REASON"
 if ! grep -q 'SAT revision' "$RUN_DIR/help.log"; then
-    test_result_finish FAIL "$STRESS_BIN did not identify itself as stressapptest, see $RUN_DIR/help.log"
+    log_file_with_label_escaped help "$RUN_DIR/help.log" 40
+    test_result_finish FAIL "$STRESS_BIN did not identify itself as stressapptest, its --help output is above (log=$RUN_DIR/help.log)"
 fi
 if ! grep -q -- '--no_affinity' "$RUN_DIR/help.log"; then
     test_result_finish SKIP "Installed stressapptest lacks --no_affinity required to preserve the selected CPU mask"
@@ -456,11 +455,13 @@ while [ "$ITERATION" -le "$LOOPS" ]; do
     [ -z "$PEER" ] || set -- "$@" -n "$PEER"
     [ -z "$FILE" ] || set -- "$@" -f "$FILE" --filesize "$FILE_BYTES"
     log_info "Iteration=$ITERATION/$LOOPS cpus=$CPUS effective_available=${AVAILABLE}kB memory=${MEMORY}MiB"
-    log_info "Command: $*"
+    log_info "Command: taskset -c $CPUS $*"
     [ "$DRYRUN" -eq 0 ] || test_result_finish SKIP "Command prepared, no memory stress executed"
     JSON_ACTIVE=1
     if [ "$AUTO_NET" -eq 1 ]; then
         LISTENER_LOG="$RUN_DIR/listener-${ITERATION}.log"
+        log_info "Listener: taskset -c $CPUS $STRESS_BIN --listen --no_affinity -M 32 -m 0 -s $((DURATION + TIMEOUT_MARGIN + 30))"
+        LISTENER_SINCE=$(date '+%Y-%m-%d %H:%M:%S')
         taskset -c "$CPUS" "$STRESS_BIN" --listen --no_affinity -M 32 -m 0 \
             -s "$((DURATION + TIMEOUT_MARGIN + 30))" >"$LISTENER_LOG" 2>&1 &
         LISTENER_PID=$!
@@ -483,9 +484,25 @@ while [ "$ITERATION" -le "$LOOPS" ]; do
             sleep 1
             WAITED=$((WAITED + 1))
         done
-        [ "$READY" -eq 1 ] || test_result_finish FAIL "Owned local listener did not become ready, inspect $LISTENER_LOG"
+        if [ "$READY" -ne 1 ]; then
+            if bounded_timeout_pid_running "$LISTENER_PID"; then
+                LISTENER_STATE="still running after ${WAITED}s without a listening TCP socket"
+                BOUNDED_TIMEOUT_PID=$LISTENER_PID
+                bounded_timeout_cancel || test_result_finish FAIL "Local listener did not stop"
+            else
+                LISTENER_RC=0
+                wait "$LISTENER_PID" 2>/dev/null || LISTENER_RC=$?
+                LISTENER_WHY=$(exit_status_signal_reason "$LISTENER_RC")
+                LISTENER_STATE="exited after ${WAITED}s, rc=$LISTENER_RC${LISTENER_WHY:+, $LISTENER_WHY}"
+                coredump_log_backtrace_exe "$LISTENER_RC" "$STRESS_BIN" "$LISTENER_SINCE" listener "$RUN_DIR" || true
+            fi
+            LISTENER_PID=""
+            log_file_tail_with_label listener "$LISTENER_LOG" 40
+            test_result_finish FAIL "Owned local listener did not become ready: $LISTENER_STATE, log=$LISTENER_LOG"
+        fi
     fi
     START_WALL=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+    LOAD_SINCE=$(date '+%Y-%m-%d %H:%M:%S')
     START_TIME=$(get_monotonic_seconds)
     perf_run_stress_load "$((DURATION + TIMEOUT_MARGIN))" "$RUN_DIR" "$LOG" \
         taskset -c "$CPUS" "$@"
@@ -498,7 +515,8 @@ while [ "$ITERATION" -le "$LOOPS" ]; do
         bounded_timeout_cancel || test_result_finish FAIL "Local listener did not stop"
         LISTENER_PID=""
         if grep -Eq 'Process Error:|Hardware Error:|Status: FAIL' "$LISTENER_LOG"; then
-            test_result_finish FAIL "Local listener reported errors, inspect $LISTENER_LOG"
+            log_file_tail_with_label listener "$LISTENER_LOG" 40
+            test_result_finish FAIL "Local listener reported errors, log=$LISTENER_LOG"
         fi
     fi
     if [ -n "$JSON_OUT" ]; then
@@ -511,7 +529,9 @@ while [ "$ITERATION" -le "$LOOPS" ]; do
     fi
     if [ "$RET" -ne 0 ] || ! grep -q 'Status: PASS' "$LOG" ||
        grep -Eq 'Status: FAIL|Process Error:|Hardware Error:' "$LOG"; then
-        test_result_finish FAIL "Native memory stress failed or lacks completion evidence, rc=$RET log=$LOG"
+        RET_WHY=$(exit_status_signal_reason "$RET")
+        coredump_log_backtrace_exe "$RET" "$STRESS_BIN" "$LOAD_SINCE" stressapptest "$RUN_DIR" || true
+        test_result_finish FAIL "Native memory stress failed or lacks completion evidence, rc=$RET${RET_WHY:+, $RET_WHY} log=$LOG"
     fi
     METRICS=""
     [ "$THREADS" -eq 0 ] || METRICS=Memory_Copy

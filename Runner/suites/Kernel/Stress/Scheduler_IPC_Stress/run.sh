@@ -132,28 +132,36 @@ ITERATION=1
 
 WORKERS=${WORKERS:-$CPU_COUNT}
 perf_uint_in_range "$WORKERS" 1 1048576 || test_result_finish FAIL "Invalid worker count"
-if ! run_with_managed_timeout 10 "$RUN_DIR" tool-help "$STRESS_BIN" --help >"$RUN_DIR/help.log" 2>&1; then
-    cat "$RUN_DIR/help.log"
-    test_result_finish FAIL "Selected binary $STRESS_BIN could not report capabilities, check architecture, loader and permissions"
-fi
+perf_tool_help_probe "$RUN_DIR" "$STRESS_BIN" "$CPUS" ||
+    test_result_finish FAIL "Selected binary $STRESS_BIN could not report capabilities, $PERF_TOOL_PROBE_REASON"
 if ! grep -Eq -- '--cpu-method[[:space:]]' "$RUN_DIR/help.log" ||
    ! grep -q -- '--metrics-brief' "$RUN_DIR/help.log"; then
-    test_result_finish FAIL "$STRESS_BIN did not identify itself as stress-ng, see $RUN_DIR/help.log"
+    log_file_with_label_escaped help "$RUN_DIR/help.log" 40
+    test_result_finish FAIL "$STRESS_BIN did not identify itself as stress-ng, its --help output is above (log=$RUN_DIR/help.log)"
 fi
 for option in switch futex pipe; do
     grep -Eq -- "--${option}[[:space:]]" "$RUN_DIR/help.log" ||
         test_result_finish SKIP "Installed stress-ng lacks the $option stressor"
 done
+# Seed and settle the wall clock once before the load: coredumpctl --since
+# and the console timestamps use it, while elapsed times stay monotonic
+# because NTP can still step the clock afterwards.
+ensure_reasonable_clock || log_warn "System clock is still invalid, coredump lookups by time are not reliable"
+wait_for_time_sync || true
 perf_stress_kernel_window_start "$RUN_DIR/kmsg.log"
 while [ "$ITERATION" -le "$REPEAT" ]; do
     LOG="$RUN_DIR/iteration-$ITERATION.log"
     log_info "Iteration=$ITERATION/$REPEAT duration=${DURATION}s CPUs=$CPUS workers=$WORKERS per stressor"
+    log_info "Command: taskset -c $CPUS $STRESS_BIN --switch $WORKERS --futex $WORKERS --pipe $WORKERS --timeout ${DURATION}s --verify --metrics-brief"
+    LOAD_SINCE=$(date '+%Y-%m-%d %H:%M:%S')
     perf_run_stress_load "$((DURATION + TIMEOUT_MARGIN))" "$RUN_DIR" "$LOG" \
         taskset -c "$CPUS" "$STRESS_BIN" --switch "$WORKERS" --futex "$WORKERS" \
         --pipe "$WORKERS" --timeout "${DURATION}s" --verify --metrics-brief
     RET=$?
     if [ "$RET" -ne 0 ] || grep -Eq 'fail:|failed:[[:space:]]*[1-9]|skipped:[[:space:]]*[1-9]' "$LOG"; then
-        test_result_finish FAIL "IPC stress failed or skipped a selected stressor, rc=$RET log=$LOG"
+        RET_WHY=$(exit_status_signal_reason "$RET")
+        coredump_log_backtrace_exe "$RET" "$STRESS_BIN" "$LOAD_SINCE" stress-ng "$RUN_DIR" || true
+        test_result_finish FAIL "IPC stress failed or skipped a selected stressor, rc=$RET${RET_WHY:+, $RET_WHY} log=$LOG"
     fi
     for stressor in switch futex pipe; do
         awk -v stressor="$stressor" '

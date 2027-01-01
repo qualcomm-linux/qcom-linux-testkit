@@ -150,16 +150,20 @@ perf_uint_in_range "$HEADROOM" 0 2147483647 || test_result_finish FAIL "Invalid 
 if [ -n "$MEM_CAP" ]; then
     perf_uint_in_range "$MEM_CAP" 1 2147483647 || test_result_finish FAIL "Invalid memory cap"
 fi
-if ! run_with_managed_timeout 10 "$RUN_DIR" tool-help "$STRESS_BIN" --help >"$RUN_DIR/help.log" 2>&1; then
-    cat "$RUN_DIR/help.log"
-    test_result_finish FAIL "Selected binary $STRESS_BIN could not report capabilities, check architecture, loader and permissions"
-fi
+perf_tool_help_probe "$RUN_DIR" "$STRESS_BIN" "$CPUS" ||
+    test_result_finish FAIL "Selected binary $STRESS_BIN could not report capabilities, $PERF_TOOL_PROBE_REASON"
 if ! grep -q 'SAT revision' "$RUN_DIR/help.log"; then
-    test_result_finish FAIL "$STRESS_BIN did not identify itself as stressapptest, see $RUN_DIR/help.log"
+    log_file_with_label_escaped help "$RUN_DIR/help.log" 40
+    test_result_finish FAIL "$STRESS_BIN did not identify itself as stressapptest, its --help output is above (log=$RUN_DIR/help.log)"
 fi
 for option in --cc_test --no_affinity; do
     grep -q -- "$option" "$RUN_DIR/help.log" || test_result_finish SKIP "Installed stressapptest lacks $option"
 done
+# Seed and settle the wall clock once before the load: coredumpctl --since
+# and the console timestamps use it, while elapsed times stay monotonic
+# because NTP can still step the clock afterwards.
+ensure_reasonable_clock || log_warn "System clock is still invalid, coredump lookups by time are not reliable"
+wait_for_time_sync || true
 perf_stress_kernel_window_start "$RUN_DIR/kmsg.log"
 while [ "$ITERATION" -le "$REPEAT" ]; do
     AVAILABLE=$(perf_available_memory_kb) || test_result_finish FAIL "Cannot determine effective available memory"
@@ -168,13 +172,17 @@ while [ "$ITERATION" -le "$REPEAT" ]; do
     [ "$MEMORY" -ge 16 ] || test_result_finish FAIL "Coherency initialization needs at least 16 MiB"
     LOG="$RUN_DIR/iteration-$ITERATION.log"
     log_info "Iteration=$ITERATION/$REPEAT duration=${DURATION}s CPUs=$CPUS memory=${MEMORY}MiB"
+    log_info "Command: taskset -c $CPUS $STRESS_BIN -s $DURATION -M $MEMORY -m 0 --cc_test --no_affinity -v 12"
+    LOAD_SINCE=$(date '+%Y-%m-%d %H:%M:%S')
     perf_run_stress_load "$((DURATION + TIMEOUT_MARGIN))" "$RUN_DIR" "$LOG" \
         taskset -c "$CPUS" "$STRESS_BIN" -s "$DURATION" -M "$MEMORY" -m 0 \
         --cc_test --no_affinity -v 12
     RET=$?
     if [ "$RET" -ne 0 ] || ! grep -q 'Status: PASS' "$LOG" ||
        grep -Eq 'Status: FAIL|Process Error:|Hardware Error:' "$LOG"; then
-        test_result_finish FAIL "Native cache coherency validation failed, rc=$RET log=$LOG"
+        RET_WHY=$(exit_status_signal_reason "$RET")
+        coredump_log_backtrace_exe "$RET" "$STRESS_BIN" "$LOAD_SINCE" stressapptest "$RUN_DIR" || true
+        test_result_finish FAIL "Native cache coherency validation failed, rc=$RET${RET_WHY:+, $RET_WHY} log=$LOG"
     fi
     # Require completed counter checks, not just thread initialization.
     awk -v minimum="$CPU_COUNT" '

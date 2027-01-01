@@ -282,13 +282,12 @@ esac
 CPUS=$(perf_allowed_cpus "$CPU_LIST") || test_result_finish FAIL "Cannot select allowed online CPUs"
 CPU_COUNT=$(printf '%s\n' "$CPUS" | awk -F, '{print NF}')
 taskset -c "$CPUS" true || test_result_finish FAIL "Cannot apply CPU affinity $CPUS"
-if ! run_with_managed_timeout 10 "$RUN_DIR" tool-help "$STRESS_BIN" --help >"$RUN_DIR/help.log" 2>&1; then
-    cat "$RUN_DIR/help.log"
-    test_result_finish FAIL "Selected binary $STRESS_BIN could not report capabilities, check architecture, loader and permissions"
-fi
+perf_tool_help_probe "$RUN_DIR" "$STRESS_BIN" "$CPUS" ||
+    test_result_finish FAIL "Selected binary $STRESS_BIN could not report capabilities, $PERF_TOOL_PROBE_REASON"
 if ! grep -Eq -- '--cpu-method[[:space:]]' "$RUN_DIR/help.log" ||
    ! grep -q -- '--metrics-brief' "$RUN_DIR/help.log"; then
-    test_result_finish FAIL "$STRESS_BIN did not identify itself as stress-ng, see $RUN_DIR/help.log"
+    log_file_with_label_escaped help "$RUN_DIR/help.log" 40
+    test_result_finish FAIL "$STRESS_BIN did not identify itself as stress-ng, its --help output is above (log=$RUN_DIR/help.log)"
 fi
 if [ -n "$TEMP_LIMIT" ] && ! grep -q -- '--temp-limit' "$RUN_DIR/help.log"; then
     test_result_finish SKIP "Installed stress-ng has no --temp-limit, omit it or provide a tool with that capability"
@@ -305,7 +304,14 @@ if [ -s "$ARG_FILE" ] || [ -n "$BY_CLASS" ]; then
     CUSTOM=1
 fi
 START_TIME=$(get_monotonic_seconds)
-[ "$DRYRUN" -eq 1 ] || perf_stress_kernel_window_start "$RUN_DIR/kmsg.log"
+if [ "$DRYRUN" -eq 0 ]; then
+    # Seed and settle the wall clock once before the load: coredumpctl --since
+    # and the console timestamps use it, while elapsed times stay monotonic
+    # because NTP can still step the clock afterwards.
+    ensure_reasonable_clock || log_warn "System clock is still invalid, coredump lookups by time are not reliable"
+    wait_for_time_sync || true
+    perf_stress_kernel_window_start "$RUN_DIR/kmsg.log"
+fi
 END_TIME=0
 if [ -n "$STABILITY_HOURS" ]; then
     END_TIME=$((START_TIME + STABILITY_HOURS * 3600))
@@ -449,11 +455,16 @@ while [ "$ITERATION" -le "$REPEAT" ] || [ "$END_TIME" -gt 0 ]; do
             set -- "$@" --dry-run
         fi
         log_info "Iteration=$ITERATION workload=$workload cpus=$CPUS deadline=${DEADLINE}s"
-        log_info "Command: $STRESS_BIN $*"
+        log_info "Command: taskset -c $CPUS $STRESS_BIN $*"
+        LOAD_SINCE=$(date '+%Y-%m-%d %H:%M:%S')
         perf_run_stress_load "$DEADLINE" "$RUN_DIR" "$LOG" \
             taskset -c "$CPUS" "$STRESS_BIN" "$@"
         RET=$?
-        [ "$RET" -eq 0 ] || test_result_finish FAIL "stress-ng exited $RET, evidence $LOG"
+        if [ "$RET" -ne 0 ]; then
+            RET_WHY=$(exit_status_signal_reason "$RET")
+            coredump_log_backtrace_exe "$RET" "$STRESS_BIN" "$LOAD_SINCE" stress-ng "$RUN_DIR" || true
+            test_result_finish FAIL "stress-ng exited $RET${RET_WHY:+, $RET_WHY}, evidence $LOG"
+        fi
         if [ "$DRYRUN" -eq 0 ]; then
             if grep -Ei 'fail:|failed:[[:space:]]*[1-9]|skipped:[[:space:]]*[1-9]|out of memory|cannot allocate|no space left|I/O error' "$LOG"; then
                 test_result_finish FAIL "Selected workload failed or did not execute fully, evidence $LOG"
