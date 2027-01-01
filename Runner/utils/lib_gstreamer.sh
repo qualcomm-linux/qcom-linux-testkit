@@ -3579,3 +3579,508 @@ gstreamer_verify_rotation() {
     return 1
   fi
 }
+
+# ==================== IMSDK plugin introspection ====================
+# Element sets of the Qualcomm IM SDK GStreamer plugins (qimsdk) as packaged
+# for each distro. They follow the packaging, not the upstream CMake defaults.
+# Yocto (meta-qcom gst-plugins-imsdk recipes):
+#   base     gst-plugins-imsdk-oss on qcom-multimedia-image (videoproc, sw,
+#            ml, tflite, messaging, redissink), on base and overlay images
+#   optional base elements a build may drop (onnx is removed in CI builds)
+#   overlay  gst-plugins-imsdk-prop on qcom-multimedia-proprietary-image
+#            (qairt qnn/snpe, smartvencbin, camera qmmfsrc/jpegenc)
+# Each qtimlvideo<engine>bin ships in gst-plugins-imsdk-oss but creates its
+# qtiml<engine> inference element when constructed, so it belongs to the set
+# of that inference element: qnn, snpe and qairt bins to overlay, onnx bin to
+# optional.
+# Debian/Ubuntu (qualcomm-linux/pkg-qimsdk debian/rules): no tflite, ML bins,
+#   beamforming or QAIRT plugins; the full package set adds qmmfsrc and
+#   smartvencbin on top of gstreamer1.0-plugins-qimsdk-oss.
+
+# gstreamer_imsdk_elements <base|optional|overlay> [yocto|deb]
+# Prints the element factory names of one IMSDK set, one per line. The
+# packaging defaults to deb on Debian and Ubuntu and to yocto elsewhere.
+gstreamer_imsdk_elements() {
+  gie_family="${2:-}"
+  if [ -z "$gie_family" ]; then
+    case "$(pkg_detect_os_id 2>/dev/null)" in
+      debian|ubuntu) gie_family=deb ;;
+      *) gie_family=yocto ;;
+    esac
+  fi
+  gie_common="qtivtransform qtivcomposer qtivoverlay qtivsplit \
+    qtibatch qtistreamdemux qtirtspbin qtisocketsink qtisocketsrc \
+    qtiuridecodebin qtivideotemplate \
+    qtimetamux qtimetatransform qtimlaconverter qtimldemux \
+    qtimlmetaextractor qtimlmetaparser qtimlpostprocess qtimlvconverter \
+    qtiobjtracker qtirestrictedzonedbg qtimsgpub qtimsgsub qtiredissink"
+  case "$1:$gie_family" in
+    base:yocto)
+      # shellcheck disable=SC2086 # word list
+      printf '%s\n' $gie_common qtibeamforming qtimltflite \
+        qtimlvideotflitebin
+      ;;
+    base:deb)
+      # shellcheck disable=SC2086 # word list
+      printf '%s\n' $gie_common
+      ;;
+    optional:yocto)
+      printf '%s\n' qtimlonnx qtimlvideoonnxbin
+      ;;
+    optional:deb)
+      ;;
+    overlay:yocto)
+      printf '%s\n' qtiqmmfsrc qtijpegenc qtimlqnn qtimlsnpe qtimlqairt \
+        qtismartvencbin qtimlvideoqnnbin qtimlvideosnpebin qtimlvideoqairtbin
+      ;;
+    overlay:deb)
+      printf '%s\n' qtiqmmfsrc qtismartvencbin
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+# gstreamer_imsdk_element_since <element>
+# Prints the first pkg-qimsdk upstream release whose Debian/Ubuntu packages
+# ship <element>, for elements added after the first packaged release, and
+# nothing for an element every release ships. qtistreamdemux first ships in
+# 2.0.3 (gstreamer1.0-plugins-qimsdk-streamdemux, tag clo/debian/2.0.3-0clo1;
+# the clo/debian/2.0.2-0clo1 debian directory has no streamdemux package).
+gstreamer_imsdk_element_since() {
+  case "$1" in
+    qtistreamdemux) echo 2.0.3 ;;
+    *) ;;
+  esac
+}
+
+# gstreamer_imsdk_deb_release
+# Prints the upstream release of the installed gstreamer1.0-plugins-qimsdk-oss
+# with the epoch and the Debian revision removed (2.0.2-0clo1~bpo13+1 gives
+# 2.0.2). Returns 1 when dpkg does not report the package installed (a
+# removed package left in rc state still has a version) or when the version
+# is not a dotted number.
+gstreamer_imsdk_deb_release() {
+  command -v pkg_have_package >/dev/null 2>&1 || return 1
+  pkg_have_package gstreamer1.0-plugins-qimsdk-oss || return 1
+  gidr_ver=$(pkg_installed_package_version gstreamer1.0-plugins-qimsdk-oss 2>/dev/null)
+  gidr_ver=${gidr_ver#*:}
+  gidr_ver=${gidr_ver%%-*}
+  gidr_ver=${gidr_ver%%[!0-9.]*}
+  case "$gidr_ver" in
+    ''|.*|*.|*..*) return 1 ;;
+  esac
+  printf '%s\n' "$gidr_ver"
+}
+
+# gstreamer_imsdk_element_in_release <element> <release>
+# Decides whether pkg-qimsdk <release> (see gstreamer_imsdk_deb_release)
+# ships <element>. Returns 0 when it does, 1 when the element first ships in
+# a later release, which is printed, and 2 when <release> is not a dotted
+# number. Only an element newer than the installed release is absent by
+# design; every other missing element is a packaging or install defect.
+gstreamer_imsdk_element_in_release() {
+  giir_since=$(gstreamer_imsdk_element_since "$1")
+  case "$2" in
+    ''|*[!0-9.]*) return 2 ;;
+  esac
+  [ -n "$giir_since" ] || return 0
+  version_at_least "$2" "$giir_since"
+  case $? in
+    0) return 0 ;;
+    1)
+      printf '%s\n' "$giir_since"
+      return 1
+      ;;
+  esac
+  return 2
+}
+
+# gstreamer_registry_scan <log-file>
+# Runs one bounded gst-inspect-1.0 --version, which loads or rebuilds the
+# plugin registry, with plugin-loading debug output saved to <log-file>. Call
+# it before probing many elements: a plugin that hangs while loading then
+# fails once, instead of costing one probe bound per element. Sets
+# GSTREAMER_VERSION and, on failure, GSTREAMER_REGISTRY_REASON naming the
+# plugin file the scanner child never answered for (see
+# gstreamer_registry_pending_summary) and the last plugin loading step logged.
+# Returns 0 when the scan completed. The loader logs "Sending file" at LOG
+# level, so the scan runs with GST_PLUGIN_LOADING:6.
+# shellcheck disable=SC2034 # GSTREAMER_VERSION and _REASON are for the caller
+gstreamer_registry_scan() {
+  grs_log="$1"
+  GSTREAMER_VERSION=""
+  GSTREAMER_REGISTRY_REASON=""
+  log_info "Running: env GST_DEBUG=GST_PLUGIN_LOADING:6 GST_DEBUG_NO_COLOR=1 $GSTINSPECT --version (bound ${GST_PROBE_TIMEOUT}s, log $grs_log)"
+  gstreamer_run_bounded "$GST_PROBE_TIMEOUT" TERM \
+    env GST_DEBUG=GST_PLUGIN_LOADING:6 GST_DEBUG_NO_COLOR=1 \
+    "$GSTINSPECT" --version >"$grs_log" 2>&1
+  grs_rc=$?
+  GSTREAMER_VERSION=$(grep -E '^(gst-inspect-1.0 version|GStreamer) ' "$grs_log" 2>/dev/null |
+    head -n 2 | tr '\n' ' ')
+  grs_last=$(grep 'GST_PLUGIN_LOADING' "$grs_log" 2>/dev/null | tail -n 1 |
+    sed 's/^.*GST_PLUGIN_LOADING[[:space:]]*//')
+  grs_pending=$(gstreamer_registry_pending_summary "$grs_log")
+  if gstreamer_bounded_no_timeout "$grs_rc"; then
+    GSTREAMER_REGISTRY_REASON="no usable timeout(1), $GSTINSPECT --version was not run"
+    return 1
+  fi
+  if gstreamer_bounded_timed_out "$grs_rc"; then
+    GSTREAMER_REGISTRY_REASON="$GSTINSPECT --version did not complete within ${GST_PROBE_TIMEOUT}s, the plugin registry scan hangs (${grs_pending:-no plugin file pending}; last loading step: ${grs_last:-none logged})"
+    return 1
+  fi
+  if [ "$grs_rc" -ne 0 ]; then
+    GSTREAMER_REGISTRY_REASON="$GSTINSPECT --version exited with status $grs_rc (${grs_pending:-no plugin file pending}; last loading step: ${grs_last:-none logged})"
+    return 1
+  fi
+  return 0
+}
+
+# gstreamer_registry_pending_files <scan-log>
+# Prints the plugin files that a registry scan sent to the plugin scanner
+# child without receiving their details back, in send order, from a log
+# written with GST_DEBUG=GST_PLUGIN_LOADING:6 (gstpluginloader.c "Sending file
+# <path> to child. tag <n>" and "Received plugin details from child w/ tag
+# <n>"). After a hang these are the plugins whose loading did not complete.
+# Like the loader, a reply for tag <n> also settles every lower tag, and a
+# file the loader blacklisted after a scanner crash ("Plugin file <path>
+# failed to load. Blacklisting") is no longer pending.
+gstreamer_registry_pending_files() {
+  awk '
+    /Sending file .* to child\. tag [0-9]+/ {
+      line = $0
+      sub(/.*Sending file /, "", line)
+      tag = line
+      sub(/ to child\. tag [0-9]+.*$/, "", line)
+      sub(/.* to child\. tag /, "", tag)
+      sub(/[^0-9].*$/, "", tag)
+      file[tag] = line
+      order[++n] = tag
+      next
+    }
+    /Received plugin details from child w\/ tag [0-9]+/ {
+      tag = $0
+      sub(/.*from child w\/ tag /, "", tag)
+      sub(/[^0-9].*$/, "", tag)
+      tag += 0
+      for (t in file) {
+        if (t + 0 <= tag) delete file[t]
+      }
+      next
+    }
+    /Plugin file .* failed to load\. Blacklisting/ {
+      line = $0
+      sub(/.*Plugin file /, "", line)
+      sub(/ failed to load\. Blacklisting.*$/, "", line)
+      for (t in file) {
+        if (file[t] == line) delete file[t]
+      }
+    }
+    END {
+      for (i = 1; i <= n; i++) {
+        if (order[i] in file) print file[order[i]]
+      }
+    }
+  ' "$1" 2>/dev/null
+}
+
+# gstreamer_registry_pending_summary <scan-log>
+# Prints one line naming the oldest plugin file the scanner child never
+# answered for and how many more were queued behind it. The parent queues
+# files without waiting and the child loads them in order, so only the first
+# unanswered file was being loaded; the rest had not started. Prints nothing
+# when no file was pending.
+gstreamer_registry_pending_summary() {
+  gstreamer_registry_pending_files "$1" | awk '
+    NR == 1 { first = $0 }
+    END {
+      if (NR == 0) exit
+      printf "scanner child never answered for %s", first
+      if (NR > 1) printf " (first of %d files sent, the other %d queued behind it)", NR, NR - 1
+      printf "\n"
+    }'
+}
+
+# gstreamer_registry_scan_report <scan-log> [lines]
+# Logs the evidence of a failed registry scan to stdout: the plugin file the
+# scanner child never answered for, the next queued ones (up to 5) and the
+# last [lines] (default 20) plugin loading debug lines.
+gstreamer_registry_scan_report() {
+  grr_lines="${2:-20}"
+  grr_summary=$(gstreamer_registry_pending_summary "$1")
+  if [ -n "$grr_summary" ]; then
+    log_info "Registry scan: $grr_summary"
+    gstreamer_registry_pending_files "$1" | sed -n '2,6p' | while IFS= read -r grr_file; do
+      log_info "Registry scan: queued, not started: $grr_file"
+    done
+  else
+    log_info "Registry scan: no plugin file was pending in the scanner child"
+  fi
+  log_info "Registry scan: last $grr_lines plugin loading lines of $1:"
+  grep 'GST_PLUGIN_LOADING' "$1" 2>/dev/null | tail -n "$grr_lines" |
+    sed 's/^.*GST_PLUGIN_LOADING[[:space:]]*//' | while IFS= read -r grr_line; do
+      log_info "  $grr_line"
+    done
+}
+
+# gstreamer_registry_blocked_report <evidence-file>
+# After a registry scan that did not complete, logs where the kernel holds
+# it. A scanner child blocked in a driver call (for example a /dev/video open
+# in the v4l2 plugin_init) stays in uninterruptible sleep after timeout(1)
+# signalled it, so its kernel stack names the blocking call. Logs, for every
+# gst-plugin-scanner or gst-inspect-1.0 process still alive and every task
+# whose wait channel is a qcom_scm call (a TrustZone call that never returns
+# holds the SCM lock for every other caller): its state, wait channel,
+# syscall, /dev file descriptors and kernel stack. Then logs every task in
+# uninterruptible sleep (kernel_blocked_tasks). Reads procfs only; the
+# evidence is kept in <evidence-file> and <evidence-file>.blocked.
+gstreamer_registry_blocked_report() {
+  grb_file="$1"
+  : >"$grb_file" 2>/dev/null || return 1
+  for grb_dir in /proc/[0-9]*; do
+    grb_comm=$(cat "$grb_dir/comm" 2>/dev/null) || continue
+    grb_wchan=$(cat "$grb_dir/wchan" 2>/dev/null)
+    case "$grb_comm" in
+      gst-plugin-scan*|gst-inspect-1.0) ;;
+      *)
+        case "$grb_wchan" in
+          *scm*) ;;
+          *) continue ;;
+        esac
+        ;;
+    esac
+    {
+      printf 'pid=%s comm=%s %s wchan=%s\n' "${grb_dir#/proc/}" "$grb_comm" \
+        "$(sed -n 's/^State:[[:space:]]*//p' "$grb_dir/status" 2>/dev/null)" "${grb_wchan:-?}"
+      printf '    syscall: %s\n' "$(cat "$grb_dir/syscall" 2>/dev/null)"
+      for grb_fd in "$grb_dir"/fd/*; do
+        grb_target=$(readlink "$grb_fd" 2>/dev/null) || continue
+        case "$grb_target" in
+          /dev/null) ;;
+          /dev/*) printf '    fd %s -> %s\n' "${grb_fd##*/}" "$grb_target" ;;
+        esac
+      done
+      sed 's/^/    /' "$grb_dir/stack" 2>/dev/null
+    } >>"$grb_file"
+  done
+  if [ -s "$grb_file" ]; then
+    log_info "Registry scan: GStreamer processes left after the bound and qcom_scm waiters:"
+    log_file_with_label_escaped registry-scan "$grb_file" 80
+  else
+    log_info "Registry scan: no GStreamer process was left after the bound and no task waits in qcom_scm"
+  fi
+  kernel_blocked_tasks "$grb_file.blocked"
+  case $? in
+    0)
+      log_info "Registry scan: tasks in uninterruptible sleep (D) with their kernel stacks:"
+      log_file_with_label_escaped registry-scan "$grb_file.blocked" 120
+      ;;
+    1) log_info "Registry scan: no task is in uninterruptible sleep (D)" ;;
+    *) log_info "Registry scan: cannot write $grb_file.blocked, blocked tasks not listed" ;;
+  esac
+  return 0
+}
+
+# gstreamer_inspect_to_file <element> <outfile>
+# Saves bounded gst-inspect-1.0 output of one element: stdout to <outfile> and
+# stderr to <outfile>.err, so a plugin or library message printed while the
+# element is instantiated cannot split the property or pad template sections
+# that the parsers below read. Returns the has_element codes: GST_ELEM_OK,
+# GST_ELEM_MISSING, GST_ELEM_TIMEOUT or GST_ELEM_NO_TIMEOUT.
+gstreamer_inspect_to_file() {
+  gitf_elem="$1"
+  gitf_out="$2"
+  [ -n "$gitf_elem" ] && [ -n "$gitf_out" ] || return "$GST_ELEM_MISSING"
+  command -v "$GSTINSPECT" >/dev/null 2>&1 || return "$GST_ELEM_MISSING"
+
+  log_info "Running: $GSTINSPECT $gitf_elem (bound ${GST_PROBE_TIMEOUT}s, output $gitf_out, stderr $gitf_out.err)"
+  gstreamer_run_bounded "$GST_PROBE_TIMEOUT" TERM "$GSTINSPECT" "$gitf_elem" \
+    >"$gitf_out" 2>"$gitf_out.err"
+  gitf_rc=$?
+  if gstreamer_bounded_no_timeout "$gitf_rc"; then
+    return "$GST_ELEM_NO_TIMEOUT"
+  fi
+  if gstreamer_bounded_timed_out "$gitf_rc"; then
+    return "$GST_ELEM_TIMEOUT"
+  fi
+  [ "$gitf_rc" -eq 0 ] || return "$GST_ELEM_MISSING"
+  return "$GST_ELEM_OK"
+}
+
+# gstreamer_inspect_detail <inspect-file> <field>
+# Prints one "Factory Details" or "Plugin Details" value, for example Rank,
+# Klass, Filename, Version or "Source module".
+gstreamer_inspect_detail() {
+  awk -v field="$2" '
+    {
+      line = $0
+      sub(/^[ \t]+/, "", line)
+      if (index(line, field) == 1) {
+        rest = substr(line, length(field) + 1)
+        if (rest ~ /^[ \t]/) {
+          sub(/^[ \t]+/, "", rest)
+          print rest
+          exit
+        }
+      }
+    }' "$1" 2>/dev/null
+}
+
+# gstreamer_inspect_pad_templates <inspect-file>
+# Prints "<SRC|SINK> <name> <availability> <first-media-type>" for every pad
+# template. The media type is "none" when the template lists no capabilities.
+gstreamer_inspect_pad_templates() {
+  awk '
+    function flush() {
+      if (dir != "") print dir, name, (avail == "" ? "unknown" : avail), (media == "" ? "none" : media)
+      dir = ""; name = ""; avail = ""; media = ""; incaps = 0
+    }
+    /^Pad Templates:/ { inpads = 1; next }
+    inpads && /^[A-Za-z]/ { flush(); inpads = 0 }
+    !inpads { next }
+    /^[ \t]+(SRC|SINK) template:/ {
+      flush()
+      dir = $1
+      name = $3
+      gsub(/\047/, "", name)
+      next
+    }
+    /^[ \t]+Availability:/ { avail = $2; next }
+    /^[ \t]+Capabilities:/ { incaps = 1; next }
+    incaps && media == "" && /^[ \t]+[a-zA-Z-]+\/[a-zA-Z0-9.+-]+/ {
+      media = $1
+      next
+    }
+    incaps && /^[ \t]+(ANY|EMPTY)[ \t]*$/ && media == "" { media = $1; next }
+    END { flush() }
+  ' "$1" 2>/dev/null
+}
+
+# gstreamer_inspect_formats <inspect-file> <SRC|SINK>
+# Prints the distinct raw video formats listed in the pad templates of one
+# direction, one per line, in template order.
+gstreamer_inspect_formats() {
+  awk -v want="$2" '
+    /^Pad Templates:/ { inpads = 1; next }
+    inpads && /^[A-Za-z]/ { inpads = 0 }
+    !inpads { next }
+    /^[ \t]+(SRC|SINK) template:/ { dir = $1; next }
+    dir == want && /format:/ {
+      line = $0
+      sub(/.*format:[ \t]*/, "", line)
+      gsub(/[{}]/, "", line)
+      gsub(/\(string\)/, "", line)
+      n = split(line, parts, ",")
+      for (i = 1; i <= n; i++) {
+        f = parts[i]
+        gsub(/[ \t]/, "", f)
+        if (f != "" && !(f in seen)) { seen[f] = 1; print f }
+      }
+    }
+  ' "$1" 2>/dev/null
+}
+
+# gstreamer_inspect_reason <inspect-file>
+# Prints the first meaningful gst-inspect-1.0 message of a saved probe: the
+# stderr file first ("No such element or plugin", a GLib critical or abort),
+# then stdout. GLib aborts print a bare "**" line first, which is skipped.
+gstreamer_inspect_reason() {
+  for gir_file in "$1.err" "$1"; do
+    [ -s "$gir_file" ] || continue
+    gir_line=$(grep -v '^[* ]*$' "$gir_file" 2>/dev/null | head -n 1)
+    if [ -n "$gir_line" ]; then
+      printf '%s\n' "$gir_line"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# gstreamer_inspect_property_names <inspect-file>
+# Prints the names listed under "Element Properties", one per line, so a
+# missing-property FAIL can show what the element does offer.
+gstreamer_inspect_property_names() {
+  awk '
+    /^Element Properties:/ { inprops = 1; next }
+    inprops && /^[A-Za-z]/ { inprops = 0 }
+    # gst-inspect prints "  %-20s: ", so names of 20 or more characters
+    # are followed by the colon without a space.
+    inprops && /^  [a-zA-Z0-9_-]+[ \t]*:/ {
+      name = $0
+      sub(/^  /, "", name)
+      sub(/[ \t]*:.*/, "", name)
+      print name
+    }
+  ' "$1" 2>/dev/null
+}
+
+# gstreamer_inspect_has_property <inspect-file> <property>
+# True when the element lists <property> under "Element Properties".
+gstreamer_inspect_has_property() {
+  gstreamer_inspect_property_names "$1" | grep -qxF -- "$2"
+}
+
+# gstreamer_inspect_enum_nicks <inspect-file> <property>
+# Prints the nick of every value of an enum property, one per line, so a test
+# can iterate over the settings this build actually offers (for example the
+# qtivtransform engine or the qtimltflite delegate).
+gstreamer_inspect_enum_nicks() {
+  awk -v prop="$2" '
+    /^Element Properties:/ { inprops = 1; next }
+    inprops && /^[A-Za-z]/ { inprops = 0 }
+    !inprops { next }
+    /^  [a-zA-Z0-9_-]+[ \t]*:/ {
+      name = $0
+      sub(/^  /, "", name)
+      sub(/[ \t]*:.*/, "", name)
+      inside = (name == prop)
+      next
+    }
+    inside && /^[ \t]+\([0-9-]+\):/ {
+      line = $0
+      sub(/^[ \t]+\([0-9-]+\):[ \t]*/, "", line)
+      sub(/[ \t].*/, "", line)
+      if (line != "") print line
+    }
+  ' "$1" 2>/dev/null
+}
+
+# gstreamer_blacklisted_plugins [name-regex]
+# Prints plugin files GStreamer failed to load (gst-inspect-1.0 -b), optionally
+# limited to names matching <name-regex>. A blacklisted plugin is one whose
+# shared object exists but could not be loaded, usually a missing dependency.
+gstreamer_blacklisted_plugins() {
+  command -v "$GSTINSPECT" >/dev/null 2>&1 || return 1
+  gbp_out=$(gstreamer_run_bounded "$GST_PROBE_TIMEOUT" TERM "$GSTINSPECT" -b 2>/dev/null)
+  gbp_rc=$?
+  [ "$gbp_rc" -eq 0 ] || return 1
+  printf '%s\n' "$gbp_out" |
+    awk -v re="${1:-.}" '
+      /^Blacklisted files:/ { inlist = 1; next }
+      /^Total count:/ { inlist = 0 }
+      inlist && NF > 0 && $1 ~ re { print $1 }
+    '
+}
+
+# gstreamer_plugin_files <name-glob>
+# Prints GStreamer plugin shared objects matching <name-glob> found in
+# GST_PLUGIN_PATH, GST_PLUGIN_SYSTEM_PATH and the usual system directories.
+gstreamer_plugin_files() {
+  gpf_glob="$1"
+  gpf_dirs="${GST_PLUGIN_PATH:-}:${GST_PLUGIN_SYSTEM_PATH:-}:${GST_PLUGIN_SYSTEM_PATH_1_0:-}"
+  gpf_dirs="$gpf_dirs:/usr/lib/gstreamer-1.0:/usr/lib64/gstreamer-1.0"
+  gpf_dirs="$gpf_dirs:/usr/lib/aarch64-linux-gnu/gstreamer-1.0:/usr/local/lib/gstreamer-1.0"
+  gpf_seen=""
+  gpf_rest="$gpf_dirs:"
+  while [ -n "$gpf_rest" ]; do
+    gpf_dir=${gpf_rest%%:*}
+    gpf_rest=${gpf_rest#*:}
+    if [ -z "$gpf_dir" ] || [ ! -d "$gpf_dir" ]; then continue; fi
+    case " $gpf_seen " in *" $gpf_dir "*) continue ;; esac
+    gpf_seen="$gpf_seen $gpf_dir"
+    for gpf_file in "$gpf_dir"/$gpf_glob; do
+      [ -f "$gpf_file" ] && printf '%s\n' "$gpf_file"
+    done
+  done
+}
