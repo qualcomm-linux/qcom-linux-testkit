@@ -46,7 +46,7 @@ Run as root on Debian, Ubuntu and CentOS when packages may need installing.
 | Option | Default | Meaning |
 |---|---|---|
 | `--binary PATH` | `fastcv_simple_test64` in `PATH` | Utility to run |
-| `--clients N` | 4 | Concurrent clients, 2 to 32 |
+| `--clients N` | auto | Concurrent clients, 2 to 32; `auto` starts one per online CPU, at least 2 and at most 32 |
 | `--duration S` | 10 | How long each client keeps starting runs |
 | `--timeout S` | 60 | Bound for each run, in seconds |
 

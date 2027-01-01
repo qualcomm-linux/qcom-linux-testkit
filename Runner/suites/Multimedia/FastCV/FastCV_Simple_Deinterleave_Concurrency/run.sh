@@ -48,7 +48,8 @@ TESTNAME="FastCV_Simple_Deinterleave_Concurrency"
 RES_FILE="$SCRIPT_DIR/$TESTNAME.res"
 
 BINARY=""
-CLIENTS=4
+CLIENTS=auto
+CLIENTS_SRC="cli"
 DURATION=10
 TIMEOUT=60
 CLIENT_PIDS=""
@@ -61,7 +62,7 @@ usage() {
     printf '%s\n' \
         "Usage: ./run.sh [options]" \
         "  --binary PATH        fastcv_simple_test64 to run, default: PATH lookup" \
-        "  --clients N          concurrent client processes, 2 to 32, default: 4" \
+        "  --clients N|auto     concurrent client processes, 2 to 32, default: auto (one per online CPU, at least 2, at most 32)" \
         "  --duration SECONDS   window in which every client runs the utility back to back, default: 10" \
         "  --timeout SECONDS    bound of each run, default: 60" \
         "  -h, --help"
@@ -109,10 +110,19 @@ if ! parse_args "$@"; then
     usage >&2
     test_result_finish FAIL "$TESTNAME FAIL: invalid command line, see the usage above"
 fi
+# auto: one client per online CPU, so every core runs the utility at once,
+# bounded to the 2..32 range the checks below accept.
+if [ "$CLIENTS" = "auto" ]; then
+    fsd_cpus=$(online_cpu_count)
+    CLIENTS=$fsd_cpus
+    [ "$CLIENTS" -lt 2 ] && CLIENTS=2
+    [ "$CLIENTS" -gt 32 ] && CLIENTS=32
+    CLIENTS_SRC="auto from $fsd_cpus online CPUs"
+fi
 if ! is_unsigned_number "$CLIENTS" || [ "$CLIENTS" -lt 2 ] || [ "$CLIENTS" -gt 32 ] ||
    ! is_unsigned_number "$DURATION" || [ "$DURATION" -eq 0 ] ||
    ! is_unsigned_number "$TIMEOUT" || [ "$TIMEOUT" -eq 0 ]; then
-    test_result_finish FAIL "$TESTNAME FAIL: --clients must be 2 to 32, --duration and --timeout positive integers, clients=$CLIENTS duration=$DURATION timeout=$TIMEOUT"
+    test_result_finish FAIL "$TESTNAME FAIL: --clients must be auto or 2 to 32, --duration and --timeout positive integers, clients=$CLIENTS duration=$DURATION timeout=$TIMEOUT"
 fi
 if ! mkdir -p "$RESULT_DIR"; then
     test_result_finish FAIL "$TESTNAME FAIL: cannot create evidence directory $RESULT_DIR"
@@ -120,7 +130,7 @@ fi
 
 log_info "--------------------------------------------------------------------------"
 log_info "Starting $TESTNAME"
-log_info "[FASTCV-CONCURRENCY] policy clients=$CLIENTS duration=${DURATION}s timeout=${TIMEOUT}s cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || printf unknown) evidence=$RESULT_DIR"
+log_info "[FASTCV-CONCURRENCY] policy clients=$CLIENTS ($CLIENTS_SRC) duration=${DURATION}s timeout=${TIMEOUT}s cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || printf unknown) evidence=$RESULT_DIR"
 
 fastcv_prepare_runtime_packages fastcv-runtime fastcv-utils
 case $? in

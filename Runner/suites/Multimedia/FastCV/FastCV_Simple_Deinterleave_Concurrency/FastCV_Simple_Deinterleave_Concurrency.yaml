@@ -13,7 +13,7 @@ metadata:
 
 params:
   FASTCV_BINARY: null
-  CLIENTS: "4"
+  CLIENTS: "auto"  # one client per online CPU, 2 to 32; a number overrides it
   DURATION: "10"
   TIMEOUT: "60"
 
