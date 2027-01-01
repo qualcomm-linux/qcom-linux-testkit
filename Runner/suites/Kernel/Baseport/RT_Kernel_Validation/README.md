@@ -55,8 +55,8 @@ workflow selects it with a `*_linux-qcom-rt-6.18` distro.
   per-CPU reports need `CONFIG_DEBUG_PREEMPT`, so the PASS message names
   the reports this kernel could not produce. The check uses `scan_dmesg_errors`: each bug is kept
   with its whole block (`in_atomic()`, `preempt_count` and the call trace)
-  in `kernel/dmesg_errors.log` and printed to the console as `[dmesg]`
-  lines. When `dmesg` is unreadable the check reports a warning instead of
+  in `kernel/dmesg_errors.log` and printed to the console as `[DMESG-ERROR]`
+  and `[DMESG-FAULT]` lines (up to `DMESG_SCAN_PRINT_MAX`, default 50, per class). When `dmesg` is unreadable the check reports a warning instead of
   a verdict, and when the ring buffer no longer reaches early boot it warns
   that early-boot bugs were not checked.
 
