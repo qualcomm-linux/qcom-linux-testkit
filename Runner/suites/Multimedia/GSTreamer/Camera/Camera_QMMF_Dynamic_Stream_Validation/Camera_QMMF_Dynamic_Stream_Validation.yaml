@@ -20,8 +20,8 @@ metadata:
 params:
   CAM_QMMF_CAMERA: "0" # camera id
   CAM_QMMF_FORMAT: "NV12" # NV12 or NV12_Q08C (UBWC)
-  CAM_QMMF_BASE_STREAM: "1280x720@30" # stream WIDTHxHEIGHT@FPS that runs for the whole test
-  CAM_QMMF_STREAMS: "1920x1080@30 640x480@30" # 1 to 3 streams WIDTHxHEIGHT@FPS added and removed while PLAYING
+  CAM_QMMF_BASE_STREAM: "auto" # auto = 1280x720@30 fitted to the sizes and rate the camera offers, or a stream WIDTHxHEIGHT@FPS that runs for the whole test
+  CAM_QMMF_STREAMS: "auto" # auto = "1920x1080@30 640x480@30" fitted to the camera range, or 1 to 3 streams WIDTHxHEIGHT@FPS added and removed while PLAYING
   CAM_QMMF_CYCLES: "3" # add and remove cycles
   CAM_QMMF_HOLD: "6" # seconds with the added streams, and without them, per cycle
   CAM_QMMF_FPS_TOLERANCE: "10" # allowed rate deviation in percent
@@ -34,5 +34,5 @@ run:
   steps:
     - REPO_PATH=$PWD
     - cd Runner/suites/Multimedia/GSTreamer/Camera/Camera_QMMF_Dynamic_Stream_Validation
-    - ./run.sh --camera "${CAM_QMMF_CAMERA:-0}" --format "${CAM_QMMF_FORMAT:-NV12}" --base-stream "${CAM_QMMF_BASE_STREAM:-1280x720@30}" --streams "${CAM_QMMF_STREAMS:-1920x1080@30 640x480@30}" --cycles "${CAM_QMMF_CYCLES:-3}" --hold "${CAM_QMMF_HOLD:-6}" --fps-tolerance "${CAM_QMMF_FPS_TOLERANCE:-10}" --max-gap-ms "${CAM_QMMF_MAX_GAP_MS:-1000}" --server-socket "${CAM_QMMF_SERVER_SOCKET:-/run/cam_server/le_cam_socket}" --server-wait "${CAM_QMMF_SERVER_WAIT:-10}" --require "${CAM_QMMF_REQUIRE:-0}" || true
+    - ./run.sh --camera "${CAM_QMMF_CAMERA:-0}" --format "${CAM_QMMF_FORMAT:-NV12}" --base-stream "${CAM_QMMF_BASE_STREAM:-auto}" --streams "${CAM_QMMF_STREAMS:-auto}" --cycles "${CAM_QMMF_CYCLES:-3}" --hold "${CAM_QMMF_HOLD:-6}" --fps-tolerance "${CAM_QMMF_FPS_TOLERANCE:-10}" --max-gap-ms "${CAM_QMMF_MAX_GAP_MS:-1000}" --server-socket "${CAM_QMMF_SERVER_SOCKET:-/run/cam_server/le_cam_socket}" --server-wait "${CAM_QMMF_SERVER_WAIT:-10}" --require "${CAM_QMMF_REQUIRE:-0}" || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh Camera_QMMF_Dynamic_Stream_Validation.res || true

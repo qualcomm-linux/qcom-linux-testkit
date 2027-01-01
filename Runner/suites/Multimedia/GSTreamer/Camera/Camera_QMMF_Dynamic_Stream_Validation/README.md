@@ -27,7 +27,9 @@ cd Runner/suites/Multimedia/GSTreamer/Camera/Camera_QMMF_Dynamic_Stream_Validati
 ./run.sh --format NV12_Q08C --streams "1920x1080@30" --cycles 10
 ```
 
-Options: `--camera ID`, `--format NV12|NV12_Q08C`, `--base-stream WxH@FPS`, `--streams "WxH@FPS ..."` (1 to 3), `--cycles N`, `--hold SEC` (at least 5), `--fps-tolerance PCT`, `--max-gap-ms MS`, `--server-socket PATH`, `--server-wait SEC`, `--require 0|1`, `--install 0|1`, `--out-dir DIR`.
+Options: `--camera ID`, `--format NV12|NV12_Q08C`, `--base-stream auto|WxH@FPS`, `--streams auto|"WxH@FPS ..."` (1 to 3), `--cycles N`, `--hold SEC` (at least 5), `--fps-tolerance PCT`, `--max-gap-ms MS`, `--server-socket PATH`, `--server-wait SEC`, `--require 0|1`, `--install 0|1`, `--out-dir DIR`.
+
+The stream sizes follow the camera, as in the other Camera_QMMF suites. With `--base-stream auto` and `--streams auto` (the defaults) the nominal base stream `1280x720@30` and added streams `1920x1080@30 640x480@30` are fitted as one list to the width, height and frame-rate range of the `qtiqmmfsrc` `video_%u` template, which the camera service fills from the cameras it found: a stream outside the range takes the largest standard size that fits, at most at the maximum rate, and the streams keep different sizes. With `--streams auto` a camera too small for that many different sizes runs fewer added streams, at least one (a 640x480 camera runs `640x480@30` with `320x240@30` added). The range is printed as `qtiqmmfsrc video range: ...`. An explicit stream outside the range ends as SKIP (FAIL with `--require 1`) with the fitted value in the reason; a stream inside it that fails is a FAIL.
 
 The `--max-gap-ms 1000` default also bounds how long the base stream may stop while the camera is reconfigured. It is provisional: adjust it only with device evidence.
 
@@ -37,4 +39,5 @@ The `--max-gap-ms 1000` default also bounds how long the base stream may stop wh
 
 - FAIL: the static baseline does not deliver, a pad request, link or release fails, the bus carries an error, the client does not finish in time or does not drain to EOS, the base stream stalls or slows down while streams are added and removed, or an added stream has the wrong caps, too few frames, the wrong rate, a long gap or short buffers.
 - FAIL: the camera service cannot be started or does not listen, the requested format is not offered by `qtiqmmfsrc`, or an option value is invalid.
+- SKIP: an explicit `--base-stream` or `--streams` size or rate is outside the range the camera offers (FAIL with `--require 1`).
 - SKIP: `qtiqmmfsrc`, the camera service unit or the python3 GStreamer bindings are not installed, or the camera stack does not apply to the board. `--require 1` turns this into FAIL.
