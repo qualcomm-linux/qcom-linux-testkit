@@ -12,7 +12,7 @@ metadata:
     - PR78569
 
 params:
-  WORKERS: "0"
+  WORKERS: "auto"  # overlapping clients: auto = one per online CPU (nproc), 2 to 8; a number overrides
   ROUNDS: "3"
   TIMEOUT_S: "60"
 

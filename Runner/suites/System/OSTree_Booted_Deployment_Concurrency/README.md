@@ -20,7 +20,7 @@ printed to stdout; copies are kept under `results/`.
 
 ## Parameters
 
-- `--workers N`: overlapping clients, 0 = min(nproc,4) (default `0`)
+- `--workers N|auto`: overlapping clients (default `auto`, also `0`): one per online CPU (nproc), 2 to 8, the upper end a generic bound; a number overrides it
 - `--rounds N`: rounds of overlapping clients (default `3`)
 - `--timeout N`: per-round deadline in seconds (default `60`)
 

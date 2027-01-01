@@ -13,14 +13,15 @@ RESULTS_DIR="$SCRIPT_DIR/results"
 test_result_init "$TEST_NAME" "$RES_FILE" || exit 1
 runner_install_bounded_timeout_cleanup
 
-WORKERS="0"
+WORKERS="auto"
 ROUNDS="3"
 TIMEOUT_S="60"
 
 usage() {
     cat <<USAGE
 Usage: $0 [--workers N] [--rounds N] [--timeout N] [--help]
-  --workers N   overlapping clients, 0 = min(nproc,4) (default 0)
+  --workers N|auto   overlapping clients (default auto, or 0: one per online CPU,
+                     2 to 8, the upper end a generic bound)
   --rounds N   rounds of overlapping clients (default 3)
   --timeout N   per-round deadline in seconds (default 60)
 USAGE
@@ -61,6 +62,7 @@ while [ $# -gt 0 ]; do
 done
 
 case "$WORKERS" in
+    auto) ;;
     ''|*[!0-9]*) test_result_finish FAIL "--workers must be an unsigned integer, got '$WORKERS'" ;;
 esac
 case "$ROUNDS" in
@@ -87,16 +89,21 @@ if [ "$OSTREE_BOOTED_COUNT" -ne 1 ]; then
 fi
 BASE_ID="$OSTREE_BOOTED_ID"
 BASE_VER="$OSTREE_BOOTED_VERSION"
-if [ "$WORKERS" -eq 0 ]; then
-    WORKERS=$(nproc 2>/dev/null || echo 2)
-    if [ "$WORKERS" -gt 4 ]; then
-        WORKERS=4
+if [ "$WORKERS" = auto ] || [ "$WORKERS" -eq 0 ]; then
+    WORKERS_NPROC=$(nproc 2>/dev/null || echo 2)
+    WORKERS=$WORKERS_NPROC
+    if [ "$WORKERS" -gt 8 ]; then
+        WORKERS=8
     fi
+    WORKERS_SRC="auto: nproc=$WORKERS_NPROC, bounded to 2..8 (generic bound)"
+else
+    WORKERS_SRC="--workers"
 fi
 if [ "$WORKERS" -lt 2 ]; then
     WORKERS=2
+    WORKERS_SRC="$WORKERS_SRC, raised to the 2 clients an overlap needs"
 fi
-log_info "workers=$WORKERS rounds=$ROUNDS timeout=${TIMEOUT_S}s baseline id=$BASE_ID version='$BASE_VER'"
+log_info "workers=$WORKERS ($WORKERS_SRC) rounds=$ROUNDS timeout=${TIMEOUT_S}s baseline id=$BASE_ID version='$BASE_VER'"
 
 round=1
 while [ "$round" -le "$ROUNDS" ]; do
