@@ -1740,19 +1740,41 @@ CORESIGHT_KNOWN_FAULT_ISSUE='qualcomm-linux/kernel#1726'
 # "coresight-<driver> <dev>: "), so other drivers and module lists do not
 # match. Lines matching CORESIGHT_KNOWN_FAULT_REGEX are never saved as faults;
 # they are counted in one warning that names CORESIGHT_KNOWN_FAULT_ISSUE and,
-# with [known-file], saved there. Return 0 when fault evidence was found.
+# with [known-file], saved there.
+# Console: [CORESIGHT-KLOG-SCAN] parameters (the window file, lines read, the
+# fault-block module regex, the message rule and the benign rule), each
+# benign line with the rule that dropped it ([CORESIGHT-KLOG-BENIGN]), each
+# fault-block line ([CORESIGHT-KLOG-FAULT], headers with the
+# KERNEL_FAULT_HEADER_ERE alternative they matched), each counted device
+# message with its rule ([CORESIGHT-KLOG-ERROR]) and a summary, clean scans
+# included. Each class is bounded by CORESIGHT_KLOG_PRINT_MAX (default 50,
+# 0 = no bound), then "N more in <file>". Return 0 when fault evidence was
+# found.
 coresight_kernel_faults() {
-    {
-        kernel_log_filter_faults "$1" 'coresight|tmc_|etm4|etm_|ete_|stm_|tpdm|tpda|tnoc|ctcu|funnel|replicator' 2>/dev/null
-        grep -E '(^|[] ])coresight(-[a-z0-9-]+)? [^ :]+: .*([Ee]rror|[Ff]ail|[Tt]imeout|[Uu]nable)' "$1" 2>/dev/null |
-            grep -vE -- "$CORESIGHT_KNOWN_FAULT_REGEX"
-    } >"$2"
-    [ -z "${3:-}" ] || { grep -E -- "$CORESIGHT_KNOWN_FAULT_REGEX" "$1" >"$3" 2>/dev/null || : >"$3"; }
-    ckf_known=$(grep -cE -- "$CORESIGHT_KNOWN_FAULT_REGEX" "$1" 2>/dev/null) || ckf_known=0
+    ckf_mods='coresight|tmc_|etm4|etm_|ete_|stm_|tpdm|tpda|tnoc|ctcu|funnel|replicator'
+    ckf_rule='(^|[] ])coresight(-[a-z0-9-]+)? [^ :]+: .*([Ee]rror|[Ff]ail|[Tt]imeout|[Uu]nable)'
+    ckf_max=${CORESIGHT_KLOG_PRINT_MAX:-50}
+    kernel_log_filter_faults "$1" "$ckf_mods" >"$2.blocks" 2>/dev/null || : >"$2.blocks"
+    grep -E -- "$ckf_rule" "$1" 2>/dev/null | grep -vE -- "$CORESIGHT_KNOWN_FAULT_REGEX" >"$2.counted"
+    grep -E -- "$CORESIGHT_KNOWN_FAULT_REGEX" "$1" >"$2.benign" 2>/dev/null || : >"$2.benign"
+    cat "$2.blocks" "$2.counted" >"$2"
+    ckf_read=$(awk 'END { print NR }' "$1" 2>/dev/null)
+    ckf_blocks=$(awk 'END { print NR }' "$2.blocks")
+    ckf_msgs=$(awk 'END { print NR }' "$2.counted")
+    ckf_known=$(awk 'END { print NR }' "$2.benign")
+    log_info "[CORESIGHT-KLOG-SCAN] window=$1 lines_read=${ckf_read:-0} fault_block_modules='$ckf_mods' message_rule='$ckf_rule' benign_rule='$CORESIGHT_KNOWN_FAULT_REGEX' ($CORESIGHT_KNOWN_FAULT_ISSUE)"
+    kernel_log_scan_annotate CORESIGHT-KLOG-BENIGN rule "$2.benign" "$ckf_max" "$CORESIGHT_KNOWN_FAULT_REGEX"
+    ckf_headers=${KERNEL_FAULT_HEADER_ERE#\(}
+    ckf_headers=${ckf_headers%\)}
+    kernel_log_scan_annotate CORESIGHT-KLOG-FAULT 'header?' "$2.blocks" "$ckf_max" "$ckf_headers"
+    kernel_log_scan_annotate CORESIGHT-KLOG-ERROR rule "$2.counted" "$ckf_max" "$ckf_rule"
+    log_info "[CORESIGHT-KLOG-SCAN] summary: lines_read=${ckf_read:-0} collected=$((ckf_blocks + ckf_msgs + ckf_known)) benign=$ckf_known counted=$((ckf_blocks + ckf_msgs)) (fault-block lines $ckf_blocks, device messages $ckf_msgs), counted lines in $2"
+    [ -z "${3:-}" ] || cp "$2.benign" "$3" 2>/dev/null || : >"$3"
     if [ "$ckf_known" -gt 0 ]; then
-        ckf_first=$(grep -E -- "$CORESIGHT_KNOWN_FAULT_REGEX" "$1" 2>/dev/null | head -n 1)
+        ckf_first=$(head -n 1 "$2.benign")
         log_warn "Known kernel issue $CORESIGHT_KNOWN_FAULT_ISSUE, not counted as a test failure: $ckf_known 'timeout while waiting for TMC to be Ready' messages from an ETF, the end of a capture can be truncated; first: $ckf_first${3:+, see $3}"
     fi
+    rm -f "$2.blocks" "$2.counted" "$2.benign"
     [ -s "$2" ]
 }
 
