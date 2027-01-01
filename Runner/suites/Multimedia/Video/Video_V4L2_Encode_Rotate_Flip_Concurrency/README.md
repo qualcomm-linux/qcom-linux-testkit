@@ -1,6 +1,6 @@
 # Video_V4L2_Encode_Rotate_Flip_Concurrency
 
-Run several V4L2 encoder sessions at once with different rotation and flip settings, one unrotated, and verify each output. Base and overlay builds.
+Run as many V4L2 encoder sessions at once as the driver holds (detected on the DUT) with different rotation and flip settings, one unrotated, and verify each output. Base and overlay builds.
 
 Needs the V4L2 encoder with ROTATE, HFLIP and VFLIP controls (qcom iris driver, V4L2_CID_ROTATE/HFLIP/VFLIP via iris_set_rotation and iris_set_flip), `iris_v4l2_test` and python3. The decoded pixels are checked with FFmpeg when it is installed, otherwise with `iris_v4l2_test` on the hardware decoder; the log names the decoder used.
 
@@ -25,10 +25,40 @@ cd Runner/suites/Multimedia/Video/Video_V4L2_Encode_Rotate_Flip_Concurrency
 | `--codecs` | `avc hevc` | `CODECS` (avc hevc) |
 | `--resolutions` | `1280x720` | `RESOLUTIONS` (WxH list) |
 | `--frames` | `20` | `FRAMES` (frames per encode) |
-| `--workers` | `3` | `WORKERS` (overlapping sessions 2..8) |
+| `--workers` | `auto` | `WORKERS` (`null` = detected, see Session count; N = 2..64 override) |
 | `--mix` | `0:0:0 90:0:0 180:1:0 270:0:1` | `MIX` (rotate:hflip:vflip per worker, round robin) |
 | `--min-psnr` | `25` | `MIN_PSNR` (luma PSNR goal in dB) |
 | `--timeout` | `300` | `TIMEOUT` (per-encode deadline in seconds) |
+
+## Session count (detected on the DUT)
+
+The number of overlapping sessions is a DUT capacity, so it is not fixed in the
+suite. With `--workers auto` (the default; YAML `WORKERS: null`):
+
+1. The instance capacity of the encoder node is detected once: the node is opened
+   again and again with no format and no buffers until the driver refuses an open
+   (`video_m2m_open_cap` in `Runner/utils/lib_video.sh`; the in-kernel iris driver
+   refuses beyond `max_session_count` times the core count). A generic safety bound
+   (64, or the open-file limit minus 32) stops the probe on a driver without an
+   instance limit and is logged as such.
+2. For each codec and resolution, `video_rf_client.py sessions` holds up to that many
+   sessions configured like the encode (`S_FMT` on both queues, `REQBUFS`, `STREAMON`
+   on both queues) until the driver refuses one for load: `ENOMEM` or `ENOSPC` at
+   `REQBUFS` or `STREAMON` (the in-kernel iris driver sums the core load in
+   `queue_setup` and again at `STREAMON` and returns `ENOMEM` over it). The held count
+   is the worker count of that cell; that refusal at the limit is the expected result.
+   Any other errno (`EINVAL` of a failed firmware session open, `ETIMEDOUT`, `EIO`,
+   `EBUSY` of an errored instance), a refused open below the instance capacity, or a
+   load refusal of the first session is a failure below capacity: the cell FAILs with
+   the probe line and the codec kernel lines.
+
+The console prints `[config] <codec>_<WxH> workers=N source=...` with the probe line.
+All N encodes then overlap and every one must succeed; their pixel checks (decode and
+PSNR) run after the last encode ended, so the overlapping workers hold only encoder
+sessions. A driver that holds a single session of a size gives SKIP for that cell with
+the probe evidence. The sequential rotate=90 pin encodes are evidence only: a run in
+which no cell overlapped two sessions ends SKIP (or FAIL when something failed), never
+PASS. `--workers N` overrides the detection.
 
 ## Known limits
 

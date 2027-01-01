@@ -45,7 +45,7 @@ APP_DIR=""
 CODECS="avc hevc"
 RESOLUTIONS="1280x720"
 FRAMES="20"
-WORKERS="3"
+WORKERS="auto"
 TIMEOUT="300"
 MIN_PSNR="25"
 # per-worker rotate:hflip:vflip, assigned round robin, the first is the unrotated reference
@@ -60,7 +60,8 @@ Run --workers encoder sessions at the same time with different rotate/flip setti
   --codecs <list>  avc and/or hevc (default: $CODECS)
   --resolutions <list>  WxH list (default: $RESOLUTIONS)
   --frames <n>  Frames per encode (default: $FRAMES)
-  --workers <n>  Overlapping sessions, 2..8 (default: $WORKERS)
+  --workers <n>  Overlapping sessions: auto (default) detects the encoder capacity on the
+                 DUT per codec and resolution, or 2..64 as an operator override
   --mix <list>  rotate:hflip:vflip entries assigned round robin (default: $MIX)
   --timeout <s>  Per-encode deadline (default: $TIMEOUT)
   --min-psnr <dB>  PSNR goal (default: $MIN_PSNR)
@@ -144,8 +145,8 @@ profile_of() {
 
 
 parse_args "$@"
-if ! printf '%s\n' "$WORKERS" | grep -Eq '^[2-8]$'; then
-    test_result_finish FAIL "--workers must be 2..8, got $WORKERS"
+if [ "$WORKERS" != auto ] && { ! printf '%s\n' "$WORKERS" | grep -Eq '^[1-9][0-9]?$' || [ "$WORKERS" -lt 2 ] || [ "$WORKERS" -gt 64 ]; }; then
+    test_result_finish FAIL "--workers must be auto or 2..64, got $WORKERS"
 fi
 for ft in $MIX; do
     if ! printf '%s\n' "$ft" | grep -Eq '^(0|90|180|270):[01]:[01]$'; then
@@ -154,11 +155,73 @@ for ft in $MIX; do
 done
 bring_up
 
+# The session count is a DUT capacity. With auto the instance capacity of the
+# encoder node is detected once (opens until the driver refuses), then per
+# codec and resolution the number of sessions configured like the encode that
+# the driver holds at once (session_cap); --workers N overrides both.
+OPEN_CAP=""
+OPEN_CAP_SOURCE=""
+if [ "$WORKERS" = auto ]; then
+    if ! video_m2m_open_cap "$VRF_NODE" "$OUT_DIR/opencap.log"; then
+        log_file_with_label OPENCAP "$OUT_DIR/opencap.log" 20
+        test_result_finish FAIL "Cannot detect the encoder instance capacity of $VRF_NODE: $VIDEO_OPEN_CAP_SOURCE"
+    fi
+    OPEN_CAP=$VIDEO_OPEN_CAP
+    OPEN_CAP_SOURCE=$VIDEO_OPEN_CAP_SOURCE
+fi
+
+# session_cap <codec> <width> <height>
+# Set CELL_WORKERS, CELL_SOURCE and CELL_STATE (run, skip or fail) for one
+# codec and resolution. A load refusal (ENOMEM/ENOSPC at REQBUFS/STREAMON)
+# after N held sessions gives N workers; a probe that cannot hold its first
+# session, or any other errno, is a failure below capacity.
+session_cap() {
+    CELL_STATE=run
+    if [ "$WORKERS" != auto ]; then
+        CELL_WORKERS=$WORKERS
+        CELL_SOURCE="cli --workers"
+        return 0
+    fi
+    sc_log="$OUT_DIR/sesscap_${1}_${2}x${3}.log"
+    sc_mark=$(kernel_log_mark) || sc_mark=""
+    "$VRF_PY" "$VRF_CLIENT" sessions "$VRF_NODE" "$1" "$2" "$3" "$OPEN_CAP" >"$sc_log" 2>&1 || true
+    log_file_with_label SESSCAP "$sc_log" 5
+    sc_line=$(grep '^SESSCAP ' "$sc_log" | tail -n 1)
+    sc_n=$(printf '%s\n' "$sc_line" | sed -n 's/.* accepted=\([0-9]*\).*/\1/p')
+    sc_n=${sc_n:-0}
+    sc_why=$(printf '%s\n' "$sc_line" | sed -n 's/.*\(stage=[^ ]* errno=[^ ]*\).*/\1/p')
+    CELL_WORKERS=$sc_n
+    case "$sc_line" in
+        "SESSCAP status=all "*)
+            CELL_SOURCE="detected instance capacity, $OPEN_CAP_SOURCE; the driver held all $sc_n configured sessions of ${2}x${3} $1"
+            ;;
+        "SESSCAP status=refused "*)
+            CELL_SOURCE="detected, configured session $((sc_n + 1)) of ${2}x${3} $1 refused for load at $sc_why (instance capacity: $OPEN_CAP_SOURCE)"
+            if [ "$sc_n" -lt 1 ]; then
+                CELL_STATE=fail
+            elif [ "$sc_n" -lt 2 ]; then
+                CELL_STATE=skip
+            fi
+            ;;
+        *)
+            CELL_SOURCE="the configured-session probe failed after $sc_n held sessions: ${sc_line:-no SESSCAP line} (instance capacity: $OPEN_CAP_SOURCE)"
+            CELL_STATE=fail
+            ;;
+    esac
+    if [ "$CELL_STATE" = fail ] && [ -n "$sc_mark" ]; then
+        kernel_log_since "$sc_mark" "$OUT_DIR/sesscap_${1}_${2}x${3}.kernel.log" || true
+        grep -E 'iris|venus|vidc|v4l2|vb2' "$OUT_DIR/sesscap_${1}_${2}x${3}.kernel.log" 2>/dev/null |
+            tail -n 20 >"$OUT_DIR/sesscap_${1}_${2}x${3}.kernel.codec" || true
+        log_file_with_label SESSCAP-KERNEL "$OUT_DIR/sesscap_${1}_${2}x${3}.kernel.codec" 20
+    fi
+}
+
 mix_at() {
     ma_i=$(($1 % $(echo "$MIX" | wc -w) + 1))
     echo "$MIX" | awk -v i="$ma_i" '{ print $i }'
 }
 
+CONCURRENT_CELLS=0
 for codec in $CODECS; do
     for res in $RESOLUTIONS; do
         w=${res%x*}
@@ -178,16 +241,28 @@ for codec in $CODECS; do
             vrf_record "$pin"
             ;;
         esac
+        session_cap "$codec" "$w" "$h"
+        log_info "[config] ${codec}_${res} workers=$CELL_WORKERS source=$CELL_SOURCE"
+        case "$CELL_STATE" in
+            fail)
+                test_result_record FAIL "${codec}_${res}: the encoder refused a configured session below its capacity ($CELL_SOURCE), see $OUT_DIR/sesscap_${codec}_${res}.log"
+                continue
+                ;;
+            skip)
+                test_result_record SKIP "${codec}_${res}: the encoder holds only $CELL_WORKERS session of this size at once ($CELL_SOURCE), no concurrent sessions are offered"
+                continue
+                ;;
+        esac
         PIDS=""
         i=0
-        while [ "$i" -lt "$WORKERS" ]; do
+        while [ "$i" -lt "$CELL_WORKERS" ]; do
             ft=$(mix_at "$i")
             rot=${ft%%:*}
             rest=${ft#*:}
             tag="${codec}_${res}_w${i}_r${rot}_h${rest%:*}_v${rest#*:}"
             log_info "start worker $i: $tag"
             (
-                vrf_case "$tag" "$codec" "$(profile_of "$codec")" "$w" "$h" "$FRAMES" "$rot" "${rest%:*}" "${rest#*:}" 1 >"$OUT_DIR/$tag.out" 2>&1
+                vrf_case "$tag" "$codec" "$(profile_of "$codec")" "$w" "$h" "$FRAMES" "$rot" "${rest%:*}" "${rest#*:}" 2 >"$OUT_DIR/$tag.out" 2>&1
             ) &
             PIDS="$PIDS $!"
             i=$((i + 1))
@@ -202,15 +277,29 @@ for codec in $CODECS; do
             rest=${ft#*:}
             tag="${codec}_${res}_w${i}_r${rot}_h${rest%:*}_v${rest#*:}"
             log_file_with_label "WORKER-$tag" "$OUT_DIR/$tag.out" 40
-            vrf_record "$tag"
-            log_info "worker $i pid=$pid exit=$wrc verdict=$(vrf_vfield "$tag" 1)"
+            log_info "worker $i pid=$pid exit=$wrc encode verdict=$(vrf_vfield "$tag" 1)"
             i=$((i + 1))
         done
+        # The pixel checks decode on the same codec, so they run after every
+        # overlapping encode ended: the workers held only encoder sessions.
+        i=0
+        while [ "$i" -lt "$CELL_WORKERS" ]; do
+            ft=$(mix_at "$i")
+            rot=${ft%%:*}
+            rest=${ft#*:}
+            tag="${codec}_${res}_w${i}_r${rot}_h${rest%:*}_v${rest#*:}"
+            vrf_case_pixels "$tag" "$codec" "$w" "$h" "$FRAMES" "$rot" "${rest%:*}" "${rest#*:}" || true
+            vrf_record "$tag"
+            i=$((i + 1))
+        done
+        CONCURRENT_CELLS=$((CONCURRENT_CELLS + 1))
         # sessions did not share state: every worker's own transform was verified above
     done
 done
 find "$OUT_DIR" \( -name '*.nv12' -o -name 'in_*.yuv' \) -exec rm -f {} + 2>/dev/null
-if [ "$TEST_RESULT_PASS_COUNT" -eq 0 ] && [ "$TEST_RESULT_FAIL_COUNT" -eq 0 ]; then
-    test_result_finish SKIP "No concurrent case ran: ${TEST_RESULT_FIRST_SKIP:-nothing selected}"
+# The sequential rotate=90 pins are evidence, not the concurrency result: a
+# run in which no cell overlapped two sessions never ends PASS.
+if [ "$CONCURRENT_CELLS" -eq 0 ]; then
+    test_result_finish_skip_unless_failed "No cell ran overlapping sessions: ${TEST_RESULT_FIRST_SKIP:-nothing selected}"
 fi
 test_result_finish

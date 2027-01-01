@@ -2,7 +2,7 @@ metadata:
   name: Video_V4L2_Encode_Rotate_Flip_Concurrency
   format: Lava-Test Test Definition 1.0
   description: >
-    Run several V4L2 encoder sessions at once with different rotation and flip settings, one unrotated, and verify each output. Base and overlay builds.
+    Run as many V4L2 encoder sessions at once as the driver holds (detected on the DUT) with different rotation and flip settings, one unrotated, and verify each output. Base and overlay builds.
   os:
     - linux
   scope:
@@ -29,8 +29,8 @@ params:
   RESOLUTIONS: "1280x720"
   # frames per encode
   FRAMES: "20"
-  # overlapping sessions 2..8
-  WORKERS: "3"
+  # overlapping sessions; null = the capacity run.sh detects on the DUT per codec and size
+  WORKERS: null
   # rotate:hflip:vflip per worker, round robin
   MIX: "0:0:0 90:0:0 180:1:0 270:0:1"
   # luma PSNR goal in dB
