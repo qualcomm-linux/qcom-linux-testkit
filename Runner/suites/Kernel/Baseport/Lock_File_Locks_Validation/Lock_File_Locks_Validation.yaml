@@ -1,0 +1,24 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: Lock_File_Locks_Validation
+    description: "flock, POSIX fcntl and OFD file locks across processes (fs/locks.c) on every image: a file counter incremented under each lock kind and under mixed POSIX and OFD locks by 2 x online CPUs processes must be exact; overlapping ranges conflict, adjacent ones do not, F_GETLK/F_OFD_GETLK report the holder and /proc/locks lists it; shared locks coexist and exclude a writer; flock and POSIX locks are independent; locks are released when the holder exits or is killed; closing another descriptor drops POSIX but not OFD locks; a two-process POSIX cycle gets EDEADLK (posix_locks_deadlock) while /proc/locks shows the blocked request. Needs python3 with ctypes."
+    os:
+        - linux
+    scope:
+        - functional
+    level: functional
+    area: Kernel/Baseport
+    requirements:
+        - PR40242
+
+params:
+    WORKERS: "auto"  # processes per counter round, auto = 2 x online CPUs
+    ITERATIONS: "500"  # locked increments per process and round
+    TIMEOUT: "300"  # limit for each counter round, seconds
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Baseport/Lock_File_Locks_Validation
+        - ./run.sh ${WORKERS:+--workers "${WORKERS}"} ${ITERATIONS:+--iterations "${ITERATIONS}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Lock_File_Locks_Validation.res || true
