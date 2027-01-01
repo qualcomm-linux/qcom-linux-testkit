@@ -2,7 +2,7 @@
 
 Level: concurrency. Build: Config 2/overlay (FastRPC/DSP) only. Scenario: Several clients on one DSP and several DSPs at the same time.
 
-Overlapping FastRPC clients: WORKERS payload processes per domain x PD, bounded by the DSP session capacity, all domains at once, each group; per-client verdicts, clean kernel log, remoteproc running, no leftover process.
+Overlapping FastRPC clients per domain x PD, by default (`--workers auto`) as many as half the DSP session capacity allows, all domains at once, each group; per-client verdicts, clean kernel log, remoteproc running, no leftover process.
 
 ## What it checks
 1. Runnable targets: each DSP domain (ADSP, CDSP, CDSP1, GDSP0 ...) discovered by `lib_fastrpc.sh` whose remoteproc is `running` and has a `/dev/fastrpc-*` node, times the signed and unsigned PD it supports (`--pd-mode`).
@@ -23,7 +23,7 @@ By default the image `fastrpc_test` is used (Config 2/overlay image). A staged p
 | `--domain-name` | `DOMAIN_NAME` | unset | `DOMAIN_NAME` |
 | `--pd-mode` | `PD_MODE` | both | `PD_MODE` |
 | `--timeout` | `TIMEOUT` | 120 | `TIMEOUT` |
-| `--workers` | `WORKERS` | 2 | `WORKERS` |
+| `--workers` | `WORKERS` | auto: half the DSP session capacity from the device tree split over its PDs (at most 8 per target), 2 per target when the device tree does not describe it; a number (1-8) is a per-target request, still capped by the capacity | `WORKERS` |
 
 ## Standalone usage
 ```

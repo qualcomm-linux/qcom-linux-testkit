@@ -38,7 +38,7 @@ FCM_TIMEOUT=120
 FCM_REPEAT=3
 FCM_ITERATIONS=5
 FCM_DURATION=0
-FCM_WORKERS=2
+FCM_WORKERS=auto
 FCM_SAMPLES=5
 FCM_WARMUP=1
 FCM_MAX_MEDIAN_MS=0
@@ -78,7 +78,9 @@ Suite: $1
   --repeat <N>            runs per group, consistency suite (default 3)
   --iterations <N>        stability iterations (default 5)
   --duration <sec>        stability: run until this many seconds passed (default 0 = off)
-  --workers <N>           concurrency: overlapping clients per target (default 2, max 8)
+  --workers <N|auto>      concurrency: overlapping clients per target, max 8 (default auto:
+                          half the DSP session capacity from the device tree, split over the
+                          PDs; 2 per target when the device tree does not describe it)
   --samples <N> --warmup <N> --max-median-ms <ms>   KPI (goal 0 = report only)
   --klog-fastrpc-errors <fail|warn>   FastRPC kernel error lines (default warn)
   --help
@@ -138,8 +140,10 @@ fcm_parse_args() {
     fcm_is_uint "$FCM_REPEAT" 1 || { FCM_PARSE_ERROR="invalid --repeat: $FCM_REPEAT"; return 1; }
     fcm_is_uint "$FCM_ITERATIONS" 1 || { FCM_PARSE_ERROR="invalid --iterations: $FCM_ITERATIONS"; return 1; }
     fcm_is_uint "$FCM_DURATION" || { FCM_PARSE_ERROR="invalid --duration: $FCM_DURATION"; return 1; }
-    fcm_is_uint "$FCM_WORKERS" 1 || { FCM_PARSE_ERROR="invalid --workers: $FCM_WORKERS"; return 1; }
-    [ "$FCM_WORKERS" -le 8 ] || { FCM_PARSE_ERROR="--workers above 8: $FCM_WORKERS"; return 1; }
+    if [ "$FCM_WORKERS" != auto ]; then
+        fcm_is_uint "$FCM_WORKERS" 1 || { FCM_PARSE_ERROR="invalid --workers: $FCM_WORKERS"; return 1; }
+        [ "$FCM_WORKERS" -le 8 ] || { FCM_PARSE_ERROR="--workers above 8: $FCM_WORKERS"; return 1; }
+    fi
     fcm_is_uint "$FCM_SAMPLES" 1 || { FCM_PARSE_ERROR="invalid --samples: $FCM_SAMPLES"; return 1; }
     fcm_is_uint "$FCM_WARMUP" || { FCM_PARSE_ERROR="invalid --warmup: $FCM_WARMUP"; return 1; }
     fcm_is_uint "$FCM_MAX_MEDIAN_MS" || { FCM_PARSE_ERROR="invalid --max-median-ms: $FCM_MAX_MEDIAN_MS"; return 1; }
@@ -707,7 +711,7 @@ fcm_bin_pids() {
 }
 
 # fcm_run_concurrency
-# FCM_WORKERS clients per target, all targets at the same time, same group.
+# The fcm_conc_plan clients per target, all targets at the same time, same group.
 # fcm_dsp_session_capacity DOMAIN
 # Print the FastRPC session capacity of DOMAIN described by the device tree:
 # the enabled compute-cb nodes below the fastrpc node whose "label" is the
@@ -755,9 +759,12 @@ fcm_dsp_session_capacity() {
 }
 
 # fcm_conc_plan
-# Set FCM_CONC_PLAN to "domain:pd:clients" words: FCM_WORKERS clients per
-# target, lowered per DSP so that the clients started at once on one DSP fit
-# its session capacity (fcm_dsp_session_capacity). A starting libadsprpc client
+# Set FCM_CONC_PLAN to "domain:pd:clients" words. FCM_WORKERS=auto (default)
+# fills each DSP to its client budget derived below, at most 8 per target (a
+# generic bound); when the device tree does not describe the capacity it runs
+# 2 per target (a generic bound, logged). A number given with --workers is
+# that many clients per target, lowered per DSP so that the clients started at
+# once on one DSP fit its session capacity (fcm_dsp_session_capacity). A starting libadsprpc client
 # can hold two sessions of its DSP, its own and the temporary one of the
 # capability query (quic/fastrpc src/fastrpc_cap.c), so a DSP runs at most half
 # its capacity in clients, at least one. Beyond that the kernel refuses the
@@ -775,15 +782,24 @@ fcm_conc_plan() {
         for fcq_t in $FCM_TARGETS; do
             [ "${fcq_t%%:*}" != "$fcq_d" ] || fcq_npd=$((fcq_npd + 1))
         done
-        fcq_want=$((FCM_WORKERS * fcq_npd))
+        if [ "$FCM_WORKERS" = auto ]; then
+            fcq_want=$((8 * fcq_npd))
+            fcq_src="auto (DT capacity, generic bound 8 per target)"
+        else
+            fcq_want=$((FCM_WORKERS * fcq_npd))
+            fcq_src="--workers $FCM_WORKERS per target"
+        fi
         fcq_run=$fcq_want
         if fcq_cap=$(fcm_dsp_session_capacity "$fcq_d"); then
             fcq_max=$((fcq_cap / 2))
             [ "$fcq_max" -ge 1 ] || fcq_max=1
             [ "$fcq_run" -le "$fcq_max" ] || fcq_run=$fcq_max
-            log_info "[CAP] domain=$(domain_to_name "$fcq_d") sessions=$fcq_cap (enabled compute-cb) clients requested=$fcq_want max=$fcq_max running=$fcq_run"
+            log_info "[CAP] domain=$(domain_to_name "$fcq_d") sessions=$fcq_cap (enabled compute-cb) clients from $fcq_src: requested=$fcq_want max=$fcq_max running=$fcq_run"
+        elif [ "$FCM_WORKERS" = auto ]; then
+            fcq_run=$((2 * fcq_npd))
+            log_info "[CAP] domain=$(domain_to_name "$fcq_d") session capacity not described in the device tree, running 2 clients per target (generic bound; set --workers to override): running=$fcq_run"
         else
-            log_info "[CAP] domain=$(domain_to_name "$fcq_d") session capacity not described in the device tree, running the requested $fcq_want clients"
+            log_info "[CAP] domain=$(domain_to_name "$fcq_d") session capacity not described in the device tree, running the requested $fcq_want clients ($fcq_src)"
         fi
         fcq_k=0
         for fcq_t in $FCM_TARGETS; do
