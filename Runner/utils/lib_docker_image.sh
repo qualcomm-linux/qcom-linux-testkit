@@ -119,17 +119,30 @@ dimg_abort() {
 }
 
 # dimg_id_of <ref>
-# Print the full image ID (sha256:...) of a local image, return 1 when absent.
+# Print the full image ID (sha256:...) of a local image. Return 0 when found,
+# 1 when the daemon answered that no such image exists and 2 when the inspect
+# itself failed or timed out (daemon not answering): never "absent".
 dimg_id_of() {
-    dio_f=$(mktemp "$DIMG_WORK/id.XXXXXX") || return 1
-    if ! run_with_bounded_timeout 30 docker image inspect --format '{{.Id}}' "$1" >"$dio_f" 2>/dev/null; then
-        rm -f "$dio_f"
-        return 1
+    dio_f=$(mktemp "$DIMG_WORK/id.XXXXXX") || return 2
+    if ! run_with_bounded_timeout 30 docker image inspect --format '{{.Id}}' "$1" >"$dio_f" 2>"$dio_f.err"; then
+        dio_rc=2
+        if [ "${BOUNDED_TIMEOUT_EXPIRED:-0}" -eq 0 ] && grep -Eiq 'no such image|not found' "$dio_f.err"; then
+            dio_rc=1
+        fi
+        rm -f "$dio_f" "$dio_f.err"
+        return "$dio_rc"
     fi
     dio_id=$(grep -E '^(sha256:)?[0-9a-f]{64}$' "$dio_f" | head -n 1 | tr -d '\r')
-    rm -f "$dio_f"
-    [ -n "$dio_id" ] || return 1
+    rm -f "$dio_f" "$dio_f.err"
+    [ -n "$dio_id" ] || return 2
     printf '%s\n' "$dio_id"
+}
+
+# dimg_id_absent <ref>
+# Succeed only when the daemon answered that the image does not exist.
+dimg_id_absent() {
+    dimg_id_of "$1" >/dev/null
+    [ "$?" -eq 1 ]
 }
 
 # dimg_short_id <full id>
@@ -162,6 +175,17 @@ dimg_listed() {
     dl_rc=$?
     rm -f "$dl_f"
     return "$dl_rc"
+}
+
+# dimg_listed_word <ref>
+# Print yes, no or query-failed for the dimg_listed result, for diagnostics.
+dimg_listed_word() {
+    dimg_listed "$1"
+    case $? in
+        0) echo yes ;;
+        1) echo no ;;
+        *) echo query-failed ;;
+    esac
 }
 
 # dimg_absent <ref>

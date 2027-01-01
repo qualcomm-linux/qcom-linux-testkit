@@ -162,10 +162,10 @@ suite_main() {
     else
         test_result_record FAIL "$tag is still listed by docker images after rmi, or docker images failed"
     fi
-    if dimg_id_of "$id" >/dev/null; then
-        test_result_record FAIL "image ID $id still exists after rmi of its only tag"
-    else
+    if dimg_id_absent "$id"; then
         test_result_record PASS "image ID $id is gone after rmi"
+    else
+        test_result_record FAIL "image ID $id still exists after rmi of its only tag, or docker image inspect failed"
     fi
 
     # Step 4: docker load restores the same image ID.
@@ -217,10 +217,10 @@ suite_main() {
     # Step 7: final cleanup, container first, then the image.
     dimg_run docker rm "$cname"
     dimg_run docker rmi "$tag"
-    if [ "$DIMG_RC" -eq 0 ] && dimg_absent "$tag" && ! dimg_id_of "$id" >/dev/null; then
+    if [ "$DIMG_RC" -eq 0 ] && dimg_absent "$tag" && dimg_id_absent "$id"; then
         test_result_record PASS "final rmi removed $tag and image $id after the container was removed"
     else
-        test_result_record FAIL "final rmi: rc=$DIMG_RC, image still present or listed"
+        test_result_record FAIL "final rmi: rc=$DIMG_RC, image still present or listed, or the docker query failed"
     fi
 }
 

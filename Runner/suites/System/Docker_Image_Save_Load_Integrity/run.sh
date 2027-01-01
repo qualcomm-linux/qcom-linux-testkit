@@ -200,7 +200,7 @@ suite_main() {
         if dimg_listed "$tag" && dimg_listed "$tag2" && [ "$(dimg_id_of "$tag")" = "$id" ] && [ "$(dimg_id_of "$tag2")" = "$id" ]; then
             test_result_record PASS "loading the two-tag archive restored both tags at ID $id"
         else
-            test_result_record FAIL "two-tag archive: load rc=$DIMG_RC, tags restored: $(dimg_listed "$tag" && echo a-yes || echo a-no) $(dimg_listed "$tag2" && echo b-yes || echo b-no)"
+            test_result_record FAIL "two-tag archive: load rc=$DIMG_RC, tags restored: a-$(dimg_listed_word "$tag") b-$(dimg_listed_word "$tag2")"
         fi
     else
         log_info "manifest: $(printf '%s' "$mf" | cut -c1-300)"

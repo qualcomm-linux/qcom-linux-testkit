@@ -256,7 +256,7 @@ suite_main() {
         if [ "$DIMG_RC" -ne 0 ] && dimg_absent "$tag"; then
             test_result_record PASS "a half-size archive is rejected (rc=$DIMG_RC) and $tag does not reappear"
         else
-            test_result_record FAIL "half-size archive: load rc=$DIMG_RC, $tag listed=$(dimg_listed "$tag" && echo yes || echo no), expected a rejection"
+            test_result_record FAIL "half-size archive: load rc=$DIMG_RC, $tag listed=$(dimg_listed_word "$tag"), expected a rejection"
         fi
         ids_unchanged "$DIMG_WORK/ids.base" "after loading a truncated archive"
         dimg_run docker load -i "$tarf"
