@@ -2022,6 +2022,90 @@ ensure_reasonable_clock() {
     return 1
 }
 
+# clock_seed_once_per_boot [marker]
+# Seed the wall clock once per boot through ensure_reasonable_clock (RTC, then
+# the kernel build time) and print one line: the clock before and after (epoch
+# and UTC) and the source that set it. Runner/init_env calls it for every
+# suite. It never waits for NTP: suites that time things still call
+# wait_for_time_sync themselves, and durations stay on get_monotonic_seconds
+# and get_monotonic_ms. When the clock is invalid, the ensure_reasonable_clock
+# probes (timedatectl, systemctl, hwclock) run once and are bounded only by
+# those tools.
+# [marker] defaults to /run/testkit-clock-seeded. It is written after a
+# successful seed and holds the boot_id and the summary, so later suites of
+# that boot print one "already done" line. A failed seed also prints the probe
+# lines (at most 20, [CLOCK-SEED]) and writes no marker, so the next suite
+# retries. Only the marker under /run is written (safe on OSTree and read-only
+# roots). A non-root user does not try to set the clock. Returns 0.
+clock_seed_once_per_boot() {
+    csob_marker="${1:-/run/testkit-clock-seeded}"
+    csob_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+    csob_boot=${csob_boot:-unknown}
+    # Wall-clock values for this log line only, never a duration.
+    csob_before=$(date -u +%s 2>/dev/null)
+    csob_before="${csob_before:-unknown} ($(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null))"
+
+    if [ -r "$csob_marker" ] && [ "$csob_boot" != unknown ]; then
+        csob_seen=""
+        csob_summary=""
+        while IFS= read -r csob_line || [ -n "$csob_line" ]; do
+            case "$csob_line" in
+                boot_id=*) csob_seen=${csob_line#boot_id=} ;;
+                summary=*) csob_summary=${csob_line#summary=} ;;
+            esac
+        done <"$csob_marker"
+        if [ "$csob_seen" = "$csob_boot" ]; then
+            log_info "Clock seed: already done this boot (${csob_summary:-no summary}), now=$csob_before, marker=$csob_marker"
+            return 0
+        fi
+    fi
+
+    csob_uid=$(id -u 2>/dev/null) ||
+        csob_uid=$(awk '/^Uid:/ { print $2; exit }' /proc/self/status 2>/dev/null)
+    if [ "$csob_uid" != 0 ]; then
+        log_info "Clock seed: not attempted as uid ${csob_uid:-unknown} (setting the clock needs root), now=$csob_before"
+        return 0
+    fi
+
+    # ensure_reasonable_clock logs its probes; keep them off the console unless
+    # the seed fails. It returns at once when the clock is already past 2020,
+    # and never writes a file when CLOCK_DIAG_FILE is empty.
+    if csob_out=$(CLOCK_DIAG_FILE=""; ensure_reasonable_clock 2>&1); then
+        csob_rc=0
+    else
+        csob_rc=$?
+    fi
+    csob_after=$(date -u +%s 2>/dev/null)
+    csob_after="${csob_after:-unknown} ($(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null))"
+    case "$csob_out" in
+        *"Clock restored from RTC."*) csob_source="RTC (hwclock -s)" ;;
+        *"Clock restored from rtc0 since_epoch."*) csob_source="RTC (rtc0 since_epoch)" ;;
+        *"Clock seeded from kernel build time"*) csob_source="kernel build time (uname -v)" ;;
+        *)
+            if [ "$csob_rc" -eq 0 ]; then
+                csob_source="none needed (clock already past 2020)"
+            else
+                csob_source="none (no usable RTC or kernel build time)"
+            fi
+            ;;
+    esac
+    csob_summary="before=$csob_before after=$csob_after source=$csob_source"
+    if [ "$csob_rc" -ne 0 ]; then
+        log_warn "Clock seed: $csob_summary; timestamps may read 1970, durations stay monotonic, the next suite retries"
+        printf '%s\n' "$csob_out" | sed 's/^\[[A-Z]*\] [0-9-]* [0-9:]* - //' | head -n 20 |
+            while IFS= read -r csob_line; do
+                log_info "[CLOCK-SEED] $csob_line"
+            done
+        return 0
+    fi
+    log_info "Clock seed: $csob_summary"
+    if ! { printf 'boot_id=%s\nsummary=%s\n' "$csob_boot" "$csob_summary" \
+        >"$csob_marker"; } 2>/dev/null; then
+        log_info "Clock seed: cannot write $csob_marker, the next suite retries"
+    fi
+    return 0
+}
+
 ###############################################################################
 # RTC class device inventory and selection
 ###############################################################################
