@@ -13,10 +13,10 @@ metadata:
 
 params:
   DRC_CODECS: "h264,h265"
-  DRC_SESSIONS: "2"
+  DRC_SESSIONS: "auto"  # auto: the sessions the codec core admits at the largest sequence size (at most 8)
   DRC_FRAMES: "30"
   VIDEO_STACK: "auto"
-  DRC_LOAD_WORKERS: "2"
+  DRC_LOAD_WORKERS: "auto"  # CPU burners of the loaded round, 0 for none, auto uses the online CPU count
   DRC_TIMEOUT: "240"
 
 run:

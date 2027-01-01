@@ -6,7 +6,9 @@ Build requirement: base and overlay builds (V4L2 stateful decoder, GStreamer wit
 
 ## What it checks
 
-`--sessions` (2 to 8) gst-launch decodes start together and are waited for individually; sessions alternate between `--seq-a` and `--seq-b` (default `1080p_720p` and `720p_2160p`; on a target whose decoder or encoder stops below 2160p the default `--seq-b` becomes `240p_720p_1080p`, logged with the limit that ruled it out) and rotate through the codecs that have a decoder. Round one runs idle, round two under `--load-workers` CPU burners (0 disables it). Every session is judged on its own log: ordered caps transitions, exact frames per segment, EOS, no error. A session that fails because the decoder refuses a second instance is a FAIL: the codec driver is expected to accept concurrent sessions. The kernel log is checked at the end.
+`--sessions` (2 to 8, default `auto`) gst-launch decodes start together and are waited for individually; sessions alternate between `--seq-a` and `--seq-b` (default `1080p_720p` and `720p_2160p`; on a target whose decoder or encoder stops below 2160p the default `--seq-b` becomes `240p_720p_1080p`, logged with the limit that ruled it out) and rotate through the codecs that have a decoder. Round one runs idle, round two under `--load-workers` CPU burners (0 disables it). Every session is judged on its own log: ordered caps transitions, exact frames per segment, EOS, no error. A session that fails because the decoder refuses a second instance is a FAIL: the codec driver is expected to accept concurrent sessions. The kernel log is checked at the end.
+
+With `--sessions auto` the session count is read from the DUT: the iris driver answers `VIDIOC_ENUM_FRAMEINTERVALS` on its encoder node with the core macroblock-rate budget divided by the frame size (`max_core_mbps / mbpf`), which decode and encode sessions share. The largest size of the two sequences gives that frame rate, and the sessions are that rate over the 30 fps pace, at most 8 (a generic bound, logged). Each `v4l2-ctl --list-frameintervals` query and the derived count are printed. When no node reports a rate (no `v4l2-ctl`, or a driver without the answer) 2 sessions run, logged as such; a core that admits fewer than 2 sessions at that size is a SKIP naming the reported rate. `--load-workers auto` starts one CPU burner per online CPU.
 
 Sessions are paced at 30 fps, started together on a barrier file and each records its start and end (uptime centiseconds). A round FAILs, with the intervals on the console, when the sessions share no common instant, since then concurrent DRC was not exercised.
 
@@ -15,10 +17,10 @@ Sessions are paced at 30 fps, started together on a barrier file and each record
 | Option | YAML param | Default |
 |---|---|---|
 | `--codecs` | `DRC_CODECS` | `h264,h265` |
-| `--sessions` | `DRC_SESSIONS` | `2` |
+| `--sessions` | `DRC_SESSIONS` | `auto` |
 | `--frames` | `DRC_FRAMES` | `30` |
 | `--stack` | `VIDEO_STACK` | `auto` |
-| `--load-workers` | `DRC_LOAD_WORKERS` | `2` |
+| `--load-workers` | `DRC_LOAD_WORKERS` | `auto` |
 | `--timeout` | `DRC_TIMEOUT` | `240` |
 
 ## SKIP conditions

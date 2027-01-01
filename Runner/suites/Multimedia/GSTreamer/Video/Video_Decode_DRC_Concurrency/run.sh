@@ -43,10 +43,10 @@ test_result_init "$TESTNAME" "$RES_FILE" || exit 1
 CHECK_DEPS_RECOVER=0
 
 CODECS="h264,h265"
-SESSIONS=2
+SESSIONS=auto
 FRAMES=30
 STACK="auto"
-LOAD_WORKERS=2
+LOAD_WORKERS=auto
 PACE_FPS=30
 # Per-buffer delay (us) in the counting identity element: a session lasts about
 # FRAMES x segments x 33 ms however fast the decoder is, so the sessions
@@ -68,10 +68,16 @@ usage() {
 Usage: $0 [--codecs LIST] [--sessions N] [--frames N] [--stack S]
           [--load-workers N] [--timeout SEC] [--seq-a NAME] [--seq-b NAME]
 
-  --sessions      Overlapping decode sessions, 2 to 8 (default $SESSIONS).
+  --sessions N|auto
+                  Overlapping decode sessions, 2 to 8 (default $SESSIONS: the
+                  sessions of the largest sequence size the codec core admits
+                  at $PACE_FPS fps each, from the frame rate its V4L2 node
+                  reports for that size, at most 8; 2 when no node reports one).
   --codecs        Codecs the sessions rotate through (default $CODECS);
                   codecs without a decoder are left out.
-  --load-workers  CPU burners of the second round, 0 disables it (default $LOAD_WORKERS).
+  --load-workers N|auto
+                  CPU burners of the second round, 0 disables it (default
+                  $LOAD_WORKERS: one per online CPU).
   --seq-a/--seq-b Sequences the sessions alternate between (default $SEQ_A and
                   $SEQ_B, or $SEQ_B_FALLBACK where the target stops below 2160p).
 EOF
@@ -103,9 +109,11 @@ parse_args() {
     done
     vdrc_positive_int "$FRAMES" || return 1
     vdrc_positive_int "$TIMEOUT" || return 1
-    vdrc_positive_int "$SESSIONS" || return 1
-    [ "$SESSIONS" -ge 2 ] && [ "$SESSIONS" -le 8 ] || return 1
-    case "$LOAD_WORKERS" in ''|*[!0-9]*) return 1 ;; esac
+    if [ "$SESSIONS" != auto ]; then
+        vdrc_positive_int "$SESSIONS" || return 1
+        [ "$SESSIONS" -ge 2 ] && [ "$SESSIONS" -le 8 ] || return 1
+    fi
+    case "$LOAD_WORKERS" in auto) ;; ''|*[!0-9]*) return 1 ;; esac
     case "$STACK" in upstream|downstream|auto) ;; *) return 1 ;; esac
     vdrc_sequence_sizes "$SEQ_A" >/dev/null || return 1
     vdrc_sequence_sizes "$SEQ_B" >/dev/null || return 1
@@ -155,6 +163,40 @@ for c in $(printf '%s' "$CODECS" | tr ',' ' '); do
 done
 if [ -z "$usable" ]; then
     test_result_finish SKIP "no hardware decoder for $CODECS"
+fi
+if [ "$LOAD_WORKERS" = auto ]; then
+    LOAD_WORKERS=$(online_cpu_count)
+    log_info "load-workers=auto: $LOAD_WORKERS, one per online CPU"
+fi
+if [ "$SESSIONS" = auto ]; then
+    # The sessions alternate between the two sequences, so each one can be at
+    # the largest size of either; the core load budget is sized for that.
+    cap_size=""
+    cap_fps=""
+    for cap_pair in "$SEQ_A $SEQ_B" "${SEQ_A_FALLBACK:-$SEQ_A} ${SEQ_B_FALLBACK:-$SEQ_B}"; do
+        cap_all=""
+        for cap_seq in $cap_pair; do
+            cap_all="$cap_all $(vdrc_sequence_sizes "$cap_seq")"
+        done
+        # shellcheck disable=SC2086
+        cap_size=$(vdrc_largest_size $cap_all)
+        cap_fps=$(vdrc_core_max_fps "$cap_size")
+        [ -z "$cap_fps" ] || break
+    done
+    if [ -z "$cap_fps" ]; then
+        SESSIONS=2
+        log_info "sessions=auto: no iris or msm_vidc V4L2 node reports a core frame rate at $cap_size, running 2 sessions (the minimum overlap)"
+    else
+        SESSIONS=$((cap_fps / PACE_FPS))
+        log_info "sessions=auto: the codec core reports $cap_fps fps for one $cap_size stream, $PACE_FPS fps per session -> $SESSIONS sessions"
+        if [ "$SESSIONS" -lt 2 ]; then
+            test_result_finish SKIP "the codec core admits $SESSIONS session(s) of $cap_size at $PACE_FPS fps (it reports $cap_fps fps at that size), so no two sessions can overlap; give --seq-a/--seq-b sequences of smaller sizes"
+        fi
+        if [ "$SESSIONS" -gt 8 ]; then
+            SESSIONS=8
+            log_info "sessions=auto: capped at 8, the generic bound of this suite"
+        fi
+    fi
 fi
 log_info "sessions=$SESSIONS codecs:$usable frames=$FRAMES load-workers=$LOAD_WORKERS"
 
