@@ -22912,6 +22912,22 @@ memory_load_workers_start() {
             ;;
     esac
 
+    case "$mlws_tool" in
+        stress-ng-randlist)
+            mlws_cmd="stress-ng --randlist 1 --randlist-items $mlws_items --randlist-size 64 --verify --timeout $mlws_seconds --metrics-brief"
+            ;;
+        lat_mem_rd) mlws_cmd="lat_mem_rd -t ${mlws_size}M 16" ;;
+        bw_mem) mlws_cmd="bw_mem ${mlws_size}m rd" ;;
+        *) mlws_cmd="dd if=/dev/zero of=/dev/null bs=${mlws_size}M count=16" ;;
+    esac
+    mlws_where="unpinned (no taskset or no CPU list)"
+    if [ "$mlws_pin" = pinned ]; then
+        mlws_cmd="taskset -c <cpu> $mlws_cmd"
+        # shellcheck disable=SC2086 # One word per online CPU.
+        mlws_where="worker i on the i-th CPU, cycling, of [$(printf '%s ' $mlws_cpus)]"
+    fi
+    log_info "[MEMORY-LOAD] starting $3 $1 worker(s) for up to ${mlws_seconds}s, each repeating: ${mlws_enough:+ENOUGH=$mlws_enough TIMING_O=${TIMING_O:-0} LOOP_O=${LOOP_O:-0} }$mlws_cmd; $mlws_where; output in $MEMORY_LOAD_DIR/memory-load-<i>.log"
+
     # memory_load_workers_stop creates the stop file before it signals.
     mlws_stop="$MEMORY_LOAD_DIR/memory-load.stop"
     rm -f "$mlws_stop"
