@@ -414,12 +414,14 @@ suspend_rtc_wake_cycle() {
     srwc_s="$2"
     srwc_log="$3"
     if command -v rtcwake >/dev/null 2>&1; then
+        log_info "Suspend command (bounded to $((srwc_s + 120)) s awake): rtcwake -d $srwc_rtc -m mem -s $srwc_s"
         printf 'rtcwake -d %s -m mem -s %s\n' "$srwc_rtc" "$srwc_s" >"$srwc_log"
         run_with_bounded_timeout "$((srwc_s + 120))" rtcwake -d "$srwc_rtc" -m mem -s "$srwc_s" >>"$srwc_log" 2>&1
         return
     fi
     srwc_alarm="/sys/class/rtc/$srwc_rtc/wakealarm"
     [ -w "$srwc_alarm" ] || return 2
+    log_info "Suspend commands (the last bounded to $((srwc_s + 120)) s awake): echo 0 > $srwc_alarm; echo +$srwc_s > $srwc_alarm; echo mem > /sys/power/state"
     printf 'wakealarm +%s on %s, mem to /sys/power/state\n' "$srwc_s" "$srwc_rtc" >"$srwc_log"
     { printf '0\n' >"$srwc_alarm"; } 2>>"$srwc_log" || return 1
     { printf '+%s\n' "$srwc_s" >"$srwc_alarm"; } 2>>"$srwc_log" || return 1
