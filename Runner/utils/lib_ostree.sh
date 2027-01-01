@@ -591,22 +591,29 @@ ostree_boot_entry_for() {
 # End one phase of a reset suite: record <step>_result and <step>_reason in
 # <state-dir> for the later phases, schedule the reboot the next phase needs
 # when <reboot> is 1, then publish the result. An empty <status> is FAIL when
-# a FAIL was recorded, else PASS. The caller restores first, so the reboot
+# a FAIL was recorded, else PASS; a FAIL found that way leads <message> with
+# the first recorded FAIL. The caller restores first, so the reboot
 # never interrupts a restoration. Does not return.
 ostree_phase_finish() {
     opf_status=$3
+    opf_reason=$4
     if [ -z "$opf_status" ]; then
         opf_status=PASS
-        [ "${TEST_RESULT_FAIL_COUNT:-0}" -gt 0 ] && opf_status=FAIL
-    fi
-    ostree_state_set "$1" "${2}_result" "$opf_status" 2>/dev/null
-    ostree_state_set "$1" "${2}_reason" "$4" 2>/dev/null
-    if [ "$5" = 1 ]; then
-        if ! ostree_schedule_reboot "$6" "$7"; then
-            test_result_finish FAIL "$4; and the reboot could not be scheduled (setsid and nohup are unavailable)"
+        if [ "${TEST_RESULT_FAIL_COUNT:-0}" -gt 0 ]; then
+            opf_status=FAIL
+            # A summary line does not say what failed: lead with the first
+            # recorded FAIL, which a later phase repeats from <step>_reason.
+            [ -n "${TEST_RESULT_FIRST_FAIL:-}" ] && opf_reason="$TEST_RESULT_FIRST_FAIL; $opf_reason"
         fi
     fi
-    test_result_finish "$opf_status" "$4"
+    ostree_state_set "$1" "${2}_result" "$opf_status" 2>/dev/null
+    ostree_state_set "$1" "${2}_reason" "$opf_reason" 2>/dev/null
+    if [ "$5" = 1 ]; then
+        if ! ostree_schedule_reboot "$6" "$7"; then
+            test_result_finish FAIL "$opf_reason; and the reboot could not be scheduled (setsid and nohup are unavailable)"
+        fi
+    fi
+    test_result_finish "$opf_status" "$opf_reason"
 }
 
 # ostree_undeploy_recorded <state-dir> <results-dir> <label> <csum-key> <timeout-s>
