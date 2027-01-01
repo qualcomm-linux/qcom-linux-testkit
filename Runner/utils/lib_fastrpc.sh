@@ -1519,3 +1519,63 @@ fastrpc_domain_endpoint_available() {
     [ -n "$label" ] || return 1
     [ -c "/dev/fastrpc-${label}" ] || [ -c "/dev/fastrpc-${label}-secure" ]
 }
+
+# fastrpc_client_processes
+# Print "pid comm" for every process that holds a FastRPC device node
+# (/dev/fastrpc-*) open (device_node_holders) or whose name ends in rpcd (the
+# adsprpcd and cdsprpcd listener daemons, which hold no node while their DSP
+# is down), sorted by PID. Prints nothing when there is none. Processes that
+# exit during the scan are skipped.
+fastrpc_client_processes() {
+    local node nodes="" proc comm
+    for node in /dev/fastrpc-*; do
+        [ -e "$node" ] && nodes="${nodes:+$nodes }$node"
+    done
+    {
+        if [ -n "$nodes" ]; then
+            # shellcheck disable=SC2086 # One device path per word.
+            device_node_holders $nodes 2>/dev/null | awk '
+                {
+                    rest = $0
+                    while (match(rest, /[0-9]+\([^)]*\)/)) {
+                        entry = substr(rest, RSTART, RLENGTH)
+                        rest = substr(rest, RSTART + RLENGTH)
+                        pid = entry
+                        sub(/\(.*/, "", pid)
+                        comm = substr(entry, length(pid) + 2)
+                        sub(/\)$/, "", comm)
+                        print pid " " comm
+                    }
+                }'
+        fi
+        for proc in /proc/[0-9]*; do
+            comm=$(cat "$proc/comm" 2>/dev/null) || continue
+            case "$comm" in
+                *rpcd) printf '%s %s\n' "${proc#/proc/}" "$comm" ;;
+            esac
+        done
+    } | sort -n -u
+}
+
+# fastrpc_client_report <before> <after> <what>
+# Print the FastRPC client lists that fastrpc_client_processes wrote before
+# and after a DSP restart or recovery (<what>), and name the clients that
+# kept their PID: those reconnected inside the same process instead of being
+# restarted. Evidence only, no verdict.
+fastrpc_client_report() {
+    local kept
+    [ -r "$1" ] && [ -r "$2" ] || return 0
+    log_file_with_label FASTRPC-CLIENTS-BEFORE "$1" 20
+    log_file_with_label FASTRPC-CLIENTS-AFTER "$2" 20
+    if [ ! -s "$1" ]; then
+        log_info "No FastRPC client process was running before $3"
+        return 0
+    fi
+    kept=$(awk 'NR == FNR { seen[$0] = 1; next }
+        ($0 in seen) { printf "%s%s", sep, $0; sep = ", " }' "$1" "$2")
+    if [ -n "$kept" ]; then
+        log_info "FastRPC clients with the same PID across $3 (reconnected in process): $kept"
+    else
+        log_info "No FastRPC client kept its PID across $3"
+    fi
+}

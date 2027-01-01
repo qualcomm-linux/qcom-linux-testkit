@@ -11353,8 +11353,31 @@ stop_remoteproc() {
     if [ "$(get_remoteproc_state "$path")" = running ]; then
         log_warn "stop_remoteproc: $path is still running: another user holds it," \
             "e.g. after a \"start\" was written to it while it was already running"
+        remoteproc_log_udev_state_writers
     fi
     return 1
+}
+
+# remoteproc_log_udev_state_writers
+# Print the udev rule lines that assign a remoteproc state, so a stop the
+# kernel ignores because a rule wrote "start" during the boot-time auto-boot
+# (an extra rproc power reference) shows its writer on the console.
+remoteproc_log_udev_state_writers() {
+    rlu_found=0
+    for rlu_dir in /etc/udev/rules.d /run/udev/rules.d /usr/lib/udev/rules.d /lib/udev/rules.d; do
+        for rlu_file in "$rlu_dir"/*.rules; do
+            [ -r "$rlu_file" ] || continue
+            rlu_lines=$(grep -n 'remoteproc' "$rlu_file" 2>/dev/null | grep 'ATTR{state}=' | cut -c 1-300)
+            [ -n "$rlu_lines" ] || continue
+            rlu_found=1
+            printf '%s\n' "$rlu_lines" | while IFS= read -r rlu_line; do
+                log_warn "remoteproc udev state writer: $rlu_file:$rlu_line"
+            done
+        done
+    done
+    if [ "$rlu_found" = 0 ]; then
+        log_info "remoteproc udev state writer: no udev rule assigns a remoteproc state"
+    fi
 }
  
 # Start remoteproc
@@ -11456,11 +11479,13 @@ remoteproc_policy() {
 # rproc_report_crash() and so runs the kernel crash handler and automatic
 # recovery. type is the enum rproc_crash_type value: 0 MMU fault, 1 watchdog
 # (default) or 2 fatal error. It does not raise a firmware interrupt.
+# The write is printed before it runs.
 # Returns 0 when written, 1 when the write failed and 2 when the control is
 # unavailable.
 remoteproc_inject_crash() {
     ric_dir=$(remoteproc_debugfs_path "$1") || return 2
     [ -e "$ric_dir/crash" ] || return 2
+    log_info "[DSP-INJECT] command=echo ${2:-1} > $ric_dir/crash"
     ( printf '%s\n' "${2:-1}" >"$ric_dir/crash" ) 2>/dev/null
 }
 
@@ -23841,4 +23866,783 @@ test_kernel_window_check() {
         return 1
     fi
     test_result_record PASS "No kernel faults of the tested drivers during $2"
+}
+
+# ---------- Remoteproc lifecycle helpers ----------
+# remoteproc_subsystem <dt-node>
+# Identify a DSP family, rejecting radio, mixed identities and thermal auxiliary roles.
+# Prints the family without instance digits, returns 1 for no DSP or 2 for ambiguity.
+remoteproc_subsystem() {
+    local compatible identity family parent parent_family
+    compatible=$(dt_property_text "$1" compatible) || return 1
+    identity=$(printf '%s\n' "$compatible" | awk -v node="$1" '
+        {
+            count_compatible = split(tolower($0), compatibles, /[[:space:]]+/)
+            for (entry = 1; entry <= count_compatible; entry++) {
+                auxiliary = 0
+                n = split(compatibles[entry], tokens, /[^[:alnum:]]+/)
+                for (i = 1; i <= n; i++) {
+                    if (tokens[i] ~ /^(modem|mdsp|mss|mpss|wcss|wcnss|wifi|wlan)$/) radio = 1
+                    if (tokens[i] ~ /^(cooling|thermal)$/) auxiliary = 1
+                }
+                # Interpret only processor tokens, not words in sibling fallbacks.
+                if (compatibles[entry] !~ /(^|[,-])[[:alpha:]]*dsp[0-9]*(-(pas|pil|rproc|remoteproc))?$/) continue
+                if (auxiliary) {
+                    print "[DSP-DT] Auxiliary compatible=" compatibles[entry] " DT=" node > "/dev/stderr"
+                    continue
+                }
+                for (i = 1; i <= n; i++) {
+                    if (tokens[i] ~ /^[[:alpha:]]*dsp[0-9]*$/) {
+                        family = tokens[i]
+                        sub(/[0-9]+$/, "", family)
+                        families[family] = 1
+                        if (compatibles[entry] ~ /-(pas|pil|rproc|remoteproc)$/) processors[family] = 1
+                    }
+                }
+            }
+        }
+        END {
+            for (family in families) { count++; result = family }
+            if (radio || !count) exit 1
+            if (count != 1) exit 2
+            print result "|" (result in processors)
+        }
+    ') || return $?
+    family=${identity%|*}
+    # Preserve processor-owned cooling controls. Thermal compatible roles above
+    # do not require #cooling-cells on the same node as their compatible property.
+    if [ "${identity#*|}" = 1 ] || [ -e "$1/reg" ] ||
+        [ -e "$1/memory-region" ] || [ -e "$1/firmware-name" ]; then
+        printf '%s\n' "$family"
+        return 0
+    fi
+    if [ -e "$1/#cooling-cells" ]; then
+        parent=${1%/*}
+        while [ -n "$parent" ] && [ "$parent" != / ]; do
+            if [ -r "$parent/compatible" ]; then
+                parent_family=$(remoteproc_subsystem "$parent")
+                if [ "$parent_family" = "$family" ]; then
+                    log_info "[DSP-DT] Auxiliary DT=$1 belongs to DSP=$family owner=$parent, no independent remoteproc required" >&2
+                    return 1
+                fi
+            fi
+            parent=${parent%/*}
+        done
+    fi
+    printf '%s\n' "$family"
+}
+
+# remoteproc_select_subsystem <family|dsp>
+# Restrict the existing runtime inventory to enabled DT DSPs and verify registration.
+remoteproc_select_subsystem() {
+    local subsystem="$1" root property node family status path name firmware state owner bound matched
+    : >"$TEST_RUN_DIR/remoteprocs.selected" || return 1
+    root=$(dt_runtime_root) || {
+        test_result_record SKIP "Automatic DSP selection requires readable runtime DT, use --processors for known runtime identities"
+        return 1
+    }
+    if ! find "$root" -type f -name compatible >"$TEST_RUN_DIR/remoteproc-dt-properties"; then
+        test_result_record FAIL "Cannot enumerate runtime DT=$root, no automatic restart allowed"
+        return 1
+    fi
+    : >"$TEST_RUN_DIR/remoteprocs.expected"
+    while IFS= read -r property; do
+        node=${property%/*}
+        dt_node_enabled "$node" || continue
+        family=$(remoteproc_subsystem "$node")
+        status=$?
+        if [ "$status" = 2 ]; then
+            if [ "$subsystem" = dsp ] || dt_property_text "$node" compatible | awk -v family="$subsystem" '
+                BEGIN { pattern = "(^|[,-])" family "[0-9]*(-(pas|pil|rproc|remoteproc))?([[:space:]]|$)" }
+                tolower($0) ~ pattern {found=1}
+                END {exit !found}
+            '; then
+                test_result_record FAIL "Ambiguous DSP compatible identities at DT=$node, no automatic restart allowed"
+            fi
+            continue
+        fi
+        [ "$status" = 0 ] || continue
+        if [ "$subsystem" = dsp ] || [ "$family" = "$subsystem" ]; then
+            printf '%s|%s\n' "$node" "$family" >>"$TEST_RUN_DIR/remoteprocs.expected"
+        fi
+    done <"$TEST_RUN_DIR/remoteproc-dt-properties"
+    : >"$TEST_RUN_DIR/remoteprocs.selected"
+    while IFS='|' read -r path name firmware state; do
+        [ -n "$path" ] || continue
+        owner=$(readlink -f "$path/device" 2>/dev/null)
+        node=$(readlink -f "$owner/of_node" 2>/dev/null)
+        [ -n "$node" ] || continue
+        matched=$(awk -F '|' -v node="$node" '$1 == node {print $2}' "$TEST_RUN_DIR/remoteprocs.expected")
+        [ -n "$matched" ] || continue
+        bound=$(readlink -f "$owner/driver" 2>/dev/null)
+        if [ ! -L "$owner/driver" ] || [ ! -d "$bound" ]; then
+            bound=""
+        fi
+        log_info "DSP selection family=$matched name=$name firmware=$firmware owner=$owner DT=$node driver=${bound:-unbound} state=$state"
+        if [ -z "$bound" ]; then
+            test_result_record FAIL "Enabled DSP=$matched DT=$node has no bound driver, repair image/driver probing"
+        fi
+        printf '%s|%s|%s|%s|%s\n' "$path" "$name" "$firmware" "$state" "$owner" \
+            >>"$TEST_RUN_DIR/remoteprocs.selected"
+    done <"$TEST_RUN_DIR/remoteprocs.raw"
+    while IFS='|' read -r node family; do
+        matched=0
+        while IFS='|' read -r path name firmware state owner; do
+            if [ "$(readlink -f "$owner/of_node" 2>/dev/null)" = "$node" ]; then
+                matched=1
+                break
+            fi
+        done <"$TEST_RUN_DIR/remoteprocs.selected"
+        if [ "$matched" = 0 ]; then
+            test_result_record FAIL "Enabled DSP=$family DT=$node has no registered remoteproc, check kernel driver and probe logs"
+        fi
+    done <"$TEST_RUN_DIR/remoteprocs.expected"
+    if [ ! -s "$TEST_RUN_DIR/remoteprocs.expected" ]; then
+        test_result_record SKIP "No enabled runtime DT DSP matches subsystem=$subsystem, inventory=$TEST_RUN_DIR/remoteprocs.raw"
+    fi
+    [ -s "$TEST_RUN_DIR/remoteprocs.selected" ]
+}
+
+# remoteproc_inventory
+# Reuse runtime enumeration, resolve stable device owners, and select by name/id.
+remoteproc_inventory() {
+    local path name firmware state owner token selected
+    : >"$TEST_RUN_DIR/remoteprocs.raw"
+    list_remoteproc_instances "$TEST_RUN_DIR/remoteprocs.raw" || true
+    : >"$TEST_RUN_DIR/remoteprocs.selected"
+    while IFS='|' read -r path name firmware state; do
+        [ -n "$path" ] || continue
+        owner=$(readlink -f "$path/device" 2>/dev/null)
+        selected=0
+        if [ "$TEST_RUN_PROCESSORS" = auto ]; then
+            selected=1
+        else
+            for token in $(printf '%s\n' "$TEST_RUN_PROCESSORS" | tr ',' ' '); do
+                if [ "$token" = "$name" ] || [ "$token" = "${owner##*/}" ]; then
+                    selected=1
+                fi
+            done
+        fi
+        if [ "$selected" = 1 ]; then
+            printf '%s|%s|%s|%s|%s\n' "$path" "$name" "$firmware" "$state" "$owner" \
+                >>"$TEST_RUN_DIR/remoteprocs.selected"
+        fi
+    done <"$TEST_RUN_DIR/remoteprocs.raw"
+    if [ "$TEST_RUN_PROCESSORS" != auto ]; then
+        for token in $(printf '%s\n' "$TEST_RUN_PROCESSORS" | tr ',' ' '); do
+            if ! awk -F '|' -v token="$token" '
+                $2 == token { found = 1 }
+                { owner = $5; sub(/^.*\//, "", owner); if (owner == token) found = 1 }
+                END { exit !found }
+            ' "$TEST_RUN_DIR/remoteprocs.selected"; then
+                test_result_record FAIL "Requested processor=$token was not registered, artifact=$TEST_RUN_DIR/remoteprocs.raw"
+            fi
+        done
+    fi
+    [ -s "$TEST_RUN_DIR/remoteprocs.selected" ]
+}
+
+
+# remoteproc_channels <remoteproc-path>
+# Print "<channel>|<bound-driver>" for every RPMsg device below the remote
+# processor's device, sorted with multiplicity kept, so a stop/start or
+# crash recovery can be checked for channels that came back without their
+# client driver. This walks /sys/bus/rpmsg/devices instead of reusing
+# remoteproc_ipc_edge_channels: that helper lists only the first GLINK or
+# SMD edge as "<edge> <channel>", without the driver binding the
+# restoration compares and without virtio-rpmsg channels, and its output
+# format is what Modem_Remoteproc_Boot_Validation reads.
+remoteproc_channels() (
+    owner=$(readlink -f "$1/device") || exit 1
+    for channel in /sys/bus/rpmsg/devices/*; do
+        [ -e "$channel" ] || continue
+        resolved=$(readlink -f "$channel") || continue
+        case "$resolved" in
+            "$owner"/*)
+                ;;
+            *)
+                continue
+                ;;
+        esac
+        name=$(cat "$channel/name" 2>/dev/null)
+        if [ -z "$name" ]; then
+            name=${channel##*/}
+            name=$(printf '%s\n' "$name" | sed 's/^virtio[0-9][0-9]*\.//')
+        fi
+        driver=$(readlink -f "$channel/driver" 2>/dev/null)
+        printf '%s|%s\n' "$name" "${driver##*/}"
+    done | sort
+)
+
+# remoteproc_children <remoteproc-path> <identity-file>
+# Print sorted descendant bindings/registered device endpoints and retain log identities.
+# Resolve ownership before walking sysfs, ignore volatile virtio numbering only.
+# Return 1 on inventory/storage errors, no state changes or kernel reads occur.
+remoteproc_children() (
+    owner=$(readlink -f "$1/device") || exit 1
+    [ -d "$owner" ] || exit 1
+    properties="$TEST_RUN_DIR/${1##*/}-child-properties"
+    records="$TEST_RUN_DIR/${1##*/}-child-records"
+    printf '%s' '' >"$2" || exit 1
+    printf '%s' '' >"$records" || exit 1
+    printf '%s\n' "${owner##*/}" >>"$2" || exit 1
+    find "$owner" -type f -name uevent >"$properties" || exit 1
+    while IFS= read -r property; do
+        device=${property%/*}
+        [ "$device" != "$owner" ] || continue
+        [ -L "$device/subsystem" ] || continue
+        printf '%s\n' "${device##*/}" >>"$2" || exit 1
+        driver=""
+        if [ -L "$device/driver" ]; then
+            driver=$(readlink -f "$device/driver") || exit 1
+            [ -d "$driver" ] || exit 1
+            driver=${driver##*/}
+        fi
+        exposed=0
+        if [ -r "$device/dev" ]; then
+            exposed=1
+        fi
+        [ -n "$driver" ] || [ "$exposed" = 1 ] || continue
+        relative=${device#"$owner"/}
+        printf '%s|%s|%s\n' "$relative" "$driver" "$exposed" >>"$records" || exit 1
+    done <"$properties"
+    # Preserve duplicate endpoints after normalizing the regenerated transport ID.
+    awk -F "|" '
+        {
+            count = split($1, parts, "/")
+            relative = ""
+            for (part = 1; part <= count; part++) {
+                sub(/^virtio[0-9]+[.]/, "virtio.", parts[part])
+                sub(/^virtio[0-9]+$/, "virtio", parts[part])
+                relative = relative (part == 1 ? "" : "/") parts[part]
+            }
+            print relative "|" $2 "|" $3
+        }
+    ' "$records" >"$properties" || exit 1
+    sort "$properties"
+)
+
+# remoteproc_wait_restored <path> <channel-baseline> <child-baseline> <label> <observe> [wait-running] [stable-seconds]
+# Reuse both inventories within one deadline, retaining observed child identities.
+# observe=1 checks through the full timeout to cover asynchronous probing.
+# Cleanup uses observe=0 to return immediately when owned state is restored.
+# wait-running=1 permits crash/offline transitions within the same deadline.
+# Crash callers must separately verify one captured recovery sequence, including repeats.
+# Default callers still fail immediately when running state is lost.
+# stable-seconds defaults to 0 for existing consumers, changes reset the interval.
+# Empty baselines collect a stable inventory, first observed channels/children remain required.
+# Return 1 on lost state, missing endpoints or evidence errors, no mutations occur.
+remoteproc_wait_restored() {
+    local path="$1" channels="$2" children="$3" label="$4" observe="$5"
+    local wait_running="${6:-0}" stable_seconds="${7:-0}" collecting=0 seeded=0
+    local start elapsed state previous="" ready identities sample inventory changed
+    local stable_since=-1 stable_elapsed=0
+    local last_channels="$TEST_RUN_DIR/$label.channels-previous"
+    local last_children="$TEST_RUN_DIR/$label.children-previous"
+    identities="$TEST_RUN_DIR/$label.child-identities"
+    sample="$TEST_RUN_DIR/$label.child-identities-current"
+    printf '%s' '' >"$identities" || return 1
+    printf '%s' '' >"$TEST_RUN_DIR/$label.recovery.log" || return 1
+    if [ "$stable_seconds" != 0 ] &&
+        ! is_decimal_in_range "$stable_seconds" 1 "$TEST_RUN_TIMEOUT"; then
+        return 1
+    fi
+    if [ -z "$channels" ] && [ -z "$children" ]; then
+        collecting=1
+        channels="$TEST_RUN_DIR/$label.channels-first"
+        children="$TEST_RUN_DIR/$label.children-first"
+    fi
+    start=$(get_monotonic_seconds)
+    log_info "[DSP-CHILD] instance=${path##*/} recovery_deadline=${TEST_RUN_TIMEOUT}s observe=$observe stable_required=${stable_seconds}s"
+    while :; do
+        state=$(get_remoteproc_state "$path")
+        inventory=0
+        if remoteproc_channels "$path" >"$TEST_RUN_DIR/$label.channels-after" &&
+            remoteproc_children "$path" "$sample" >"$TEST_RUN_DIR/$label.children-after"; then
+            cat "$sample" >>"$identities" || return 1
+            inventory=1
+        fi
+        if [ "$collecting" = 1 ] && [ "$seeded" = 0 ] &&
+            [ "$inventory" = 1 ] && [ "$state" = running ]; then
+            if ! {
+                cat "$TEST_RUN_DIR/$label.channels-after" >"$channels" &&
+                    cat "$TEST_RUN_DIR/$label.children-after" >"$children"
+            }; then
+                return 1
+            fi
+            seeded=1
+        fi
+        ready=0
+        if [ "$inventory" = 1 ] && [ "$state" = running ] &&
+            {
+                if [ "$collecting" = 1 ]; then
+                    awk '
+                        FILENAME == ARGV[1] { required[$0]++; next }
+                        { current[$0]++ }
+                        END {
+                            for (key in required) if (current[key] < required[key]) exit 1
+                            exit 0
+                        }
+                    ' "$channels" "$TEST_RUN_DIR/$label.channels-after"
+                else
+                    text_files_identical "$channels" "$TEST_RUN_DIR/$label.channels-after"
+                fi
+            } &&
+            awk -F "|" '
+                FILENAME == ARGV[1] {
+                    if ($2 != "") bindings[$1 "|" $2]++
+                    if ($3 == 1) endpoints[$1]++
+                    next
+                }
+                {
+                    if ($2 != "") restored_bindings[$1 "|" $2]++
+                    if ($3 == 1) restored_endpoints[$1]++
+                }
+                END {
+                    for (key in bindings) if (restored_bindings[key] < bindings[key]) exit 1
+                    for (key in endpoints) if (restored_endpoints[key] < endpoints[key]) exit 1
+                    exit 0
+                }
+            ' "$children" "$TEST_RUN_DIR/$label.children-after"; then
+            ready=1
+        fi
+        elapsed=$(($(get_monotonic_seconds) - start))
+        changed=1
+        if [ "$inventory" = 1 ]; then
+            if text_files_identical "$last_channels" "$TEST_RUN_DIR/$label.channels-after" &&
+                text_files_identical "$last_children" "$TEST_RUN_DIR/$label.children-after"; then
+                changed=0
+            else
+                cat "$TEST_RUN_DIR/$label.channels-after" >"$last_channels" || return 1
+                cat "$TEST_RUN_DIR/$label.children-after" >"$last_children" || return 1
+            fi
+        fi
+        if [ "$ready" != 1 ]; then
+            stable_since=-1
+            stable_elapsed=0
+        else
+            if [ "$stable_since" -lt 0 ] || [ "$changed" = 1 ]; then
+                stable_since="$elapsed"
+            fi
+            stable_elapsed=$((elapsed - stable_since))
+        fi
+        if [ "$state|$ready|$inventory" != "$previous" ] || [ "$changed" = 1 ]; then
+            printf 'elapsed=%s state=%s inventory_available=%s endpoints_restored=%s inventory_changed=%s stable_elapsed=%s\n' \
+                "$elapsed" "$state" "$inventory" "$ready" "$changed" "$stable_elapsed" \
+                >>"$TEST_RUN_DIR/$label.recovery.log" || return 1
+            previous="$state|$ready|$inventory"
+        fi
+        if [ "$state" != running ] && {
+            [ "$wait_running" != 1 ] ||
+            {
+                [ "$state" != crashed ] && [ "$state" != offline ]
+            }
+        }; then
+            log_warn "[DSP-CHILD] instance=${path##*/} lost running state=$state during recovery"
+            log_file_with_label DSP-CHILD "$TEST_RUN_DIR/$label.recovery.log" 10
+            return 1
+        fi
+        if [ "$observe" = 0 ] && [ "$ready" = 1 ] &&
+            [ "$stable_elapsed" -ge "$stable_seconds" ]; then
+            break
+        fi
+        [ "$elapsed" -lt "$TEST_RUN_TIMEOUT" ] || break
+        sleep 1
+    done
+    printf 'final_elapsed=%s state=%s endpoints_restored=%s stable_elapsed=%s stable_required=%s\n' \
+        "$elapsed" "$state" "$ready" "$stable_elapsed" "$stable_seconds" \
+        >>"$TEST_RUN_DIR/$label.recovery.log" || return 1
+    log_file_with_label DSP-CHILD "$TEST_RUN_DIR/$label.recovery.log" 10
+    if [ "$ready" != 1 ] && [ "$inventory" = 1 ] &&
+        remoteproc_restore_missing "$channels" "$TEST_RUN_DIR/$label.channels-after" \
+            "$children" "$TEST_RUN_DIR/$label.children-after" >"$TEST_RUN_DIR/$label.missing"; then
+        log_file_with_label DSP-MISSING "$TEST_RUN_DIR/$label.missing" 40
+    fi
+    [ "$ready" = 1 ] && [ "$stable_elapsed" -ge "$stable_seconds" ]
+}
+
+# remoteproc_restore_missing <channel-baseline> <channels-now> <child-baseline> <children-now>
+# Print what keeps remoteproc_wait_restored from passing: each baseline entry
+# still missing, as "missing channel <name>|<driver>", "missing binding
+# <device>|<driver>" or "missing endpoint <device>", with "(want N, have M)"
+# when only some duplicates came back, and each current channel absent from
+# the baseline, or present more often, as "extra channel <name>|<driver>" (an
+# exact baseline fails on it). The files use the remoteproc_channels and remoteproc_children formats,
+# and the four paths must differ (awk tells them apart by name).
+# Reads only; returns 1 when a file is unreadable.
+remoteproc_restore_missing() {
+    [ -r "$1" ] && [ -r "$2" ] && [ -r "$3" ] && [ -r "$4" ] || return 1
+    awk -F "|" '
+        FILENAME == ARGV[1] { want["channel " $0]++; next }
+        FILENAME == ARGV[2] { have["channel " $0]++; next }
+        FILENAME == ARGV[3] {
+            if ($2 != "") want["binding " $1 "|" $2]++
+            if ($3 == 1) want["endpoint " $1]++
+            next
+        }
+        {
+            if ($2 != "") have["binding " $1 "|" $2]++
+            if ($3 == 1) have["endpoint " $1]++
+        }
+        END {
+            for (key in want) {
+                if (have[key] >= want[key]) continue
+                if (have[key] > 0) printf "missing %s (want %d, have %d)\n", key, want[key], have[key]
+                else print "missing " key
+            }
+            for (key in have) {
+                if (key !~ /^channel / || have[key] <= want[key]) continue
+                if (want[key] > 0) printf "extra %s (want %d, have %d)\n", key, want[key], have[key]
+                else print "extra " key
+            }
+        }
+    ' "$1" "$2" "$3" "$4" | sort
+}
+
+# remoteproc_wait_quiescent <path> <label> <stable-seconds>
+# Require offline state and no owned RPMsg channels continuously within the timeout.
+# Static descendant drivers can remain bound, no processor or client is reset here.
+remoteproc_wait_quiescent() {
+    local path="$1" label="$2" stable_seconds="$3"
+    local start elapsed state inventory quiet previous="" stable_since=-1 stable_elapsed=0
+    local log="$TEST_RUN_DIR/$label.quiescence.log"
+    local channels="$TEST_RUN_DIR/$label.channels-offline"
+    printf '%s' '' >"$log" || return 1
+    if [ "$stable_seconds" != 0 ] &&
+        ! is_decimal_in_range "$stable_seconds" 1 "$TEST_RUN_TIMEOUT"; then
+        return 1
+    fi
+    start=$(get_monotonic_seconds)
+    while :; do
+        state=$(get_remoteproc_state "$path")
+        inventory=0
+        if remoteproc_channels "$path" >"$channels"; then
+            inventory=1
+        fi
+        elapsed=$(($(get_monotonic_seconds) - start))
+        quiet=0
+        if [ "$state" = offline ] && [ "$inventory" = 1 ] && [ ! -s "$channels" ]; then
+            quiet=1
+            if [ "$stable_since" -lt 0 ]; then
+                stable_since="$elapsed"
+            fi
+            stable_elapsed=$((elapsed - stable_since))
+        else
+            stable_since=-1
+            stable_elapsed=0
+        fi
+        if [ "$state|$inventory|$quiet" != "$previous" ]; then
+            printf 'elapsed=%s state=%s inventory_available=%s channels_removed=%s stable_elapsed=%s\n' \
+                "$elapsed" "$state" "$inventory" "$quiet" "$stable_elapsed" >>"$log" || return 1
+            previous="$state|$inventory|$quiet"
+        fi
+        if [ "$state" != offline ]; then
+            log_warn "[DSP-STOP] instance=${path##*/} lost offline state=$state before start"
+            log_file_with_label DSP-STOP "$log" 10
+            return 1
+        fi
+        if [ "$quiet" = 1 ] && [ "$stable_elapsed" -ge "$stable_seconds" ]; then
+            break
+        fi
+        [ "$elapsed" -lt "$TEST_RUN_TIMEOUT" ] || break
+        sleep 1
+    done
+    printf 'final_elapsed=%s state=%s channels_removed=%s stable_elapsed=%s stable_required=%s\n' \
+        "$elapsed" "$state" "$quiet" "$stable_elapsed" "$stable_seconds" >>"$log" || return 1
+    log_file_with_label DSP-STOP "$log" 10
+    [ "$quiet" = 1 ] && [ "$stable_elapsed" -ge "$stable_seconds" ]
+}
+
+# remoteproc_check_crash_events <path> <name> <kernel-delta> <evidence> <unexpected> [owner]
+# Require one selected synthetic watchdog report, handling, recovery and completed boot.
+# Retain duplicate or other remoteproc crash, watchdog and error lines, and
+# system-wide panics, hard lockups, RCU stalls and SErrors, never whitelist a
+# DSP. Driver fault blocks (BUG, WARNING, Oops) are left to the caller's
+# attributed check, test_kernel_window_check with remoteproc_fault_modules.
+# Only the lines the recovery worker logs itself are ordered: "handling
+# crash", then "recovering", then "is now up". rproc_report_crash() queues
+# that worker before it logs "crash detected", on another CPU, so the report
+# can land before, between or after the worker's first lines; it must appear
+# exactly once before "is now up".
+# <evidence> gets the sequence lines tagged "sequence:<step>:", then the
+# observed order, the counts and "reason: <first problem>" (or "reason:
+# none"). <unexpected> gets each retained line tagged "unexpected:<rule>:".
+# Both are printed with kernel_scan_report before returning.
+# Return 1 on missing sequence, unexpected faults or unreadable evidence, no kernel reads.
+remoteproc_check_crash_events() {
+    local owner="${6:-}" status=0
+    if [ -z "$owner" ]; then
+        owner=$(readlink -f "$1/device") || return 1
+    fi
+    owner=${owner##*/}
+    [ -n "$owner" ] && [ -r "$3" ] || return 1
+    printf '%s' '' >"$4" || return 1
+    printf '%s' '' >"$5" || return 1
+    printf '%s' '' >"$4.sequence" || return 1
+    awk -v instance="${1##*/}" -v name="$2" -v owner="$owner" \
+        -v evidence="$4" -v unexpected="$5" -v sequence="$4.sequence" '
+        function step(kind) {
+            order = order order_sep kind
+            order_sep = ","
+            print "sequence:" kind ": " $0 >> sequence
+            print "sequence:" kind ": " $0 >> evidence
+        }
+        function order_fail(text) {
+            if (order_reason == "") order_reason = text
+            sequence_error = 1
+        }
+        {
+            line = $0
+            sub(/^(\[[^]]*\][[:space:]]*)+/, "", line)
+            prefix = "remoteproc " instance ": "
+            expected = 0
+            if (index(line, prefix) == 1) {
+                message = substr(line, length(prefix) + 1)
+                if (message == "crash detected in " name ": type watchdog") {
+                    reports++
+                    step("report")
+                    expected = 1
+                } else if (message ~ /^handling crash #[0-9]+ in /) {
+                    remainder = message
+                    sub(/^handling crash #[0-9]+ in /, "", remainder)
+                    if (remainder == name) {
+                        handled++
+                        step("handling")
+                        expected = 1
+                    }
+                } else if (message == "recovering " name) {
+                    recoveries++
+                    step("recovering")
+                    if (handled != 1) order_fail("\"recovering " name "\" logged with handled=" handled + 0 ", expected after one \"handling crash\" line")
+                    expected = 1
+                } else if (message == "remote processor " name " is now up") {
+                    boots++
+                    step("boot")
+                    if (recoveries != 1) order_fail("\"is now up\" logged with recoveries=" recoveries + 0 ", expected after one \"recovering\" line")
+                    else if (reports != 1) order_fail("\"is now up\" logged with reports=" reports + 0 ", expected after one \"crash detected\" report")
+                    expected = 1
+                }
+            }
+            if (expected) next
+            text = tolower(line)
+            split(line, fields, /[[:space:]]+/)
+            selected_owner = index(fields[2], owner ":") == 1
+            shutdown_error = text ~ /failed to shutdown.*-[1-9][0-9]*([^0-9]|$)/
+            stop_error = text ~ /can.t (stop rproc|start rproc|reset resource table).*-[1-9][0-9]*([^0-9]|$)/
+            rule = ""
+            if (text ~ /crash detected|handling crash|recovering |watchdog (bite|received|interrupt|without)|fatal error/) rule = "crash-report"
+            else if (text ~ /kernel panic|hard lockup|rcu:.*detected.*stalls|external abort|serror/) rule = "system-fault"
+            else if (text ~ /^remoteproc / && (text ~ /fail|error|timed out|timeout/ || stop_error)) rule = "remoteproc-error"
+            else if (selected_owner && shutdown_error) rule = "owner-shutdown-error"
+            if (rule != "") {
+                print "unexpected:" rule ": " $0 >> unexpected
+                if (!faults) first_fault = "unexpected:" rule ": " $0
+                faults++
+            }
+        }
+        END {
+            if (reports != 1) reason = "reports=" reports + 0 ", expected one \"crash detected in " name ": type watchdog\""
+            else if (handled != 1) reason = "handled=" handled + 0 ", expected one \"handling crash\" line"
+            else if (recoveries != 1) reason = "recoveries=" recoveries + 0 ", expected one \"recovering " name "\""
+            else if (boots != 1) reason = "boots=" boots + 0 ", expected one \"remote processor " name " is now up\""
+            else if (sequence_error) reason = order_reason
+            else if (faults) reason = "first " substr(first_fault, 1, 200)
+            else reason = "none"
+            print "order: " (order == "" ? "none" : order) " (recovery worker: handling, recovering, boot; the report may land anywhere before boot)" >> evidence
+            printf "reports=%d handled=%d recoveries=%d boots=%d sequence_error=%d unexpected_faults=%d\n", reports, handled, recoveries, boots, sequence_error, faults >> evidence
+            print "reason: " reason >> evidence
+            exit !(reason == "none")
+        }
+    ' "$3" || status=1
+    kernel_scan_report "crash-${1##*/}" "$3" "$5" "$4.sequence" \
+        "crash-report=another crash, handling, recovering, watchdog or fatal error line; system-fault=kernel panic, hard lockup, RCU stall, external abort or SError; remoteproc-error=remoteproc line with fail, error, timeout or a failed stop/start/resource-table reset; owner-shutdown-error=failed shutdown of the selected owner ${owner}" \
+        "sequence=the one expected report, handling, recovering and boot line of remoteproc ${1##*/} (${2})"
+    grep -v '^sequence:' "$4" >"$4.summary" 2>/dev/null || true
+    log_file_with_label_escaped DSP-CRASH "$4.summary" 10
+    return "$status"
+}
+
+# remoteproc_crash_reason <evidence>
+# Print the "reason:" line remoteproc_check_crash_events wrote to <evidence>,
+# with "<LAVA_" escaped as log_file_with_label_escaped does, for a FAIL message.
+remoteproc_crash_reason() {
+    sed -n 's/^reason: //p' "$1" 2>/dev/null | head -n 1 | sed 's/<LAVA_/< LAVA_/g'
+}
+
+# remoteproc_child_faults <captured-delta> <identities> <diagnostics>
+# Print terminal child probe/PCM failures attributed to observed device identities.
+# Retain timeout/deferred-probe candidates as diagnostics, no fresh kernel read.
+# Each line is prefixed with the rule that took it: "terminal:<rule>: " on
+# stdout, "diagnostic:<rule>: " in <diagnostics>.
+# Return 1 on evidence errors, otherwise 0 even when printed faults are present.
+remoteproc_child_faults() {
+    [ -r "$1" ] && [ -s "$2" ] || return 1
+    printf '%s' '' >"$3" || return 1
+    awk -v diagnostics="$3" '
+        FILENAME == ARGV[1] {
+            if ($0 != "") identities[$0] = 1
+            next
+        }
+        {
+            scoped = 0
+            for (identity in identities) {
+                rest = $0
+                while ((position = index(rest, identity)) > 0) {
+                    left = position == 1 ? "" : substr(rest, position - 1, 1)
+                    right = substr(rest, position + length(identity), 1)
+                    if (left !~ /[[:alnum:]_.-]/ && right !~ /[[:alnum:]_.-]/) scoped = 1
+                    rest = substr(rest, position + length(identity))
+                }
+            }
+            if (!scoped) next
+            text = tolower($0)
+            rule = ""
+            if (text ~ /asoc error[[:space:]]*\(-[1-9][0-9]*\)/) rule = "asoc-error"
+            else if (text ~ /buffer allocation failed rc[[:space:]]*=[[:space:]]*-[1-9][0-9]*/) rule = "buffer-allocation"
+            else if (text ~ /can.t create pcm.*-[1-9][0-9]*/) rule = "pcm-create"
+            else if (text ~ /probe.*failed.*-[1-9][0-9]*/) rule = "probe-failed"
+            else if (text ~ /failed to register.*-[1-9][0-9]*/) rule = "register-failed"
+            deferred = text ~ /probe.*failed( with)?[[:space:]:=]+(error[[:space:]:=]+)?-517([^[:digit:]]|$)/
+            if (rule != "" && !deferred) print "terminal:" rule ": " $0
+            else if (deferred) print "diagnostic:deferred-probe: " $0 > diagnostics
+            else if (text ~ /cmd timeout|command timed out/) print "diagnostic:command-timeout: " $0 > diagnostics
+            else if (text ~ /probe.*failed/) print "diagnostic:probe-failed-no-errno: " $0 > diagnostics
+        }
+    ' "$2" "$1"
+}
+
+# remoteproc_child_fault_scan <kernel-log> <identities> <out-prefix> <label>
+# Judge the child drivers of a restarted or recovered DSP: run
+# remoteproc_child_faults over <kernel-log> scoped to the device identities
+# in <identities>, write <out-prefix>.child-errors.log (terminal failures,
+# counted) and <out-prefix>.child-diagnostics.log (deferred probes, command
+# timeouts and probe failures without an errno, benign), and print both with
+# kernel_scan_report. Returns 0 for no terminal failure, 1 when there is one
+# (kernel_scan_first prints it), 2 when the evidence cannot be read.
+remoteproc_child_fault_scan() {
+    local identities=0
+    remoteproc_child_faults "$1" "$2" "$3.child-diagnostics.log" >"$3.child-errors.log" || return 2
+    identities=$(awk 'NF { n++ } END { print n + 0 }' "$2" 2>/dev/null)
+    kernel_scan_report "$4 child drivers" "$1" "$3.child-errors.log" "$3.child-diagnostics.log" \
+        "terminal=asoc-error, buffer-allocation, pcm-create, probe-failed or register-failed line with a negative errno (not -517) naming one of the ${identities:-0} device identities in $2" \
+        "diagnostic=deferred-probe (-517), command-timeout or probe-failed-no-errno line naming one of those identities"
+    [ -s "$3.child-errors.log" ] && return 1
+    return 0
+}
+
+# remoteproc_restore
+# Restore only processors whose state this test stopped, from remoteprocs.changed.
+# shellcheck disable=SC2016
+remoteproc_restore() {
+    local path name firmware state owner failed=0 baseline children
+    while IFS='|' read -r path name firmware state owner; do
+        [ -n "$path" ] || continue
+        if [ "$(cat "$path/state" 2>/dev/null)" != "$state" ]; then
+            if [ "$state" = running ]; then
+                if ! test_run_command "restore-${path##*/}" sh -c \
+                    '
+                        . "$1"
+                        remoteproc_restore_running "$2" "$3" 1
+                    ' sh "$TOOLS/functestlib.sh" "$path" "$TEST_RUN_TIMEOUT"; then
+                    failed=1
+                fi
+            else
+                failed=1
+            fi
+        fi
+        [ "$(cat "$path/state" 2>/dev/null)" = "$state" ] || failed=1
+        baseline="$TEST_RUN_DIR/${path##*/}-initial-channels"
+        children="$TEST_RUN_DIR/${path##*/}-initial-children"
+        remoteproc_wait_restored "$path" "$baseline" "$children" \
+            "${path##*/}-restored" 0 || failed=1
+    done <"$TEST_RUN_DIR/remoteprocs.changed"
+    [ "$failed" -eq 0 ]
+}
+
+# remoteproc_restore_after_crash
+# Wait passively for the automatic recovery of each processor in
+# remoteprocs.changed, then verify its state, identity, firmware and the
+# recovery/coredump policies recorded in <instance>-initial-controls. Never
+# writes recover, start or stop, because a crashed or offline state can
+# follow a partly completed kernel teardown. Returns 1 when any processor is
+# not fully restored.
+remoteproc_restore_after_crash() {
+    local path name firmware state owner failed=0 baseline children policy dump current
+    while IFS='|' read -r path name firmware state owner; do
+        [ -n "$path" ] || continue
+        IFS='|' read -r policy dump \
+            <"$TEST_RUN_DIR/${path##*/}-initial-controls" || return 1
+        if [ "$(readlink -f "$path/device")" != "$owner" ] ||
+            [ "$(cat "$path/name")" != "$name" ] ||
+            [ "$(cat "$path/firmware")" != "$firmware" ]; then
+            failed=1
+            continue
+        fi
+        current=$(get_remoteproc_state "$path")
+        if [ "$current" != running ]; then
+            # Late restoration must not erase a failed functional window.
+            failed=1
+        fi
+        baseline="$TEST_RUN_DIR/${path##*/}-initial-channels"
+        children="$TEST_RUN_DIR/${path##*/}-initial-children"
+        # A crashed/offline state can reflect partly completed kernel teardown.
+        # Only wait for automatic restoration, no second recovery or start write.
+        if ! remoteproc_wait_restored "$path" "$baseline" "$children" \
+            "${path##*/}-restored" 0 1; then
+            current=$(get_remoteproc_state "$path")
+            log_error "[DSP-CLEANUP] Processor=$name automatic restoration incomplete, state=$current, reset/recovery must be handled outside this test"
+            failed=1
+        fi
+        if [ "$(get_remoteproc_state "$path")" != "$state" ] ||
+            [ "$(readlink -f "$path/device")" != "$owner" ] ||
+            [ "$(cat "$path/name")" != "$name" ] ||
+            [ "$(cat "$path/firmware")" != "$firmware" ] ||
+            [ "$(remoteproc_policy "$path" recovery)" != "$policy" ] ||
+            [ "$(remoteproc_policy "$path" coredump)" != "$dump" ]; then
+            failed=1
+        fi
+    done <"$TEST_RUN_DIR/remoteprocs.changed"
+    [ "$failed" -eq 0 ]
+}
+
+# remoteproc_fault_modules
+# Print the extended regex attributing kernel fault blocks to the remoteproc
+# core, the Qualcomm PAS/Q6V5 drivers and the transports and services that a
+# DSP restart tears down and rebuilds.
+remoteproc_fault_modules() {
+    printf '%s\n' 'remoteproc|rproc|q6v5|qcom.*pas|sysmon|glink|rpmsg|qcom_smd|smem|qrtr|qmi|pdr|apr|gpr|fastrpc|pmic_glink'
+}
+
+# remoteproc_crash_lines <instance> <owner>
+# Print the extended regex matching a crash or fatal-error report of the one
+# selected processor, so a sibling's crash in the same window is not blamed.
+remoteproc_crash_lines() {
+    printf 'remoteproc %s: crash detected|%s: (fatal error|watchdog (bite|received))\n' "$1" "${2##*/}"
+}
+
+# remoteproc_resolve_selection
+# Build remoteprocs.selected from TEST_RUN_PROCESSORS or, for auto, from
+# TEST_RUN_SUBSYSTEM, and FAIL ambiguous explicit tokens. Returns 1 after
+# recording FAIL or SKIP, so the caller finishes without changing state.
+remoteproc_resolve_selection() {
+    local token matches
+    remoteproc_inventory || true
+    if [ "$TEST_RUN_PROCESSORS" = auto ]; then
+        test_require_commands find || return 1
+        if ! remoteproc_select_subsystem "$TEST_RUN_SUBSYSTEM" &&
+            [ "$TEST_RESULT_FAIL_COUNT" -eq 0 ] && [ "$TEST_RESULT_SKIP_COUNT" -eq 0 ]; then
+            test_result_record FAIL "Automatic DSP selection could not complete, inspect artifacts=$TEST_RUN_DIR"
+        fi
+    else
+        for token in $(printf '%s\n' "$TEST_RUN_PROCESSORS" | tr ',' ' '); do
+            matches=$(awk -F '|' -v token="$token" '
+                { owner = $5; sub(/^.*\//, "", owner); if ($2 == token || owner == token) count++ }
+                END { print count + 0 }
+            ' "$TEST_RUN_DIR/remoteprocs.selected")
+            if [ "$matches" -gt 1 ]; then
+                test_result_record FAIL "Processor selection=$token is ambiguous, use a unique runtime owner ID or --subsystem"
+            fi
+        done
+    fi
+    [ "$TEST_RESULT_FAIL_COUNT" -eq 0 ] && [ -s "$TEST_RUN_DIR/remoteprocs.selected" ]
 }
