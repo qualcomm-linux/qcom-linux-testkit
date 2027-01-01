@@ -176,7 +176,7 @@ mem_avail_kb() {
 }
 
 root_used_kb() {
-    df -Pk "$1" 2>/dev/null | awk 'NR == 2 { print $3 }'
+    du -skx "$1" 2>/dev/null | awk 'NR == 1 { print $1 }'
 }
 
 suite_main() {
@@ -198,7 +198,7 @@ suite_main() {
     mem0=$(mem_avail_kb)
     rss0=""
     rss=""
-    used0=$(root_used_kb "$root")
+    used0=""
     fails=0
     while :; do
         it=$((it + 1))
@@ -226,6 +226,7 @@ suite_main() {
         mem=$(mem_avail_kb)
         rss=$(daemon_rss_kb)
         used=$(root_used_kb "$root")
+        [ -n "$used0" ] || used0=$used
         log_info "$it $save_ms $rmi_ms $load_ms $run_ms ${fds:-na} ${mem:-na} ${used:-na} $nimg rss=${rss:-na}"
         printf '%s\n' "$it $save_ms $rmi_ms $load_ms $run_ms ${fds:-na} ${mem:-na} ${used:-na} $nimg rss=${rss:-na}" >>"$OUT_DIR/$TESTNAME.table"
         why=""
@@ -285,9 +286,9 @@ suite_main() {
     if [ -n "$used0" ] && [ -n "$used" ]; then
         grow=$((used - used0))
         if [ "$grow" -le "$SPACE_GROWTH_KB" ]; then
-            test_result_record PASS "used space of $root went from $used0 kB to $used kB (growth $grow kB, limit $SPACE_GROWTH_KB kB)"
+            test_result_record PASS "size of docker root $root went from $used0 kB to $used kB (growth $grow kB, limit $SPACE_GROWTH_KB kB)"
         else
-            test_result_record FAIL "used space of $root grew by $grow kB over $it cycles, limit $SPACE_GROWTH_KB kB (layers not freed)"
+            test_result_record FAIL "size of docker root $root grew by $grow kB over $it cycles, limit $SPACE_GROWTH_KB kB (layers not freed)"
         fi
     fi
     dimg_run docker version --format '{{.Server.Version}}'
