@@ -183,29 +183,51 @@ kgsl_run_client() {
         test_result_finish SKIP "$KGSL_SKIPALL"
     fi
     if [ "$krc_rc" -ne 0 ]; then
-        test_result_record FAIL "KGSL client exited with status=$krc_rc after $KGSL_N_CASE cases (124 means the ${krc_timeout}s timeout), see $krc_out/client.err"
+        krc_err=$(grep . "$krc_out/client.err" 2>/dev/null | head -n 1 | sed 's/<LAVA_/< LAVA_/g')
+        test_result_record FAIL "KGSL client exited with status=$krc_rc after $KGSL_N_CASE cases (124 means the ${krc_timeout}s timeout), first stderr line: '${krc_err:-none}'"
     fi
     if [ "$KGSL_N_CASE" -eq 0 ]; then
-        test_result_finish FAIL "KGSL client reported no case results, output=$krc_out/client.out"
+        krc_last=$(grep . "$krc_out/client.out" 2>/dev/null | tail -n 1 | sed 's/<LAVA_/< LAVA_/g')
+        test_result_finish FAIL "KGSL client reported no case results (exit status=$krc_rc), last output line: '${krc_last:-no output}'"
     fi
 }
 
 # kgsl_finish <out-dir>
 # Scan the kernel log window for GPU faults and finish the result. A run in
 # which no case passed is SKIP unless a FAIL was recorded.
+# Console: [KGSL-SCAN] parameters, each GPU line of the window that no fault
+# rule matched ([KGSL-SCAN-BENIGN]), each counted fault line with the rule it
+# matched ([KGSL-SCAN-FAULT]) and a summary; the FAIL names the first counted
+# line.
 kgsl_finish() {
     kf_out=$1
-    if kernel_log_since "$KGSL_LOG_MARK" "$kf_out/kernel-during-test.log"; then
-        gpu_kernel_log_faults "$kf_out/kernel-during-test.log" >"$kf_out/gpu-faults.log" || true
+    kf_win="$kf_out/kernel-during-test.log"
+    kf_collect='kgsl|adreno|gmu|msm_gpu|a[2-8]xx_'
+    if kernel_log_since "$KGSL_LOG_MARK" "$kf_win"; then
+        gpu_kernel_log_faults "$kf_win" >"$kf_out/gpu-faults.log" || true
+        grep -iE "$kf_collect" "$kf_win" >"$kf_out/gpu-collected.log" 2>/dev/null || true
         if [ -s "$kf_out/gpu-faults.log" ]; then
-            log_fail "GPU or KGSL fault evidence in the run window (first 40 lines):"
-            head -n 40 "$kf_out/gpu-faults.log"
-            test_result_record FAIL "GPU/KGSL fault logged during the run, see $kf_out/gpu-faults.log"
+            grep -vxF -f "$kf_out/gpu-faults.log" "$kf_out/gpu-collected.log" >"$kf_out/gpu-benign.log" || true
         else
-            log_info "kernel log clean of GPU/KGSL faults for the run window"
+            cp "$kf_out/gpu-collected.log" "$kf_out/gpu-benign.log"
+        fi
+        kf_read=$(wc -l <"$kf_win" | tr -d ' ')
+        kf_counted=$(wc -l <"$kf_out/gpu-faults.log" | tr -d ' ')
+        kf_benign=$(wc -l <"$kf_out/gpu-benign.log" | tr -d ' ')
+        log_info "[KGSL-SCAN] source=dmesg window=after mark '$KGSL_LOG_MARK' (status ${KERNEL_LOG_SINCE_STATUS:-unknown}) file=$kf_win lines_read=$kf_read"
+        log_info "[KGSL-SCAN] collect='$kf_collect' (case-insensitive) plus every fault line; fault rules: gpu_kernel_log_faults msm='$GPU_KERNEL_FAULT_MSM_ERE' kgsl='$GPU_KERNEL_FAULT_KGSL_ERE' and oops/WARN blocks in msm GPU or KGSL code; benign: a collected line no fault rule matched"
+        kernel_log_scan_annotate KGSL-SCAN-BENIGN 'no fault rule, collected by' "$kf_out/gpu-benign.log" 50 "$kf_collect"
+        kernel_log_scan_annotate KGSL-SCAN-FAULT 'rule?' "$kf_out/gpu-faults.log" 50 \
+            "$GPU_KERNEL_FAULT_MSM_ERE|$GPU_KERNEL_FAULT_KGSL_ERE|$KERNEL_FAULT_HEADER_ERE"
+        kf_first=$(sed -n '1{s/<LAVA_/< LAVA_/g;p;}' "$kf_out/gpu-faults.log")
+        if [ "$kf_counted" -gt 0 ]; then
+            log_info "[KGSL-SCAN] summary: lines_read=$kf_read collected=$((kf_benign + kf_counted)) benign=$kf_benign counted=$kf_counted verdict=fault first='$kf_first'"
+            test_result_record FAIL "GPU/KGSL fault logged during the run: first counted line '$kf_first' ($kf_counted counted lines, $kf_out/gpu-faults.log)"
+        else
+            log_info "[KGSL-SCAN] summary: lines_read=$kf_read collected=$kf_benign benign=$kf_benign counted=0 verdict=clean"
         fi
     else
-        test_result_record SKIP "kernel log window unreadable after the run, fault check not performed"
+        test_result_record SKIP "kernel log window after mark '$KGSL_LOG_MARK' unreadable after the run (kernel_log_since status ${KERNEL_LOG_SINCE_STATUS:-unknown}), GPU fault check not performed"
     fi
     log_info "Summary: cases=$KGSL_N_CASE pass=$TEST_RESULT_PASS_COUNT fail=$TEST_RESULT_FAIL_COUNT skip=$TEST_RESULT_SKIP_COUNT"
     if [ "$TEST_RESULT_PASS_COUNT" -eq 0 ]; then
