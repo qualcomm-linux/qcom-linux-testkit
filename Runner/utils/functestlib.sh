@@ -13259,7 +13259,7 @@ kernel_log_is_module_list() (
     [ "$klml_seen" -eq 1 ] && { [ "$klml_state" = module ] || [ "$klml_state" = last_done ]; }
 )
 
-# kernel_log_filter_faults SNAPSHOT MODULE_REGEX [EXCLUDE_REGEX] [OTHER_OUT] [TASK_REGEX]
+# kernel_log_filter_faults SNAPSHOT MODULE_REGEX [EXCLUDE_REGEX] [OTHER_OUT] [TASK_REGEX] [HEADS_OUT]
 # Print retained kernel fault blocks attributed to the selected module through
 # their header, stack symbols or Workqueue work function. Ignore unrelated
 # module lists and later logs. A block starts at an oops, BUG, WARNING, panic,
@@ -13279,6 +13279,9 @@ kernel_log_is_module_list() (
 # shows interrupt or softirq context. A CPU stall or lockup report, which the
 # timer interrupt prints, still counts through hard interrupt frames, but not
 # through softirq frames.
+# When HEADS_OUT is given, the first line of every printed block is appended to
+# it, one line per block, so a caller can count blocks: a joined outcome line
+# or a header word inside a block never opens one.
 # Accept optional timestamp/thread prefixes, preserving the original evidence.
 # Use image-provided shell and grep, without reading the kernel or changing state.
 kernel_log_filter_faults() (
@@ -13287,6 +13290,7 @@ kernel_log_filter_faults() (
     kff_exclude="${3:-}"
     kff_other="${4:-}"
     kff_task="${5:-}"
+    kff_heads="${6:-}"
     [ -r "$kff_snapshot" ] || exit 1
     kff_block=""
     kff_matched=0
@@ -13454,6 +13458,8 @@ kernel_log_filter_faults() (
             fi
             if [ "$kff_matched" -eq 1 ]; then
                 printf '%s\n' "$kff_block"
+                [ -z "$kff_heads" ] || printf '%s\n' "${kff_block%%
+*}" >>"$kff_heads"
             elif [ -n "$kff_other" ]; then
                 printf '%s\n' "$kff_block" >>"$kff_other"
             fi
@@ -13544,6 +13550,8 @@ $kff_raw"
     fi
     if [ -n "$kff_block" ] && [ "$kff_matched" -eq 1 ]; then
         printf '%s\n' "$kff_block"
+        [ -z "$kff_heads" ] || printf '%s\n' "${kff_block%%
+*}" >>"$kff_heads"
     elif [ -n "$kff_block" ] && [ -n "$kff_other" ]; then
         printf '%s\n' "$kff_block" >>"$kff_other"
     fi
@@ -13760,14 +13768,118 @@ probe_classify_kernel_failures() (
     return 1
 )
 
+# kernel_log_scan_annotate <label> <rule-kind> <file> <max> <rules-ere> [first-line] [last-line]
+# Print lines [first-line] (default 1) to [last-line] (default the end) of
+# <file> through log_info as
+# "[<label>] <rule-kind>='<rule>' <line>", where <rule> is the first top-level
+# alternative of <rules-ere> the line matches (case-insensitive), or the whole
+# ERE when no single alternative does. A <rule-kind> ending in "?" is
+# optional: a line no alternative matches is printed bare (fault stack lines).
+# The "header" kind matches like kernel_log_filter_faults opens a block: after
+# the leading "[...]" prefixes, anchored and case-sensitive.
+# An empty <rule-kind> prints every line bare. At most <max> lines are printed
+# (0 prints all), then "[<label>] N more in <file>".
+# "<LAVA_" is escaped as in log_file_with_label_escaped. Annotation only: the
+# caller's grep decides which lines are in <file>. Returns 0.
+# shellcheck disable=SC2317
+kernel_log_scan_annotate() {
+    [ -r "$3" ] || return 0
+    klsa_max="$4"
+    case "$klsa_max" in ''|*[!0-9]*) klsa_max=50 ;; esac
+    KLSA_RULES="$5" awk -v label="$1" -v kind="$2" -v max="$klsa_max" \
+        -v first="${6:-1}" -v last="${7:-0}" -v file="$3" '
+        # Split an ERE at its top-level "|", keeping groups and brackets whole.
+        function split_alts(re, out,    n, i, c, depth, inbr, cur) {
+            n = 0; depth = 0; inbr = 0; cur = ""
+            for (i = 1; i <= length(re); i++) {
+                c = substr(re, i, 1)
+                if (c == "\\" && i < length(re)) {
+                    cur = cur c substr(re, i + 1, 1); i++; continue
+                }
+                if (inbr) {
+                    if (c == "]" && substr(cur, length(cur), 1) != "[" &&
+                        substr(cur, length(cur) - 1, 2) != "[^") inbr = 0
+                } else if (c == "[") {
+                    inbr = 1
+                } else if (c == "(") {
+                    depth++
+                } else if (c == ")") {
+                    depth--
+                } else if (c == "|" && depth == 0) {
+                    out[++n] = cur; cur = ""; continue
+                }
+                cur = cur c
+            }
+            out[++n] = cur
+            return n
+        }
+        BEGIN {
+            rules = ENVIRON["KLSA_RULES"]
+            optional = 0
+            if (kind ~ /\?$/) { optional = 1; kind = substr(kind, 1, length(kind) - 1) }
+            anchored = (kind == "header")
+            n = (kind == "") ? 0 : split_alts(rules, alt)
+            for (i = 1; i <= n; i++) {
+                low[i] = tolower(alt[i])
+                if (alt[i] != "") anc[i] = "^(" alt[i] ")"
+            }
+            total = 0
+        }
+        NR < first { next }
+        last > 0 && NR > last { exit }
+        {
+            total++
+            if (max > 0 && total > max) next
+            line = $0
+            gsub(/<LAVA_/, "< LAVA_", line)
+            if (kind == "") { printf "[%s] %s\n", label, line; next }
+            rule = ""
+            if (anchored) {
+                t = $0
+                while (match(t, /^[[:space:]]*\[[^]]*\]/)) t = substr(t, RLENGTH + 1)
+                sub(/^[[:space:]]+/, "", t)
+                for (i = 1; i <= n; i++) {
+                    if (alt[i] != "" && t ~ anc[i]) { rule = alt[i]; break }
+                }
+            } else {
+                t = tolower($0)
+                for (i = 1; i <= n; i++) {
+                    if (low[i] != "" && t ~ low[i]) { rule = alt[i]; break }
+                }
+            }
+            if (rule == "" && optional) { printf "[%s] %s\n", label, line; next }
+            if (rule == "") rule = rules
+            printf "[%s] %s=\047%s\047 %s\n", label, kind, rule, line
+        }
+        END {
+            if (max > 0 && total > max) printf "[%s] %d more in %s\n", label, total - max, file
+        }
+    ' "$3" 2>/dev/null | while IFS= read -r klsa_line || [ -n "$klsa_line" ]; do
+        log_info "$klsa_line"
+    done
+    return 0
+}
+
 # scan_dmesg_errors OUTPUT_DIR MODULE_REGEX [EXCLUDE_REGEX] [FAULT_REGEX]
 # Capture the kernel log once and report non-benign errors for selected modules.
 # Inputs: retained output directory, extended module regex, and optional exclusion
 # regex. Optional FAULT_REGEX selects fault headers and stack symbols, defaulting
 # to MODULE_REGEX. Set KERNEL_LOG_JOURNAL_FALLBACK=1 to permit journalctl fallback.
 # Outputs: retained snapshot, filtered errors, access diagnostics, timestamped
-# history, and exported DMESG_ACCESS_STATUS, DMESG_ACCESS_RC,
-# DMESG_ACCESS_PROVIDER, and DMESG_ACCESS_LOG values.
+# history, dmesg_benign.log (module error lines EXCLUDE_REGEX dropped),
+# dmesg_fault_heads.log (the first line of each fault block), and
+# exported DMESG_ACCESS_STATUS, DMESG_ACCESS_RC, DMESG_ACCESS_PROVIDER,
+# DMESG_ACCESS_LOG, DMESG_FIRST_ERROR (the first counted line, else the first
+# fault line, "<LAVA_" escaped; empty when clean) and DMESG_ERROR_COUNT (counted module error
+# lines plus fault blocks).
+# Console: [DMESG-SCAN] parameters, each benign line with the exclude rule that
+# dropped it ([DMESG-BENIGN]), each counted line with the error pattern it
+# matched ([DMESG-ERROR]), each fault-block line ([DMESG-FAULT]) and a
+# [DMESG-SCAN] summary with the verdict, clean scans included. Each class is
+# bounded by DMESG_SCAN_PRINT_MAX (default 50, 0 = no bound), then "N more in
+# <file>". Fault header lines name the KERNEL_FAULT_HEADER_ERE alternative they
+# start with. All of
+# it is log_info output on stdout: never call this in a command substitution.
 # Returns: 0 when matching errors are found and 1 for a clean or unavailable
 # capture. Callers must inspect DMESG_ACCESS_STATUS to distinguish those cases.
 # Side effects: replaces kernel-log artifacts below OUTPUT_DIR and emits logs.
@@ -13785,6 +13897,13 @@ scan_dmesg_errors() {
     DMESG_JOURNAL_RAW="$prefix/journalctl_kernel.log"
     DATE_STAMP=$(date +%Y%m%d-%H%M%S)
     DMESG_HISTORY="$prefix/dmesg_errors_$DATE_STAMP.log"
+    DMESG_BENIGN="$prefix/dmesg_benign.log"
+    DMESG_FAULT_HEADS="$prefix/dmesg_fault_heads.log"
+    DMESG_FIRST_ERROR=""
+    DMESG_ERROR_COUNT=0
+    export DMESG_FIRST_ERROR DMESG_ERROR_COUNT
+    sde_print_max="${DMESG_SCAN_PRINT_MAX:-50}"
+    case "$sde_print_max" in ''|*[!0-9]*) sde_print_max=50 ;; esac
 
     # Error patterns (edit as needed for your test coverage)
     err_patterns='Unknown symbol|probe failed|fail(ed)?|error|timed out|not found|invalid|corrupt|abort|panic|oops|unhandled|can.t (start|init|open|allocate|find|register)'
@@ -13799,8 +13918,12 @@ scan_dmesg_errors() {
         "$DMESG_SNAPSHOT" \
         "$DMESG_ERRORS" \
         "$DMESG_ACCESS_LOG" \
-        "$DMESG_JOURNAL_RAW"
+        "$DMESG_JOURNAL_RAW" \
+        "$DMESG_BENIGN" \
+        "$DMESG_FAULT_HEADS"
     : >"$DMESG_SNAPSHOT"
+    : >"$DMESG_BENIGN"
+    : >"$DMESG_FAULT_HEADS"
     : >"$DMESG_ERRORS"
     : >"$DMESG_ACCESS_LOG"
 
@@ -13885,6 +14008,7 @@ scan_dmesg_errors() {
         cp "$DMESG_ERRORS" "$DMESG_HISTORY"
         log_warn "[DMESG-ACCESS] status=$DMESG_ACCESS_STATUS provider=$DMESG_ACCESS_PROVIDER rc=$DMESG_ACCESS_RC snapshot_bytes=0 artifact=$DMESG_ACCESS_LOG"
         log_file_with_label "DMESG-ACCESS" "$DMESG_ACCESS_LOG" 12
+        log_info "[DMESG-SCAN] summary: provider=$DMESG_ACCESS_PROVIDER lines_read=0 module_regex='$module_regex' verdict=unavailable (no kernel log could be read, see $DMESG_ACCESS_LOG)"
         return 1
     fi
     DMESG_ACCESS_STATUS="available"
@@ -13893,14 +14017,59 @@ scan_dmesg_errors() {
         log_info "[DMESG-ACCESS] status=$DMESG_ACCESS_STATUS provider=$DMESG_ACCESS_PROVIDER snapshot_bytes=$(wc -c <"$DMESG_SNAPSHOT" | tr -d '[:space:]') artifact=$DMESG_ACCESS_LOG"
     fi
 
+    sde_lines_read=$(awk 'END { print NR }' "$DMESG_SNAPSHOT" 2>/dev/null)
+    if [ "$DMESG_ACCESS_PROVIDER" = "dmesg" ]; then
+        sde_window="dmesg ring buffer"
+    else
+        sde_window="journalctl -k -b"
+    fi
+    log_info "[DMESG-SCAN] provider=$DMESG_ACCESS_PROVIDER window='$sde_window' lines_read=${sde_lines_read:-0} snapshot=$DMESG_SNAPSHOT print_max=$sde_print_max per class (DMESG_SCAN_PRINT_MAX, default 50, 0 = no bound)"
+    log_info "[DMESG-SCAN] module_regex='$module_regex' (line prefix up to the first colon)"
+    log_info "[DMESG-SCAN] error_patterns='$err_patterns' (after the module prefix, case-insensitive)"
+    log_info "[DMESG-SCAN] benign_regex='$exclude_regex' (a module error line matching it is dropped)"
+    log_info "[DMESG-SCAN] fault_regex='$sde_fault_regex' (fault blocks: kernel_log_filter_faults, the module in a header or stack symbol)"
+    log_info "[DMESG-SCAN] fault_header_regex='$KERNEL_FAULT_HEADER_ERE' (a fault block starts at a line beginning with one of these, after the [...] prefixes)"
+
     # 1. Match lines with correct module and error pattern
     # 2. Exclude lines with harmless patterns (using dummy regulator etc)
     grep -iE "^(\[[^]]+\][[:space:]]*)*($module_regex)([[:space:]][^:]*)?:.*($err_patterns)" "$DMESG_SNAPSHOT" \
         | grep -vEi -- "$exclude_regex" > "$DMESG_ERRORS" || true
+    # The same candidates, kept where the exclusion dropped them, so each
+    # benign line is printed with its rule. Annotation only, no verdict.
+    grep -iE "^(\[[^]]+\][[:space:]]*)*($module_regex)([[:space:]][^:]*)?:.*($err_patterns)" "$DMESG_SNAPSHOT" \
+        | grep -Ei -- "$exclude_regex" > "$DMESG_BENIGN" || true
+    sde_counted=$(awk 'END { print NR }' "$DMESG_ERRORS" 2>/dev/null)
+    sde_benign=$(awk 'END { print NR }' "$DMESG_BENIGN" 2>/dev/null)
     kernel_log_filter_faults "$DMESG_SNAPSHOT" "$sde_fault_regex" "$exclude_regex" \
-        >>"$DMESG_ERRORS"
+        "" "" "$DMESG_FAULT_HEADS" >>"$DMESG_ERRORS"
 
     cp "$DMESG_ERRORS" "$DMESG_HISTORY"
+
+    sde_total=$(awk 'END { print NR }' "$DMESG_ERRORS" 2>/dev/null)
+    sde_fault_lines=$(( ${sde_total:-0} - ${sde_counted:-0} ))
+    sde_fault_blocks=0
+    if [ "$sde_fault_lines" -gt 0 ]; then
+        # The filter owns the block boundaries: one heads line per block.
+        sde_fault_blocks=$(awk 'END { print NR }' "$DMESG_FAULT_HEADS" 2>/dev/null)
+        case "$sde_fault_blocks" in ''|*[!0-9]*|0) sde_fault_blocks=1 ;; esac
+    fi
+    DMESG_ERROR_COUNT=$(( ${sde_counted:-0} + sde_fault_blocks ))
+    # Escaped like log_file_with_label_escaped: callers print it in a FAIL.
+    DMESG_FIRST_ERROR=$(sed -n '1{s/<LAVA_/< LAVA_/g;p;q;}' "$DMESG_ERRORS" 2>/dev/null | cut -c1-300)
+    export DMESG_FIRST_ERROR DMESG_ERROR_COUNT
+
+    kernel_log_scan_annotate DMESG-BENIGN rule "$DMESG_BENIGN" "$sde_print_max" "$exclude_regex"
+    if [ "${sde_counted:-0}" -gt 0 ]; then
+        kernel_log_scan_annotate DMESG-ERROR pattern "$DMESG_ERRORS" "$sde_print_max" "$err_patterns" 1 "$sde_counted"
+    fi
+    if [ "$sde_fault_lines" -gt 0 ]; then
+        sde_headers=${KERNEL_FAULT_HEADER_ERE#\(}
+        sde_headers=${sde_headers%\)}
+        kernel_log_scan_annotate DMESG-FAULT 'header?' "$DMESG_ERRORS" "$sde_print_max" "$sde_headers" "$(( ${sde_counted:-0} + 1 ))"
+    fi
+    sde_verdict=clean
+    [ -s "$DMESG_ERRORS" ] && sde_verdict=errors
+    log_info "[DMESG-SCAN] summary: collected=$(( ${sde_counted:-0} + ${sde_benign:-0} )) benign=${sde_benign:-0} counted=${sde_counted:-0} faults=$sde_fault_blocks (fault_lines=$sde_fault_lines) errors=$DMESG_ERRORS benign_log=$DMESG_BENIGN fault_heads=$DMESG_FAULT_HEADS history=$DMESG_HISTORY verdict=$sde_verdict"
 
     if [ -s "$DMESG_ERRORS" ]; then
         if [ "$DMESG_ACCESS_PROVIDER" = "dmesg" ]; then
@@ -13908,7 +14077,7 @@ scan_dmesg_errors() {
         else
             log_info "Kernel-log scan found non-benign module errors in $DMESG_ERRORS (history: $DMESG_HISTORY)"
         fi
-        log_file_with_label_escaped dmesg "$DMESG_ERRORS"
+        log_info "[DMESG-SCAN] first counted: $DMESG_FIRST_ERROR"
         return 0
     fi
     if [ "$DMESG_ACCESS_PROVIDER" = "dmesg" ]; then

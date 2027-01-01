@@ -47,7 +47,7 @@ fi
 RESULT_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") || test_result_finish FAIL "Cannot create FastRPC evidence directory"
 scan_dmesg_errors "$RESULT_DIR" 'fastrpc.*|remoteproc.*|qcom.*pas.*' 'deferred probe|EPROBE_DEFER' || true
 if [ -s "$RESULT_DIR/dmesg_errors.log" ]; then
-    test_result_record FAIL "FastRPC or remoteproc kernel errors were captured"
+    test_result_record FAIL "FastRPC or remoteproc kernel errors were captured (${DMESG_ERROR_COUNT:-?} counted), first: ${DMESG_FIRST_ERROR:-see the file}; all in $RESULT_DIR/dmesg_errors.log"
 fi
 endpoint_count=0
 for endpoint in /dev/fastrpc-*; do
