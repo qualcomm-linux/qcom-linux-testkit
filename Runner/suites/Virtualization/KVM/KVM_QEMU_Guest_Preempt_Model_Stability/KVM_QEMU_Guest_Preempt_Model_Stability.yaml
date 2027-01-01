@@ -1,0 +1,25 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: KVM_QEMU_Guest_Preempt_Model_Stability
+    description: "Every qcom-distro image with KVM (base, overlay, debug, catchall and the RT build): run KVM_QEMU_Guest_Preempt_Model_Validation ITERATIONS times with the same GUEST_KERNEL (default the host kernel). Every launch must pass and report the same guest build (uname -r, uname -v, preemption model); a SKIP after a launch that ran is a FAIL. SKIP without QEMU, busybox, a guest kernel or /dev/kvm (EL1 boot)."
+    maintainer:
+        - smuppand@qualcomm.com
+    os:
+        - openembedded
+    scope:
+        - stability
+    level: stability
+    area: Virtualization/KVM
+    requirements:
+        - FR98275
+params:
+    ITERATIONS: "3"
+    GUEST_KERNEL: ""
+    VCPUS: "2"
+    GUEST_TIMEOUT: "120"
+run:
+    steps:
+        - REPO_PATH=$(pwd)
+        - cd "$REPO_PATH/Runner/suites/Virtualization/KVM/KVM_QEMU_Guest_Preempt_Model_Stability"
+        - ./run.sh --iterations "$ITERATIONS" ${GUEST_KERNEL:+--guest-kernel "$GUEST_KERNEL"} --vcpus "$VCPUS" --guest-timeout "$GUEST_TIMEOUT" || true
+        - '"$REPO_PATH/Runner/utils/send-to-lava.sh" "KVM_QEMU_Guest_Preempt_Model_Stability.res"'
