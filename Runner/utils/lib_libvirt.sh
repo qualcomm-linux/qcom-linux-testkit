@@ -119,20 +119,43 @@ lv_kernel_format() {
 }
 
 # lv_make_stub_kernel
-# Write a 4 KiB arm64 Image (64-byte header with "ARM\x64" magic, code0 and
-# code1 = "b ." at offset 0 and 4, text_offset 0x80000, image_size 4096) into
-# LV_STUB_DIR and set LV_STUB_KERNEL. Returns 1 when the file cannot be written.
+# Write a 4 KiB arm64 Image (64-byte header with "ARM\x64" magic, code0 = "b 64",
+# code1 = "b .", text_offset 0x80000, image_size 4096) into LV_STUB_DIR and set
+# LV_STUB_KERNEL. Returns 1 when the file cannot be written.
+# The code at offset 64 keeps the vCPU busy in a delay loop (so vCPU time
+# accumulates) and between delays checks the power-button line of the QEMU virt
+# machine that lv_write_xml defines: unless firmware is loaded with ACPI (this
+# is a direct kernel boot) QEMU wires the power button to PL061 GPIO line 3 at
+# 0x09030000 (hw/arm/virt.c VIRT_GPIO, create_gpio_devices) and raises it for
+# 100 ms of guest time on virsh shutdown or reboot (hw/gpio/gpio_key.c). With
+# the guest MMU and caches off, instruction fetch can be non-cacheable (CPUs
+# without stage-2 FWB), which stretches the delay between two reads past that
+# pulse, so a level read of GPIODATA misses presses. The stub therefore reads
+# the raw interrupt status GPIORIS (offset 0x414): with the reset configuration
+# (GPIOIS, GPIOIBE and GPIOIEV 0) PL061 latches the falling edge at the end of
+# the pulse there (hw/gpio/pl061.c pl061_update) until the guest clears it, so
+# a press is seen however late the stub polls. The delay is 0x100000 loop
+# iterations, a poll every few milliseconds with caches and well below a
+# second without, far inside the suites' reaction budget. The stub then calls
+# PSCI SYSTEM_OFF (0x84000008) through HVC, which KVM reports to QEMU as a
+# guest shutdown, so the guest reacts to every shutdown request.
+#   40: movz x1, #0x0903, lsl #16     44: movz x3, #0x10, lsl #16
+#   48: subs x3, x3, #1 / b.ne 48     50: ldr w2, [x1, #0x414] / tbz w2, #3, 44
+#   58: x0 = 0x84000008 / hvc #0 / b 44
 lv_make_stub_kernel() {
     lv_sd=${LV_STUB_DIR:-/var/lib/libvirt/images}
     mkdir -p "$lv_sd" 2>/dev/null || return 1
     LV_STUB_KERNEL="$lv_sd/qcom-testkit-stub-Image.$$"
     {
-        printf '\000\000\000\024\000\000\000\024'
+        printf '\020\000\000\024\000\000\000\024'
         printf '\000\000\010\000\000\000\000\000'
         printf '\000\020\000\000\000\000\000\000'
         dd if=/dev/zero bs=32 count=1 2>/dev/null
-        printf 'ARM\144'
-        dd if=/dev/zero bs=4036 count=1 2>/dev/null
+        printf 'ARM\144\000\000\000\000'
+        printf '\141\040\241\322\003\002\240\322\143\004\000\361\341\377\377\124'
+        printf '\042\024\104\271\202\377\037\066\000\001\200\322\000\200\260\362'
+        printf '\002\000\000\324\370\377\377\027'
+        dd if=/dev/zero bs=3992 count=1 2>/dev/null
     } >"$LV_STUB_KERNEL" 2>/dev/null || { rm -f "$LV_STUB_KERNEL"; LV_STUB_KERNEL=""; return 1; }
     chmod 644 "$LV_STUB_KERNEL" 2>/dev/null || true
     [ -s "$LV_STUB_KERNEL" ] || { rm -f "$LV_STUB_KERNEL"; LV_STUB_KERNEL=""; return 1; }
@@ -141,9 +164,21 @@ lv_make_stub_kernel() {
 
 # lv_find_assets
 # Resolve GUEST_KERNEL (and optional GUEST_ROOTFS) from options or the image.
-# Returns 0 when a kernel is usable, 1 otherwise (LV_SKIP_REASON is set).
+# Order: --kernel, the image guest-kernel paths, the host kernel, then the
+# built-in stub. With LV_PREFER_STUB=1 and neither --kernel nor --rootfs given
+# the stub is used directly.
+# Returns 0 when a kernel is usable, 1 otherwise (LV_SKIP_REASON is set), 2
+# when the stub required by LV_PREFER_STUB cannot be written (LV_FAIL_REASON).
 lv_find_assets() {
-    if [ -z "${GUEST_KERNEL:-}" ]; then
+    lv_search=1
+    if [ -z "${GUEST_KERNEL:-}" ] && [ -z "${GUEST_ROOTFS:-}" ] && [ "${LV_PREFER_STUB:-0}" = 1 ]; then
+        # The caller judges the guest's own reaction: a kernel found on the
+        # image or host without a rootfs panics at root mount and ends by
+        # itself, which looks like a reaction. Use the built-in stub.
+        lv_search=0
+        printf '%s\n' "[INFO] no --kernel and no --rootfs given: using the built-in stub guest instead of an image or host kernel that would panic without a rootfs"
+    fi
+    if [ -z "${GUEST_KERNEL:-}" ] && [ "$lv_search" = 1 ]; then
         for lv_c in /var/lib/libvirt/images/Image /var/lib/libvirt/images/vmlinuz \
                     /var/lib/libvirt/boot/Image /usr/share/qcom-kvm/Image \
                     /usr/share/kvm-guest/Image /opt/kvm-guest/Image; do
@@ -153,7 +188,7 @@ lv_find_assets() {
             fi
         done
     fi
-    if [ -z "${GUEST_KERNEL:-}" ]; then
+    if [ -z "${GUEST_KERNEL:-}" ] && [ "$lv_search" = 1 ]; then
         # Fallback: boot the running host kernel as the guest. The libvirt
         # lifecycle (define/start/autostart/destroy/undefine) only needs QEMU to
         # reach the running state, not a guest userspace.
@@ -175,17 +210,23 @@ lv_find_assets() {
         done
     fi
     if [ -z "${GUEST_KERNEL:-}" ]; then
-        # Last resort: synthesize a minimal arm64 Image whose only code is a
-        # branch-to-self. libvirt and QEMU accept it as a direct-boot kernel and
-        # the guest vCPU stays in the running state, which is all the lifecycle
-        # suites observe.
+        # Last resort: synthesize the minimal arm64 Image of lv_make_stub_kernel
+        # (a delay loop polling the latched PL061 power-button edge, PSCI
+        # SYSTEM_OFF on a press). libvirt and QEMU accept it as a direct-boot
+        # kernel and the guest vCPU stays busy in the running state until a
+        # shutdown or reboot request.
         if lv_make_stub_kernel; then
             GUEST_KERNEL="$LV_STUB_KERNEL"
-            printf '%s\n' "[INFO] no guest kernel on the image or host; using synthesized spin-loop arm64 Image $GUEST_KERNEL"
+            printf '%s\n' "[INFO] using the built-in stub arm64 Image $GUEST_KERNEL (delay loop, PL061 power-button latch, PSCI SYSTEM_OFF)"
         fi
     fi
+    if [ -z "${GUEST_KERNEL:-}" ] && [ "$lv_search" = 0 ]; then
+        # The test owns this asset: a stub it cannot write is its own failure.
+        LV_FAIL_REASON="the built-in stub guest Image could not be written to ${LV_STUB_DIR:-/var/lib/libvirt/images} (needed without --kernel and --rootfs)"
+        return 2
+    fi
     if [ -z "${GUEST_KERNEL:-}" ]; then
-        LV_SKIP_REASON="no guest kernel image provided (--kernel/GUEST_KERNEL) or found in the image search paths or host /boot (Image, vmlinuz)"
+        LV_SKIP_REASON="no guest kernel image provided (--kernel/GUEST_KERNEL) or found in the image search paths or host /boot (Image, vmlinuz), and the built-in stub could not be written to ${LV_STUB_DIR:-/var/lib/libvirt/images}"
         return 1
     fi
     if [ ! -r "$GUEST_KERNEL" ] || [ ! -s "$GUEST_KERNEL" ]; then
@@ -227,8 +268,10 @@ lv_prereq() {
         LV_FAIL_REASON="/dev/kvm exists but is not a usable character device"
         return 2
     fi
-    if ! lv_find_assets; then
-        return 1
+    lv_find_assets
+    lv_fa_rc=$?
+    if [ "$lv_fa_rc" -ne 0 ]; then
+        return "$lv_fa_rc"
     fi
     lv_uri_out=/dev/null
     if [ -n "${LV_EVID:-}" ] && [ -d "$LV_EVID" ]; then
