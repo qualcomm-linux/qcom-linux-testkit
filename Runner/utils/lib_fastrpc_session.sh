@@ -556,19 +556,37 @@ fcs_cleanup_children() {
     return 0
 }
 
-# fcs_effective_sessions DOMAIN_ID WANTED
-# Print WANTED capped by the enabled compute-cb nodes of the domain, and log it.
+# fcs_effective_sessions DOMAIN_ID WANTED [RESERVE]
+# Print the session count of one round, and log how it was chosen. A number
+# is capped by the enabled compute-cb nodes of the domain. "auto" is those
+# nodes less RESERVE (default 0) banks left for other clients such as the
+# domain's daemon, at most 64 (a generic bound); 2, the smallest overlap,
+# when the device tree describes no compute-cb of the domain.
 fcs_effective_sessions() {
     fes_cb=$(fcs_compute_cb_count "$1") || fes_cb=unknown
     fes_n=$2
+    fes_how="requested"
     case "$fes_cb" in
-        ''|*[!0-9]*|0) ;;
+        ''|*[!0-9]*|0)
+            if [ "$fes_n" = auto ]; then
+                fes_n=2
+                fes_how="auto, no compute-cb node of the domain in the device tree, smallest overlap"
+            fi
+            ;;
         *)
-            if [ "$fes_cb" -lt "$fes_n" ]; then
+            if [ "$fes_n" = auto ]; then
+                fes_n=$((fes_cb - ${3:-0}))
+                fes_how="auto, compute-cb nodes less ${3:-0} reserved"
+                if [ "$fes_n" -gt 64 ]; then
+                    fes_n=64
+                    fes_how="$fes_how, capped at the generic bound 64"
+                fi
+            elif [ "$fes_cb" -lt "$fes_n" ]; then
                 fes_n=$fes_cb
+                fes_how="requested, capped by the compute-cb nodes"
             fi
             ;;
     esac
-    log_info "compute-cb nodes of $(domain_to_name "$1"): $fes_cb, sessions requested=$2 used=$fes_n" >&2
+    log_info "compute-cb nodes of $(domain_to_name "$1"): $fes_cb, sessions requested=$2 used=$fes_n ($fes_how)" >&2
     printf '%s\n' "$fes_n"
 }
