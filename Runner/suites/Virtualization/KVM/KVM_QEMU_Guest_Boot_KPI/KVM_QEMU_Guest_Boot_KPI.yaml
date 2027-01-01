@@ -1,0 +1,28 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: KVM_QEMU_Guest_Boot_KPI
+    description: "Base and overlay images (both ship qemu through packagegroup-qcom-virtualization), guest boot time KPI: median, min and max time from the QEMU start to the guest ready line on its virtio console over SAMPLES boots after WARMUP unmeasured ones, plus the guest uptime at that line. Every boot must pass the KVM_QEMU_Guest_Boot_Validation checks; MAX_READY_MS is an optional median goal (0 = none). SKIP without QEMU, busybox, a guest kernel, or /dev/kvm when the kernel reports no EL2 or KVM disabled, or its boot log no longer reaches the KVM init lines; a KVM-enabled kernel without /dev/kvm and without such a line in a complete boot log FAILs."
+    maintainer:
+        - smuppand@qualcomm.com
+    os:
+        - openembedded
+    scope:
+        - performance
+    level: kpi
+    area: Virtualization/KVM
+    requirements:
+        - PR63162
+    build_requirement: base
+params:
+    SAMPLES: "5"
+    WARMUP: "1"
+    VCPUS: "2"
+    MAX_READY_MS: "0"
+    MEM: "512"
+    GUEST_TIMEOUT: "120"
+run:
+    steps:
+        - REPO_PATH=$(pwd)
+        - cd "$REPO_PATH/Runner/suites/Virtualization/KVM/KVM_QEMU_Guest_Boot_KPI"
+        - ./run.sh --samples "$SAMPLES" --warmup "$WARMUP" --vcpus "$VCPUS" --max-ready-ms "$MAX_READY_MS" --mem "$MEM" --guest-timeout "$GUEST_TIMEOUT" || true
+        - '"$REPO_PATH/Runner/utils/send-to-lava.sh" "KVM_QEMU_Guest_Boot_KPI.res"'
