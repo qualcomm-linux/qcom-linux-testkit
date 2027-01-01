@@ -158,7 +158,6 @@ cre_select() {
     done <"$1/remote-etm-all.txt"
     if [ ! -s "$1/targets.txt" ]; then
         test_result_finish_skip_unless_failed "No remote ETM matches --dsp '$2' (discovered: $(awk -F'|' '{ printf "%s(%s) ", $1, $2 }' "$1/remote-etm-all.txt"))"
-        test_result_finish
     fi
 }
 
@@ -218,6 +217,36 @@ cre_ids_remote() {
     fi
 }
 
+# cre_capture_note <out-dir> <message>
+# Print a cre_capture failure message and keep the first one in
+# <out-dir>/fail-reason.txt, so the runners report the deciding line and not
+# the restore lines logged after it.
+cre_capture_note() {
+    printf '%s\n' "$2"
+    [ -s "$1/fail-reason.txt" ] || printf '%s\n' "$2" >"$1/fail-reason.txt" 2>/dev/null
+}
+
+# cre_capture_fail <out-dir> <message> [rc]
+# cre_capture_note, then leave the cre_capture subshell with rc (default 1).
+cre_capture_fail() {
+    cre_capture_note "$1" "$2"
+    exit "${3:-1}"
+}
+
+# cre_fail_reason <out-dir> <log>
+# Print why a capture failed: the recorded fail-reason.txt, else the first
+# failure line of <log> (Cannot, Could not, failed, busy, stuck, refused),
+# else its last line that is not a [sysfs] write record.
+cre_fail_reason() {
+    if [ -s "$1/fail-reason.txt" ]; then
+        head -n 1 "$1/fail-reason.txt"
+        return 0
+    fi
+    cfr_l=$(grep -v -F '[sysfs]' "$2" 2>/dev/null | grep -i -E 'cannot|could not|failed|busy|stuck|refus|does not' | head -n 1)
+    [ -n "$cfr_l" ] || cfr_l=$(grep -v -F '[sysfs]' "$2" 2>/dev/null | tail -n 1)
+    printf '%s\n' "${cfr_l:-no reason logged in $2}"
+}
+
 # cre_capture <device> <sink-dir> <out-dir> <seconds> [activity-command]
 # Enable the sink and the remote ETM, keep the processor busy for <seconds>
 # (the activity command when given, otherwise only the processor's own
@@ -236,27 +265,27 @@ cre_capture() (
     cc_secs=$4
     cc_act=${5:-}
     cc_src="$CRE_ROOT/$cc_name"
-    cc_msg=$(cre_idle_check) || { echo "$cc_msg"; exit 4; }
+    rm -f "$cc_out/fail-reason.txt"
+    cc_msg=$(cre_idle_check) || cre_capture_fail "$cc_out" "$cc_msg" 4
     cc_src_on=0
     cc_sink_on=0
     cc_rc=0
     trap 'cc_rc=$?
         trap - 0
-        if [ "$cc_src_on" = 1 ]; then coresight_write "$cc_src/enable_source" 0 || { echo "Could not disable $cc_name" >&2; cc_rc=1; }; fi
-        if [ "$cc_sink_on" = 1 ]; then coresight_write "$cc_sink/enable_sink" 0 || { echo "Could not disable ${cc_sink##*/}" >&2; cc_rc=1; }; fi
+        if [ "$cc_src_on" = 1 ]; then coresight_write "$cc_src/enable_source" 0 || { cre_capture_note "$cc_out" "Could not disable $cc_name on exit" >&2; cc_rc=1; }; fi
+        if [ "$cc_sink_on" = 1 ]; then coresight_write "$cc_sink/enable_sink" 0 || { cre_capture_note "$cc_out" "Could not disable ${cc_sink##*/} on exit" >&2; cc_rc=1; }; fi
         exit "$cc_rc"' 0
     trap 'exit 1' HUP INT TERM
     cc_sink_on=1
-    coresight_write "$cc_sink/enable_sink" 1 || { echo "Cannot enable sink ${cc_sink##*/}"; exit 1; }
+    coresight_write "$cc_sink/enable_sink" 1 || cre_capture_fail "$cc_out" "Cannot enable sink ${cc_sink##*/}"
     cc_src_on=1
     read -r cc_u0 _ </proc/uptime 2>/dev/null || cc_u0=""
     cc_t0=$(get_clock_ns 2>/dev/null) || cc_t0=""
     if ! coresight_try_write "$cc_src/enable_source" 1 "$cc_out/enable.err"; then
-        echo "Cannot enable $cc_name into ${cc_sink##*/}: $(cat "$cc_out/enable.err" 2>/dev/null)"
         cc_src_on=0
-        exit 1
+        cre_capture_fail "$cc_out" "Cannot enable $cc_name into ${cc_sink##*/}: $(cat "$cc_out/enable.err" 2>/dev/null)"
     fi
-    [ "$(cat "$cc_src/enable_source" 2>/dev/null)" = 1 ] || { echo "$cc_name enable_source does not read 1 after enabling"; exit 1; }
+    [ "$(cat "$cc_src/enable_source" 2>/dev/null)" = 1 ] || cre_capture_fail "$cc_out" "$cc_name enable_source reads '$(cat "$cc_src/enable_source" 2>/dev/null)', not 1, after enabling"
     cc_t1=$(get_clock_ns 2>/dev/null) || cc_t1=""
     read -r cc_u1 _ </proc/uptime 2>/dev/null || cc_u1=""
     cc_id=-
@@ -273,7 +302,7 @@ cre_capture() (
     done
     read -r cc_u2 _ </proc/uptime 2>/dev/null || cc_u2=""
     cc_t2=$(get_clock_ns 2>/dev/null) || cc_t2=""
-    coresight_write "$cc_src/enable_source" 0 || { echo "Cannot disable $cc_name (reads $(cat "$cc_src/enable_source" 2>/dev/null)), the source is stuck"; exit 1; }
+    coresight_write "$cc_src/enable_source" 0 || cre_capture_fail "$cc_out" "Cannot disable $cc_name (reads $(cat "$cc_src/enable_source" 2>/dev/null)), the source is stuck"
     cc_src_on=0
     cc_t3=$(get_clock_ns 2>/dev/null) || cc_t3=""
     read -r cc_u3 _ </proc/uptime 2>/dev/null || cc_u3=""
@@ -281,7 +310,7 @@ cre_capture() (
     cc_dis=$(clock_ns_interval "$cc_t2" "$cc_t3" "$cc_u2" "$cc_u3") || cc_dis=-
     printf '%s %s\n' "$cc_en" "$cc_dis" >"$cc_out/timing-ns.txt"
     echo "Write latency (ns, '-' when the wall clock stepped during the write): enable $cc_en disable $cc_dis"
-    run_with_managed_timeout 30 "$cc_out" cre-read cat "/dev/${cc_sink##*/}" >"$cc_out/trace.bin" || { echo "Reading /dev/${cc_sink##*/} failed"; exit 1; }
+    run_with_managed_timeout 30 "$cc_out" cre-read cat "/dev/${cc_sink##*/}" >"$cc_out/trace.bin" || cre_capture_fail "$cc_out" "Reading /dev/${cc_sink##*/} failed"
     cc_bytes=$(wc -c <"$cc_out/trace.bin" | tr -d ' ')
     coresight_frame_decode "$cc_out/trace.bin" ids "" 4194304 >"$cc_out/ids.txt"
     cc_rb=$(cre_ids_remote "$cc_out/ids.txt" "$cc_id")
