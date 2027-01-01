@@ -1,0 +1,27 @@
+metadata:
+  name: KGSL_Submit_Fence_Latency_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay image only: KPI of KGSL on /dev/kgsl-3d0: submit-to-retire latency (GPU_COMMAND to WAITTIMESTAMP return) and submit-to-fence-signal latency of one NOP IB on one context, SAMPLES samples after WARMUP, median/min/max/p99 in microseconds. Goals are optional parameters (0 = report only)."
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Multimedia/Graphics
+  requirements:
+    - PR26260
+
+params:
+  WALL_TIMEOUT: "240"
+  TIMEOUT_MS: "5000"
+  SAMPLES: "200"
+  WARMUP: "20"
+  GOAL_RETIRE_P99_US: null
+  GOAL_FENCE_P99_US: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/KGSL_Submit_Fence_Latency_KPI
+    - ./run.sh --wall-timeout "${WALL_TIMEOUT}" --timeout-ms "${TIMEOUT_MS}" --samples "${SAMPLES}" --warmup "${WARMUP}" ${GOAL_RETIRE_P99_US:+--goal-retire-p99-us "${GOAL_RETIRE_P99_US}"} ${GOAL_FENCE_P99_US:+--goal-fence-p99-us "${GOAL_FENCE_P99_US}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KGSL_Submit_Fence_Latency_KPI.res || true
