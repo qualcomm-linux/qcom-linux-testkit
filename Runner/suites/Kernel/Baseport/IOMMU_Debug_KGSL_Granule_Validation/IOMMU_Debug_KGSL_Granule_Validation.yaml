@@ -1,0 +1,23 @@
+metadata:
+  name: IOMMU_Debug_KGSL_Granule_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Mixed-granule maps (2M block, 2M-4K plus 4K, 4K plus 2M-4K, 64K plus 2M-64K, 512 pages to one block and back) on the KGSL context bank through the iommu-debug test nodes, each verified by ATOS, unmapped and checked for new SMMU errors. Config 2/overlay image (KGSL is shipped by kgsl-dlkm in the overlay image only). SKIP when the downstream iommu-debug test nodes are absent. Requires a kernel carrying the downstream iommu-debug test nodes (debugfs iommu/tests), SKIP otherwise."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+  requirements:
+    - PR12900
+
+params:
+  CLIENT: null  # KGSL client under iommu/tests (default first client named kgsl, adreno or gfx)
+  IOVA_BASE: null  # first IOVA to try, else probed on the client
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/IOMMU_Debug_KGSL_Granule_Validation
+    - ./run.sh ${CLIENT:+--client "${CLIENT}"} ${IOVA_BASE:+--iova-base "${IOVA_BASE}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IOMMU_Debug_KGSL_Granule_Validation.res || true
