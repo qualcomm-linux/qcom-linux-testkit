@@ -24172,6 +24172,48 @@ coredump_log_backtrace() {
     return 1
 }
 
+# coredump_log_backtrace_exe <status> <executable> <since> <label> [dir]
+# When <status> is the exit status of a process killed by a core-dumping
+# signal (SIGQUIT, SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV, SIGXCPU,
+# SIGXFSZ or SIGSYS), print the newest systemd-coredump record of
+# <executable> (an absolute path) in this boot, from <since> (a local time
+# coredumpctl --since accepts, empty for the whole boot), through
+# coredump_log_backtrace. For a command whose PID the caller does not know,
+# for example one started through taskset or a timeout wrapper. The record
+# is awaited for up to 10 s. systemd-coredump records the canonical path of
+# the executable, so a path reached through a symlink is resolved first.
+# Returns 0 when a stack was printed, otherwise 1; other statuses return 1
+# without output.
+coredump_log_backtrace_exe() {
+    case "$1" in
+        131|132|133|134|135|136|139|152|153|159) ;;
+        *) return 1 ;;
+    esac
+    if ! command -v coredumpctl >/dev/null 2>&1; then
+        log_warn "[coredump] coredumpctl is unavailable, no backtrace for $2 (kernel.core_pattern: $(cat /proc/sys/kernel/core_pattern 2>/dev/null || echo unknown))"
+        return 1
+    fi
+    cdbe_exe=$(readlink -f "$2" 2>/dev/null) || cdbe_exe=""
+    [ -n "$cdbe_exe" ] || cdbe_exe=$2
+    cdbe_boot=$(tr -d '-' </proc/sys/kernel/random/boot_id 2>/dev/null)
+    cdbe_pid=""
+    cdbe_waited=0
+    while :; do
+        # coredumpctl list: weekday, date, time and zone, then the PID.
+        cdbe_pid=$(run_with_timeout 10 coredumpctl --no-pager --no-legend -1 ${3:+"--since=$3"} list \
+            ${cdbe_boot:+"_BOOT_ID=$cdbe_boot"} "$cdbe_exe" 2>/dev/null |
+            awk '{for (i = 4; i <= NF; i++) if ($i ~ /^[0-9]+$/) {print $i; exit}}')
+        [ -z "$cdbe_pid" ] || break
+        if [ "$cdbe_waited" -ge 10 ]; then
+            log_warn "[coredump] no coredump record of $cdbe_exe in this boot${3:+ since $3} after 10s"
+            return 1
+        fi
+        sleep 1
+        cdbe_waited=$((cdbe_waited + 1))
+    done
+    coredump_log_backtrace "$cdbe_pid" "$4" "${5:-$PWD}" 10
+}
+
 # kernel_dynamic_debug_control
 # Print the writable dynamic debug control file: /proc/dynamic_debug/control
 # or <debugfs>/dynamic_debug/control. Returns 1 when neither is usable.
