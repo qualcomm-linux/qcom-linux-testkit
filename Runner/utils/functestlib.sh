@@ -390,6 +390,25 @@ test_result_finish_skip_unless_failed() {
     test_result_finish SKIP "$1"
 }
 
+# test_result_first_reason <console-log> [FAIL|SKIP]
+# Print the message of the first "[FAIL] <date> <time> - <message>" line (or
+# SKIP) that a child runner logged to <console-log>, cut to 300 characters, so
+# a wrapper's own verdict can name the line that decided the child's. Prints
+# nothing and returns 1 when the log has no such line.
+test_result_first_reason() {
+    [ -r "$1" ] || return 1
+    awk -v tag="[${2:-FAIL}]" '
+        index($0, tag) == 1 {
+            line = substr($0, length(tag) + 2)
+            sub(/^[0-9-]+ [0-9:]+ - /, "", line)
+            print substr(line, 1, 300)
+            found = 1
+            exit
+        }
+        END { exit found ? 0 : 1 }
+    ' "$1"
+}
+
 # --- Kernel Log Collection ---
 get_kernel_log() {
     if command -v journalctl >/dev/null 2>&1; then
