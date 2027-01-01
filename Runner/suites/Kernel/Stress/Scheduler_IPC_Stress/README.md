@@ -35,3 +35,12 @@ errors always count. A kernel log that no longer covers the whole load fails the
 
 Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 SPDX-License-Identifier: BSD-3-Clause
+
+## Image applicability
+
+| Image | stress-ng | Expected |
+|---|---|---|
+| Yocto images built on `qcom-console-image` (the base and overlay multimedia images on the default, debug, catchall and RT distros, and the networking and container images) | shipped: `packagegroup-qcom-utilities-profile-utils` lists `stress-ng` and `qcom-console-image.bb` installs it | PASS; a missing tool on these images is an image regression, which the per-image expectation of the validation run flags |
+| Yocto `qcom-minimal-image` | not shipped: [qcom-minimal-image.bb](https://github.com/qualcomm-linux/meta-qcom-distro/blob/330e65edac8a1bf652fa56435ba6de53128d28e2/recipes-products/images/qcom-minimal-image.bb#L12-L15) installs only the `bluetooth-utils` and `filesystem-utils` subpackages of `packagegroup-qcom-utilities` | SKIP, naming the missing tool |
+| Debian, Ubuntu | `stress-ng` package, installed through the apt provider when missing | PASS; SKIP only when recovery has no network |
+| CentOS Stream | `stress-ng` from AppStream through the rpm provider | PASS; SKIP only when recovery has no network |

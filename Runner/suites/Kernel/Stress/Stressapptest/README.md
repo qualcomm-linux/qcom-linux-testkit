@@ -71,3 +71,12 @@ CPU, `Comm:` and `Workqueue:` lines and the frames below the interrupt entry do
 not attribute it; only the source path and function in its header and the frames above the interrupt entry do. A lockdep report counts only through its own task, acquisition site and stack backtrace, never through the saved traces of other contexts it prints. The console prints the scan parameters as `[KERNEL-SCAN]` lines, one `rule=` line per fault naming the line part that counted it (`header`, `frame`, `context`, `severe`, `crash`) or why it was dropped (`no-attribution`, `irq-context`, `smmu`), and a faults/counted/other/severe summary; a FAIL names the count and the first counted line. Lockups, hung tasks, RCU stalls,
 OOM, memory accounting or page state errors, SErrors and I/O or filesystem
 errors always count. A kernel log that no longer covers the whole load fails, as in the other stress suites.
+
+## Image applicability
+
+| Image | stressapptest | Expected |
+|---|---|---|
+| Yocto base, overlay, debug, catchall, RT (meta-qcom-distro) | not shipped: no meta-qcom-distro image or packagegroup installs it (meta-oe has a recipe), so PR validation stages a binary through `--binary-dir` (YAML `APP_FALLBACK_DIR`) | PASS where the staged binary runs on every CPU; a binary built for newer instructions than a core implements FAILs with the signal at the `--help` probe or the load |
+| Debian | `stressapptest` package, installed through the apt provider when missing | PASS; SKIP only when recovery has no network |
+| Ubuntu | `stressapptest` from universe through the apt provider | PASS; SKIP only when recovery has no network |
+| CentOS Stream | `stressapptest` from EPEL through the rpm provider | PASS; SKIP only when recovery has no network |

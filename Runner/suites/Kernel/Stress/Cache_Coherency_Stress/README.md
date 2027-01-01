@@ -6,8 +6,9 @@ no new kernel faults. Requires stressapptest with `--cc_test` and
 `--no_affinity`, plus taskset and setsid. Missing stressapptest is recovered
 through configured packages on Debian, Ubuntu and CentOS/RHEL as root when
 recovery is enabled, and reported unavailable (SKIP) when no network comes up
-for that recovery. Yocto and `TESTKIT_IMAGE_ONLY=1` remain image-managed,
-using PATH and skipping if stressapptest is absent.
+for that recovery. Yocto and `TESTKIT_IMAGE_ONLY=1` remain image-managed: they use PATH, then
+the staged `--binary-dir`, and skip if neither has stressapptest (no Yocto image
+ships it, see Image applicability).
 Use `--binary /path/to/stressapptest` to select a supplied file, including in
 image-only mode. `--binary-dir DIR` (YAML `APP_FALLBACK_DIR`) names a staged copy,
 used only when no stressapptest is installed, in place of package recovery. A
@@ -43,3 +44,12 @@ errors always count. A kernel log that no longer covers the whole load fails the
 
 Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 SPDX-License-Identifier: BSD-3-Clause
+
+## Image applicability
+
+| Image | stressapptest | Expected |
+|---|---|---|
+| Yocto base, overlay, debug, catchall, RT (meta-qcom-distro) | not shipped: no meta-qcom-distro image or packagegroup installs it (meta-oe has a recipe), so PR validation stages a binary through `--binary-dir` (YAML `APP_FALLBACK_DIR`) | PASS where the staged binary runs on every CPU; a binary built for newer instructions than a core implements FAILs with the signal at the `--help` probe or the load |
+| Debian | `stressapptest` package, installed through the apt provider when missing | PASS; SKIP only when recovery has no network |
+| Ubuntu | `stressapptest` from universe through the apt provider | PASS; SKIP only when recovery has no network |
+| CentOS Stream | `stressapptest` from EPEL through the rpm provider | PASS; SKIP only when recovery has no network |
