@@ -426,34 +426,563 @@ perf_run_stress_load() {
         "$prsl_directory" "$prsl_log" 30 "stress load" -- "$@"
 }
 
-# perf_stress_kernel_errors DIRECTORY START-UPTIME
-# Capture through the shared scanner and retain only timestamped load-period
-# faults. Return 0 for new faults, 1 for none, 2 for unavailable evidence.
-# Matched lines are replayed on stdout as [KERNEL-FAULT], at most 40, so a FAIL
-# can be judged from the console log alone.
-perf_stress_kernel_errors() {
-    scan_dmesg_errors "$1" '.*' '^$' >/dev/null 2>&1 || true
-    [ "${DMESG_ACCESS_STATUS:-}" = available ] || return 2
-    awk -v start="$2" '
-        /^\[[ ]*[0-9]+\.[0-9]+\]/ {
-            timestamped=1
-            stamp=$0
-            sub(/^\[[ ]*/, "", stamp)
-            sub(/\].*/, "", stamp)
-            selected=(stamp+0 >= start+0)
-        }
-        selected {print}
-        END {if (!timestamped) exit 2}
-    ' "$1/dmesg_snapshot.log" >"$1/dmesg_load.log" || return 2
-    kernel_log_filter_faults "$1/dmesg_load.log" '.*' '^$' >"$1/dmesg_errors.log"
-    grep -Ei 'soft lockup|hard LOCKUP|blocked for more than|rcu.*stall|Out of memory:|oom-kill:|invoked oom-killer|I/O error|EXT4-fs error|BTRFS.*(error|corrupt)|XFS.*[Cc]orrupt' \
-        "$1/dmesg_load.log" >>"$1/dmesg_errors.log" || true
-    [ -s "$1/dmesg_errors.log" ] || return 1
-    log_warn "Kernel faults since uptime $2, $(awk 'END {print NR}' "$1/dmesg_errors.log") lines, artifact $1/dmesg_errors.log"
-    # Kernel text can carry LAVA protocol records, keep the replay inert.
-    sed 's/<LAVA_/< LAVA_/g' "$1/dmesg_errors.log" >"$1/dmesg_errors_console.log" &&
-        log_file_with_label KERNEL-FAULT "$1/dmesg_errors_console.log" 40
+# Kernel code that stress loads run, for perf_stress_kernel_errors, as
+# whole symbol names where "*" stands for further symbol characters: the
+# scheduler and IPC, memory management, and block and filesystem I/O. Network
+# loads add PERF_STRESS_NET_FAULT_SYMBOLS. A WARNING raised in another
+# subsystem's worker, such as drm_fb_helper_damage_work, names none of them.
+PERF_STRESS_FAULT_SYMBOLS='__schedule schedule schedule_* sched_* __sched_*
+enqueue_* __enqueue_* dequeue_* __dequeue_* pick_next_* pick_task* put_prev_*
+set_next_* try_to_wake_up ttwu_* wake_up_* __wake_up* update_curr*
+update_load_avg update_rq_clock* update_cfs_* update_blocked_averages
+load_balance newidle_balance rebalance_domains task_tick_* scheduler_tick
+finish_task_switch context_switch __switch_to migration_cpu_stop
+move_queued_task select_task_rq* wakeup_preempt* check_preempt_* resched_*
+psi_* cpuacct_* futex_* __futex_* do_futex pipe_* __pipe_* anon_pipe_*
+__alloc_* alloc_pages* alloc_frozen_pages* __folio_* folio_* warn_alloc
+get_page_from_freelist rmqueue* __rmqueue* free_pcppages_bulk free_unref_*
+__free_pages* __free_one_page kmalloc* __kmalloc* kmem_cache_* kfree*
+__slab_* ___slab_alloc slab_* vmalloc* __vmalloc* vfree vmap* vunmap
+handle_mm_fault __handle_mm_fault do_page_fault do_anonymous_page do_wp_page
+wp_page_copy do_fault do_swap_page filemap_* shrink_* kswapd* balance_pgdat
+try_to_free_pages do_try_to_free_pages compact_* kcompactd* migrate_pages*
+migrate_folio* isolate_* lru_* unmap_* try_to_unmap* zap_* do_mmap
+mmap_region __mmap_region do_vmi_munmap __do_munmap vms_* vma_* mprotect_*
+madvise_* do_madvise out_of_memory oom_* cma_* swap_* zswap_* mem_cgroup_*
+__mem_cgroup_* memcg_* vmstat_* pte_* __pte_* pmd_* tlb_* flush_tlb_*
+drain_*pages* submit_bio* bio_* __bio_* blk_* __blk_* blkdev_* ext4_* __ext4_*
+jbd2_* __jbd2_* xfs_* btrfs_* f2fs_* iomap_* mpage_* block_* __block_*
+generic_perform_write generic_file_* wb_* writeback_* __writeback_*
+do_writepages vfs_fsync* do_fsync'
+# shellcheck disable=SC2034  # Stress runners pass it for network loads.
+PERF_STRESS_NET_FAULT_SYMBOLS='tcp_* __tcp_* inet_* __inet_* sock_* __sock_*
+sk_* __sk_* skb_* __skb_* kfree_skb* consume_skb ip_* __ip_* ip6_* ipv6_*
+loopback_* __dev_queue_xmit dev_hard_start_xmit'
+# Kernel source paths of the same code, as WARNING headers name them.
+PERF_STRESS_FAULT_FILES='kernel/sched/|kernel/futex/|mm/|block/|ipc/|fs/(ext4|jbd2|xfs|btrfs|f2fs|iomap)/|fs/(buffer|pipe|splice|fs-writeback)[.]c'
+# Signs that fail a stress load wherever they are raised, including those
+# without a fault header or stack: lockups, hung tasks, RCU stalls, OOM,
+# memory accounting and page state corruption, atomic context violations,
+# SErrors, and I/O and filesystem errors.
+PERF_STRESS_SEVERE_ERE='soft lockup|hard LOCKUP|workqueue lockup|blocked for more than|rcu.*stall|Out of memory:|oom-kill:|invoked oom-killer|Bad rss-counter state|non-zero pgtables_bytes|Bad page (state|map)|scheduling while atomic|SError Interrupt|I/O error|EXT4-fs error|BTRFS.*(error|corrupt)|XFS.*[Cc]orrupt'
+# SMMU fault reports. They name a device, never a code path of the load, so
+# they are listed with the other kernel faults.
+PERF_STRESS_SMMU_ERE='Unhandled context fault'
+# Lockdep report headers. These reports print saved traces of other contexts
+# before their own "stack backtrace:" and have no end of trace line.
+PERF_STRESS_LOCKDEP_ERE='^WARNING: (possible .*locking|inconsistent lock state|suspicious RCU usage|possible irq lock inversion dependency|[[:alnum:]_-]+-safe -> [[:alnum:]_-]+-unsafe lock order)'
+
+# perf_stress_kernel_window_start KMSG-FILE
+# Start the kernel log window of a stress load: take a kernel_log_window_mark
+# mark, kept in PERF_STRESS_KERNEL_MARK for perf_stress_kernel_errors, and
+# copy /dev/kmsg from that marker into KMSG-FILE with kernel_log_follow_start.
+# The caller's cleanup must call kernel_log_follow_stop.
+perf_stress_kernel_window_start() {
+    PERF_STRESS_KERNEL_MARK=$(kernel_log_window_mark) || PERF_STRESS_KERNEL_MARK=""
+    kernel_log_follow_start "$1" "$PERF_STRESS_KERNEL_MARK" || true
     return 0
+}
+
+# perf_stress_fault_replay LABEL FAULTS WINDOW HEADER-ERE OUT [ONE-LINE-ERE]
+# Replay on stdout, as [LABEL] lines, the raw WINDOW lines of the first fault
+# in FAULTS, from its header to the end of its trace (60 lines at most), so
+# the console shows the stack and Workqueue line the decision used. A header
+# that matches ONE-LINE-ERE (a one-line report) is replayed alone. A lockdep
+# report (PERF_STRESS_LOCKDEP_ERE) is replayed for 20 lines, then from its own
+# "stack backtrace:", skipping the saved traces between. OUT keeps the
+# replay. Returns 1 when nothing was replayed.
+perf_stress_fault_replay() {
+    PSFR_HEADER=$(awk -v hdr="$4" '
+        {
+            s = $0
+            sub(/^[[:space:]]*/, "", s)
+            while (s ~ /^\[[^]]*\]/) sub(/^\[[^]]*\][[:space:]]*/, "", s)
+            if (s ~ hdr) {print; exit}
+        }' "$2") || return 1
+    [ -n "$PSFR_HEADER" ] || return 1
+    PSFR_HEADER=$PSFR_HEADER awk -v one="${6:-}" -v ld="$PERF_STRESS_LOCKDEP_ERE" '
+        BEGIN {
+            h = ENVIRON["PSFR_HEADER"]
+            s = h
+            sub(/^[[:space:]]*/, "", s)
+            while (s ~ /^\[[^]]*\]/) sub(/^\[[^]]*\][[:space:]]*/, "", s)
+            isld = (s ~ ld)
+        }
+        seek {
+            if ($0 !~ /stack backtrace:/) {
+                if (++skipped > 2000) exit
+                next
+            }
+            print "[... " skipped " lines of saved traces and lock lists, see the artifact ...]"
+            seek = 0
+        }
+        p {
+            print
+            if (++n >= 60 || $0 ~ /---\[ end trace/) exit
+            if ($0 ~ /stack backtrace:/) jumped = 1
+            if (isld && n == 20 && !jumped) {
+                seek = 1
+                jumped = 1
+            }
+            next
+        }
+        $0 == h {
+            print
+            if (one != "" && $0 ~ one) exit
+            p = 1
+            n = 1
+        }
+    ' "$3" >"$5" || return 1
+    [ -s "$5" ] || return 1
+    log_file_with_label_escaped "$1" "$5" 60
+}
+
+# perf_stress_fault_rules LABEL C|O RULES OUT
+# Print as [LABEL] lines the decision rule of each counted (C) or other (O)
+# fault in the RULES file of perf_stress_kernel_errors, 20 at most and the
+# count of the rest. OUT keeps the printed lines.
+perf_stress_fault_rules() {
+    awk -v want="$2" '
+        substr($0, 1, 2) == want " " {
+            if (++n <= 20) print "rule=" substr($0, 3)
+        }
+        END {if (n > 20) print (n - 20) " more"}' "$3" >"$4" || return 0
+    log_file_with_label_escaped "$1" "$4" 21
+}
+
+# perf_stress_scan_summary COUNTED OTHER SEVERE
+perf_stress_scan_summary() {
+    log_info "[KERNEL-SCAN] faults=$(($1 + $2)) counted=$1 other=$2 severe=$3"
+}
+
+# perf_stress_kernel_errors DIRECTORY [TASK-ERE] [EXTRA-SYMBOLS]
+# Check the kernel log of a stress load for faults, from the marker of
+# perf_stress_kernel_window_start or of the previous check to a new marker
+# written now. The window comes from the kernel_log_follow_start copy when it
+# is complete, else from a dmesg snapshot cut at the two markers by
+# kernel_log_since. The markers, not timestamps, bound the window.
+# Fault headers start a fault, and an Oops or panic header within that fault
+# continues it. A fault counts wherever it is raised, except a WARNING,
+# UBSAN or refcount_t report, which counts when its header (source path or
+# function), call trace or Workqueue work function names
+# PERF_STRESS_FAULT_SYMBOLS, the space-separated EXTRA-SYMBOLS or a
+# PERF_STRESS_FAULT_FILES path, or when its task (CPU line, lockdep task
+# line or the task in its header) matches TASK-ERE (the stress tool). In
+# interrupt context the task and the frames after the interrupt entry do not
+# attribute it. A lockdep report is judged from its own context only: its
+# task line, the acquisition site after it and its stack backtrace. The
+# saved traces it prints (dependency chains, where a lock state was
+# registered, the last irq enable and disable sites) do not attribute it,
+# and a hardirq or softirq state on its task line stops only its task from
+# attributing it. Its call trace ends the report after the bottom frame
+# (task entry or CPU start, never an unreliable x86 "? " entry) or x86's
+# </TASK>, else at the second line in a row that is not a frame, and an Oops
+# or panic after it is a fault of its own. Lines matching
+# PERF_STRESS_SEVERE_ERE count wherever they are raised. Other such reports
+# and SMMU fault reports (one line each, unless an Oops continues them) are
+# logged as other kernel faults during load and do not count. The verdict
+# follows these decisions. The fault header set is KERNEL_FAULT_HEADER_ERE when the library
+# defines it. The artifacts hold the kernel_log_filter_faults blocks, and the
+# window lines of a fault that parser does not delimit.
+# Evidence goes to DIRECTORY: dmesg_load.log, kernel-faults.log and
+# kernel-other-faults.log. The console gets [KERNEL-SCAN] lines with the
+# source, window markers, lines read and patterns, one line per fault with
+# the rule that counted it (header, frame, context, severe or crash) or
+# dropped it (no-attribution, irq-context, smmu), the first fault of each
+# kind as the window holds it (a lockdep report with its own stack
+# backtrace), and a faults/counted/other/severe summary on every
+# path. PERF_STRESS_FAULT_COUNT and PERF_STRESS_FIRST_FAULT hold the count
+# of counted faults and severe lines and the first of them, for the FAIL.
+# Returns 0 for counted faults, 1 for none in a complete window, 2 when no
+# kernel log can be read, 3 for none in an incomplete window, so faults of
+# the lost part cannot be excluded.
+perf_stress_kernel_errors() {
+    pske_dir=$1
+    pske_window="$pske_dir/dmesg_load.log"
+    pske_counted="$pske_dir/kernel-faults.log"
+    pske_other="$pske_dir/kernel-other-faults.log"
+    PERF_STRESS_FAULT_COUNT=0
+    PERF_STRESS_FIRST_FAULT=""
+    mkdir -p "$pske_dir" || return 2
+    pske_start=${PERF_STRESS_KERNEL_MARK:-}
+    pske_mark=$(kernel_log_window_mark) || pske_mark=""
+    # The next check starts at this marker, whatever this one finds.
+    PERF_STRESS_KERNEL_MARK=$pske_mark
+    pske_complete=0
+    pske_have=0
+    kernel_log_follow_window "$pske_mark" "$pske_window"
+    case $? in
+        0)
+            pske_complete=1
+            pske_have=1
+            ;;
+        1)
+            pske_have=1
+            ;;
+    esac
+    pske_source="/dev/kmsg copy: $KERNEL_LOG_FOLLOW_STATUS"
+    if [ "$pske_complete" -eq 0 ]; then
+        scan_dmesg_errors "$pske_dir" '.*' '' >/dev/null 2>&1 || true
+        if [ "${DMESG_ACCESS_STATUS:-}" = available ] &&
+           kernel_log_since "$pske_start" "$pske_dir/dmesg_since.log" \
+               "$pske_dir/dmesg_snapshot.log" "$pske_mark"; then
+            if [ "$KERNEL_LOG_SINCE_STATUS" = exact ] && [ -n "$pske_start" ]; then
+                cp "$pske_dir/dmesg_since.log" "$pske_window" || return 2
+                pske_complete=1
+                pske_have=1
+                pske_source="dmesg between the window markers, $pske_source"
+            else
+                pske_source="dmesg window start $KERNEL_LOG_SINCE_STATUS, the ring buffer no longer holds it, $pske_source"
+                if [ "$pske_have" -eq 0 ]; then
+                    cp "$pske_dir/dmesg_since.log" "$pske_window" || return 2
+                    pske_have=1
+                fi
+            fi
+        fi
+    fi
+    if [ "$pske_have" -eq 0 ]; then
+        log_warn "No kernel log of the stress load window: $pske_source"
+        return 2
+    fi
+
+    # WARNING attribution: whole symbols in a frame, header or Workqueue line,
+    # the source path of the header, or the stress tool's task name.
+    pske_syms=$(printf '%s %s\n' "$PERF_STRESS_FAULT_SYMBOLS" "${3:-}" | awk '
+        {
+            for (i = 1; i <= NF; i++) {
+                s = $i
+                gsub(/\*/, "[[:alnum:]_.]*", s)
+                if (out == "") out = s; else out = out "|" s
+            }
+        }
+        END {print out}')
+    # Exercised code: a load symbol, a Workqueue work function or a path.
+    pske_code_ere="(^|[^[:alnum:]_])($pske_syms)([.][[:alnum:]_.]*)?[+]0x|Workqueue: [^ ]+ ($pske_syms)( |\$)|(^|[ /])($PERF_STRESS_FAULT_FILES)[^ :]*:[0-9]+"
+    # The task: a CPU, Comm or lockdep task line, or the "CPU#<n>: <comm>"
+    # part of a WARNING header (newer kernels print the current task there).
+    # Lockdep names tasks as "<comm>/<pid> is trying to acquire" and the like.
+    pske_task_ere=""
+    [ -z "${2:-}" ] || pske_task_ere="(CPU#[0-9]+: |Comm: ?|task:? ?|[[])($2)|(^|[] ])($2)[^ /]*/[0-9]+ "
+    pske_ere=$pske_code_ere
+    [ -z "$pske_task_ere" ] || pske_ere="$pske_ere|$pske_task_ere"
+    pske_header="^${KERNEL_FAULT_HEADER_ERE:-(BUG:|WARNING:|Oops[: -]|Internal error:|Kernel panic|kernel BUG at|Unable to handle|Unhandled fault|invalid opcode:|UBSAN:|refcount_t:)}"
+    pske_decisions="$pske_dir/kernel-fault-decisions.log"
+    pske_blocks="$pske_dir/kernel-fault-blocks.log"
+    log_info "[KERNEL-SCAN] source: $pske_source; window markers: ${pske_start:-none} to ${pske_mark:-none}; lines read: $(awk 'END {print NR}' "$pske_window")"
+    log_info "[KERNEL-SCAN] task ERE: ${2:-none}; extra symbols: ${3:-none}; symbol, path and severe sets: PERF_STRESS_FAULT_SYMBOLS, PERF_STRESS_FAULT_FILES and PERF_STRESS_SEVERE_ERE; SMMU reports: PERF_STRESS_SMMU_ERE"
+    pske_rules="$pske_dir/kernel-fault-rules.log"
+    # One pass over the window groups the headers into faults and decides
+    # each fault. It writes "<C|O> <1|0> <header line>" for every header:
+    # counted or other, and whether the header starts its fault. RULES gets
+    # "<C|O> <rule> | <first header line>" per fault: the rule and the line
+    # part that attributed a counted fault, or why another one was dropped.
+    awk -v hdr="$pske_header" -v ere="$pske_ere" -v severe="$PERF_STRESS_SEVERE_ERE" \
+        -v code="$pske_code_ere" -v task="$pske_task_ere" \
+        -v smmu="$PERF_STRESS_SMMU_ERE" -v lockdep="$PERF_STRESS_LOCKDEP_ERE" -v rules="$pske_rules" '
+        BEGIN {
+            ere = tolower(ere)
+            code = tolower(code)
+            # The bottom frame of a task, kernel thread or CPU stack.
+            stackbottom = "(^|[^[:alnum:]_])(ret_from_fork(_asm)?|" \
+                "el0t_(64|32)_(sync|irq|fiq|error)|" \
+                "entry_SYSCALL_64(_after_hwframe)?|" \
+                "entry_SYSENTER_compat(_after_hwframe)?|entry_INT80_compat|" \
+                "__secondary_switched|(secondary|common)_startup_64[[:alnum:]_]*|" \
+                "start_kernel|rest_init)[+]0[xX]"
+            task = tolower(task)
+            severe = tolower(severe)
+            attributable = "^(WARNING:|UBSAN:|refcount_t:)"
+            irqentry = "^<[/](IRQ|SOFTIRQ)>|(^|[^[:alnum:]_])(el[01]_interrupt|el[01]h?t?_(64|32)_irq(_handler)?|" \
+                "gic_handle_irq|call_on_irq_stack|do_interrupt_handler|__do_softirq|handle_softirqs|" \
+                "__irq_exit_rcu|irq_exit_rcu|irq_exit|common_interrupt|asm_common_interrupt|sysvec_[[:alnum:]_]+)[+]0[xX]"
+        }
+        # The line part that matched RE, for the rule annotation.
+        function part(line, re, l, m) {
+            l = tolower(line)
+            if (!match(l, re)) return line
+            m = substr(line, RSTART, RLENGTH)
+            sub(/^[^[:alnum:]_#]+/, "", m)
+            sub(/[[:space:]]+$/, "", m)
+            return m
+        }
+        function decide(i, k, h, c) {
+            # A fault raised in interrupt context is not attributed through
+            # the task it interrupted: its CPU, Comm and Workqueue lines, the
+            # task in its header and the frames after the interrupt entry
+            # name that task, so they are ignored there.
+            if (!rule[i] && !irq[i] && !irqtask[i] && ctx[i] != "") rule[i] = "context:" ctx[i]
+            c = (warn[i] && !rule[i]) ? "O" : "C"
+            if (c == "C" && !rule[i]) rule[i] = "crash:counts wherever raised"
+            if (issmmu[i]) {
+                c = "O"
+                rule[i] = "smmu:device report, never counted"
+            } else if (c == "O") {
+                if ((irq[i] || irqtask[i]) && (ctx[i] != "" || drop[i] != "")) {
+                    rule[i] = "irq-context:ignored " (ctx[i] != "" ? ctx[i] : drop[i])
+                } else {
+                    rule[i] = "no-attribution:no load frame, path, work function or task"
+                }
+            }
+            k = split(heads[i], h, "\n")
+            for (j = 1; j <= k; j++) print c " " (j == 1) " " h[j]
+            print c " " rule[i] " | " h[1] > rules
+        }
+        {
+            t = $0
+            sub(/^[[:space:]]*/, "", t)
+            while (t ~ /^\[[^]]*\]/) sub(/^\[[^]]*\][[:space:]]*/, "", t)
+            low = tolower($0)
+        }
+        t ~ hdr || t ~ smmu {
+            # An Oops after an abort or BUG header, or a panic right after a
+            # fault, reports that fault.
+            # A lockdep report ends with its own call trace: a crash after
+            # it is a fault of its own.
+            cont = ev && !(isld[ev] && calltr[ev]) &&
+                ((open && t ~ /^(Internal error:|Oops)/) ||
+                (t ~ /^Kernel panic/ && NR - last_line <= 20))
+            if (!cont) {
+                ev++
+                heads[ev] = $0
+                warn[ev] = (t ~ attributable || t ~ smmu)
+                # An SMMU report is one line and is never counted.
+                issmmu[ev] = (t ~ smmu && t !~ attributable)
+                # Lockdep reports run long, without an end of trace line.
+                cap[ev] = issmmu[ev] ? 1 : (t ~ lockdep) ? 2000 : 160
+                # Lockdep prints saved traces of other contexts first (lock
+                # dependency chains, where a lock state was registered, the
+                # last irq enable and disable sites). Its own context is its
+                # task line, the acquisition after it and the stack after
+                # "stack backtrace:".
+                isld[ev] = (t ~ lockdep)
+                own[ev] = !isld[ev]
+                acq[ev] = 0
+                calltr[ev] = 0
+                ending[ev] = 0
+                bottom[ev] = 0
+                irqtask[ev] = 0
+                rule[ev] = ""
+                ctx[ev] = ""
+                drop[ev] = ""
+                irq[ev] = 0
+            } else {
+                heads[ev] = heads[ev] "\n" $0
+                # A WARNING or SMMU report that ends in an Oops or a panic
+                # is a crash.
+                if (t !~ attributable) {
+                    warn[ev] = 0
+                    issmmu[ev] = 0
+                }
+            }
+            if (!rule[ev] && low ~ severe) rule[ev] = "severe:" part(t, severe)
+            open = 1
+            n = 0
+        }
+        open {
+            last_line = NR
+            if (++n > cap[ev] || t ~ /^---\[ end trace/) {
+                open = 0
+                next
+            }
+            if (isld[ev]) {
+                if (t ~ /^stack backtrace:/) {
+                    own[ev] = 1
+                    next
+                }
+                if (own[ev]) {
+                    # The report ends after its own call trace: at the line
+                    # after its bottom frame (task entry or CPU start) or
+                    # the x86 </TASK>, else
+                    # at the second line in a row that is not a frame or a
+                    # stack marker, so one line another CPU printed into the
+                    # trace does not end it. That line is skipped.
+                    if (t ~ /^Call [Tt]race:/) calltr[ev] = 1
+                    else if (calltr[ev] && t != "") {
+                        if (bottom[ev] && t !~ "^</?(IRQ|SOFTIRQ|TASK|NMI|EOI)>") {
+                            open = 0
+                            next
+                        } else if (t ~ /[+]0[xX]/ || t ~ "^</?(IRQ|SOFTIRQ|TASK|NMI|EOI)>") {
+                            ending[ev] = 0
+                            # An unreliable x86 "? " entry is a stale
+                            # return address, not the bottom of the stack.
+                            if ((t ~ stackbottom && t !~ /^[?] /) || t ~ "^</TASK>") bottom[ev] = 1
+                        } else if (ending[ev]) {
+                            open = 0
+                            next
+                        } else {
+                            ending[ev] = 1
+                            next
+                        }
+                    }
+                } else if (t ~ /^[^ ]+\/[0-9]+ /) {
+                    # The task line: "[HC<ctx>[<count>]:SC<ctx>[<count>]"
+                    # shows a report raised in hardirq or softirq (a softirq
+                    # count alone is a bottom-half disable). It stops only
+                    # the task from attributing the report.
+                    if (t ~ /[[]HC[1-9]/ || t ~ /[[]HC[0-9]+[[][1-9]/ || t ~ /:SC[1-9]/) irqtask[ev] = 1
+                    acq[ev] = 1
+                } else if (t ~ /[+]0[xX]/) {
+                    # Only the acquisition site after the task line is its
+                    # own; other frames before the backtrace are saved.
+                    if (!acq[ev] || t !~ /at: /) next
+                    acq[ev] = 0
+                } else {
+                    next
+                }
+            }
+            # Interrupt entry frames (arm64 and x86) or the end of an x86
+            # IRQ stack: the frames after it belong to the interrupted task.
+            if (own[ev] && t ~ irqentry) irq[ev] = 1
+            if (low !~ ere) next
+            if (t ~ hdr) {
+                # Only the source path and function of a header are code;
+                # the task it names is context.
+                if (!rule[ev] && low ~ code) rule[ev] = "header:" part(t, code)
+                if (ctx[ev] == "" && task != "" && low ~ task) ctx[ev] = part(t, task)
+            } else if (t ~ /[+]0[xX]/) {
+                if (low !~ code) next
+                if (irq[ev]) {
+                    if (drop[ev] == "") drop[ev] = "frame:" part(t, code)
+                } else if (!rule[ev]) rule[ev] = "frame:" part(t, code)
+            } else if (ctx[ev] == "" && (t ~ /^Workqueue:/ || t ~ /^CPU: / || t ~ /^[^ ]+\/[0-9]+ /)) {
+                ctx[ev] = part(t, ere)
+            }
+        }
+        END {
+            printf "" > rules
+            for (i = 1; i <= ev; i++) decide(i)
+        }
+    ' "$pske_window" >"$pske_decisions" || return 2
+    # Fault blocks as the library parser delimits them, split by the
+    # decision for their header. A block whose header has no decision counts.
+    kernel_log_filter_faults "$pske_window" '.*' '' >"$pske_blocks" || return 2
+    awk -v hdr="$pske_header" -v decisions="$pske_decisions" -v counted="$pske_counted" '
+        function flush() {
+            if (block != "") {
+                if (count) print block > counted; else print block
+            }
+            block = ""
+            count = 0
+        }
+        BEGIN {
+            printf "" > counted
+            while ((getline line < decisions) > 0) {
+                decision[substr(line, 5)] = substr(line, 1, 1)
+            }
+            close(decisions)
+        }
+        {
+            t = $0
+            sub(/^[[:space:]]*/, "", t)
+            while (t ~ /^\[[^]]*\]/) sub(/^\[[^]]*\][[:space:]]*/, "", t)
+            if (t ~ hdr) {
+                flush()
+                count = decision[$0] != "O"
+            }
+            if (block == "") block = $0; else block = block "\n" $0
+        }
+        END {flush()}
+    ' "$pske_blocks" >"$pske_other" || return 2
+    # A fault the library parser does not delimit, such as an "Internal
+    # error:" that is not an Oops or an SMMU report, is copied from the
+    # window: from its header to the end of its trace, 60 lines at most, or
+    # the next header. An SMMU report is one line.
+    awk -v hdr="$pske_header" -v smmu="$PERF_STRESS_SMMU_ERE" -v blocks="$pske_blocks" \
+        -v decisions="$pske_decisions" -v counted="$pske_counted" -v other="$pske_other" '
+        BEGIN {
+            while ((getline line < blocks) > 0) inblock[line] = 1
+            close(blocks)
+            while ((getline line < decisions) > 0) {
+                h = substr(line, 5)
+                if (!(h in inblock)) want[h] = substr(line, 1, 1)
+            }
+            close(decisions)
+        }
+        {
+            t = $0
+            sub(/^[[:space:]]*/, "", t)
+            while (t ~ /^\[[^]]*\]/) sub(/^\[[^]]*\][[:space:]]*/, "", t)
+            head = (t ~ hdr || t ~ smmu)
+        }
+        p && head {p = 0}
+        p {
+            print >> out
+            if (++n >= 60 || t ~ /^---\[ end trace/) p = 0
+            next
+        }
+        $0 in want {
+            out = (want[$0] == "O") ? other : counted
+            print >> out
+            delete want[$0]
+            p = !(t ~ smmu)
+            n = 1
+        }
+    ' "$pske_window" || return 2
+    grep -Ei -- "$PERF_STRESS_SEVERE_ERE" "$pske_window" >"$pske_dir/kernel-severe.log"
+    awk -v first="$pske_counted" '
+        BEGIN {
+            while ((getline line < first) > 0) seen[line] = 1
+            close(first)
+        }
+        !($0 in seen)' "$pske_dir/kernel-severe.log" >"$pske_dir/kernel-severe-lines.log" &&
+        cat "$pske_dir/kernel-severe-lines.log" >>"$pske_counted" || return 2
+    pske_counted_n=$(grep -c '^C ' "$pske_rules")
+    pske_other_n=$(grep -c '^O ' "$pske_rules")
+    pske_severe_n=$(awk 'END {print NR}' "$pske_dir/kernel-severe-lines.log")
+    PERF_STRESS_FAULT_COUNT=$((pske_counted_n + pske_severe_n))
+    # The first counted header or severe line in window order.
+    PERF_STRESS_FIRST_FAULT=$(awk -v decisions="$pske_decisions" \
+        -v severe="$pske_dir/kernel-severe-lines.log" '
+        BEGIN {
+            while ((getline line < decisions) > 0) {
+                if (substr(line, 1, 4) == "C 1 ") want[substr(line, 5)] = 1
+            }
+            close(decisions)
+            while ((getline line < severe) > 0) want[line] = 1
+            close(severe)
+        }
+        $0 in want {print; exit}' "$pske_window")
+    export PERF_STRESS_FAULT_COUNT PERF_STRESS_FIRST_FAULT
+
+    if [ "$pske_other_n" -gt 0 ]; then
+        log_warn "Other kernel faults during load: $pske_other_n WARNING, UBSAN, refcount_t or SMMU report(s) outside the paths the stress load runs, not counted, artifact $pske_other"
+        # The rule that dropped each one, then the first one in full.
+        perf_stress_fault_rules KERNEL-OTHER-FAULT O "$pske_rules" "$pske_dir/kernel-other-rules.log"
+        perf_stress_fault_replay KERNEL-OTHER-FAULT "$pske_other" "$pske_window" \
+            "$pske_header|$PERF_STRESS_SMMU_ERE" "$pske_dir/kernel-other-console.log" \
+            "$PERF_STRESS_SMMU_ERE" || true
+    fi
+    if [ "$PERF_STRESS_FAULT_COUNT" -gt 0 ]; then
+        log_warn "Kernel faults during load: $pske_counted_n fault(s) and $pske_severe_n other system-wide sign(s), artifact $pske_counted ($pske_source)"
+        perf_stress_fault_rules KERNEL-FAULT C "$pske_rules" "$pske_dir/kernel-fault-rules-console.log"
+        if [ -s "$pske_dir/kernel-severe-lines.log" ]; then
+            awk -v severe="$PERF_STRESS_SEVERE_ERE" '
+                BEGIN {severe = tolower(severe)}
+                NR <= 20 {
+                    m = match(tolower($0), severe) ? substr($0, RSTART, RLENGTH) : "line"
+                    print "rule=severe:" m " | " $0
+                }
+                END {if (NR > 20) print (NR - 20) " more severe line(s)"}' \
+                "$pske_dir/kernel-severe-lines.log" >"$pske_dir/kernel-severe-console.log"
+            log_file_with_label_escaped KERNEL-FAULT "$pske_dir/kernel-severe-console.log" 21
+        fi
+        # The first counted fault as the window holds it, else the artifact.
+        # Severe lines alone are already on the console.
+        if [ "$pske_counted_n" -gt 0 ]; then
+            perf_stress_fault_replay KERNEL-FAULT "$pske_counted" "$pske_window" \
+                "$pske_header" "$pske_dir/kernel-faults-trace.log" ||
+                log_file_with_label_escaped KERNEL-FAULT "$pske_counted" 60
+        fi
+        perf_stress_scan_summary "$pske_counted_n" "$pske_other_n" "$pske_severe_n"
+        return 0
+    fi
+    perf_stress_scan_summary "$pske_counted_n" "$pske_other_n" "$pske_severe_n"
+    if [ "$pske_complete" -eq 0 ]; then
+        log_warn "Kernel log of the stress load window is incomplete, faults of the lost part cannot be excluded: $pske_source"
+        return 3
+    fi
+    log_info "No kernel fault of the stress load in its kernel log window ($pske_source)"
+    return 1
 }
 
 # ---------------------------------------------------------------------------
