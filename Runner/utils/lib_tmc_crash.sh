@@ -308,3 +308,22 @@ tcr_require_retained() {
         test_result_finish FAIL "No $1/crash_tmc_* device after the triggered crash and reset: the trace was not retained, see TMC_Crash_Trace_Retention verify"
     fi
 }
+
+# tcr_fault_scan <kernel-log> <what>
+# kernel_fault_report for the CoreSight/TMC paths, with the scan printed for the
+# console: the source, the lines read, the attribution rule and the fault
+# header rule before the scan, then the counted and not-counted block totals.
+# Returns kernel_fault_report's status; on 0, TCR_FAULT_FIRST holds the first
+# counted fault header line for the caller's FAIL.
+tcr_fault_scan() {
+    tfs_lines=$(wc -l <"$1" 2>/dev/null | tr -d ' ')
+    log_info "FAULT-SCAN source=$1 window=this boot lines=${tfs_lines:-0} attributed='coresight|tmc' headers='$KERNEL_FAULT_HEADER_ERE'"
+    kernel_fault_report "$1" 'coresight|tmc' "$(dirname "$1")" "$2"
+    tfs_rc=$?
+    tfs_counted=$(grep -c -E "$KERNEL_FAULT_HEADER_ERE" "$(dirname "$1")/kernel-faults.log" 2>/dev/null) || tfs_counted=0
+    tfs_other=$(grep -c -E "$KERNEL_FAULT_HEADER_ERE" "$(dirname "$1")/kernel-other-faults.log" 2>/dev/null) || tfs_other=0
+    # shellcheck disable=SC2034 # Read by the calling runner.
+    TCR_FAULT_FIRST=$(grep -m 1 -E "$KERNEL_FAULT_HEADER_ERE" "$(dirname "$1")/kernel-faults.log" 2>/dev/null | cut -c1-200)
+    log_info "FAULT-SCAN summary: lines=${tfs_lines:-0} counted=$tfs_counted (CoreSight/TMC) not-counted=$tfs_other (other paths) rc=$tfs_rc"
+    return "$tfs_rc"
+}
