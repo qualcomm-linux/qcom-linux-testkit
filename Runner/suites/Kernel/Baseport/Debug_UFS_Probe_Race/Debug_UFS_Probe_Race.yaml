@@ -1,0 +1,28 @@
+metadata:
+  name: Debug_UFS_Probe_Race
+  format: "Lava-Test Test Definition 1.0"
+  description: "Temporary debug experiment, destructive. Rebuilds the initramfs of the running kernel (ARM=phy_first also preloads phy_qcom_qmp_ufs through dracut force_drivers), then LAVA power-cycles the board CYCLES times; every boot prints its UFS probe attempts, module state and UFS supply state. Measures whether the initramfs boot stall depends on the UFS host/PHY probe order."
+  os:
+    - linux
+  scope:
+    - functional
+  destructive: true
+
+testkit:
+  reboot:
+    mode: power-cycle
+    minutes: 5
+    cycles: CYCLES
+
+params:
+  PHASE: "arm"
+  STATE_DIR: null
+  ARM: "control"
+  CYCLES: "12"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Debug_UFS_Probe_Race
+    - ./run.sh --phase "${PHASE}" ${STATE_DIR:+--state-dir "${STATE_DIR}"} --arm "${ARM}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Debug_UFS_Probe_Race.res || true
