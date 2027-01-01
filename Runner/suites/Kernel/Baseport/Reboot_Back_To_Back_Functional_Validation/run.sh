@@ -97,7 +97,8 @@ Usage: $0 [options]
 Standalone: run "--phase arm" and "--phase trigger", then after each boot
 "--phase auto" and "--phase trigger" until the verdict of the last cycle.
 Needs root, systemd and a persistent (not tmpfs) state directory. REBOOT_CMD
-overrides the reboot command.
+overrides the reboot command. TIME_SYNC_WAIT (default 20 s, 0 = no wait)
+bounds the wait for the time service after the wall clock is seeded.
 USAGE
 }
 
@@ -324,6 +325,24 @@ rbb_boot_finish_ms() {
         awk -F= '$1 == "FinishTimestampMonotonic" && $2 ~ /^[0-9]+$/ && $2 > 0 { printf "%d\n", $2 / 1000 }'
 }
 
+# rbb_seed_clock: seed a sane wall clock once per phase (RTC, then the kernel
+# build time) and wait, bounded, for a running time service to synchronize, so
+# the console and evidence timestamps are readable instead of 1970. Every
+# interval, deadline and freshness decision stays on uptime and on
+# journal_boot_index, so a later NTP step cannot change a verdict.
+rbb_seed_clock() {
+    if ensure_reasonable_clock; then
+        log_info "Wall clock: $(date '+%F %T %Z' 2>/dev/null) (before the time service settles)"
+    else
+        log_warn "Wall clock could not be seeded from the RTC or the kernel build time, log timestamps may read 1970; verdicts use uptime only"
+    fi
+    if wait_for_time_sync "${TIME_SYNC_WAIT:-20}"; then
+        log_info "Wall clock: $(date '+%F %T %Z' 2>/dev/null) (synchronized)"
+    else
+        log_info "Wall clock: $(date '+%F %T %Z' 2>/dev/null) (not synchronized, not needed for any check)"
+    fi
+}
+
 # rbb_wait_running: wait until is-system-running leaves initializing/starting,
 # print the state, set RBB_SYS_STATE and RBB_RUN_UP (uptime at that point)
 rbb_wait_running() {
@@ -503,6 +522,7 @@ if ! mkdir -p "$STATE_DIR" 2>/dev/null || [ ! -w "$STATE_DIR" ]; then
     test_result_finish SKIP "No writable persistent state directory: cannot create or write $STATE_DIR"
 fi
 log_info "Tunables: PHASE=$PHASE STATE_DIR=$STATE_DIR CYCLES=$CYCLES BOOT_TO=$BOOT_TO RESTORE_TO=$RESTORE_TO boot_id=$(rbb_boot_id) kernel=$(uname -r)"
+rbb_seed_clock
 
 OUT_DIR=$(test_create_run_directory "$(pwd)/results/$TESTNAME") ||
     test_result_finish FAIL "Cannot create diagnostics under $(pwd)/results"

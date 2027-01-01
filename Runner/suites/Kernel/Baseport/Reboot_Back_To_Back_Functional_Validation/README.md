@@ -51,6 +51,9 @@ each reboot.
    start; the polled uptime is the fallback, and the source is printed.
 
 `--phase auto` (default) verifies a fresh pending reboot, otherwise arms.
+Every arm and verify phase first seeds the wall clock once (`ensure_reasonable_clock`:
+the RTC, then the kernel build time) and waits, bounded by `TIME_SYNC_WAIT`, for a
+running time service (`wait_for_time_sync`), so the console timestamps are readable.
 Freshness never compares wall-clock times, because the target clock steps at
 NTP sync between boots. A state written in the current boot is fresh for
 `STATE_MAX_AGE` seconds of uptime. A state from an earlier boot is fresh when
@@ -76,6 +79,7 @@ command.
 
 `PHASE`, `CYCLES` (5), `STATE_DIR`, `BOOT_TO` (180 s), `RESTORE_TO` (60 s),
 `STATE_MAX_AGE` (3600 s of uptime), `REBOOT_DELAY` (20 s); same names as the options.
+`TIME_SYNC_WAIT` (20 s, 0 = no wait) bounds the wait for the time service.
 
 ## LAVA
 
