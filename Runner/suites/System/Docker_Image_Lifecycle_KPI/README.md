@@ -19,9 +19,9 @@ The suite never saves or removes an image the board needs. It commits a scratch 
 |---|---|---|
 | base (qcom-multimedia-image) | packagegroup-container when DISTRO_FEATURES has virtualization | runs; docker CLI absent SKIPs, docker present but daemon unreachable SKIPs (documented spec), a failed step FAILs |
 | overlay / Config 2 (qcom-multimedia-proprietary-image, requires qcom-multimedia-image) | same as base | same as base |
-| container orchestration (qcom-container-orchestration-image, adds packagegroup-containerd, packagegroup-oci, cfs-snapshotter; docker-cfs-snapshotter.conf sets DOCKER_DRIVER=cfs) | shipped | same; the cfs snapshotter store is expected to PASS |
+| container orchestration (qcom-container-orchestration-image, adds packagegroup-containerd, packagegroup-oci, cfs-snapshotter and ocicfs; docker uses cfs only when cfs-snapshotter is built with PACKAGECONFIG docker-default, whose docker-cfs-snapshotter.conf sets DOCKER_DRIVER=cfs, else its default containerd overlayfs store) | shipped | same as overlay |
 
-Packaging evidence: meta-qcom-distro `recipes-products/images/qcom-multimedia-image.bb` (docker-compose and packagegroup-container under the virtualization distro feature), `qcom-container-orchestration-image.bb` (adds packagegroup-containerd and packagegroup-oci) and `recipes-containers/cfs-snapshotter/files/docker-cfs-snapshotter.conf`.
+Packaging evidence: meta-qcom-distro `recipes-products/images/qcom-multimedia-image.bb` (docker-compose and packagegroup-container under the virtualization distro feature), `qcom-container-orchestration-image.bb` (adds packagegroup-containerd, packagegroup-oci, cfs-snapshotter and ocicfs) and `recipes-containers/cfs-snapshotter/cfs-snapshotter_0.6.0.bb` (installs the docker-cfs-snapshotter.conf drop-in only with PACKAGECONFIG docker-default, empty by default).
 
 ## Parameters
 
