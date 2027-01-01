@@ -1,0 +1,33 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+metadata:
+  name: SELinux_Config_Consistency_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Verify kernel config, command line, /etc/selinux/config, the policy store and sestatus agree with the running SELinux state. SELinux images only: runs only on `qcom-distro-catchall` in the lab (meta-qcom-distro qcom-distro-selinux.inc: packagegroup-core-selinux, DEFAULT_ENFORCING=enforcing; qcom-distro-selinux builds as well). The expected mode is read from the image (/etc/selinux/config, kernel command line). SKIPs with the evidence where the image does not enable SELinux (default qcom-distro, Debian, Ubuntu, CentOS kiwi image)."
+  maintainer:
+    - "Qualcomm Linux Testkit"
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR77283
+    - PR79824
+    - PR79894
+
+params: {}
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/SELinux_Config_Consistency_Validation"
+    - rm -f SELinux_Config_Consistency_Validation.res
+    - chmod +x ./run.sh
+    - ./run.sh || true
+    - grep -Eq '^SELinux_Config_Consistency_Validation (PASS|FAIL|SKIP)$' SELinux_Config_Consistency_Validation.res
+    - cat SELinux_Config_Consistency_Validation.res
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" SELinux_Config_Consistency_Validation.res --strict --expected-testcase-id SELinux_Config_Consistency_Validation'
+    - if grep -Eq '^SELinux_Config_Consistency_Validation FAIL$' SELinux_Config_Consistency_Validation.res; then lava-test-raise 'SELinux_Config_Consistency_Validation failed'; fi
