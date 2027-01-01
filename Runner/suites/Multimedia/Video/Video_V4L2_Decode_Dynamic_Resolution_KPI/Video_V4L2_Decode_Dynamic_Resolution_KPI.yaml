@@ -1,0 +1,30 @@
+metadata:
+  name: video-v4l2-decode-dynamic-resolution-kpi
+  format: "Lava-Test Test Definition 1.0"
+  description: "Dynamic resolution change KPI: capture queue reconfiguration time, change-to-first-frame latency and decode fps across a resolution ladder with warm-up and several samples (median/min/max); optional goals. Base and overlay image."
+  os:
+    - linux
+  scope:
+    - functional
+  level: kpi
+  area: Multimedia/Video
+  requirements: [PR03151, PR03154, PR03182, PR41683]
+
+params:
+  DEV: ""
+  CODEC: "h264"
+  SCENARIO: "auto"
+  SAMPLES: "5"
+  WARMUP: "1"
+  SEG_FRAMES: "30"
+  TIMEOUT: "30"
+  MAX_FIRST_FRAME_MS: ""
+  MIN_FPS: ""
+  REQUIRE: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_V4L2_Decode_Dynamic_Resolution_KPI
+    - ./run.sh ${DEV:+--dev "${DEV}"} ${CODEC:+--codec "${CODEC}"} ${SCENARIO:+--scenario "${SCENARIO}"} ${SAMPLES:+--samples "${SAMPLES}"} ${WARMUP:+--warmup "${WARMUP}"} ${SEG_FRAMES:+--seg-frames "${SEG_FRAMES}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${MAX_FIRST_FRAME_MS:+--max-first-frame-ms "${MAX_FIRST_FRAME_MS}"} ${MIN_FPS:+--min-fps "${MIN_FPS}"} ${REQUIRE:+--require "${REQUIRE}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_V4L2_Decode_Dynamic_Resolution_KPI.res || true
