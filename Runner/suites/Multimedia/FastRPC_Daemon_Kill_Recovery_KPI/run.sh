@@ -60,8 +60,14 @@ RESPAWN_POLICY="${RESPAWN_POLICY:-auto}" # auto or manual
 BIN_DIR="${BIN_DIR:-/usr/bin}" # Directory containing fastrpc_test
 WARMUP="${WARMUP:-2}" # Warm-up kill cycles, not measured
 SAMPLES="${SAMPLES:-10}" # Measured kill cycles
-RESPAWN_GOAL_MS="${RESPAWN_GOAL_MS:-0}" # Optional goal for the median respawn time, 0 = report only
-RECOVERY_GOAL_MS="${RECOVERY_GOAL_MS:-0}" # Optional goal for the median recovery time, 0 = report only
+RESPAWN_GOAL_MS="${RESPAWN_GOAL_MS:-auto}" # Goal for the median respawn time (ms), auto = unit RestartUSec + RESPAWN_MARGIN_MS
+RECOVERY_GOAL_MS="${RECOVERY_GOAL_MS:-auto}" # Goal for the median recovery time (ms), auto = unit RestartUSec + RECOVERY_MARGIN_MS
+# Margins of the auto goals over the unit's RestartUSec. On the overlay image,
+# across 11 boards and both domains in two LAVA runs, the median respawn was
+# 125-385 ms and the median recovery (first passing transaction) 1495-2480 ms
+# above RestartUSec=5s; the margins leave about 2.5x and 1.6x that headroom.
+RESPAWN_MARGIN_MS=1000
+RECOVERY_MARGIN_MS=4000
 POLL_I="${POLL_I:-1}"
 
 usage() {
@@ -78,8 +84,10 @@ Usage: $0 [options]
   --bin-dir V          Directory containing fastrpc_test (default: $BIN_DIR)
   --warmup V           Warm-up kill cycles, not measured (default: $WARMUP)
   --samples V          Measured kill cycles (default: $SAMPLES)
-  --respawn-goal-ms V  Optional goal for the median respawn time, 0 = report only (default: $RESPAWN_GOAL_MS)
-  --recovery-goal-ms V Optional goal for the median recovery time, 0 = report only (default: $RECOVERY_GOAL_MS)
+  --respawn-goal-ms V  Goal for the median respawn time in ms, or auto: the unit's
+                       RestartUSec + $RESPAWN_MARGIN_MS ms (default: $RESPAWN_GOAL_MS)
+  --recovery-goal-ms V Goal for the median recovery time in ms, or auto: the unit's
+                       RestartUSec + $RECOVERY_MARGIN_MS ms (default: $RECOVERY_GOAL_MS)
   --result-name NAME     Testcase to report (default: $SUITE_NAME)
 Options other than --result-name can also be set through the variable named
 after them in capitals. Command-line options win.
@@ -212,8 +220,8 @@ check_count --boot-to "$BOOT_TO" 0 86400
 check_count --settle "$SETTLE" 0 86400
 check_count --warmup "$WARMUP" 0 100
 check_count --samples "$SAMPLES" 3 1000
-check_count --respawn-goal-ms "$RESPAWN_GOAL_MS" 0 3600000
-check_count --recovery-goal-ms "$RECOVERY_GOAL_MS" 0 3600000
+[ "$RESPAWN_GOAL_MS" = auto ] || check_count --respawn-goal-ms "$RESPAWN_GOAL_MS" 1 3600000
+[ "$RECOVERY_GOAL_MS" = auto ] || check_count --recovery-goal-ms "$RECOVERY_GOAL_MS" 1 3600000
 
 case "$DOMAIN_NAME" in
     adsp|cdsp|cdsp1|gdsp0)
@@ -245,6 +253,24 @@ trap fdk_cleanup 0
 trap 'test_result_finish FAIL "FastRPC_Daemon_Kill_Recovery_KPI interrupted"' HUP INT TERM
 
 fdk_baseline
+# systemd waits RestartUSec before the respawn; with --respawn-policy manual
+# the suite starts the unit itself at once.
+restart_ms=0
+if [ "$RESPAWN_POLICY" = auto ]; then
+    restart_usec=$(fdk_unit_prop RestartUSec)
+    if ! restart_ms=$(systemd_timespan_ms "$restart_usec"); then
+        test_result_finish FAIL "Cannot read RestartUSec of $UNIT ('$restart_usec') to derive the auto goals; give --respawn-goal-ms and --recovery-goal-ms"
+    fi
+fi
+if [ "$RESPAWN_GOAL_MS" = auto ]; then
+    RESPAWN_GOAL_MS=$((restart_ms + RESPAWN_MARGIN_MS))
+    log_info "[KPI-GOAL] respawn goal auto: restart delay ${restart_ms}ms + margin ${RESPAWN_MARGIN_MS}ms = ${RESPAWN_GOAL_MS}ms"
+fi
+if [ "$RECOVERY_GOAL_MS" = auto ]; then
+    RECOVERY_GOAL_MS=$((restart_ms + RECOVERY_MARGIN_MS))
+    log_info "[KPI-GOAL] recovery goal auto: restart delay ${restart_ms}ms + margin ${RECOVERY_MARGIN_MS}ms = ${RECOVERY_GOAL_MS}ms"
+fi
+log_info "[KPI-GOAL] median respawn <= ${RESPAWN_GOAL_MS}ms, median recovery <= ${RECOVERY_GOAL_MS}ms"
 TSV="$OUT_DIR/cycles.tsv"
 printf 'cycle\told_pid\tnew_pid\tgone_ms\trespawn_ms\trecovery_ms\n' >"$TSV"
 total=$((WARMUP + SAMPLES))
@@ -298,10 +324,10 @@ log_info "[KPI] workload: SIGKILL of $UNIT, warm-up $WARMUP, samples $SAMPLES, R
 if [ "$respawn_n" -lt "$SAMPLES" ]; then
     test_result_finish FAIL "Only $respawn_n of $SAMPLES samples were recorded"
 fi
-if [ "$RESPAWN_GOAL_MS" -gt 0 ] && [ "$respawn_median" -gt "$RESPAWN_GOAL_MS" ]; then
+if [ "$respawn_median" -gt "$RESPAWN_GOAL_MS" ]; then
     test_result_finish FAIL "Median respawn ${respawn_median}ms exceeds the goal ${RESPAWN_GOAL_MS}ms"
 fi
-if [ "$RECOVERY_GOAL_MS" -gt 0 ] && [ "$recovery_median" -gt "$RECOVERY_GOAL_MS" ]; then
+if [ "$recovery_median" -gt "$RECOVERY_GOAL_MS" ]; then
     test_result_finish FAIL "Median recovery ${recovery_median}ms exceeds the goal ${RECOVERY_GOAL_MS}ms"
 fi
-test_result_finish PASS "KPI measured over $SAMPLES samples: respawn median ${respawn_median}ms, recovery median ${recovery_median}ms"
+test_result_finish PASS "KPI over $SAMPLES samples: respawn median ${respawn_median}ms (goal ${RESPAWN_GOAL_MS}ms), recovery median ${recovery_median}ms (goal ${RECOVERY_GOAL_MS}ms)"

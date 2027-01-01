@@ -2,7 +2,9 @@
 
 Config 2/overlay build required (FastRPC/DSP image with systemd).
 
-Measures the daemon respawn time and the time to a working FastRPC transaction after SIGKILL: warm-up cycles, several samples, min/median/max in a results table. Optional goals only when supplied.
+Measures the daemon respawn time and the time to a working FastRPC transaction after SIGKILL: warm-up cycles, several samples, min/median/max in a results table.
+
+The medians are judged against goals. With the default `auto` they are the unit's `RestartUSec` (0 with `--respawn-policy manual`) plus 1000 ms for the respawn and plus 4000 ms for the first passing transaction. On the overlay image, across 11 boards and both domains, the median respawn was 125-385 ms and the median recovery 1495-2480 ms above `RestartUSec=5s`. The derived goals are printed as `[KPI-GOAL]` lines; a number in ms overrides either one.
 
 One YAML per domain: `FastRPC_Daemon_Kill_Recovery_KPI.yaml` (adsp, `adsprpcd.service`) and
 `FastRPC_Daemon_Kill_Recovery_KPI_CDSP.yaml` (cdsp, `cdsprpcd.service`). `cdsp1` and `gdsp0` can be selected
@@ -42,8 +44,8 @@ cd Runner/suites/Multimedia/FastRPC_Daemon_Kill_Recovery_KPI
 | `--bin-dir` | `BIN_DIR` | /usr/bin |
 | `--warmup` | `WARMUP` | 2 |
 | `--samples` | `SAMPLES` | 10 |
-| `--respawn-goal-ms` | `RESPAWN_GOAL_MS` | 0 |
-| `--recovery-goal-ms` | `RECOVERY_GOAL_MS` | 0 |
+| `--respawn-goal-ms` | `RESPAWN_GOAL_MS` | auto |
+| `--recovery-goal-ms` | `RECOVERY_GOAL_MS` | auto |
 | `--result-name` | | `FastRPC_Daemon_Kill_Recovery_KPI` |
 
 Needs root. SKIP: not root, systemd not PID 1, `fastrpc_test` or its DSP
