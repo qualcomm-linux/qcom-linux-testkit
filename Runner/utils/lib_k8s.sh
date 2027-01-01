@@ -18,6 +18,14 @@ K8S_TOUCHED=0
 K8S_CNI_CREATED=0
 K8S_SWAP_LIST=""
 K8S_SYSCTL_SAVED=""
+K8S_RESTORE_FAILED=""
+K8S_IPT_BASE_DIR=""
+K8S_BRNF_LOADED=0
+K8S_BRNF_DEPS_BEFORE=""
+K8S_SYSCTL_ABSENT=""
+# Tunables kubelet (setupKernelTunables) and kube-proxy (conntrack, route_localnet)
+# rewrite on their own; saved before kubeadm init and restored by k8s_node_restore.
+K8S_SYSCTL_KEEP="vm.overcommit_memory vm.panic_on_oom kernel.panic kernel.panic_on_oops kernel.keys.root_maxkeys kernel.keys.root_maxbytes net.ipv4.conf.all.route_localnet net.netfilter.nf_conntrack_max net.netfilter.nf_conntrack_tcp_timeout_established net.netfilter.nf_conntrack_tcp_timeout_close_wait"
 K8S_KUBELET_WAS_ACTIVE=0
 K8S_CLOCK_READY=0
 K8S_SA_MS=0
@@ -179,6 +187,14 @@ k8s_resolve_version() {
 # k8s_kc <kubectl args>
 k8s_kc() {
     KUBECONFIG="$K8S_KUBECONFIG" kubectl --request-timeout=15s "$@"
+}
+
+# k8s_kc_log <kubectl args...>
+# Print the rerunnable command line k8s_kc runs for these arguments. Call it
+# on its own line before a captured $(k8s_kc ...), so the line reaches the
+# console and not the capture.
+k8s_kc_log() {
+    log_info "cmd: KUBECONFIG=$K8S_KUBECONFIG kubectl --request-timeout=15s $*"
 }
 
 # k8s_find_socket
@@ -642,7 +658,15 @@ k8s_images_ready() {
     k8s_network_probe
     kir_net=$?
     if [ -z "$K8S_IMAGE_REPOSITORY" ] && [ "$kir_net" -eq 1 ]; then
-        K8S_SKIP_REASON="no network uplink (check_network_status: no connected interface with a usable IPv4 address), $kir_pre and no --image-repository: the image ships no control plane container images ($(k8s_shipped_binaries)), kubeadm must pull$kir_missing"
+        kir_ifs=""
+        for kir_if in /sys/class/net/*; do
+            [ -e "$kir_if" ] || continue
+            kir_if=${kir_if##*/}
+            [ "$kir_if" = lo ] && continue
+            net_log_iface_snapshot "$kir_if"
+            kir_ifs="$kir_ifs $kir_if"
+        done
+        K8S_SKIP_REASON="no network uplink (check_network_status: no connected interface with a usable IPv4 address; examined:${kir_ifs:- none}), $kir_pre and no --image-repository: the image ships no control plane container images ($(k8s_shipped_binaries)), kubeadm must pull$kir_missing"
         return 1
     fi
     kir_src=${K8S_IMAGE_REPOSITORY:-the default registry}
@@ -705,8 +729,15 @@ k8s_node_prepare() {
         log_info "swap on ($K8S_SWAP_LIST), running swapoff -a"
         swapoff -a || log_warn "swapoff -a failed"
     fi
-    if command -v modprobe >/dev/null 2>&1; then
-        modprobe br_netfilter 2>/dev/null || true
+    if [ ! -d /sys/module/br_netfilter ] && command -v modprobe >/dev/null 2>&1; then
+        K8S_BRNF_DEPS_BEFORE=""
+        for knp_m in bridge stp llc; do
+            ! is_module_loaded "$knp_m" || K8S_BRNF_DEPS_BEFORE="$K8S_BRNF_DEPS_BEFORE $knp_m"
+        done
+        log_info "cmd: modprobe br_netfilter (dependencies loaded before:${K8S_BRNF_DEPS_BEFORE:- none})"
+        if modprobe br_netfilter 2>/dev/null && [ -d /sys/module/br_netfilter ]; then
+            K8S_BRNF_LOADED=1
+        fi
     fi
     for knp_k in net.ipv4.ip_forward net.bridge.bridge-nf-call-iptables; do
         knp_p=/proc/sys/$(printf '%s' "$knp_k" | tr . /)
@@ -716,6 +747,19 @@ k8s_node_prepare() {
         printf '1\n' >"$knp_p" || log_warn "could not set $knp_k"
         log_info "sysctl $knp_k: $knp_old -> $(cat "$knp_p")"
     done
+    knp_absent=""
+    for knp_k in $K8S_SYSCTL_KEEP; do
+        knp_p=/proc/sys/$(printf '%s' "$knp_k" | tr . /)
+        if [ ! -w "$knp_p" ]; then
+            knp_absent="$knp_absent $knp_k"
+            continue
+        fi
+        knp_old=$(cat "$knp_p")
+        K8S_SYSCTL_SAVED="$K8S_SYSCTL_SAVED $knp_p=$knp_old"
+        log_info "sysctl $knp_k=$knp_old saved (kubelet or kube-proxy may change it)"
+    done
+    K8S_SYSCTL_ABSENT=$knp_absent
+    [ -z "$knp_absent" ] || log_info "sysctls absent before the run, not restored:$knp_absent"
     if [ "$K8S_CNI_PRESENT" = 0 ]; then
         mkdir -p "$K8S_CNI_CONF_DIR" || return 1
         cat >"$K8S_CNI_CONF_DIR/$K8S_CNI_CONF_NAME" <<CNI
@@ -740,7 +784,7 @@ CNI
 }
 
 # k8s_node_restore
-# Undo k8s_node_prepare: CNI config and bridge, sysctls, swap.
+# Undo k8s_node_prepare: CNI config and bridge, sysctls, swap, br_netfilter.
 k8s_node_restore() {
     if [ "$K8S_CNI_CREATED" = 1 ]; then
         rm -f "${K8S_CNI_CONF_DIR:?}/${K8S_CNI_CONF_NAME:?}"
@@ -749,25 +793,61 @@ k8s_node_restore() {
     fi
     if command -v ip >/dev/null 2>&1; then
         ip link delete "$K8S_CNI_BRIDGE" 2>/dev/null || true
+        if ip link show "$K8S_CNI_BRIDGE" >/dev/null 2>&1; then
+            log_warn "bridge $K8S_CNI_BRIDGE still present after ip link delete"
+            K8S_RESTORE_FAILED="$K8S_RESTORE_FAILED bridge:$K8S_CNI_BRIDGE"
+        fi
     fi
     for knr_e in $K8S_SYSCTL_SAVED; do
         knr_p=${knr_e%%=*}
         knr_v=${knr_e#*=}
-        if printf '%s\n' "$knr_v" >"$knr_p" 2>/dev/null; then
-            log_info "sysctl restore $knr_p=$knr_v"
+        { printf '%s\n' "$knr_v" >"$knr_p"; } 2>/dev/null
+        knr_now=$(tr -s ' \t' '  ' <"$knr_p" 2>/dev/null)
+        if [ "$knr_now" = "$(printf '%s' "$knr_v" | tr -s ' \t' '  ')" ]; then
+            log_info "sysctl restore $knr_p=$knr_v (read back $knr_now)"
         else
-            log_warn "could not restore $knr_p"
+            log_warn "could not restore $knr_p: wanted '$knr_v', reads '$knr_now'"
+            K8S_RESTORE_FAILED="$K8S_RESTORE_FAILED sysctl:$knr_p=$knr_now(wanted $knr_v)"
         fi
     done
     K8S_SYSCTL_SAVED=""
     for knr_s in $K8S_SWAP_LIST; do
-        if swapon "$knr_s" 2>/dev/null; then
-            log_info "swap restored: $knr_s"
+        log_info "cmd: swapon $knr_s"
+        swapon "$knr_s" 2>/dev/null
+        knr_r=$(readlink -f "$knr_s" 2>/dev/null) || knr_r=$knr_s
+        if awk -v d="$knr_s" -v r="$knr_r" 'NR > 1 && ($1 == d || $1 == r) { f = 1 } END { exit !f }' /proc/swaps 2>/dev/null; then
+            log_info "swap restored: $knr_s (listed in /proc/swaps)"
         else
-            log_warn "swapon $knr_s failed"
+            log_warn "swap $knr_s not active after swapon (not in /proc/swaps)"
+            K8S_RESTORE_FAILED="$K8S_RESTORE_FAILED swap:$knr_s"
         fi
     done
     K8S_SWAP_LIST=""
+    knr_left=""
+    for knr_k in $K8S_SYSCTL_ABSENT; do
+        knr_p=/proc/sys/$(printf '%s' "$knr_k" | tr . /)
+        [ ! -r "$knr_p" ] || knr_left="$knr_left $knr_k=$(cat "$knr_p" 2>/dev/null)"
+    done
+    K8S_SYSCTL_ABSENT=""
+    [ -z "$knr_left" ] || log_info "sysctls absent before the run and present now (their module was loaded during the run), left as set:$knr_left"
+    if [ "$K8S_BRNF_LOADED" = 1 ]; then
+        # rmmod, not modprobe -r: modprobe -r also removes unused dependencies,
+        # and unloading bridge deletes every bridge device on the host.
+        log_info "cmd: rmmod br_netfilter (loaded by this run)"
+        if knr_err=$(rmmod br_netfilter 2>&1); then
+            K8S_BRNF_LOADED=0
+        else
+            log_warn "br_netfilter stays loaded: rmmod br_netfilter: ${knr_err:-refused}"
+        fi
+        knr_dep=""
+        for knr_m in bridge stp llc; do
+            case " $K8S_BRNF_DEPS_BEFORE " in
+                *" $knr_m "*) ;;
+                *) ! is_module_loaded "$knr_m" || knr_dep="$knr_dep $knr_m" ;;
+            esac
+        done
+        [ -z "$knr_dep" ] || log_info "modules loaded with br_netfilter by this run, left loaded (unloading bridge removes every bridge device):$knr_dep"
+    fi
 }
 
 # k8s_cleanup_iptables
@@ -778,13 +858,25 @@ k8s_iptables_norm() {
 }
 
 # k8s_iptables_baseline
+# Save the KUBE-/CNI- free baseline under the suite's evidence directory.
 k8s_iptables_baseline() {
-    K8S_IPT_BASE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/k8s-ipt.XXXXXX" 2>/dev/null) || K8S_IPT_BASE_DIR=""
-    [ -n "$K8S_IPT_BASE_DIR" ] || return 0
+    K8S_IPT_BASE_DIR="$K8S_OUT_DIR/iptables"
+    if ! mkdir -p "$K8S_IPT_BASE_DIR" 2>/dev/null; then
+        log_warn "cannot create $K8S_IPT_BASE_DIR, the iptables cleanup will be skipped"
+        K8S_IPT_BASE_DIR=""
+        return 0
+    fi
     for kib_t in iptables ip6tables; do
         command -v "${kib_t}-save" >/dev/null 2>&1 || continue
-        "${kib_t}-save" 2>/dev/null | k8s_iptables_norm >"$K8S_IPT_BASE_DIR/$kib_t.base"
+        "${kib_t}-save" 2>/dev/null | k8s_iptables_norm >"$K8S_IPT_BASE_DIR/$kib_t.base" ||
+            log_warn "could not save the $kib_t baseline to $K8S_IPT_BASE_DIR"
     done
+}
+
+# k8s_iptables_new_count <table> <baseline>
+# Print the number of KUBE-/CNI-/tkcni0 lines of <table>-save not in the baseline.
+k8s_iptables_new_count() {
+    "${1}-save" 2>/dev/null | k8s_iptables_norm | grep -v -x -F -f "$2" | grep -c -E 'KUBE-|CNI-|tkcni0'
 }
 
 k8s_cleanup_iptables() {
@@ -793,23 +885,28 @@ k8s_cleanup_iptables() {
         command -v "${kci_t}-restore" >/dev/null 2>&1 || continue
         kci_base="${K8S_IPT_BASE_DIR:-/nonexistent}/$kci_t.base"
         if [ ! -f "$kci_base" ]; then
-            : >"${TMPDIR:-/tmp}/k8s-empty.$$"
-            kci_base="${TMPDIR:-/tmp}/k8s-empty.$$"
-        fi
-        "${kci_t}-save" >"${TMPDIR:-/tmp}/k8s-cur.$$" 2>/dev/null
-        kci_n=$(k8s_iptables_norm <"${TMPDIR:-/tmp}/k8s-cur.$$" | grep -v -x -F -f "$kci_base" | grep -c -E 'KUBE-|CNI-|tkcni0')
-        if [ "${kci_n:-0}" -eq 0 ]; then
-            rm -f "${TMPDIR:-/tmp}/k8s-cur.$$" "${TMPDIR:-/tmp}/k8s-empty.$$"
+            log_warn "$kci_t: no baseline saved before the run ($kci_base), its KUBE-/CNI- rules are left untouched"
+            K8S_RESTORE_FAILED="$K8S_RESTORE_FAILED $kci_t:no-baseline"
             continue
         fi
-        if awk -v base="$kci_base" 'BEGIN {while ((getline l < base) > 0) b[l]=1} {n=$0; gsub(/\[[0-9]+:[0-9]+\]/, "", n); if (n ~ /KUBE-|CNI-|tkcni0/ && !(n in b)) next; print}' "${TMPDIR:-/tmp}/k8s-cur.$$" | "${kci_t}-restore"; then
-            log_info "$kci_t: removed $kci_n KUBE-/CNI- line(s)"
-        else
-            log_warn "$kci_t cleanup failed"
+        kci_cur="$K8S_IPT_BASE_DIR/$kci_t.current"
+        "${kci_t}-save" >"$kci_cur" 2>/dev/null
+        kci_n=$(k8s_iptables_new_count "$kci_t" "$kci_base")
+        if [ "${kci_n:-0}" -eq 0 ]; then
+            log_info "$kci_t: no KUBE-/CNI- line beyond the baseline"
+            continue
         fi
-        rm -f "${TMPDIR:-/tmp}/k8s-cur.$$" "${TMPDIR:-/tmp}/k8s-empty.$$"
+        log_info "cmd: ${kci_t}-save | drop the $kci_n KUBE-/CNI-/tkcni0 line(s) not in $kci_base | ${kci_t}-restore"
+        awk -v base="$kci_base" 'BEGIN {while ((getline l < base) > 0) b[l]=1} {n=$0; gsub(/\[[0-9]+:[0-9]+\]/, "", n); if (n ~ /KUBE-|CNI-|tkcni0/ && !(n in b)) next; print}' "$kci_cur" | "${kci_t}-restore" ||
+            log_warn "$kci_t-restore returned an error"
+        kci_left=$(k8s_iptables_new_count "$kci_t" "$kci_base")
+        if [ "${kci_left:-0}" -eq 0 ]; then
+            log_info "$kci_t: removed $kci_n KUBE-/CNI- line(s), none left beyond the baseline"
+        else
+            log_warn "$kci_t: $kci_left KUBE-/CNI- line(s) beyond the baseline are still present after the cleanup"
+            K8S_RESTORE_FAILED="$K8S_RESTORE_FAILED $kci_t:${kci_left}-rules-left"
+        fi
     done
-    [ -z "${K8S_IPT_BASE_DIR:-}" ] || rm -rf "$K8S_IPT_BASE_DIR"
     K8S_IPT_BASE_DIR=""
 }
 
@@ -1092,11 +1189,16 @@ k8s_run_pod() {
         krp_script="echo $krp_marker; exit $3"
     fi
     krp_t0=$(get_monotonic_seconds)
+    krp_try=0
     while :; do
+        krp_try=$((krp_try + 1))
+        if [ "$krp_try" -eq 1 ]; then
+            log_info "cmd: KUBECONFIG=$K8S_KUBECONFIG kubectl --request-timeout=15s run $krp_name --image=$K8S_TEST_IMAGE --image-pull-policy=Never --restart=Never --command -- sh -c '$krp_script'"
+        fi
         krp_out=$(k8s_kc run "$krp_name" --image="$K8S_TEST_IMAGE" --image-pull-policy=Never --restart=Never --command -- sh -c "$krp_script" 2>&1)
         krp_rc=$?
         if [ "$krp_rc" -eq 0 ]; then
-            log_info "kubectl run $krp_name image=$K8S_TEST_IMAGE marker=$krp_marker: $krp_out"
+            log_info "kubectl run $krp_name image=$K8S_TEST_IMAGE marker=$krp_marker (attempt $krp_try): $krp_out"
             return 0
         fi
         case "$krp_out" in
@@ -1150,6 +1252,7 @@ k8s_port_listening() {
 # K8S_FAIL_REASON when leftovers remain.
 k8s_teardown() {
     K8S_FAIL_REASON=""
+    K8S_RESTORE_FAILED=""
     if [ "$K8S_TOUCHED" != 1 ]; then
         return 0
     fi
@@ -1186,12 +1289,16 @@ k8s_teardown() {
             kt_left="$kt_left $kt_f"
         fi
     done
+    if [ -n "$K8S_RESTORE_FAILED" ]; then
+        log_info "host state not restored:$K8S_RESTORE_FAILED"
+        K8S_FAIL_REASON="${K8S_FAIL_REASON:+$K8S_FAIL_REASON; }host state not restored:$K8S_RESTORE_FAILED"
+    fi
     if [ -n "$kt_left" ]; then
         log_info "leftovers after reset:$kt_left"
-        K8S_FAIL_REASON="reset left control plane state behind:$kt_left"
+        K8S_FAIL_REASON="${K8S_FAIL_REASON:+$K8S_FAIL_REASON; }reset left control plane state behind:$kt_left"
         return 1
     fi
-    log_info "reset verified: no control plane process, static pod manifest or etcd data left"
+    log_info "kubeadm reset verified: no control plane process, static pod manifest or etcd data left"
     [ -z "$K8S_FAIL_REASON" ]
 }
 
@@ -1268,6 +1375,16 @@ k8s_fault_record() {
         1) test_result_record FAIL "$K8S_FAULT_REASON" ;;
         *) log_warn "kernel fault check not evaluated: dmesg unreadable" ;;
     esac
+}
+
+# k8s_abort_finish
+# End a suite on an early FAIL: tear the control plane down (its outcome is
+# logged, not recorded), run the kernel fault scan so the console shows the
+# fault blocks that can explain the failure, then publish the result.
+k8s_abort_finish() {
+    k8s_teardown || log_warn "teardown after the failure: ${K8S_FAIL_REASON:-failed}"
+    k8s_fault_record "$K8S_OUT_DIR"
+    test_result_finish
 }
 
 # k8s_clock_prepare
