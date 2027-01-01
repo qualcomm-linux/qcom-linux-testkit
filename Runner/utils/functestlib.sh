@@ -13650,10 +13650,11 @@ kernel_log_scan_params() {
 }
 
 # kernel_log_scan_summary <label> <source-log> <benign-file> <counted-file>
-# Print the collected/benign/counted summary of a kernel log scan: the lines
-# read from <source-log>, the lines the scan kept as benign (not counted) in
-# <benign-file> and the lines it counted in <counted-file>, with the first
-# counted line. A missing file counts as empty. Output only.
+# Print the summary of a kernel log scan: the lines of the window
+# (<source-log>), the lines the scan collected as candidates, of which it kept
+# those in <benign-file> as benign (not counted) and counted those in
+# <counted-file>, with the first counted line. A missing file counts as
+# empty. Output only.
 # shellcheck disable=SC2317
 kernel_log_scan_summary() {
     klss_read=$(awk 'END { print NR }' "$2" 2>/dev/null) || klss_read=0
@@ -13663,7 +13664,7 @@ kernel_log_scan_summary() {
     [ ! -r "$4" ] || klss_counted=$(awk 'END { print NR }' "$4" 2>/dev/null) || klss_counted=0
     klss_first=""
     [ "${klss_counted:-0}" -eq 0 ] || klss_first=$(head -n 1 "$4" 2>/dev/null | cut -c1-200)
-    log_info "[$1] kernel log scan summary: collected=${klss_read:-0} benign=${klss_benign:-0} counted=${klss_counted:-0}${klss_first:+, first counted: $klss_first}"
+    log_info "[$1] kernel log scan summary: window_lines=${klss_read:-0} collected=$((${klss_benign:-0} + ${klss_counted:-0})) benign=${klss_benign:-0} counted=${klss_counted:-0}${klss_first:+, first counted: $klss_first}"
 }
 
 # kernel_fault_report <kernel-log> <module-regex> <out-dir> [what] [exclude-regex] [task-regex]
