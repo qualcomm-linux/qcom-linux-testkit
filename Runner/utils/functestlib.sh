@@ -20566,3 +20566,38 @@ thread_count_outside_sessions() {
         }
     '
 }
+
+# systemd_timespan_ms TIMESPAN
+# Print a systemd time span as systemctl show formats it ("5s", "100ms",
+# "1min 30s", "0") in whole milliseconds. Returns 1, printing nothing, for
+# "infinity", an empty value or a unit it does not know.
+systemd_timespan_ms() {
+    printf '%s\n' "$1" | awk '
+        {
+            t = 0
+            for (i = 1; i <= NF; i++) {
+                if (!match($i, /^[0-9]+(\.[0-9]+)?/)) {
+                    bad = 1
+                    exit
+                }
+                n = substr($i, 1, RLENGTH) + 0
+                u = substr($i, RLENGTH + 1)
+                if (u == "us" || u == "usec") m = 0.001
+                else if (u == "ms" || u == "msec") m = 1
+                else if (u == "" || u == "s" || u == "sec") m = 1000
+                else if (u == "min" || u == "m") m = 60000
+                else if (u == "h" || u == "hr") m = 3600000
+                else if (u == "d") m = 86400000
+                else {
+                    bad = 1
+                    exit
+                }
+                t += n * m
+                seen = 1
+            }
+        }
+        END {
+            if (bad || !seen) exit 1
+            printf "%d\n", t
+        }'
+}
