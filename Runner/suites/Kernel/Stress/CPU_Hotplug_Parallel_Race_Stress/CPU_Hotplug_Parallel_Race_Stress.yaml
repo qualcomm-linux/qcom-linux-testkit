@@ -1,0 +1,25 @@
+metadata:
+  name: CPU_Hotplug_Parallel_Race_Stress
+  format: "Lava-Test Test Definition 1.0"
+  description: "Race CPU hotplug (PSCI CPU_OFF/CPU_ON) on every hot-pluggable CPU at once under a CPU load on every online CPU: one worker per CPU takes it offline and at once back online until the deadline, one CPU stays online; a hung or rejected write, a CPU that does not come back, an online mask not restored, a load that died or a hotplug, PSCI, lockup or stall report in the streamed kernel log fails. Base build."
+  os:
+    - linux
+  scope:
+    - functional
+    - stress
+  level: stress
+  area: Kernel/Stress
+
+params:
+  RACE_DURATION: "300"  # seconds of parallel offline/online
+  RACE_WRITE_TIMEOUT: "20"  # bound for one hotplug write, a pair gets twice this
+  RACE_LOAD: "1"  # 1 keeps every online CPU busy (stress-ng, else shell loops)
+  RACE_CPUS: null  # CPU list to race, default every hot-pluggable CPU less one
+  RACE_IGNORE: null  # extended regex of kernel log lines not to count
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Stress/CPU_Hotplug_Parallel_Race_Stress
+    - ./run.sh ${RACE_DURATION:+--duration "${RACE_DURATION}"} ${RACE_WRITE_TIMEOUT:+--write-timeout "${RACE_WRITE_TIMEOUT}"} ${RACE_LOAD:+--load "${RACE_LOAD}"} ${RACE_CPUS:+--cpus "${RACE_CPUS}"} ${RACE_IGNORE:+--ignore "${RACE_IGNORE}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CPU_Hotplug_Parallel_Race_Stress.res || true
