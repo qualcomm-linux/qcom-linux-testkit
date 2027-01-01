@@ -126,6 +126,9 @@ case "$ST_DURATION" in
 esac
 
 mkdir -p "$K8S_OUT_DIR" || bad_option "cannot create $K8S_OUT_DIR"
+# Seed the wall clock before the first log line and step (FF24): LAVA
+# boards boot at 1970 or the build date; durations stay monotonic.
+k8s_clock_prepare
 
 log_info "Starting Kubernetes_Control_Plane_Stability on $(uname -n) kernel $(uname -r)"
 log_info "kubeadm: $(kubeadm version -o short 2>/dev/null || echo unavailable), kubectl: $(kubectl version --client 2>/dev/null | head -n 1 || echo unavailable)"
@@ -133,7 +136,6 @@ log_info "selection: pod_cidr=$K8S_POD_CIDR cri_socket=${K8S_CRI_SOCKET:-auto} i
 log_info "stability: iterations=$ST_ITERATIONS duration=${ST_DURATION}s"
 
 k8s_preflight_finish
-k8s_clock_prepare
 k8s_fault_begin
 
 shim_count() {
@@ -253,10 +255,5 @@ else
     test_result_record FAIL "container runtime no longer answers on $K8S_SOCK after $iter cycles"
 fi
 
-if ! k8s_fault_end "$K8S_OUT_DIR"; then
-    test_result_record FAIL "kernel fault attributed to the networking or container path during the run, see $K8S_OUT_DIR/kernel-faults.log"
-    head -n 40 "$K8S_OUT_DIR/kernel-faults.log" 2>/dev/null
-else
-    test_result_record PASS "no kernel fault attributed to veth, bridge, netfilter, overlay or cgroup during the run"
-fi
+k8s_fault_record "$K8S_OUT_DIR"
 test_result_finish

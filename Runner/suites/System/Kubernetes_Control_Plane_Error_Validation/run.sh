@@ -110,6 +110,9 @@ if ! bad_value=$(k8s_validate_common); then
 fi
 
 mkdir -p "$K8S_OUT_DIR" || bad_option "cannot create $K8S_OUT_DIR"
+# Seed the wall clock before the first log line and step (FF24): LAVA
+# boards boot at 1970 or the build date; durations stay monotonic.
+k8s_clock_prepare
 
 log_info "Starting Kubernetes_Control_Plane_Error_Validation on $(uname -n) kernel $(uname -r)"
 log_info "kubeadm: $(kubeadm version -o short 2>/dev/null || echo unavailable), kubectl: $(kubectl version --client 2>/dev/null | head -n 1 || echo unavailable)"
@@ -117,7 +120,6 @@ log_info "selection: pod_cidr=$K8S_POD_CIDR cri_socket=${K8S_CRI_SOCKET:-auto} i
 
 
 k8s_preflight_finish
-k8s_clock_prepare
 k8s_fault_begin
 
 bad_out="$K8S_OUT_DIR/dryrun-badcidr.log"
@@ -234,10 +236,5 @@ fi
 
 k8s_teardown_record || true
 
-if ! k8s_fault_end "$K8S_OUT_DIR"; then
-    test_result_record FAIL "kernel fault attributed to the networking or container path during the run, see $K8S_OUT_DIR/kernel-faults.log"
-    head -n 40 "$K8S_OUT_DIR/kernel-faults.log" 2>/dev/null
-else
-    test_result_record PASS "no kernel fault attributed to veth, bridge, netfilter, overlay or cgroup during the run"
-fi
+k8s_fault_record "$K8S_OUT_DIR"
 test_result_finish
