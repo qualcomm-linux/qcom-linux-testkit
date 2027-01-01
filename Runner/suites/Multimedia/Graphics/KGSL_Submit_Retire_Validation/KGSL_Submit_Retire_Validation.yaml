@@ -1,0 +1,23 @@
+metadata:
+  name: KGSL_Submit_Retire_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay image only: functional validation of IOCTL_KGSL_GPU_COMMAND with PM4 type-7 CP_NOP and CP_MEM_WRITE indirect buffers on /dev/kgsl-3d0: increasing timestamps, retire through IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID, scratch buffer readback, wait timeout on a never-submitted timestamp, invalid and foreign context refused, context destroy with submissions in flight. Needs an a6xx, a7xx or a8xx GPU, else SKIP."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/Graphics
+  requirements:
+    - PR26260
+
+params:
+  WALL_TIMEOUT: "240"
+  TIMEOUT_MS: "5000"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/KGSL_Submit_Retire_Validation
+    - ./run.sh --wall-timeout "${WALL_TIMEOUT}" --timeout-ms "${TIMEOUT_MS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KGSL_Submit_Retire_Validation.res || true
