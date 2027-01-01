@@ -10252,7 +10252,10 @@ dt_validate_runtime_hardware_capabilities() {
         dt_summary_begin_area "$dtrhc_result_dir" "Kernel health"
     dt_validate_thermal_runtime "$dtrhc_root" "$dtrhc_result_dir"
     if [ -s "$dtrhc_result_dir/dmesg_errors.log" ]; then
-        test_result_record "FAIL" "Relevant DT or hardware-controller errors were found in the captured kernel log"
+        # Read back from the file: later scans overwrite DMESG_FIRST_ERROR.
+        dtrhc_err_count=$(awk 'END { print NR }' "$dtrhc_result_dir/dmesg_errors.log" 2>/dev/null)
+        dtrhc_err_first=$(sed -n '1{s/<LAVA_/< LAVA_/g;p;q;}' "$dtrhc_result_dir/dmesg_errors.log" 2>/dev/null | tr -d '\r' | cut -c1-300)
+        test_result_record "FAIL" "Relevant DT or hardware-controller errors were found in the captured kernel log (${dtrhc_err_count:-0} lines), first: $dtrhc_err_first"
     else
         test_result_record "PASS" "No relevant DT or hardware-controller errors were found in the captured kernel log"
     fi
