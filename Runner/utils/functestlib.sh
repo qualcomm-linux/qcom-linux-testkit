@@ -13768,27 +13768,13 @@ probe_classify_kernel_failures() (
     return 1
 )
 
-# kernel_log_scan_annotate <label> <rule-kind> <file> <max> <rules-ere> [first-line] [last-line]
-# Print lines [first-line] (default 1) to [last-line] (default the end) of
-# <file> through log_info as
-# "[<label>] <rule-kind>='<rule>' <line>", where <rule> is the first top-level
-# alternative of <rules-ere> the line matches (case-insensitive), or the whole
-# ERE when no single alternative does. A <rule-kind> ending in "?" is
-# optional: a line no alternative matches is printed bare (fault stack lines).
-# The "header" kind matches like kernel_log_filter_faults opens a block: after
-# the leading "[...]" prefixes, anchored and case-sensitive.
-# An empty <rule-kind> prints every line bare. At most <max> lines are printed
-# (0 prints all), then "[<label>] N more in <file>".
-# "<LAVA_" is escaped as in log_file_with_label_escaped. Annotation only: the
-# caller's grep decides which lines are in <file>. Returns 0.
-# shellcheck disable=SC2317
-kernel_log_scan_annotate() {
-    [ -r "$3" ] || return 0
-    klsa_max="$4"
-    case "$klsa_max" in ''|*[!0-9]*) klsa_max=50 ;; esac
-    KLSA_RULES="$5" awk -v label="$1" -v kind="$2" -v max="$klsa_max" \
-        -v first="${6:-1}" -v last="${7:-0}" -v file="$3" '
-        # Split an ERE at its top-level "|", keeping groups and brackets whole.
+# KERNEL_LOG_AWK_SPLIT_ALTS holds the awk function split_alts(re, out) that
+# kernel_log_scan_annotate and kernel_log_window_annotate prepend to their
+# programs, so the rule they print for an ERE alternative is the same. It
+# splits <re> at its top-level "|", keeping groups and bracket expressions
+# whole, stores the alternatives in out[1..n] (an empty trailing one
+# included) and returns n.
+KERNEL_LOG_AWK_SPLIT_ALTS='
         function split_alts(re, out,    n, i, c, depth, inbr, cur) {
             n = 0; depth = 0; inbr = 0; cur = ""
             for (i = 1; i <= length(re); i++) {
@@ -13813,6 +13799,29 @@ kernel_log_scan_annotate() {
             out[++n] = cur
             return n
         }
+'
+
+# kernel_log_scan_annotate <label> <rule-kind> <file> <max> <rules-ere> [first-line] [last-line]
+# Print lines [first-line] (default 1) to [last-line] (default the end) of
+# <file> through log_info as
+# "[<label>] <rule-kind>='<rule>' <line>", where <rule> is the first top-level
+# alternative of <rules-ere> the line matches (case-insensitive), or the whole
+# ERE when no single alternative does. A <rule-kind> ending in "?" is
+# optional: a line no alternative matches is printed bare (fault stack lines).
+# The "header" kind matches like kernel_log_filter_faults opens a block: after
+# the leading "[...]" prefixes, anchored and case-sensitive.
+# An empty <rule-kind> prints every line bare. At most <max> lines are printed
+# (0 prints all), then "[<label>] N more in <file>".
+# "<LAVA_" is escaped as in log_file_with_label_escaped. Annotation only: the
+# caller's grep decides which lines are in <file>. Returns 0.
+# shellcheck disable=SC2317
+kernel_log_scan_annotate() {
+    [ -r "$3" ] || return 0
+    klsa_max="$4"
+    case "$klsa_max" in ''|*[!0-9]*) klsa_max=50 ;; esac
+    KLSA_RULES="$5" awk -v label="$1" -v kind="$2" -v max="$klsa_max" \
+        -v first="${6:-1}" -v last="${7:-0}" -v file="$3" '
+'"$KERNEL_LOG_AWK_SPLIT_ALTS"'
         BEGIN {
             rules = ENVIRON["KLSA_RULES"]
             optional = 0
@@ -13870,8 +13879,9 @@ kernel_log_scan_annotate() {
 # dmesg_fault_heads.log (the first line of each fault block), and
 # exported DMESG_ACCESS_STATUS, DMESG_ACCESS_RC, DMESG_ACCESS_PROVIDER,
 # DMESG_ACCESS_LOG, DMESG_FIRST_ERROR (the first counted line, else the first
-# fault line, "<LAVA_" escaped; empty when clean) and DMESG_ERROR_COUNT (counted module error
-# lines plus fault blocks).
+# fault line, "<LAVA_" escaped; empty when clean), DMESG_ERROR_COUNT (counted module error
+# lines plus fault blocks), and DMESG_ERROR_PATTERNS and DMESG_EXCLUDE_REGEX
+# (the error and exclude EREs this scan applied).
 # Console: [DMESG-SCAN] parameters, each benign line with the exclude rule that
 # dropped it ([DMESG-BENIGN]), each counted line with the error pattern it
 # matched ([DMESG-ERROR]), each fault-block line ([DMESG-FAULT]) and a
@@ -13907,6 +13917,9 @@ scan_dmesg_errors() {
 
     # Error patterns (edit as needed for your test coverage)
     err_patterns='Unknown symbol|probe failed|fail(ed)?|error|timed out|not found|invalid|corrupt|abort|panic|oops|unhandled|can.t (start|init|open|allocate|find|register)'
+    DMESG_ERROR_PATTERNS="$err_patterns"
+    DMESG_EXCLUDE_REGEX="$exclude_regex"
+    export DMESG_ERROR_PATTERNS DMESG_EXCLUDE_REGEX
 
     DMESG_ACCESS_STATUS="unknown"
     DMESG_ACCESS_RC="unknown"
@@ -23584,6 +23597,99 @@ kernel_log_new_errors() {
     return 1
 }
 
+# kernel_log_window_annotate <before-dir> <after-dir> <module-regex> <counted-file> <label> [line-regex] [fault-regex]
+# Print how a kernel_log_new_errors verdict was reached, for the console: the
+# scan parameters (provider, access status, baseline and after snapshot line
+# counts, module, fault, error, exclude and line regexes), each line logged
+# since the baseline that the module prefix selects, as [KLOG-BENIGN] with the
+# exclude alternative that dropped it or [KLOG-COLLECTED] when no error
+# pattern matches, each counted line of <counted-file> as [KLOG-COUNTED] with
+# the error alternative, line regex or fault regex that put it there, and a
+# [KLOG-SCAN] summary. The error and exclude patterns are the ones the last
+# scan_dmesg_errors call used (DMESG_ERROR_PATTERNS, DMESG_EXCLUDE_REGEX),
+# split with KERNEL_LOG_AWK_SPLIT_ALTS. Each class prints at most KLOG_SCAN_PRINT_MAX
+# lines (default 50, 0 = all). Annotation only: the verdict stays with the
+# caller. The annotation is also kept in <after-dir>/klog_annotate.log, and
+# a failed annotation (for example a regex this awk rejects) is a WARN line.
+# Returns 0.
+# shellcheck disable=SC2317
+kernel_log_window_annotate() {
+    klwa_before="$1/dmesg_snapshot.log"
+    klwa_after="$2/dmesg_snapshot.log"
+    klwa_max="${KLOG_SCAN_PRINT_MAX:-50}"
+    case "$klwa_max" in ''|*[!0-9]*) klwa_max=50 ;; esac
+    klwa_b=0
+    klwa_a=0
+    [ -r "$klwa_before" ] && klwa_b=$(wc -l <"$klwa_before" | tr -d '[:space:]')
+    [ -r "$klwa_after" ] && klwa_a=$(wc -l <"$klwa_after" | tr -d '[:space:]')
+    log_info "[KLOG-SCAN] check='$5' source=${DMESG_ACCESS_PROVIDER:-none} status=${DMESG_ACCESS_STATUS:-unknown} baseline_lines=$klwa_b after_lines=$klwa_a window='after-snapshot lines not in the baseline' module_regex='$3' fault_regex='${7:-$3}' error_patterns='${DMESG_ERROR_PATTERNS:-unknown}' exclude_regex='${DMESG_EXCLUDE_REGEX:-none}' line_regex='${6:-none}'"
+    if [ "${DMESG_ACCESS_STATUS:-unavailable}" != available ]; then
+        log_info "[KLOG-SCAN] summary check='$5' verdict=unavailable (no kernel log could be read, see $2/dmesg_access.log)"
+        return 0
+    fi
+    [ -r "$klwa_before" ] || klwa_before=/dev/null
+    KLWA_MOD="$3" KLWA_ERR="${DMESG_ERROR_PATTERNS:-}" KLWA_EXC="${DMESG_EXCLUDE_REGEX:-}" KLWA_LINE="${6:-}" \
+    awk -v max="$klwa_max" -v label="$5" -v counted="$4" -v before="$klwa_before" '
+'"$KERNEL_LOG_AWK_SPLIT_ALTS"'
+        function first_alt(text, alts, n,    i) {
+            for (i = 1; i <= n; i++) if (alts[i] != "" && text ~ tolower(alts[i])) return alts[i]
+            return ""
+        }
+        function show(tag, rule, line) {
+            gsub(/<LAVA_/, "< LAVA_", line)
+            shown[tag]++
+            if (max == 0 || shown[tag] <= max) {
+                if (rule != "") printf "[%s] rule=\047%s\047 %s\n", tag, rule, line
+                else printf "[%s] %s\n", tag, line
+            }
+        }
+        BEGIN {
+            mod = tolower(ENVIRON["KLWA_MOD"]); line_re = ENVIRON["KLWA_LINE"]
+            nerr = split_alts(ENVIRON["KLWA_ERR"], err)
+            nexc = split_alts(ENVIRON["KLWA_EXC"], exc)
+            prefix = "^([[][^]]+[]][[:space:]]*)*(" mod ")([[:space:]][^:]*)?:"
+            while ((getline l < before) > 0) base[l] = 1
+            close(before)
+            # A line can be appended twice (error pattern and line regex): count it once.
+            while ((getline l < counted) > 0) if (!(l in cnt)) { cnt[l] = 1; order[++ncnt] = l }
+            close(counted)
+        }
+        ($0 in base) { next }
+        {
+            window++
+            low = tolower($0)
+            if (!match(low, prefix) || ($0 in cnt)) next
+            collected++
+            # As scan_dmesg_errors: the error pattern must follow the module prefix.
+            rule = first_alt(substr(low, RSTART + RLENGTH), err, nerr)
+            if (rule == "") { quiet++; show("KLOG-COLLECTED", "", "no error pattern: " $0); next }
+            brule = first_alt(low, exc, nexc)
+            if (brule != "") { benign++; show("KLOG-BENIGN", "exclude:" brule, $0); next }
+            other++; show("KLOG-COLLECTED", "error:" rule, "not counted: " $0)
+        }
+        END {
+            for (i = 1; i <= ncnt; i++) {
+                l = order[i]; low = tolower(l); rule = ""
+                if (match(low, prefix)) { r = first_alt(substr(low, RSTART + RLENGTH), err, nerr); if (r != "") rule = "error:" r }
+                if (rule == "" && line_re != "" && l ~ line_re) rule = "line-regex"
+                if (rule == "") rule = "fault-block"
+                show("KLOG-COUNTED", rule, l)
+            }
+            for (t in shown) if (max > 0 && shown[t] > max) printf "[%s] %d more not shown\n", t, shown[t] - max
+            printf "[KLOG-SCAN] summary check=\047%s\047 window_lines=%d collected=%d benign=%d no_error_pattern=%d counted=%d verdict=%s\n",
+                label, window, collected + ncnt, benign, quiet, ncnt, (ncnt ? "new-errors" : "clean")
+        }
+    ' "$klwa_after" >"$2/klog_annotate.log" 2>&1
+    klwa_rc=$?
+    while IFS= read -r klwa_line || [ -n "$klwa_line" ]; do
+        log_info "$klwa_line"
+    done <"$2/klog_annotate.log"
+    if [ "$klwa_rc" -ne 0 ]; then
+        log_warn "[KLOG-SCAN] annotation failed: awk rc=$klwa_rc (see the lines above); the verdict below is unaffected"
+    fi
+    return 0
+}
+
 # kernel_log_record_new_errors <before-dir> <after-dir> <module-regex> <output> <label> [line-regex] [fault-regex]
 # Record the kernel log verdict of a test step with test_result_record,
 # using kernel_log_new_errors against the scan_dmesg_errors baseline in
@@ -23604,6 +23710,7 @@ kernel_log_record_new_errors() {
        kernel_log_select_lines "$2/dmesg_snapshot.log" "$6" "$1/dmesg_snapshot.log" >>"$4"; then
         klrne_rc=0
     fi
+    kernel_log_window_annotate "$1" "$2" "$3" "$4" "$5" "${6:-}" "${7:-$3}"
     case "$klrne_rc" in
         0)
             log_file_with_label "kernel" "$4" 20
