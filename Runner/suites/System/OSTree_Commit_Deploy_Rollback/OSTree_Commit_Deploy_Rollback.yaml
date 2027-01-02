@@ -1,0 +1,37 @@
+metadata:
+  name: OSTree_Commit_Deploy_Rollback
+  format: "Lava-Test Test Definition 1.0"
+  description: "Reset suite, destructive: needs a catchall (OSTree) image. Deploy the OSTree commit bundle of the same build (multimedia image, the smaller bundle that also fits the base rootfs, staged by the controller) as a new default deployment, reboot and require the booted checksum and version to be that commit; roll back with ostree admin set-default, reboot and require the original deployment again (phases arm, verify, verify); undeploy the extra deployment and require the original deployment list back. Restoration runs on every exit path. Changes the boot deployment: run it on iq-9075-evk (lemans-evk) units, each from a fresh boot, in its own job (the controller isolates reset suites). Validate with image_type=overlay so the deployed commit differs from the flashed one. Runs on qcom-distro-catchall only; the controller excludes it on other distros."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR78569
+
+testkit:
+  reboot:
+    mode: warm
+    minutes: 15
+    cycles: REBOOT_CYCLES
+  ostree_commit:
+    variants: [base]
+
+params:
+  PHASE: "arm"
+  STATE_DIR: null
+  REBOOT_CYCLES: "2"
+  OSTREE_COMMIT_BASE: ""
+  REF: ""
+  DELAY: "15"
+  FALLBACK_REBOOT: "1"
+  TIMEOUT_S: "900"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/OSTree_Commit_Deploy_Rollback
+    - ./run.sh --phase "${PHASE}" ${STATE_DIR:+--state-dir "${STATE_DIR}"} --bundle "${OSTREE_COMMIT_BASE}" ${REF:+--ref "${REF}"} --delay "${DELAY}" --fallback-reboot "${FALLBACK_REBOOT}" --timeout "${TIMEOUT_S}" --cycles "${REBOOT_CYCLES}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh OSTree_Commit_Deploy_Rollback.res || true

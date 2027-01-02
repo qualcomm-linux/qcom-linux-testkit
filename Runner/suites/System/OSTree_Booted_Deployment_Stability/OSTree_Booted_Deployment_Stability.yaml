@@ -1,0 +1,23 @@
+metadata:
+  name: OSTree_Booted_Deployment_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Repeated ostree admin status keeps reporting one stable booted deployment with no leftover ostree process. OSTree-booted image required (qcom-distro-catchall, qcom-distro-sota or qcom-distro-sota-cfs: the SOTA include); other images SKIP because /run/ostree-booted or ostree is absent."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: System
+  requirements:
+    - PR78569
+
+params:
+  ITERATIONS: "20"
+  DURATION: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/OSTree_Booted_Deployment_Stability
+    - ./run.sh ${ITERATIONS:+--iterations "${ITERATIONS}"} ${DURATION:+--duration "${DURATION}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh OSTree_Booted_Deployment_Stability.res || true

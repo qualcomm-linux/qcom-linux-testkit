@@ -1,0 +1,21 @@
+metadata:
+  name: OSTree_Booted_Version_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "The version of the booted deployment (admin status and ostree show metadata) equals the running os-release VERSION_ID or VERSION. OSTree-booted image required (qcom-distro-catchall, qcom-distro-sota or qcom-distro-sota-cfs: the SOTA include); other images SKIP because /run/ostree-booted or ostree is absent."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR78569
+
+params: {}
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/OSTree_Booted_Version_Validation
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh OSTree_Booted_Version_Validation.res || true
