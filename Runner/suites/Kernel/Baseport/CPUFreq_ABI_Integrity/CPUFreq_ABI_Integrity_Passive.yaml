@@ -1,0 +1,18 @@
+metadata:
+  name: cpufreq-abi-integrity-passive
+  format: "Lava-Test Test Definition 1.0"
+  description: "Read-only variant of CPUFreq_ABI_Integrity: the same cross-check of every online cpufreq policy (membership against cpuN/cpufreq links, limit ordering, current frequency range, governor and frequency table consistency) without writing any policy attribute. For images where cpufreq controls must not be touched. Base build."
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  NEGATIVE: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/CPUFreq_ABI_Integrity
+    - ./run.sh --no-negative || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CPUFreq_ABI_Integrity.res
