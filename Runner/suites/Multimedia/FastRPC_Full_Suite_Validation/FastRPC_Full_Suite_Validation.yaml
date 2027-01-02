@@ -1,0 +1,30 @@
+metadata:
+  name: fastrpc-full-suite-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 1/base and Config 2/overlay builds (both multimedia images ship fastrpc, fastrpc-tests and the DSP firmware). Runs the complete fastrpc_test list on every discovered DSP domain (ADSP, CDSP, CDSP1, GDSP0) and PD (signed, unsigned) as one regression run, parses one result line per test, and checks the kernel log window and the domain remoteproc of each group. Needs the FastRPC test client and DSP test skeletons (FASTRPC_TEST_BIN, FASTRPC_TEST_SKEL_DIR or FASTRPC_TEST_URL)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia
+  requirements:
+    - PR54672
+
+params:
+  PD: "both" # both|signed|unsigned
+  TIMEOUT: "120" # timeout of one group (s)
+  DEADLINE: "600" # wall-clock budget of the run (s)
+  DOMAINS: "" # comma list (adsp,cdsp,cdsp1,gdsp0), empty = discovered
+  ARCH: "" # v68|v75, empty = client default
+  BIN_DIR: "/usr/bin"
+  BIN: "" # path of fastrpc_test, empty = BIN_DIR/fastrpc_test (FASTRPC_TEST_BIN)
+  SKEL_DIR: "" # DSP skeleton base (FASTRPC_TEST_SKEL_DIR)
+  URL: "" # payload tarball (FASTRPC_TEST_URL)
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_Full_Suite_Validation
+    - ./run.sh --pd "${PD}" --timeout "${TIMEOUT}" --deadline "${DEADLINE}" --domains "${DOMAINS}" --arch "${ARCH}" --bin-dir "${BIN_DIR}" --bin "${BIN}" --skel-dir "${SKEL_DIR}" --url "${URL}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_Full_Suite_Validation.res || true
