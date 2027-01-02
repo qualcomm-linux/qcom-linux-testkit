@@ -1,0 +1,33 @@
+metadata:
+  name: Video_V4L2_Decode_10bit_HDR_Output_Colorimetry
+  format: Lava-Test Test Definition 1.0
+  description: Base and overlay build. Verify a V4L2 stateful decoder reports the HDR10 colorimetry of a 10-bit stream on its CAPTURE queue after SOURCE_CHANGE (colorspace BT.2020, ycbcr_enc BT.2020 non-constant luminance, xfer_func SMPTE ST 2084) and the signalled quantization range. Without CLIP a generated HDR10 HEVC Main10 stream is used.
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/Video
+  requirements:
+    - PR03151
+    - PR03182
+    - PR29732
+    - PR30018
+    - PR41681
+    - PR41683
+    - PR50192
+params:
+  # Job-injected clip pack, used only to resolve CLIP; no download.
+  STREAMS: "/home/testkit-media/video_clips_iris.tar.gz"
+  # hevc or av1; VP9 carries no transfer characteristics (no HDR10 signalling).
+  CODEC: "hevc"
+  CLIP: null
+  NODE: null
+  EXPECT_QUANT: "limited"
+  TIMEOUT: "30"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_V4L2_Decode_10bit_HDR_Output_Colorimetry
+    - ./run.sh ${STREAMS:+--streams "${STREAMS}"} ${CODEC:+--codec "${CODEC}"} ${CLIP:+--clip "${CLIP}"} ${NODE:+--node "${NODE}"} ${EXPECT_QUANT:+--expect-quant "${EXPECT_QUANT}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_V4L2_Decode_10bit_HDR_Output_Colorimetry.res

@@ -1,0 +1,33 @@
+metadata:
+  name: Video_V4L2_Decode_10bit_HDR_Output_KPI
+  format: Lava-Test Test Definition 1.0
+  description: Base and overlay build. Measure the time from STREAMON to SOURCE_CHANGE on a 10-bit stream; median, min and max in a results table.
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Multimedia/Video
+  requirements:
+    - PR03151
+    - PR03182
+    - PR29732
+    - PR30018
+    - PR41681
+    - PR41683
+    - PR50192
+params:
+  STREAMS: "/home/testkit-media/video_clips_iris.tar.gz"
+  CODEC: "hevc"
+  CLIP: null
+  NODE: null
+  TIMEOUT: "30"
+  SAMPLES: "10"
+  WARMUP: "2"
+  MAX_MS: null
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_V4L2_Decode_10bit_HDR_Output_KPI
+    - ./run.sh ${STREAMS:+--streams "${STREAMS}"} ${CODEC:+--codec "${CODEC}"} ${CLIP:+--clip "${CLIP}"} ${NODE:+--node "${NODE}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${SAMPLES:+--samples "${SAMPLES}"} ${WARMUP:+--warmup "${WARMUP}"} ${MAX_MS:+--max-ms "${MAX_MS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_V4L2_Decode_10bit_HDR_Output_KPI.res
