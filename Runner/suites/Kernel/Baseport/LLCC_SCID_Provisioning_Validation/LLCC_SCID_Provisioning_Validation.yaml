@@ -1,0 +1,21 @@
+metadata:
+  name: LLCC_SCID_Provisioning_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate LLCC system-cache provisioning inputs: the register layout the qcom-llcc driver maps (llcc<N>_base banks, broadcast regions), the bound driver, interrupt names, /proc/iomem claims and LLCC kernel log health. Base and overlay build."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+  requirements:
+    - PR78234
+
+params:
+  STRICT_IOMEM: "1"  # 1 fails a register region not claimed in /proc/iomem
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/LLCC_SCID_Provisioning_Validation
+    - ./run.sh ${STRICT_IOMEM:+--strict-iomem "${STRICT_IOMEM}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh LLCC_SCID_Provisioning_Validation.res || true

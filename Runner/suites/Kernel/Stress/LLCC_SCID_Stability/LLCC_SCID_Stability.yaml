@@ -1,0 +1,23 @@
+metadata:
+  name: LLCC_SCID_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Repeat the LLCC provider state check for a bounded number of iterations or seconds and verify the bound driver, register layout, EDAC counters and kernel log stay clean. Base and overlay build."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Kernel/Stress
+  requirements:
+    - PR78234
+
+params:
+  ITERATIONS: "60"  # checks when DURATION is 0
+  DURATION: "0"  # seconds, when > 0 replaces ITERATIONS
+  INTERVAL_MS: "200"  # pause between checks
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Stress/LLCC_SCID_Stability
+    - ./run.sh ${ITERATIONS:+--iterations "${ITERATIONS}"} ${DURATION:+--duration "${DURATION}"} ${INTERVAL_MS:+--interval-ms "${INTERVAL_MS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh LLCC_SCID_Stability.res || true
