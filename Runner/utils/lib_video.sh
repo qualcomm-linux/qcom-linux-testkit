@@ -2156,6 +2156,46 @@ video_verify_iris_output() {
     return 0
 }
 
+# video_log_run_cfg <cfg>
+# Print the iris_v4l2_test config of a run as one console line, so the
+# parameters of a failing case are visible in the LAVA log.
+video_log_run_cfg() {
+    [ -r "$1" ] || return 0
+    vlrc_line=$(tr '\n\t' '  ' <"$1" 2>/dev/null | tr -s ' ')
+    log_info "[run] cfg $1: ${vlrc_line:-<empty>}"
+}
+
+# video_run_failure_evidence <app-log> [kernel-log-mark]
+# Print the evidence of a failed run to the console: the tail of the app log
+# (the CMD line and the app error), and the iris/venus kernel log lines logged
+# after kernel_log_mark printed [kernel-log-mark]. VIDEO_FAIL_TAIL_LINES
+# bounds both excerpts (default 40). The kernel log window is saved next to
+# the app log as <app-log-base>.dmesg.log.
+video_run_failure_evidence() {
+    vrfe_log="$1"
+    vrfe_mark="${2:-}"
+    vrfe_max="${VIDEO_FAIL_TAIL_LINES:-40}"
+    log_file_tail_with_label "app" "$vrfe_log" "$vrfe_max"
+    if [ -z "$vrfe_mark" ]; then
+        log_info "[dmesg] kernel log window unavailable (no dmesg mark)"
+        return 0
+    fi
+    vrfe_klog="${vrfe_log%.log}.dmesg.log"
+    if ! kernel_log_since "$vrfe_mark" "$vrfe_klog" 2>/dev/null; then
+        log_info "[dmesg] kernel log unreadable, no window for this run"
+        return 0
+    fi
+    vrfe_hits="${vrfe_log%.log}.dmesg-video.log"
+    vrfe_re='iris|venus|vidc|vpu|video|v4l2'
+    grep -iE "$vrfe_re" "$vrfe_klog" >"$vrfe_hits" 2>/dev/null || true
+    vrfe_all=$(awk 'END { print NR }' "$vrfe_klog" 2>/dev/null)
+    vrfe_n=$(awk 'END { print NR }' "$vrfe_hits" 2>/dev/null)
+    # Evidence only: these lines never change the verdict of the run.
+    log_info "[dmesg] source=kernel log since the launch mark, window=${KERNEL_LOG_SINCE_STATUS:-unknown} filter=/$vrfe_re/i (case-insensitive, evidence only, no verdict) new_lines=${vrfe_all:-0} video_lines=${vrfe_n:-0} other_lines=$(( ${vrfe_all:-0} - ${vrfe_n:-0} )) artifact=$vrfe_klog"
+    log_file_tail_with_label "dmesg" "$vrfe_hits" "$vrfe_max"
+    return 0
+}
+
 video_run_once() {
     cfg="$1"
     logf="$2"
@@ -2192,6 +2232,9 @@ video_run_once() {
         printf 'LOGLEVEL=%s TIMEOUT=%s\n' "$lvl" "${tmo:-none}"
         printf 'CMD=%s %s %s %s\n' "$VIDEO_APP" "--config" "$cfg" "--loglevel $lvl"
     } >>"$logf" 2>&1
+    log_info "[run] cmd: $VIDEO_APP --config $cfg --loglevel $lvl timeout=${tmo:-none} log=$logf"
+    video_log_run_cfg "$cfg"
+    vro_mark=$(kernel_log_mark 2>/dev/null) || vro_mark=""
 
     if video_have_run_with_timeout; then
         if run_with_timeout "$tmo" "$VIDEO_APP" --config "$cfg" --loglevel "$lvl" >>"$logf" 2>&1; then
@@ -2218,24 +2261,28 @@ video_run_once() {
             log_fail "[run] $VIDEO_APP exited rc=$rc (no timeout enforced)"
         fi
         printf 'VALIDATION=FAIL reason=nonzero-exit\n' >>"$logf"
+        video_run_failure_evidence "$logf" "$vro_mark"
         return "$rc"
     fi
 
     if video_iris_output_has_failure "$logf"; then
         log_fail "[run] $VIDEO_APP reported an explicit ERROR or FAIL marker"
         printf 'VALIDATION=FAIL reason=explicit-failure-marker\n' >>"$logf"
+        video_run_failure_evidence "$logf" "$vro_mark"
         return 1
     fi
 
     if ! grep -Eq "$suc" "$logf"; then
         log_fail "[run] $VIDEO_APP did not report the required success marker"
         printf 'VALIDATION=FAIL reason=success-marker-missing\n' >>"$logf"
+        video_run_failure_evidence "$logf" "$vro_mark"
         return 1
     fi
 
     if [ -n "$vro_outf" ]; then
         if ! video_verify_iris_output "$cfg" "$vro_outf" "$(basename "${logf%.log}")"; then
             printf 'VALIDATION=FAIL reason=output-mismatch\n' >>"$logf"
+            video_run_failure_evidence "$logf" "$vro_mark"
             # shellcheck disable=SC2034  # read by the runner's retry guard
             VIDEO_OUTPUT_MISMATCH=1
             return 1
