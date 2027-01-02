@@ -1,0 +1,32 @@
+metadata:
+  name: FastRPC_DMAHandle_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay build required (FastRPC base-test payload with dmahandle groups). Repeated dmahandle groups for ITERATIONS or DURATION seconds. Every iteration must pass, leave no test process behind and return the exported dma-buf count to its baseline; MemAvailable change is reported (bounded only when --mem-limit-kb is given)."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Multimedia
+  requirements:
+    - PR54672
+    - PR54674
+
+params:
+  FASTRPC_TEST_BIN: ""  # FastRPC base-test binary, default fastrpc_test from PATH
+  FASTRPC_TEST_SKEL_DIR: ""  # directory with the DSP test skels
+  FASTRPC_TEST_URL: ""  # tarball with binary and skels, fetched by extract_tar_from_url
+  DOMAIN_NAME: ""  # adsp cdsp cdsp1 gdsp0, empty = every running domain
+  PD_MODE: "both"  # signed-only, unsigned-only or both
+  GROUPS_OVERRIDE: ""  # exact Unity group names replacing the keyword selection
+  TIMEOUT: "120"  # bound of one group run in seconds
+  ITERATIONS: "10"  # iterations over the selected groups
+  DURATION: "0"  # time bound in seconds, 0 = iterations only
+  MEM_LIMIT_KB: ""  # optional bound of MemAvailable loss in kB
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_DMAHandle_Stability
+    - ./run.sh ${FASTRPC_TEST_BIN:+--bin "${FASTRPC_TEST_BIN}"} ${FASTRPC_TEST_SKEL_DIR:+--skel-dir "${FASTRPC_TEST_SKEL_DIR}"} ${FASTRPC_TEST_URL:+--url "${FASTRPC_TEST_URL}"} ${DOMAIN_NAME:+--domain "${DOMAIN_NAME}"} ${PD_MODE:+--pd-mode "${PD_MODE}"} ${GROUPS_OVERRIDE:+--groups "${GROUPS_OVERRIDE}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${ITERATIONS:+--iterations "${ITERATIONS}"} ${DURATION:+--duration "${DURATION}"} ${MEM_LIMIT_KB:+--mem-limit-kb "${MEM_LIMIT_KB}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_DMAHandle_Stability.res || true
