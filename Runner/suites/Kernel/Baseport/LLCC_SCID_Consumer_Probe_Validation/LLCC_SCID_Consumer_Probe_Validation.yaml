@@ -1,0 +1,19 @@
+metadata:
+  name: LLCC_SCID_Consumer_Probe_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validate that LLCC slice clients are not deferred behind the provider and that no slice request failed in the kernel log. Base and overlay build."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+  requirements:
+    - PR78234
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/LLCC_SCID_Consumer_Probe_Validation
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh LLCC_SCID_Consumer_Probe_Validation.res || true
