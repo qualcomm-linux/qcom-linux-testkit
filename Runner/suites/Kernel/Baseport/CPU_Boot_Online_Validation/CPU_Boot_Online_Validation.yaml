@@ -1,0 +1,44 @@
+metadata:
+  name: CPU_Boot_Online_Validation
+  format: Lava-Test Test Definition 1.0
+  description: |
+    Validate first online transitions for CPUs excluded by maxcpus at boot.
+    The arm phase sets maxcpus=N for one boot from Linux (default half the
+    present CPUs; OSTree kargs, or a one-shot systemd-boot entry with Secure
+    Boot off, or a one-boot GRUB entry). The first verify phase requires maxcpus=N on /proc/cmdline and
+    N CPUs activated by SMP, starts every present CPU the kernel left offline,
+    checks it runs an affinity-bound process, restores the CPUs and the boot
+    configuration. The second verify phase requires the baseline command line
+    and publishes the verdict. DESTRUCTIVE in PHASE=arm and PHASE=verify:
+    writes the boot configuration and reboots the target. PHASE=check
+    (default) validates the current boot and never changes anything. The PR
+    controller runs it as a warm reboot suite with two verify cycles
+    (testkit.reboot).
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+
+testkit:
+  reboot:
+    mode: warm
+    minutes: 10
+    cycles: REBOOT_CYCLES
+
+params:
+  PHASE: check # check, arm, verify, restore (trigger is the last step)
+  STATE_DIR: /var/lib/testkit/CPU_Boot_Online_Validation # persistent across the reboots (tmpfs is refused)
+  MAXCPUS: auto # limit the arm phase sets, auto = half the present CPUs (at least 1)
+  REBOOT_DELAY: 20 # s between the trigger step returning and the reboot
+  REBOOT_CYCLES: 2 # fixed: the maxcpus boot, then the restored boot
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/CPU_Boot_Online_Validation
+    - ./run.sh --phase "${PHASE}" --state-dir "${STATE_DIR}" --maxcpus "${MAXCPUS}" --reboot-delay "${REBOOT_DELAY}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CPU_Boot_Online_Validation.res
+    # Last step: reboot only when this boot's phase left a reboot pending
+    - ./run.sh --phase trigger --state-dir "${STATE_DIR}" --reboot-delay "${REBOOT_DELAY}" || true
