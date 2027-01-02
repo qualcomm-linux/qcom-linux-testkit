@@ -292,7 +292,12 @@ need its container stack.
 
 Approval by a repository writer or maintainer automatically requests one
 PR-only validation per new approval, using the latest `meta-qcom-main`
-base and overlay multimedia images and enabled targets. A second approval of
+base and overlay multimedia images and enabled targets. `meta-qcom-main` does
+not boot OSTree, so when a changed suite needs it (its path names OSTree, or
+its `run.sh` at the PR head reads `/ostree` or `/run/ostree-booted` or calls
+`ostree`) the approval uses the latest `qcom-distro-catchall` images instead,
+which boot OSTree on the same pre-merge boards. The dispatch log and check
+summary name the chosen image and the suite that selected it. A second approval of
 the same commit requests another run, while rerunning an already dispatched
 approval notification does not. An approval does not dispatch when the same
 commit already has a pending or passing LAVA PR validation, for example from a

@@ -5,6 +5,7 @@
 """Trusted LAVA dispatch, controller and finalizer. Never run PR code here."""
 
 import argparse
+import base64
 from collections import Counter
 import hashlib
 import io
@@ -17,7 +18,7 @@ import signal
 import subprocess
 import sys
 import time
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 import zipfile
 
 import requests
@@ -175,6 +176,84 @@ def head_validation_state(gh, sha):
     return None
 
 
+# Approval runs use the default Yocto image profile. Only qcom-distro-catchall
+# (qcom-base + selinux + sota) boots OSTree; the default qcom-distro image has
+# no /ostree, so an OSTree suite there can only SKIP and validates nothing.
+APPROVAL_DISTRO = "meta-qcom-main"
+APPROVAL_OSTREE_DISTRO = "qcom-distro-catchall"
+SUITES_ROOT = PurePosixPath("Runner/suites")
+# A suite runner needs OSTree when it reads /ostree, /sysroot/ostree or
+# /run/ostree-booted, or calls the ostree tool. Comment lines do not count.
+OSTREE_RUNNER = re.compile(r"/ostree\b|(?:^|[\s;&|(`\"'])ostree(?=[\s;&|)`\"'>]|$)")
+
+
+def repository_file(gh, path, ref):
+    """Text of a repository file at ref, or None when ref has no file there."""
+    try:
+        data = gh.get(f"/repos/{REPOSITORY}/contents/{quote(path)}", ref=ref)
+    except APIError as failure:
+        if failure.status == 404:
+            return None
+        raise
+    if not isinstance(data, dict) or data.get("type") != "file":
+        return None
+    if data.get("encoding") != "base64":
+        raise ValueError(f"{path} is too large for the contents API, use manual test selection")
+    return base64.b64decode(data["content"]).decode("utf-8", "replace")
+
+
+def suite_runner(gh, directory, ref, cache):
+    """Path and text of the run.sh owning directory, the nearest one below Runner/suites."""
+    path = PurePosixPath(directory)
+    while SUITES_ROOT in path.parents:
+        runner = str(path / "run.sh")
+        if runner not in cache:
+            cache[runner] = repository_file(gh, runner, ref)
+        if cache[runner] is not None:
+            return runner, cache[runner]
+        path = path.parent
+    return None, None
+
+
+def shown_path(path):
+    """A PR-controlled path for logs and Markdown summaries, only when it is plain."""
+    return path if re.fullmatch(r"[A-Za-z0-9_./+-]{1,200}", path) else "a changed suite"
+
+
+def approval_distro(gh, files, ref, associations):
+    """Image profile for an approval run, and why: OSTree suites need the catchall image.
+
+    A changed, non-removed suite needs OSTree when its path names OSTree or its
+    run.sh at ref reads /ostree or /run/ostree-booted or calls ostree.
+    """
+    directories = {}
+    for item in files:
+        name = item["filename"]
+        if item["status"] == "removed" or name.lower().endswith((".md", ".rst")):
+            continue
+        owners = list(associations.get(name, []))
+        if name.startswith(f"{SUITES_ROOT}/"):
+            owners.insert(0, str(PurePosixPath(name).parent))
+        directories.update(dict.fromkeys(owners))
+    # Path names first, they need no API reads.
+    for directory in directories:
+        if "ostree" in directory.lower():
+            return APPROVAL_OSTREE_DISTRO, f"{shown_path(directory)} is an OSTree suite"
+    cache, checked = {}, set()
+    for directory in directories:
+        runner, text = suite_runner(gh, directory, ref, cache)
+        if runner is None or runner in checked:
+            continue
+        checked.add(runner)
+        for line in text.splitlines():
+            found = None if line.lstrip().startswith("#") else OSTREE_RUNNER.search(line)
+            if found:
+                # Name the fixed marker, never echo PR-controlled script text.
+                marker = "/ostree" if found.group().startswith("/") else "the ostree tool"
+                return APPROVAL_OSTREE_DISTRO, f"{shown_path(runner)} uses {marker}"
+    return APPROVAL_DISTRO, ""
+
+
 def dispatch_approval():
     """Revalidate a review notification, then dispatch one PR-only run per approval."""
     if os.environ.get("GITHUB_EVENT_NAME") != "workflow_run" or os.environ.get("GITHUB_REPOSITORY") != REPOSITORY:
@@ -259,17 +338,20 @@ def dispatch_approval():
     if image_type not in {"base", "overlay", "both"}:
         raise ValueError("Set repository Actions variable LAVA_APPROVAL_IMAGE_TYPE to base, overlay or both")
     image_label = "base + overlay" if image_type == "both" else image_type
+    distro, distro_reason = approval_distro(gh, files, sha, config["associations"])
+    image_text = f"latest {distro} {image_label} images"
+    print(f"Approval image: {image_text}" + (f", {distro_reason}" if distro_reason else ""))
     # Record intent before POST. An interrupted or ambiguous dispatch must not
     # submit duplicate hardware work when the same approval notification is retried.
     claim = gh.request("POST", f"{endpoint}/check-runs", json=dict(
         name="LAVA approval dispatch", head_sha=sha, external_id=marker, status="completed", conclusion="neutral",
         details_url=f"https://github.com/{REPOSITORY}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
         output=dict(title="LAVA approval dispatch reserved", summary=(
-            f"Automatic Yocto {image_label} dispatch reserved for review {review_id}. "
+            f"Automatic Yocto dispatch ({image_text}) reserved for review {review_id}. "
             "If this workflow does not confirm acceptance, use a manual validation run."
         )))).json()
     inputs = dict(pr=number, revision=sha, targets="meta-qcom", include_meta_qcom="false",
-                  distro="meta-qcom-main", image_type=image_type, submit="true", selections="{}")
+                  distro=distro, image_type=image_type, submit="true", selections="{}")
     try:
         gh.request("POST", f"{endpoint}/actions/workflows/lava-pr-validation.yml/dispatches",
                    json=dict(ref="main", inputs=inputs))
@@ -281,10 +363,10 @@ def dispatch_approval():
         raise
     gh.request("PATCH", f"{endpoint}/check-runs/{claim['id']}", json=dict(
         status="completed", conclusion="neutral", output=dict(title="LAVA approval dispatched",
-        summary=f"Review {review_id} requested PR-only validation for Yocto {image_label} images. "
+        summary=f"Review {review_id} requested PR-only validation on the {image_text}. "
         "Hardware results are reported by the separate LAVA PR validation check.")))
     message = (f"Dispatched PR #{number} at {sha} for review {review_id}, changed tests only, "
-               f"latest meta-qcom-main {image_label} images.")
+               f"{image_text}." + (f" OSTree image because {distro_reason}." if distro_reason else ""))
     print(message)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:

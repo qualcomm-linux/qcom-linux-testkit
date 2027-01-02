@@ -71,6 +71,147 @@ class ApprovalTests(OfflineTest):
         self.assertIsNone(controller.head_validation_state(gh, HEAD))
 
 
+class FakeApprovalGitHub:
+    """Serve one approved PR, its changed files and file contents at the head."""
+
+    def __init__(self, files, contents):
+        self.files, self.contents = files, contents
+        self.dispatched, self.summaries, self.content_reads = [], [], []
+        endpoint = f"/repos/{controller.REPOSITORY}"
+        self.reviewer = dict(id=7, login="maintainer")
+        self.review = dict(id=5, state="APPROVED", commit_id=HEAD, user=self.reviewer)
+        self.responses = {
+            f"{endpoint}/actions/workflows/lava-pr-approval.yml": dict(id=3),
+            f"{endpoint}/actions/runs/99": dict(
+                repository=dict(full_name=controller.REPOSITORY), workflow_id=3,
+                path=".github/workflows/lava-pr-approval.yml", event="pull_request_review",
+                status="completed", conclusion="success", actor=dict(id=7), head_branch="topic", head_sha=HEAD,
+                display_title="LAVA PR approval - PR #42 review 5 - approved"),
+            f"{endpoint}/pulls/42": dict(state="open", draft=False, changed_files=len(files),
+                                         head=dict(sha=HEAD, ref="topic"),
+                                         base=dict(ref="main", repo=dict(full_name=controller.REPOSITORY))),
+            f"{endpoint}/pulls/42/reviews/5": self.review,
+            f"{endpoint}/collaborators/maintainer/permission": dict(permission="write"),
+        }
+
+    def get(self, path, **params):
+        prefix = f"/repos/{controller.REPOSITORY}/contents/"
+        if path.startswith(prefix):
+            if params != dict(ref=HEAD):
+                raise AssertionError(f"Contents must be read at the PR head, got {params}")
+            name = path[len(prefix):]
+            self.content_reads.append(name)
+            if name not in self.contents:
+                raise controller.APIError(f"GET {path}: HTTP 404", 404)
+            return dict(type="file", encoding="base64",
+                        content=controller.base64.b64encode(self.contents[name].encode()).decode())
+        return self.responses[path]
+
+    def pages(self, path, key=None, **params):
+        if path.endswith("/pulls/42/reviews"):
+            return [self.review]
+        if path.endswith("/pulls/42/files"):
+            return self.files
+        if path.endswith("/check-runs") or path.endswith("/statuses"):
+            return []
+        raise AssertionError(f"Unexpected page request {path}")
+
+    def request(self, method, path, **kwargs):
+        if path.endswith("/dispatches"):
+            self.dispatched.append(kwargs["json"]["inputs"])
+        elif path.endswith("/check-runs") or "/check-runs/" in path:
+            self.summaries.append(kwargs["json"]["output"]["summary"])
+        else:
+            raise AssertionError(f"Unexpected {method} {path}")
+        return Mock(json=Mock(return_value=dict(id=11)))
+
+
+class ApprovalImageTests(OfflineTest):
+    """Approval runs pick the OSTree (catchall) image only for suites that need OSTree."""
+
+    PLAIN = "Runner/suites/Kernel/Baseport/Plain_Check"
+    EFI = "Runner/suites/System/check_efi_layout"
+    OSTREE = "Runner/suites/System/check_ostree_admin_status"
+
+    def approve(self, files, contents):
+        gh = FakeApprovalGitHub([dict(filename=name, status=status) for name, status in files], contents)
+        event = self.folder / "event.json"
+        event.write_text(json.dumps(dict(workflow_run=dict(id=99))))
+        environment = dict(GITHUB_EVENT_NAME="workflow_run", GITHUB_REPOSITORY=controller.REPOSITORY,
+                           GITHUB_EVENT_PATH=str(event), GITHUB_STEP_SUMMARY=str(self.folder / "summary.md"))
+        output = io.StringIO()
+        with patch.object(controller, "github", return_value=gh), patch.dict(os.environ, environment), \
+                redirect_stdout(output):
+            controller.dispatch_approval()
+        self.assertEqual(len(gh.dispatched), 1)
+        return gh, output.getvalue()
+
+    def assert_image(self, gh, output, distro):
+        self.assertEqual(gh.dispatched[0]["distro"], distro)
+        self.assertEqual(gh.dispatched[0]["image_type"], "both")
+        self.assertIn(f"latest {distro} base + overlay images", output)
+        self.assertIn(f"latest {distro} base + overlay images", (self.folder / "summary.md").read_text())
+        self.assertTrue(all(f"latest {distro} base + overlay images" in summary for summary in gh.summaries))
+
+    def test_ostree_suite_path_selects_catchall_without_reading_runners(self):
+        gh, output = self.approve([(f"{self.OSTREE}/run.sh", "modified")], {})
+        self.assert_image(gh, output, "qcom-distro-catchall")
+        self.assertIn(f"{self.OSTREE} is an OSTree suite", output)
+        self.assertEqual(gh.content_reads, [])
+
+    def test_runner_reading_ostree_selects_catchall(self):
+        runner = "#!/bin/sh\n# Checks the EFI layout.\nif [ ! -d /ostree ]; then\n    exit 0\nfi\n"
+        gh, output = self.approve([(f"{self.EFI}/check_efi_layout.yaml", "modified")],
+                                  {f"{self.EFI}/run.sh": runner})
+        self.assert_image(gh, output, "qcom-distro-catchall")
+        self.assertIn(f"{self.EFI}/run.sh uses /ostree", output)
+        self.assertNotIn("if [", output)
+
+    def test_runner_dependencies_that_need_ostree(self):
+        for line, marker in (("[ -e /run/ostree-booted ] || exit 0", "/ostree"),
+                             ("ostree admin status", "the ostree tool"),
+                             ("command -v ostree >/dev/null", "the ostree tool"),
+                             ("deployment=$(ostree rev-parse x)", "the ostree tool"),
+                             ("ls /sysroot/ostree/deploy", "/ostree")):
+            with self.subTest(line=line):
+                gh = FakeApprovalGitHub([], {f"{self.EFI}/run.sh": f"#!/bin/sh\n{line}\n"})
+                distro, reason = controller.approval_distro(
+                    gh, [dict(filename=f"{self.EFI}/run.sh", status="added")], HEAD, {})
+                self.assertEqual(distro, "qcom-distro-catchall")
+                self.assertEqual(reason, f"{self.EFI}/run.sh uses {marker}")
+
+    def test_non_ostree_pr_stays_on_meta_qcom_main(self):
+        runner = ("#!/bin/sh\n# Not an OSTree test, see ostree docs.\n. \"$TOOLS/lib_ostree_free.sh\"\n"
+                  "OSTREE_HINT=0\nlog_info \"not an OSTree image\"\n")
+        gh, output = self.approve([(f"{self.PLAIN}/data/input.txt", "added"), (f"{self.PLAIN}/README.md", "modified"),
+                                   ("Runner/suites/System/old_ostree_suite/run.sh", "removed")],
+                                  {f"{self.PLAIN}/run.sh": runner})
+        self.assert_image(gh, output, "meta-qcom-main")
+        self.assertNotIn("OSTree image because", output)
+        # The nearest run.sh above a changed file owns it, each runner is read once.
+        self.assertEqual(gh.content_reads, [f"{self.PLAIN}/data/run.sh", f"{self.PLAIN}/run.sh"])
+
+    def test_mixed_pr_selects_catchall(self):
+        gh, output = self.approve([(f"{self.PLAIN}/run.sh", "modified"), (f"{self.EFI}/run.sh", "modified")],
+                                  {f"{self.PLAIN}/run.sh": "#!/bin/sh\nexit 0\n",
+                                   f"{self.EFI}/run.sh": "#!/bin/sh\nfindmnt /boot && ls /ostree/deploy\n"})
+        self.assert_image(gh, output, "qcom-distro-catchall")
+        self.assertIn(f"{self.EFI}/run.sh uses /ostree", output)
+
+    def test_unusual_suite_paths_are_not_echoed(self):
+        name = "Runner/suites/System/[x](https://example.invalid)_ostree/run.sh"
+        distro, reason = controller.approval_distro(FakeApprovalGitHub([], {}),
+                                                    [dict(filename=name, status="added")], HEAD, {})
+        self.assertEqual((distro, reason), ("qcom-distro-catchall", "a changed suite is an OSTree suite"))
+
+    def test_association_owner_is_checked(self):
+        gh = FakeApprovalGitHub([], {f"{self.EFI}/run.sh": "ostree admin status\n"})
+        distro, reason = controller.approval_distro(
+            gh, [dict(filename="Runner/utils/lib_boot.sh", status="modified")], HEAD,
+            {"Runner/utils/lib_boot.sh": [self.EFI]})
+        self.assertEqual((distro, reason), ("qcom-distro-catchall", f"{self.EFI}/run.sh uses the ostree tool"))
+
+
 class RevisionTests(OfflineTest):
     def test_current_head_requires_exact_merge_parents(self):
         gh = Mock()
