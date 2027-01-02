@@ -228,12 +228,35 @@ kvm_check_host_ready() {
         return 0
     fi
 
-    if grep -Eq 'kvm([[:space:]]+\[[0-9]+\])?:[[:space:]]+HYP mode not available[[:space:]]*$' "$kvm_host_dir/kvm_dmesg.log"; then
+    # The KVM init lines are logged at boot. kernel_boot_log_capture prefers
+    # the journal's boot kernel log, which keeps early boot after later
+    # messages overwrote the ring buffer start; when no source reaches the
+    # boot banner, the absence of an opt-out line proves nothing.
+    kvm_host_mode="$(kernel_cmdline_param kvm-arm.mode 2>/dev/null || true)"
+    if [ "$kvm_host_mode" = none ]; then
+        log_info "KVM host: kernel command line has kvm-arm.mode=none"
+        KVM_HOST_REASON="Kernel command line sets kvm-arm.mode=none, boot without it to run KVM tests"
+        return 2
+    fi
+    kvm_host_boot_rc=0
+    kernel_boot_log_capture "$kvm_host_dir/kvm_boot.log" || kvm_host_boot_rc=$?
+    if [ "$kvm_host_boot_rc" -eq 0 ]; then
+        log_info "KVM host: boot kernel log source=$KERNEL_BOOT_LOG_SOURCE ($kvm_host_dir/kvm_boot.log)"
+    else
+        log_info "KVM host: no kernel log source reaches the boot banner (last tried $KERNEL_BOOT_LOG_SOURCE), the log starts at '$(head -n 1 "$kvm_host_dir/kvm_boot.log" 2>/dev/null | cut -c1-120)'"
+    fi
+    if grep -Eq 'kvm([[:space:]]+\[[0-9]+\])?:[[:space:]]+HYP mode not available[[:space:]]*$' "$kvm_host_dir/kvm_boot.log"; then
+        log_info "KVM host: $(grep -m 1 -E 'kvm([[:space:]]+\[[0-9]+\])?:[[:space:]]+HYP mode not available' "$kvm_host_dir/kvm_boot.log")"
         KVM_HOST_REASON="Kernel reports HYP mode not available and /dev/kvm is absent, use firmware that exposes EL2 to Linux, a Gunyah boot without KVM cannot run these tests"
         return 2
     fi
-    if grep -Eq 'kvm([[:space:]]+\[[0-9]+\])?:[[:space:]]+KVM disabled from command line[[:space:]]*$' "$kvm_host_dir/kvm_dmesg.log"; then
+    if grep -Eq 'kvm([[:space:]]+\[[0-9]+\])?:[[:space:]]+KVM disabled from command line[[:space:]]*$' "$kvm_host_dir/kvm_boot.log"; then
+        log_info "KVM host: $(grep -m 1 -E 'kvm([[:space:]]+\[[0-9]+\])?:[[:space:]]+KVM disabled from command line' "$kvm_host_dir/kvm_boot.log")"
         KVM_HOST_REASON="Kernel reports KVM disabled from command line, boot without kvm-arm.mode=none to run KVM tests"
+        return 2
+    fi
+    if [ "$kvm_host_boot_rc" -ne 0 ]; then
+        KVM_HOST_REASON="/dev/kvm is absent and no kernel log reaches the boot KVM init lines (the ring buffer wrapped and no journal boot log is readable), so KVM availability cannot be established on this boot"
         return 2
     fi
     case "$kvm_host_config" in
@@ -394,7 +417,22 @@ kvm_log_remoteproc_state_summary() {
             entries="$(get_remoteproc_by_firmware "$fw" "" all 2>/dev/null || true)"
             [ -n "$entries" ] || continue
 
-            while IFS='|' read -r rpath rstate rfirm rname; do
+            while IFS= read -r rentry; do
+                rpath=${rentry%%|*}
+                case "$rentry" in
+                    *"|"*) rrest=${rentry#*|} ;;
+                    *) rrest="" ;;
+                esac
+                rstate=${rrest%%|*}
+                case "$rrest" in
+                    *"|"*) rrest=${rrest#*|} ;;
+                    *) rrest="" ;;
+                esac
+                rfirm=${rrest%%|*}
+                case "$rrest" in
+                    *"|"*) rname=${rrest#*|} ;;
+                    *) rname="" ;;
+                esac
                 [ -n "$rpath" ] || continue
                 found=1
                 log_info "[remoteproc-helper] fw=$fw path=$rpath state=$rstate firmware=$rfirm name=$rname"
@@ -670,6 +708,10 @@ kvm_log_optional_kernel_config() {
     return 1
 }
 
+# KVM_KERNEL_ERROR_ERE (grep -Ei) matches the error or failure reports logged
+# under the kvm prefix.
+KVM_KERNEL_ERROR_ERE='(^|[^[:alnum:]_])kvm([[:space:]]+\[[0-9]+\])?:.*(error|fail|invalid|unexpected|bug)'
+
 # kvm_kernel_log_faults <window-file>
 # Print KVM fault evidence from a kernel log window saved with
 # kernel_log_since: error or failure reports logged under the kvm prefix and
@@ -679,7 +721,264 @@ kvm_log_optional_kernel_config() {
 kvm_kernel_log_faults() {
     kklf_window=$1
     [ -r "$kklf_window" ] || return 1
-    grep -Ei '(^|[^[:alnum:]_])kvm([[:space:]]+\[[0-9]+\])?:.*(error|fail|invalid|unexpected|bug)' \
-        "$kklf_window" || true
+    grep -Ei "$KVM_KERNEL_ERROR_ERE" "$kklf_window" || true
     kernel_log_filter_faults "$kklf_window" 'kvm|vgic'
+}
+
+# kvm_kernel_log_scan <window-file> <out-dir> <what>
+# Annotated KVM scan of a kernel log window saved with kernel_log_since. It
+# prints the source, the line count and both rules (KVM_KERNEL_ERROR_ERE for kvm
+# error reports, KERNEL_FAULT_HEADER_ERE blocks attributed to kvm|vgic through
+# kernel_fault_report), every counted kvm error line, the fault blocks as
+# KERNEL-FAULT (counted) and KERNEL-OTHER-FAULT (not counted) lines, and a
+# summary. <what> names the exercised path in the messages. Sets
+# KVM_SCAN_ERR_N and KVM_SCAN_ERR_FIRST (kvm error lines), KVM_SCAN_FAULT_N and
+# KVM_SCAN_FAULT_FIRST (attributed fault header lines) and KVM_SCAN_FAULT_RC
+# (kernel_fault_report: 0 fault, 1 clean, 2 unreadable) for the caller's
+# verdict. Keeps kvm-errors.log, kernel-faults.log and kernel-other-faults.log
+# in <out-dir>. Returns 0 when something was counted, 1 when clean, 2 when the
+# window is unreadable.
+# shellcheck disable=SC2034 # the KVM_SCAN_* results are read by callers.
+kvm_kernel_log_scan() {
+    kkls_win=$1
+    kkls_out=$2
+    kkls_what=${3:-the KVM run}
+    KVM_SCAN_ERR_N=0
+    KVM_SCAN_ERR_FIRST=""
+    KVM_SCAN_FAULT_N=0
+    KVM_SCAN_FAULT_FIRST=""
+    KVM_SCAN_FAULT_RC=2
+    if [ ! -r "$kkls_win" ]; then
+        log_warn "[KVM-FAULT-SCAN] $kkls_win is unreadable, $kkls_what was not checked"
+        return 2
+    fi
+    log_info "[KVM-FAULT-SCAN] source=$kkls_win lines=$(awk 'END { print NR }' "$kkls_win") what=$kkls_what"
+    log_info "[KVM-FAULT-SCAN] kvm-error rule (grep -Ei, counted): $KVM_KERNEL_ERROR_ERE"
+    log_info "[KVM-FAULT-SCAN] fault-block rule: header $KERNEL_FAULT_HEADER_ERE; counted when the block names kvm|vgic, otherwise printed as KERNEL-OTHER-FAULT and not counted"
+    grep -Ei "$KVM_KERNEL_ERROR_ERE" "$kkls_win" >"$kkls_out/kvm-errors.log" 2>/dev/null || :
+    while IFS= read -r kkls_l; do
+        log_info "[KVM-FAULT-SCAN] counted (kvm-error rule): $kkls_l"
+    done <"$kkls_out/kvm-errors.log"
+    KVM_SCAN_ERR_N=$(awk 'END { print NR }' "$kkls_out/kvm-errors.log" 2>/dev/null)
+    KVM_SCAN_ERR_N=${KVM_SCAN_ERR_N:-0}
+    KVM_SCAN_ERR_FIRST=$(head -n 1 "$kkls_out/kvm-errors.log" 2>/dev/null | cut -c1-200)
+    KVM_SCAN_FAULT_RC=0
+    kernel_fault_report "$kkls_win" 'kvm|vgic' "$kkls_out" "$kkls_what" || KVM_SCAN_FAULT_RC=$?
+    kkls_other=$(grep -c -E "$KERNEL_FAULT_HEADER_ERE" "$kkls_out/kernel-other-faults.log" 2>/dev/null) || kkls_other=0
+    KVM_SCAN_FAULT_N=$(grep -c -E "$KERNEL_FAULT_HEADER_ERE" "$kkls_out/kernel-faults.log" 2>/dev/null) || KVM_SCAN_FAULT_N=0
+    if [ "$KVM_SCAN_FAULT_RC" -eq 0 ]; then
+        KVM_SCAN_FAULT_FIRST=$(grep -m 1 -E "$KERNEL_FAULT_HEADER_ERE" "$kkls_out/kernel-faults.log" 2>/dev/null | cut -c1-200)
+        [ -n "$KVM_SCAN_FAULT_FIRST" ] || KVM_SCAN_FAULT_FIRST=$(head -n 1 "$kkls_out/kernel-faults.log" 2>/dev/null | cut -c1-200)
+    fi
+    case "$KVM_SCAN_FAULT_RC" in
+        0) kkls_outcome=fault ;;
+        1) kkls_outcome=clean ;;
+        *) kkls_outcome=unreadable ;;
+    esac
+    [ "$KVM_SCAN_ERR_N" -gt 0 ] && kkls_outcome="$kkls_outcome+kvm-error"
+    log_info "[KVM-FAULT-SCAN] summary: kvm error lines counted=$KVM_SCAN_ERR_N; fault block header lines collected=$((kkls_other + KVM_SCAN_FAULT_N)) not-counted=$kkls_other counted=$KVM_SCAN_FAULT_N; outcome=$kkls_outcome"
+    [ "$KVM_SCAN_FAULT_RC" -eq 2 ] && return 2
+    if [ "$KVM_SCAN_ERR_N" -gt 0 ] || [ "$KVM_SCAN_FAULT_RC" -eq 0 ]; then
+        return 0
+    fi
+    return 1
+}
+
+# kvm_stream_start <tag> <log-file> <command> [args...]
+# Start <command> in the background with its stdout and stderr saved to
+# <log-file>, and a reader that copies each new line of <log-file> to stdout
+# as "[<tag>] <line>" while the command runs, so a nested runner or guest stays
+# debuggable from the console log alone. Sets KVM_STREAM_PID (the command) and
+# KVM_STREAM_READER (the reader); pass both to kvm_stream_finish. The reader
+# polls once per second and exits when kvm_stream_finish ends the stream or the
+# calling shell is gone.
+# shellcheck disable=SC2034 # KVM_STREAM_PID and KVM_STREAM_READER are read by callers.
+kvm_stream_start() {
+    kss_tag="$1"
+    kss_log="$2"
+    shift 2
+    rm -f "$kss_log.done"
+    : >"$kss_log" || return 1
+    log_info "[$kss_tag] run: cd $(shell_quote_args "$PWD") && $(shell_quote_args "$@") >$(shell_quote_args "$kss_log") 2>&1 &"
+    "$@" >"$kss_log" 2>&1 &
+    KVM_STREAM_PID=$!
+    log_info "[$kss_tag] started pid=$KVM_STREAM_PID"
+    kss_parent=$$
+    (
+        kss_n=0
+        while :; do
+            kss_last=0
+            [ -e "$kss_log.done" ] && kss_last=1
+            kill -0 "$kss_parent" 2>/dev/null || kss_last=1
+            kss_c=$(wc -l <"$kss_log" 2>/dev/null | tr -d '[:space:]')
+            case "$kss_c" in
+                ''|*[!0-9]*) kss_c=$kss_n ;;
+            esac
+            if [ "$kss_last" -eq 1 ]; then
+                sed -n "$((kss_n + 1)),\$p" "$kss_log" 2>/dev/null | sed "s|^|[$kss_tag] |"
+                exit 0
+            fi
+            if [ "$kss_c" -gt "$kss_n" ]; then
+                sed -n "$((kss_n + 1)),${kss_c}p" "$kss_log" 2>/dev/null | sed "s|^|[$kss_tag] |"
+                kss_n=$kss_c
+            fi
+            sleep 1
+        done
+    ) &
+    KVM_STREAM_READER=$!
+    return 0
+}
+
+# kvm_stream_finish <pid> <reader-pid> <log-file>
+# Wait for the command started by kvm_stream_start, let the reader print the
+# remaining lines of <log-file> and return the command's exit status.
+kvm_stream_finish() {
+    wait "$1"
+    ksf_rc=$?
+    : >"$3.done"
+    wait "$2" 2>/dev/null
+    rm -f "$3.done"
+    return "$ksf_rc"
+}
+
+# kvm_uki_u32 <file> <offset>
+# Print the 32-bit value at <offset> in host byte order (little endian on
+# arm64 and x86), empty when it cannot be read.
+kvm_uki_u32() {
+    od -An -v -tu4 -j "$2" -N 4 "$1" 2>/dev/null | tr -d ' \n'
+}
+
+# kvm_uki_u16 <file> <offset>
+# Print the 16-bit value at <offset> in host byte order.
+kvm_uki_u16() {
+    od -An -v -tu2 -j "$2" -N 2 "$1" 2>/dev/null | tr -d ' \n'
+}
+
+# kvm_uki_extract_linux <uki> <dest>
+# Copy the .linux section (the kernel Image) of a systemd-stub unified kernel
+# image to <dest> by walking the PE section table with od, tail and head, so it
+# needs neither objcopy nor python. Prints the section size on success and
+# returns 1 when <uki> is not a PE file or has no .linux section.
+kvm_uki_extract_linux() {
+    kue_pe=$(kvm_uki_u32 "$1" 60)
+    [ -n "$kue_pe" ] || return 1
+    [ "$(kvm_uki_u32 "$1" "$kue_pe")" = "17744" ] || return 1
+    kue_n=$(kvm_uki_u16 "$1" $((kue_pe + 6)))
+    kue_opt=$(kvm_uki_u16 "$1" $((kue_pe + 20)))
+    [ -n "$kue_n" ] && [ -n "$kue_opt" ] || return 1
+    kue_i=0
+    kue_tab=$((kue_pe + 24 + kue_opt))
+    while [ "$kue_i" -lt "$kue_n" ]; do
+        kue_off=$((kue_tab + kue_i * 40))
+        kue_name=$(od -An -v -tx1 -j "$kue_off" -N 8 "$1" 2>/dev/null | tr -d ' \n')
+        if [ "$kue_name" = "2e6c696e75780000" ]; then
+            kue_vs=$(kvm_uki_u32 "$1" $((kue_off + 8)))
+            kue_rs=$(kvm_uki_u32 "$1" $((kue_off + 16)))
+            kue_ptr=$(kvm_uki_u32 "$1" $((kue_off + 20)))
+            [ -n "$kue_vs" ] && [ -n "$kue_rs" ] && [ -n "$kue_ptr" ] || return 1
+            kue_sz="$kue_rs"
+            if [ "$kue_vs" -gt 0 ] && [ "$kue_vs" -lt "$kue_rs" ]; then
+                kue_sz="$kue_vs"
+            fi
+            tail -c +$((kue_ptr + 1)) "$1" 2>/dev/null | head -c "$kue_sz" >"$2" || return 1
+            [ -s "$2" ] || return 1
+            printf '%s\n' "$kue_sz"
+            return 0
+        fi
+        kue_i=$((kue_i + 1))
+    done
+    return 1
+}
+
+# kvm_image_is_arm64 <file>
+# True when <file> carries the arm64 Image magic "ARM\x64" at offset 56.
+kvm_image_is_arm64() {
+    [ "$(od -An -v -tx1 -j 56 -N 4 "$1" 2>/dev/null | tr -d ' \n')" = "41524d64" ]
+}
+
+# kvm_host_log_since <mark> <file> <label>
+# Print the host kernel log written since kernel_log_mark printed <mark>: the
+# last 80 lines as "[<label>] <line>", with the whole window saved to <file>,
+# so a FAIL carries the host side of a guest run on the console. Prints why
+# when the kernel log is unavailable.
+kvm_host_log_since() {
+    if [ -n "$1" ] && kernel_log_since "$1" "$2" 2>/dev/null; then
+        log_info "host kernel log since the run started ($KERNEL_LOG_SINCE_STATUS window, $(wc -l <"$2" | tr -d ' ') lines, last 80 shown):"
+        log_file_tail_with_label "$3" "$2" 80
+    else
+        log_warn "host kernel log window unavailable (no dmesg access or no start mark)"
+    fi
+}
+
+# kvm_newc_pad <bytes-written>
+# Print the NUL bytes that pad <bytes-written> to a 4-byte boundary.
+kvm_newc_pad() {
+    knp_n=$(( $1 % 4 ))
+    if [ "$knp_n" -gt 0 ]; then
+        knp_n=$((4 - knp_n))
+    fi
+    while [ "$knp_n" -gt 0 ]; do
+        printf '\000'
+        knp_n=$((knp_n - 1))
+    done
+}
+
+# kvm_newc_entry <name> <mode> <nlink> <size> <rdevmajor> <rdevminor>
+# Print one newc header and its NUL-padded name; the caller prints the data.
+kvm_newc_entry() {
+    KVM_NEWC_INO=$((KVM_NEWC_INO + 1))
+    kne_len=$(( $(printf '%s' "$1" | wc -c) + 1 ))
+    printf '070701%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X' \
+        "$KVM_NEWC_INO" "$2" 0 0 "$3" 0 "$4" 0 0 "$5" "$6" "$kne_len" 0
+    printf '%s\000' "$1"
+    kvm_newc_pad $((110 + kne_len))
+}
+
+# kvm_initramfs_write <root-dir> <out-file>
+# Write <root-dir> as an uncompressed newc cpio archive, the initramfs format
+# every kernel unpacks, using only find, wc, cat and printf: image busybox
+# builds lack "cpio -o" (FEATURE_CPIO_O is off in the openembedded-core
+# defconfig). Directories, regular files (mode 755 when executable, else 644)
+# and symlinks are stored owned by root; a /dev/console character device
+# (5:1) is added so the guest init has a console before it mounts devtmpfs.
+# Prints the entry count and archive size; returns 1 when an entry cannot be
+# stored or the archive cannot be written.
+kvm_initramfs_write() {
+    kiw_root="$1"
+    kiw_out="$2"
+    KVM_NEWC_INO=0
+    kiw_n=0
+    {
+        kvm_newc_entry dev 16877 2 0 0 0
+        kvm_newc_entry dev/console 8576 1 0 5 1
+        ( cd "$kiw_root" && find . ! -name . ) | while IFS= read -r kiw_p; do
+            kiw_name=${kiw_p#./}
+            kiw_f="$kiw_root/$kiw_name"
+            [ "$kiw_name" = dev ] && continue
+            [ "$kiw_name" = dev/console ] && continue
+            if [ -L "$kiw_f" ]; then
+                kiw_t=$(readlink "$kiw_f") || exit 1
+                kiw_sz=$(printf '%s' "$kiw_t" | wc -c | tr -d ' ')
+                kvm_newc_entry "$kiw_name" 41471 1 "$kiw_sz" 0 0
+                printf '%s' "$kiw_t"
+                kvm_newc_pad "$kiw_sz"
+            elif [ -d "$kiw_f" ]; then
+                kvm_newc_entry "$kiw_name" 16877 2 0 0 0
+            elif [ -f "$kiw_f" ]; then
+                kiw_sz=$(wc -c <"$kiw_f" | tr -d ' ')
+                kiw_mode=33188
+                [ -x "$kiw_f" ] && kiw_mode=33261
+                kvm_newc_entry "$kiw_name" "$kiw_mode" 1 "$kiw_sz" 0 0
+                cat "$kiw_f" || exit 1
+                kvm_newc_pad "$kiw_sz"
+            else
+                printf 'cannot store %s: not a file, directory or symlink\n' "$kiw_f" >&2
+                exit 1
+            fi
+        done || return 1
+        kvm_newc_entry TRAILER!!! 0 1 0 0 0
+    } >"$kiw_out" || return 1
+    kiw_n=$( (cd "$kiw_root" && find . ! -name .) | wc -l | tr -d ' ')
+    printf 'initramfs %s: %s entries plus /dev/console, %s bytes (newc, uncompressed)\n' \
+        "$kiw_out" "$kiw_n" "$(wc -c <"$kiw_out" | tr -d ' ')"
 }

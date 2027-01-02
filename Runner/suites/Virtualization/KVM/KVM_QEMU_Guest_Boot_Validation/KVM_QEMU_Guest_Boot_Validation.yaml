@@ -1,0 +1,27 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: KVM_QEMU_Guest_Boot_Validation
+    description: "Base and overlay images (both ship qemu through packagegroup-qcom-virtualization), validation of a QEMU/KVM direct-boot guest per vCPU count: the guest reaches userspace with the requested vCPUs online and prints a ready line (vCPU count, online mask, kernel release, uptime) on its virtio console, evaluates a command sent over that console, and powers off so that QEMU exits 0. The time to the ready line is printed as a KPI line. SKIP without QEMU, busybox, a guest kernel, or /dev/kvm when the kernel reports no EL2 or KVM disabled, or its boot log no longer reaches the KVM init lines; a KVM-enabled kernel without /dev/kvm and without such a line in a complete boot log FAILs."
+    maintainer:
+        - smuppand@qualcomm.com
+    os:
+        - openembedded
+    scope:
+        - functional
+    level: functional
+    area: Virtualization/KVM
+    requirements:
+        - PR63162
+    build_requirement: base
+params:
+    VCPUS: "1 2 max"
+    KERNEL: null
+    BUSYBOX: null
+    MEM: "512"
+    GUEST_TIMEOUT: "120"
+run:
+    steps:
+        - REPO_PATH=$(pwd)
+        - cd "$REPO_PATH/Runner/suites/Virtualization/KVM/KVM_QEMU_Guest_Boot_Validation"
+        - ./run.sh --vcpus "$VCPUS" --mem "$MEM" --guest-timeout "$GUEST_TIMEOUT" ${KERNEL:+--kernel "$KERNEL"} ${BUSYBOX:+--busybox "$BUSYBOX"} || true
+        - '"$REPO_PATH/Runner/utils/send-to-lava.sh" "KVM_QEMU_Guest_Boot_Validation.res"'

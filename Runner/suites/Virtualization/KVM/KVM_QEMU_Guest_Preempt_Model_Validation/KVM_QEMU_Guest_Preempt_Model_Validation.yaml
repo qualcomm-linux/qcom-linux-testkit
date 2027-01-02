@@ -1,0 +1,25 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: KVM_QEMU_Guest_Preempt_Model_Validation
+    description: "Every qcom-distro image with KVM (base, overlay, debug, catchall and the RT build; qemu ships through packagegroup-qcom-virtualization): launch GUEST_KERNEL (default the host kernel; a raw arm64 Image or a UKI) as a QEMU/KVM guest and read uname -r and uname -v from the guest shell on its virtio console. They must equal the banner of the staged image, so the guest runs that build and its preemption model. A real-time guest build must also report itself real-time (uname -v, and /sys/kernel/realtime 1 when the kernel has it); for any other build that RT identity case is recorded SKIP with the guest uname -v, while the launch and identity cases still run. SKIP without QEMU, busybox, a guest kernel or /dev/kvm (EL1 boot)."
+    maintainer:
+        - smuppand@qualcomm.com
+    os:
+        - openembedded
+    scope:
+        - functional
+    level: functional
+    area: Virtualization/KVM
+    requirements:
+        - FR98275
+params:
+    GUEST_KERNEL: ""
+    VCPUS: "2"
+    MEM: "512"
+    GUEST_TIMEOUT: "120"
+run:
+    steps:
+        - REPO_PATH=$(pwd)
+        - cd "$REPO_PATH/Runner/suites/Virtualization/KVM/KVM_QEMU_Guest_Preempt_Model_Validation"
+        - ./run.sh ${GUEST_KERNEL:+--guest-kernel "$GUEST_KERNEL"} --vcpus "$VCPUS" --mem "$MEM" --guest-timeout "$GUEST_TIMEOUT" || true
+        - '"$REPO_PATH/Runner/utils/send-to-lava.sh" "KVM_QEMU_Guest_Preempt_Model_Validation.res"'
