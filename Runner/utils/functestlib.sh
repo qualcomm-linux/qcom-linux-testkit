@@ -21878,6 +21878,54 @@ kmemleak_report() {
     ' "$kmr_file"
 }
 
+# shell_fd_count [pid]
+# Print the number of open file descriptors of <pid> (default the calling
+# shell, $$), 0 when /proc/<pid>/fd cannot be listed. Called in a command
+# substitution, the count includes the read end of that substitution's pipe,
+# which is the same one descriptor on every call.
+shell_fd_count() {
+    # shellcheck disable=SC2012
+    ls "/proc/${1:-$$}/fd" 2>/dev/null | wc -l | tr -d ' '
+}
+
+# shell_fd_list [pid]
+# Print "<fd> -> <target>" for every open descriptor of <pid> (default $$),
+# read with readlink (GNU coreutils and BusyBox), so the output does not
+# depend on the ls date format and targets with spaces stay whole.
+# pipe:[inode] and socket:[inode] targets are printed as "pipe" and
+# "socket", because the pipe of the command substitution that usually runs
+# this has a new inode on every call. Prints nothing when the descriptors
+# cannot be read.
+shell_fd_list() {
+    for sfl_fd in /proc/"${1:-$$}"/fd/*; do
+        [ -L "$sfl_fd" ] || continue
+        sfl_t=$(readlink "$sfl_fd" 2>/dev/null) || continue
+        case "$sfl_t" in
+            pipe:\[*) sfl_t=pipe ;;
+            socket:\[*) sfl_t=socket ;;
+        esac
+        printf '%s -> %s\n' "${sfl_fd##*/}" "$sfl_t"
+    done
+}
+
+# shell_fd_added <before-list> <after-list>
+# Compare two shell_fd_list files by target (everything after " -> "), not
+# by descriptor number, and print "<target> (+<n>); " for every target held
+# more often in <after-list>. Descriptor numbers are not compared because a
+# new descriptor takes the lowest free number and moves the substitution
+# pipe up by one. Prints nothing and returns 0 when no target gained a
+# descriptor; prints a note and returns 1 when <before-list> is missing or
+# empty, because nothing can then be compared.
+shell_fd_added() {
+    if [ ! -s "$1" ]; then
+        printf 'not compared: the earlier listing %s is missing or empty; ' "$1"
+        return 1
+    fi
+    awk 'FILENAME == ARGV[1] { i = index($0, " -> "); if (i) c[substr($0, i + 4)]++; next }
+        { i = index($0, " -> "); if (i) n[substr($0, i + 4)]++ }
+        END { for (t in n) if (n[t] > c[t]) printf "%s (+%d); ", t, n[t] - c[t] }' "$1" "$2" 2>/dev/null
+}
+
 # system_resource_snapshot
 # Print one line of system-wide resource counters for stability tests:
 # "mem_available_kb=N slab_kb=N sunreclaim_kb=N file_handles=N tasks=N
