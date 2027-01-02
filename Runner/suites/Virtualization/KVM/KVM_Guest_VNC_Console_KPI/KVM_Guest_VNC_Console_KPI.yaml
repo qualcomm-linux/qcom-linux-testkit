@@ -1,0 +1,32 @@
+metadata:
+  name: KVM_Guest_VNC_Console_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base and overlay builds. Measure the VNC console of a KVM guest over loopback: connect plus RFB 003.008 handshake time, full-frame (Raw, 32 bpp) fetch time and framebuffer throughput, median, min and max over COUNT samples after a warm-up, with optional goals MAX_CONNECT_MS, MAX_FETCH_MS and MIN_FB_MBPS."
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Virtualization/KVM
+  requirements:
+    - PR78571
+
+params:
+  COUNT: "20"  # measured samples, at least 3
+  WARMUP: "3"  # discarded warm-up samples
+  MAX_CONNECT_MS: ""  # optional goal for the median connect+handshake time
+  MAX_FETCH_MS: ""  # optional goal for the median full-frame fetch time
+  MIN_FB_MBPS: ""  # optional goal for the median throughput in MiB/s
+  BUDGET: "900"  # run time budget in seconds (monotonic), kept under the 1200 s test-shell timeout
+  GUEST_KERNEL: ""  # boot this guest kernel instead of the built-in console guest
+  GUEST_ROOTFS: ""  # guest initrd (cpio) or raw disk image for GUEST_KERNEL
+  GUEST_CMDLINE: ""  # guest kernel command line for GUEST_KERNEL (the marker is appended)
+  GUEST_BOOT_TIMEOUT: "90"  # seconds to wait for the guest console marker on serial
+  SHUTDOWN_TIMEOUT: "8"  # GUEST_KERNEL guests: seconds after system_powerdown (virt GPIO power key) before QMP quit
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Virtualization/KVM/KVM_Guest_VNC_Console_KPI
+    - ./run.sh ${COUNT:+--count "${COUNT}"} ${WARMUP:+--warmup "${WARMUP}"} ${MAX_CONNECT_MS:+--max-connect-ms "${MAX_CONNECT_MS}"} ${MAX_FETCH_MS:+--max-fetch-ms "${MAX_FETCH_MS}"} ${MIN_FB_MBPS:+--min-fb-mbps "${MIN_FB_MBPS}"} ${BUDGET:+--budget "${BUDGET}"} ${GUEST_KERNEL:+--kernel "${GUEST_KERNEL}"} ${GUEST_ROOTFS:+--rootfs "${GUEST_ROOTFS}"} ${GUEST_CMDLINE:+--cmdline "${GUEST_CMDLINE}"} ${GUEST_BOOT_TIMEOUT:+--boot-timeout "${GUEST_BOOT_TIMEOUT}"} ${SHUTDOWN_TIMEOUT:+--shutdown-timeout "${SHUTDOWN_TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KVM_Guest_VNC_Console_KPI.res || true

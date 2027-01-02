@@ -1,0 +1,29 @@
+metadata:
+  name: KVM_Guest_VNC_Console_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base and overlay builds. Several VNC clients on one KVM guest console under the three QEMU share policies: force-shared with overlapping shared clients, connect churn and host CPU load, where an exclusive request is refused and the shared clients keep their sessions; allow-exclusive, where an exclusive client disconnects the shared one; ignore, where the exclusive client is served and the shared one keeps its session."
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: Virtualization/KVM
+  requirements:
+    - PR78571
+
+params:
+  CLIENTS: ""  # clients in the force-shared phase (one exclusive request, the rest shared)
+  HOLD_SEC: "12"  # seconds each shared client keeps its session
+  LOAD_WORKERS: ""  # host busy-loop workers during the overlap (0 = none)
+  GUEST_KERNEL: ""  # boot this guest kernel instead of the built-in console guest
+  GUEST_ROOTFS: ""  # guest initrd (cpio) or raw disk image for GUEST_KERNEL
+  GUEST_CMDLINE: ""  # guest kernel command line for GUEST_KERNEL (the marker is appended)
+  GUEST_BOOT_TIMEOUT: "90"  # seconds to wait for the guest console marker on serial
+  SHUTDOWN_TIMEOUT: "8"  # GUEST_KERNEL guests: seconds after system_powerdown (virt GPIO power key) before QMP quit
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Virtualization/KVM/KVM_Guest_VNC_Console_Concurrency
+    - ./run.sh ${CLIENTS:+--clients "${CLIENTS}"} ${HOLD_SEC:+--hold-sec "${HOLD_SEC}"} ${LOAD_WORKERS:+--load-workers "${LOAD_WORKERS}"} ${GUEST_KERNEL:+--kernel "${GUEST_KERNEL}"} ${GUEST_ROOTFS:+--rootfs "${GUEST_ROOTFS}"} ${GUEST_CMDLINE:+--cmdline "${GUEST_CMDLINE}"} ${GUEST_BOOT_TIMEOUT:+--boot-timeout "${GUEST_BOOT_TIMEOUT}"} ${SHUTDOWN_TIMEOUT:+--shutdown-timeout "${SHUTDOWN_TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KVM_Guest_VNC_Console_Concurrency.res || true
