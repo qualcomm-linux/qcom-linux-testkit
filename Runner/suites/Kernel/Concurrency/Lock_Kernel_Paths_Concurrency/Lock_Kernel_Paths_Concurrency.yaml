@@ -1,0 +1,25 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: Lock_Kernel_Paths_Concurrency
+    description: "Mixed multi-process load on kernel sleeping locks and spinlocks, sized from the online CPU count, on every image: concurrent rename, link, cross-directory rename and unlink in shared directories (i_rwsem, s_vfs_rename_mutex, rename_lock), threads mapping, faulting and unmapping memory while /proc/self/maps is read (mmap_lock), pipe ping-pong and PIPE_BUF fan-in (pipe mutex) and the futex mutex, all at once. Every worker keeps its own invariant without stalling, and the kernel log of the window must carry no hung task, soft or hard lockup, RCU stall, spinlock or rwsem debug report, circular locking report or BUG/WARNING in the lock code. The debug image (distro=debug, kernel/configs/debug.config: CONFIG_DEBUG_SPINLOCK, CONFIG_DEBUG_RWSEMS, CONFIG_DETECT_HUNG_TASK, CONFIG_SOFTLOCKUP_DETECTOR, CONFIG_HARDLOCKUP_DETECTOR) is the stronger detector. Needs python3 with ctypes."
+    os:
+        - linux
+    scope:
+        - functional
+    level: concurrency
+    area: Kernel/Concurrency
+    requirements:
+        - PR40242
+
+params:
+    LOAD_SECONDS: "60"  # length of the load window
+    CPUS: "auto"  # capacity the load is sized for, auto = online CPUs
+    STALL_S: "20"  # generic no-progress bound per worker
+    WAIT_BOUND_MS: "10000"  # generic bound for one futex lock wait
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Concurrency/Lock_Kernel_Paths_Concurrency
+        - ./run.sh ${LOAD_SECONDS:+--seconds "${LOAD_SECONDS}"} ${CPUS:+--cpus "${CPUS}"} ${STALL_S:+--stall-s "${STALL_S}"} ${WAIT_BOUND_MS:+--wait-bound-ms "${WAIT_BOUND_MS}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Lock_Kernel_Paths_Concurrency.res || true

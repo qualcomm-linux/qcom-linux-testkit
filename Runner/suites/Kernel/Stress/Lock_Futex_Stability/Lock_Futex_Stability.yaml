@@ -1,0 +1,27 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: Lock_Futex_Stability
+    description: "Repeats the futex mutual exclusion run and the flock/POSIX/OFD file lock run for ITERATIONS rounds on every image. Each round has its own verdict: all client checks pass, no /proc/locks entry outlives the round on its files and the round's kernel log window carries no lock fault; the suite passes when every round is clean. Needs python3 with ctypes."
+    os:
+        - linux
+    scope:
+        - functional
+    level: stability
+    area: Kernel/Stress
+    requirements:
+        - PR40242
+
+params:
+    ITERATIONS: "10"  # rounds
+    WORKERS: "auto"  # processes per run, auto = 2 x online CPUs
+    MUTEX_ITERATIONS: "3000"  # futex rounds per worker and round
+    FILE_ITERATIONS: "200"  # locked file increments per worker, lock kind and round
+    WAIT_BOUND_MS: "10000"  # generic bound for one futex lock wait
+    ROUND_TIMEOUT: "120"  # limit for each client run, seconds
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Stress/Lock_Futex_Stability
+        - ./run.sh ${ITERATIONS:+--iterations "${ITERATIONS}"} ${WORKERS:+--workers "${WORKERS}"} ${MUTEX_ITERATIONS:+--mutex-iterations "${MUTEX_ITERATIONS}"} ${FILE_ITERATIONS:+--file-iterations "${FILE_ITERATIONS}"} ${WAIT_BOUND_MS:+--wait-bound-ms "${WAIT_BOUND_MS}"} ${ROUND_TIMEOUT:+--round-timeout "${ROUND_TIMEOUT}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Lock_Futex_Stability.res || true

@@ -13860,11 +13860,15 @@ kernel_log_scan_annotate() {
     return 0
 }
 
-# scan_dmesg_errors OUTPUT_DIR MODULE_REGEX [EXCLUDE_REGEX] [FAULT_REGEX]
+# scan_dmesg_errors OUTPUT_DIR MODULE_REGEX [EXCLUDE_REGEX] [FAULT_REGEX] [SINCE_MARK]
 # Capture the kernel log once and report non-benign errors for selected modules.
 # Inputs: retained output directory, extended module regex, and optional exclusion
 # regex. Optional FAULT_REGEX selects fault headers and stack symbols, defaulting
-# to MODULE_REGEX. Set KERNEL_LOG_JOURNAL_FALLBACK=1 to permit journalctl fallback.
+# to MODULE_REGEX. Optional SINCE_MARK, printed by kernel_log_mark, limits the
+# scan to the lines logged after it (kernel_log_since); the whole capture stays
+# in dmesg_full.log and the [DMESG-SCAN] window names the mark status. Without
+# it the scan and its verdict are unchanged.
+# Set KERNEL_LOG_JOURNAL_FALLBACK=1 to permit journalctl fallback.
 # Outputs: retained snapshot, filtered errors, access diagnostics, timestamped
 # history, dmesg_benign.log (module error lines EXCLUDE_REGEX dropped),
 # dmesg_fault_heads.log (the first line of each fault block), and
@@ -13888,6 +13892,7 @@ scan_dmesg_errors() {
     module_regex="$2"   # e.g. 'qcom_camss|camss|isp'
     exclude_regex="${3:-"dummy regulator|supply [^ ]+ not found|using dummy regulator"}"
     sde_fault_regex="${4:-$module_regex}"
+    sde_since="${5:-}"
 
     mkdir -p "$prefix"
 
@@ -14022,6 +14027,16 @@ scan_dmesg_errors() {
         sde_window="dmesg ring buffer"
     else
         sde_window="journalctl -k -b"
+    fi
+    if [ -n "$sde_since" ]; then
+        cp "$DMESG_SNAPSHOT" "$prefix/dmesg_full.log"
+        if kernel_log_since "$sde_since" "$prefix/dmesg_window.log" "$prefix/dmesg_full.log"; then
+            cp "$prefix/dmesg_window.log" "$DMESG_SNAPSHOT"
+            sde_window="$sde_window since mark $sde_since ($KERNEL_LOG_SINCE_STATUS)"
+        else
+            sde_window="$sde_window (mark $sde_since window unreadable, whole log scanned)"
+        fi
+        sde_lines_read=$(awk 'END { print NR }' "$DMESG_SNAPSHOT" 2>/dev/null)
     fi
     log_info "[DMESG-SCAN] provider=$DMESG_ACCESS_PROVIDER window='$sde_window' lines_read=${sde_lines_read:-0} snapshot=$DMESG_SNAPSHOT print_max=$sde_print_max per class (DMESG_SCAN_PRINT_MAX, default 50, 0 = no bound)"
     log_info "[DMESG-SCAN] module_regex='$module_regex' (line prefix up to the first colon)"

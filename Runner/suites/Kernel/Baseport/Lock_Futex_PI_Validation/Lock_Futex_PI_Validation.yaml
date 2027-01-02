@@ -1,0 +1,25 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: Lock_Futex_PI_Validation
+    description: "Futex priority inheritance (FUTEX_LOCK_PI/FUTEX_UNLOCK_PI, kernel/futex/pi.c and rtmutex) on every image: a low SCHED_FIFO holder, a medium SCHED_FIFO CPU hog and a high SCHED_FIFO waiter share one CPU. The hog must starve the holder until the waiter blocks, the holder must then run at the waiter's priority (/proc/<tid>/sched prio and /proc/<tid>/stat), the futex word must carry the waiter's TID after the handoff, the waiter must get the lock within the bound and the holder must drop back after unlock; an owner relock gives EDEADLK, a non-owner unlock EPERM and a trylock of the held word EWOULDBLOCK. Needs root (SCHED_FIFO) and python3 with ctypes."
+    os:
+        - linux
+    scope:
+        - functional
+    level: functional
+    area: Kernel/Baseport
+    requirements:
+        - PR40242
+
+params:
+    PI_CPU: null  # CPU shared by holder, hog and waiter, default the highest allowed CPU
+    HOLD_MS: "200"  # time the boosted holder keeps the lock
+    WAIT_BOUND_MS: "3000"  # HOLD_MS plus a generic scheduling slack
+    HOG_MAX_MS: "5000"  # upper bound of the medium-priority hog
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Baseport/Lock_Futex_PI_Validation
+        - ./run.sh ${PI_CPU:+--cpu "${PI_CPU}"} ${HOLD_MS:+--hold-ms "${HOLD_MS}"} ${WAIT_BOUND_MS:+--wait-bound-ms "${WAIT_BOUND_MS}"} ${HOG_MAX_MS:+--hog-max-ms "${HOG_MAX_MS}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Lock_Futex_PI_Validation.res || true

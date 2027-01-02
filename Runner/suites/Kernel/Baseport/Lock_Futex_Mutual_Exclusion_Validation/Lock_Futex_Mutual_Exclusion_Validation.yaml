@@ -1,0 +1,25 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: Lock_Futex_Mutual_Exclusion_Validation
+    description: "Futex mutual exclusion from user space on every image: 2 x online CPUs processes each run lock; non-atomic read-modify-write of a shared counter; unlock, with a shared-memory lock word that sleeps in FUTEX_WAIT and wakes with FUTEX_WAKE. The counter must equal workers x iterations, no two holders may overlap, no wait may exceed the generic bound, no waiter may sleep on a free lock and the wake accounting must balance; the kernel log of the run must carry no lock fault. Needs python3 with ctypes (the bundled Runner/utils/lock_client.py)."
+    os:
+        - linux
+    scope:
+        - functional
+    level: functional
+    area: Kernel/Baseport
+    requirements:
+        - PR40242
+
+params:
+    WORKERS: "auto"  # worker processes, auto = 2 x online CPUs
+    ITERATIONS: "10000"  # lock/increment/unlock rounds per worker
+    WAIT_BOUND_MS: "10000"  # generic bound for one lock wait
+    TIMEOUT: "300"  # limit for the whole run, seconds
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Baseport/Lock_Futex_Mutual_Exclusion_Validation
+        - ./run.sh ${WORKERS:+--workers "${WORKERS}"} ${ITERATIONS:+--iterations "${ITERATIONS}"} ${WAIT_BOUND_MS:+--wait-bound-ms "${WAIT_BOUND_MS}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Lock_Futex_Mutual_Exclusion_Validation.res || true
