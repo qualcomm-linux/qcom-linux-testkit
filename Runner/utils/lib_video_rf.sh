@@ -296,11 +296,18 @@ vrf_encode() {
     return 1
 }
 
+# VRF_FW_FAULT_RE: the codec core and firmware fault lines of msm_vidc and
+# the Iris firmware (a firmware CPU watchdog, a firmware system error or
+# Err_Fatal, the core force deinit that follows, and the sessions it drops).
+# They mean the codec core failed, even when the case still produced output.
+VRF_FW_FAULT_RE='received watchdog interrupt|CPU WD error received|system error received|received system error|Err_Fatal|force deinit core|session not available in core list|core not in valid state'
+
 # vrf_kernel_faults <mark> <log> <tag>: the codec kernel fault scan of a case.
 # Runs kernel_log_window_faults over the kernel log since kernel_log_mark
 # printed <mark> (saved to <log>) and prints its parameters and result: the
 # source, window status, lines read, the codec attribution filter, that no
-# benign rule applies (every attributed fault block counts), the counted line
+# benign rule applies (every attributed fault block counts), the firmware
+# fault rule VRF_FW_FAULT_RE (each matching line counts too), the counted line
 # count and the counted lines. VRF_KFAULT_FIRST is the first counted line.
 # Returns 0 when a fault was counted, 1 for a clean window, 2 when the kernel
 # log could not be read.
@@ -308,7 +315,7 @@ vrf_kernel_faults() {
     vkf_re='iris|venus|vidc|v4l2|videobuf|vb2'
     VRF_KFAULT_FIRST=""
     vkf_rc=0
-    kernel_log_window_faults "$1" "$2" "$vkf_re" || vkf_rc=$?
+    kernel_log_window_faults "$1" "$2" "$vkf_re" "$VRF_FW_FAULT_RE" || vkf_rc=$?
     vkf_lines=$(wc -l 2>/dev/null <"$2" | tr -d ' ') || vkf_lines=0
     vkf_hits=$(grep -c . "$2.faults" 2>/dev/null) || vkf_hits=0
     case "$vkf_rc" in
@@ -316,7 +323,7 @@ vrf_kernel_faults() {
         1) vkf_res=clean ;;
         *) vkf_res="unreadable, no clean window claimed" ;;
     esac
-    log_info "[KSCAN-$3] source=dmesg since the case start window=${KERNEL_LOG_SINCE_STATUS:-unknown} lines_read=${vkf_lines:-0} attribution='$vkf_re' blocks=oops/BUG/WARNING/panic/abort/lockup/RCU stall/hung task/UBSAN/refcount/SMMU fault benign_rules=none counted_lines=$vkf_hits result=$vkf_res"
+    log_info "[KSCAN-$3] source=dmesg since the case start window=${KERNEL_LOG_SINCE_STATUS:-unknown} lines_read=${vkf_lines:-0} attribution='$vkf_re' blocks=oops/BUG/WARNING/panic/abort/lockup/RCU stall/hung task/UBSAN/refcount/SMMU fault fw_fault_rule='$VRF_FW_FAULT_RE' benign_rules=none counted_lines=$vkf_hits result=$vkf_res"
     if [ "$vkf_rc" -eq 0 ]; then
         log_file_with_label_escaped "KERNEL-FAULT-$3" "$2.faults" 20
         VRF_KFAULT_FIRST=$(head -n 1 "$2.faults" 2>/dev/null | tr '|' '/')
@@ -330,9 +337,14 @@ vrf_kernel_faults() {
 # firmware error) and not only the tool's output. It decides no verdict; it
 # prints its source, window status, lines read, filter and matched count,
 # then the first 15 and the last 25 matched lines (all of them up to 40), so
-# the line that started a burst of teardown errors is not cut. VRF_KLINE_FIRST
-# is the first matched line that reports an error (err, fail, fatal,
-# watchdog, timeout), for the FAIL reason. Always returns 0.
+# the line that started a burst of teardown errors is not cut. Every line of
+# the firmware fault rule VRF_FW_FAULT_RE is printed first (up to 20).
+# VRF_KLINE_FIRST, for the FAIL reason, is the first firmware fault line;
+# without one, the first matched line that reports an error (err, fail,
+# fatal, watchdog, timeout) once the msm_vidc level prefix ("msm_vidc: err :",
+# on every msm_vidc line) is removed, skipping the per-session note msm_vidc
+# prints at every encode start (missing parent PIX_FMTS for LTR_COUNT).
+# Always returns 0.
 vrf_fail_kernel_lines() {
     VRF_KLINE_FIRST=""
     vfk_log="$OUT_DIR/$2.fail.kernel.log"
@@ -345,7 +357,22 @@ vrf_fail_kernel_lines() {
     vfk_n=$(wc -l 2>/dev/null <"$vfk_log.codec" | tr -d ' ')
     vfk_n=${vfk_n:-0}
     vfk_err='err|fail|fatal|watchdog|timeout'
-    VRF_KLINE_FIRST=$(grep -iE "$vfk_err" "$vfk_log.codec" 2>/dev/null | head -n 1 | tr '|' '/')
+    vfk_benign='missing parent PIX_FMTS for LTR_COUNT'
+    grep -E "$VRF_FW_FAULT_RE" "$vfk_log.codec" >"$vfk_log.fw" 2>/dev/null || true
+    vfk_fw=$(grep -c . "$vfk_log.fw" 2>/dev/null) || vfk_fw=0
+    if [ "$vfk_fw" -gt 0 ]; then
+        vfk_rule=fw_fault
+        VRF_KLINE_FIRST=$(head -n 1 "$vfk_log.fw" | tr '|' '/')
+    else
+        vfk_rule=error
+        VRF_KLINE_FIRST=$(awk -v re="$vfk_err" -v benign="$vfk_benign" '
+            {
+                m = $0
+                sub(/msm_vidc: [a-z]+ : /, "", m)
+                if (index(m, benign)) next
+                if (tolower(m) ~ re) { print; exit }
+            }' "$vfk_log.codec" 2>/dev/null | tr '|' '/')
+    fi
     if [ "$vfk_n" -le 40 ]; then
         vfk_shown="all $vfk_n"
         cp "$vfk_log.codec" "$vfk_log.shown" 2>/dev/null || : >"$vfk_log.shown"
@@ -357,7 +384,8 @@ vrf_fail_kernel_lines() {
             tail -n 25 "$vfk_log.codec"
         } >"$vfk_log.shown" 2>/dev/null || true
     fi
-    log_info "[KERNEL-$2] source=dmesg since the case start window=${KERNEL_LOG_SINCE_STATUS:-unknown} lines_read=$(wc -l <"$vfk_log" | tr -d ' ') filter='$vfk_re' matched=$vfk_n shown=$vfk_shown error_rule='$vfk_err' first_error=${VRF_KLINE_FIRST:-none}"
+    log_info "[KERNEL-$2] source=dmesg since the case start window=${KERNEL_LOG_SINCE_STATUS:-unknown} lines_read=$(wc -l <"$vfk_log" | tr -d ' ') filter='$vfk_re' matched=$vfk_n shown=$vfk_shown fw_fault_rule='$VRF_FW_FAULT_RE' fw_fault_lines=$vfk_fw error_rule='$vfk_err' (after the msm_vidc level prefix) benign='$vfk_benign' first_error=${VRF_KLINE_FIRST:-none} (rule $vfk_rule)"
+    log_file_with_label_escaped "KERNEL-FW-FAULT-$2" "$vfk_log.fw" 20
     log_file_with_label_escaped "KERNEL-$2" "$vfk_log.shown" 41
     return 0
 }
