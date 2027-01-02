@@ -613,6 +613,420 @@ fastrpc_setup_runtime_layout() {
     [ -n "${SDSP_LIBRARY_PATH:-}" ] && log_info "SDSP_LIBRARY_PATH=${SDSP_LIBRARY_PATH}"
 }
 
+# fastrpc_image_dsp_dirs DOMAIN_ID
+# Print, space separated, the image directories that may hold the DSP
+# libraries of a domain (its FastRPC shell and image skeletons), most specific
+# first: the directory fastrpc-healthcheck reported, the DSP_LIBRARY_PATH that
+# /usr/share/qcom/conf.d/*.yaml declares for this board's devicetree model
+# (hexagon-dsp-binaries: machines: "<model>": DSP_LIBRARY_PATH: <rel>/dsp,
+# holding one <dsp> directory per DSP), then the legacy locations.
+# Returns: 0. Side effects: read-only file reads.
+fastrpc_image_dsp_dirs() {
+    fidd_name=$(domain_to_name "$1" | tr '[:upper:]' '[:lower:]')
+    fidd_dirs=""
+    fidd_conf=""
+    if [ -r /sys/firmware/devicetree/base/model ] && [ -d /usr/share/qcom/conf.d ]; then
+        fidd_model=$(tr -d '\000' </sys/firmware/devicetree/base/model 2>/dev/null)
+        for fidd_yaml in /usr/share/qcom/conf.d/*.yaml; do
+            [ -r "$fidd_yaml" ] || continue
+            fidd_conf=$(awk -v model="$fidd_model" '
+                function unq(v) {
+                    sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v)
+                    gsub(/^["\047]|["\047]$/, "", v)
+                    return v
+                }
+                /^[ \t]*#/ { next }
+                /DSP_LIBRARY_PATH[ \t]*:/ {
+                    if (cur == model) {
+                        v = $0; sub(/.*DSP_LIBRARY_PATH[ \t]*:/, "", v)
+                        print unq(v); exit
+                    }
+                    next
+                }
+                /:[ \t]*$/ { k = $0; sub(/:[ \t]*$/, "", k); cur = unq(k) }' "$fidd_yaml" 2>/dev/null)
+            [ -n "$fidd_conf" ] && break
+        done
+    fi
+    fidd_dirs=$(fastrpc_append_word_unique "" "${FASTRPC_HEALTHCHECK_DSP_LIB_DIR:-}")
+    if [ -n "$fidd_conf" ]; then
+        # conf.d paths are relative to the QCOM base directory.
+        case "$fidd_conf" in
+            /*) ;;
+            *) fidd_conf="/usr/share/qcom/$fidd_conf" ;;
+        esac
+        fidd_conf=${fidd_conf%/}
+        fidd_dirs=$(fastrpc_append_word_unique "$fidd_dirs" "$fidd_conf/$fidd_name")
+        fidd_dirs=$(fastrpc_append_word_unique "$fidd_dirs" "$fidd_conf")
+    fi
+    for fidd_dir in "/usr/lib/dsp/$fidd_name" /usr/lib/dsp "/usr/share/qcom/dsp/$fidd_name" \
+        /usr/lib/rfsa/adsp /dsp; do
+        fidd_dirs=$(fastrpc_append_word_unique "$fidd_dirs" "$fidd_dir")
+    done
+    printf '%s\n' "$fidd_dirs"
+}
+
+# fastrpc_hexagon_elf_arch FILE WORKDIR
+# Read the Hexagon architecture recorded in the ELF header of a DSP image (a
+# remoteproc firmware or a FastRPC shell): e_machine must be EM_QDSP6 (164) and
+# the low byte of e_flags is the EF_HEXAGON_MACH value, 0x68 for v68, 0x75 for
+# v75. .xz and .zst files are read through firmware_read_head; WORKDIR holds
+# the copied header.
+# Output: the architecture as v<NN> on stdout.
+# Returns: 0 found, 1 unreadable, 2 not a little-endian 32-bit Hexagon ELF.
+fastrpc_hexagon_elf_arch() {
+    fhea_file="$1"
+    fhea_head="$2/hexagon-elf-head.$$"
+    firmware_read_head "$fhea_file" 64 "$fhea_head" >/dev/null || {
+        rm -f "$fhea_head"
+        return 1
+    }
+    fhea_arch=$(od -An -v -tu1 -N 40 "$fhea_head" 2>/dev/null | awk '
+        { for (i = 1; i <= NF; i++) b[++n] = $i }
+        END {
+            if (n < 40 || b[1] != 127 || b[2] != 69 || b[3] != 76 || b[4] != 70) exit 2
+            if (b[5] != 1 || b[6] != 1 || b[19] != 164 || b[20] != 0) exit 2
+            if (b[37] == 0) exit 2
+            printf "v%x\n", b[37]
+        }')
+    fhea_rc=$?
+    rm -f "$fhea_head"
+    [ "$fhea_rc" -eq 0 ] && [ -n "$fhea_arch" ] || return 2
+    printf '%s\n' "$fhea_arch"
+}
+
+# fastrpc_dsp_arch DOMAIN_ID WORKDIR
+# Find the Hexagon architecture of the DSP of a FastRPC domain from the ELF
+# header of the image it runs, never from the board name: first the firmware
+# file its remoteproc names (the sysfs firmware attribute, looked up with
+# find_image_firmware), then the domain's FastRPC shell (fastrpc_shell_<id> or
+# fastrpc_shell_unsigned_<id>) in fastrpc_image_dsp_dirs. No shell interface
+# exposes the architecture the running DSP reports (FastRPC ARCH_VER), so the
+# loaded image's header stands in for it.
+# Sets FASTRPC_DSP_ARCH (v<NN> or empty), FASTRPC_DSP_ARCH_SOURCE ("ELF header
+# of <file>") and FASTRPC_DSP_ARCH_REASON (every location tried when not found).
+# Returns: 0 found, 1 not determinable.
+fastrpc_dsp_arch() {
+    fda_domain="$1"
+    fda_work="$2"
+    FASTRPC_DSP_ARCH=""
+    FASTRPC_DSP_ARCH_SOURCE=""
+    FASTRPC_DSP_ARCH_REASON=""
+    fda_name=$(domain_to_name "$fda_domain" | tr '[:upper:]' '[:lower:]')
+
+    fda_record=$(fastrpc_remoteproc_domain_state "$fda_domain" 2>/dev/null) || fda_record=""
+    fda_fw=$(printf '%s\n' "$fda_record" | cut -d'|' -f3)
+    if [ -n "$fda_fw" ]; then
+        case "$fda_fw" in
+            /*) fda_fw_path="$fda_fw" ;;
+            *) fda_fw_path=$(find_image_firmware "$fda_fw" 2>/dev/null) || fda_fw_path="" ;;
+        esac
+        if [ -n "$fda_fw_path" ]; then
+            if fda_arch=$(fastrpc_hexagon_elf_arch "$fda_fw_path" "$fda_work"); then
+                FASTRPC_DSP_ARCH="$fda_arch"
+                FASTRPC_DSP_ARCH_SOURCE="ELF header of $fda_fw_path"
+                return 0
+            fi
+            FASTRPC_DSP_ARCH_REASON="firmware $fda_fw_path has no readable Hexagon ELF header"
+        else
+            FASTRPC_DSP_ARCH_REASON="firmware $fda_fw of the $fda_name remoteproc not found in the firmware search path"
+        fi
+    else
+        FASTRPC_DSP_ARCH_REASON="no $fda_name remoteproc with a firmware attribute"
+    fi
+
+    fda_dirs=$(fastrpc_image_dsp_dirs "$fda_domain")
+    for fda_shell in "fastrpc_shell_$fda_domain" "fastrpc_shell_unsigned_$fda_domain"; do
+        fda_shell_path=$(fastrpc_find_file_in_dirs "$fda_dirs" "$fda_shell") || continue
+        if fda_arch=$(fastrpc_hexagon_elf_arch "$fda_shell_path" "$fda_work"); then
+            FASTRPC_DSP_ARCH="$fda_arch"
+            FASTRPC_DSP_ARCH_SOURCE="ELF header of $fda_shell_path"
+            return 0
+        fi
+    done
+    FASTRPC_DSP_ARCH_REASON="$FASTRPC_DSP_ARCH_REASON; no readable fastrpc_shell_$fda_domain in $fda_dirs"
+    return 1
+}
+
+# fastrpc_select_skel_dir APP_DIR SKEL_NAME DOMAIN_ID WORKDIR
+# Select the directory holding the DSP skeleton SKEL_NAME for one domain. A
+# payload built for one Hexagon architecture keeps the skeleton next to the
+# application (APP_DIR/SKEL_NAME). A payload built for several keeps one
+# APP_DIR/hexagon_v<NN>/SKEL_NAME per architecture, and the directory of the
+# architecture fastrpc_dsp_arch finds for the domain is used. Without either,
+# the image DSP library directories (fastrpc_image_dsp_dirs) are searched the
+# same way.
+# Sets FASTRPC_SKEL_DIR, FASTRPC_SKEL_ARCH (v<NN>, or "any" for a flat
+# directory) and FASTRPC_SKEL_REASON, plus the FASTRPC_DSP_ARCH* globals.
+# Returns: 0 selected, 1 the skeleton is absent everywhere, 2 only
+# per-architecture skeletons exist and none matches the DSP architecture.
+fastrpc_select_skel_dir() {
+    fssd_app="$1"
+    fssd_skel="$2"
+    fssd_domain="$3"
+    fssd_work="$4"
+    FASTRPC_SKEL_DIR=""
+    FASTRPC_SKEL_ARCH=""
+    FASTRPC_SKEL_REASON=""
+    fssd_name=$(domain_to_name "$fssd_domain" | tr '[:upper:]' '[:lower:]')
+    fastrpc_dsp_arch "$fssd_domain" "$fssd_work" || true
+
+    fssd_roots="$fssd_app"
+    for fssd_root in $(fastrpc_image_dsp_dirs "$fssd_domain"); do
+        fssd_roots=$(fastrpc_append_word_unique "$fssd_roots" "$fssd_root")
+    done
+    fssd_archs=""
+    for fssd_root in $fssd_roots; do
+        [ -d "$fssd_root" ] || continue
+        if [ -n "$FASTRPC_DSP_ARCH" ] && [ -f "$fssd_root/hexagon_$FASTRPC_DSP_ARCH/$fssd_skel" ]; then
+            FASTRPC_SKEL_DIR="$fssd_root/hexagon_$FASTRPC_DSP_ARCH"
+            FASTRPC_SKEL_ARCH="$FASTRPC_DSP_ARCH"
+            return 0
+        fi
+        if [ -f "$fssd_root/$fssd_skel" ]; then
+            FASTRPC_SKEL_DIR="$fssd_root"
+            FASTRPC_SKEL_ARCH=any
+            return 0
+        fi
+        for fssd_sub in "$fssd_root"/hexagon_v*; do
+            [ -f "$fssd_sub/$fssd_skel" ] || continue
+            fssd_archs=$(fastrpc_append_word_unique "$fssd_archs" "${fssd_sub##*/hexagon_}")
+        done
+        # The application's own payload decides; the image is searched only
+        # when the payload carries no skeleton at all.
+        [ -n "$fssd_archs" ] && break
+    done
+    if [ -n "$fssd_archs" ]; then
+        if [ -n "$FASTRPC_DSP_ARCH" ]; then
+            FASTRPC_SKEL_REASON="$fssd_skel is built for $fssd_archs only, the $fssd_name DSP runs $FASTRPC_DSP_ARCH ($FASTRPC_DSP_ARCH_SOURCE)"
+        else
+            FASTRPC_SKEL_REASON="$fssd_skel is built per architecture ($fssd_archs) and the $fssd_name DSP architecture is unknown: $FASTRPC_DSP_ARCH_REASON"
+        fi
+        return 2
+    fi
+    FASTRPC_SKEL_REASON="$fssd_skel not found in $fssd_roots (flat or hexagon_v<NN>/)"
+    return 1
+}
+
+# fastrpc_payload_prepare ENTRY SKEL_NAME DOMAIN_ID WORKDIR EXPLICIT STAGED [IMAGE...]
+# Locate an externally supplied FastRPC application and the DSP skeleton it
+# loads, without downloading anything. ENTRY is the application relative to
+# the payload top directory (calculator_plus/calculator_plus for an SDK example
+# tree, migrate_to_cpz for a flat archive, sysMonApp for a standalone tool).
+# EXPLICIT (the path the user pushed, a CLI option), STAGED (APP_FALLBACK_DIR)
+# and the IMAGE candidates are tried in that order by test_resolve_payload.
+# SKEL_NAME is the skeleton the application loads, or empty when the DSP side
+# ships with the image. The skeleton directory is chosen for DOMAIN_ID by
+# fastrpc_select_skel_dir; WORKDIR is a writable test-owned directory.
+# Sets FASTRPC_APP_BIN and FASTRPC_APP_DIR (absolute), FASTRPC_APP_SOURCE
+# (explicit, staged or image), FASTRPC_SKEL_DIR, FASTRPC_SKEL_ARCH, FASTRPC_DSP_ARCH,
+# FASTRPC_DSP_ARCH_SOURCE and FASTRPC_PAYLOAD_REASON.
+# Returns: 0 ready, 1 not provided anywhere, 2 the explicit path is unusable,
+# 3 present but not executable, in a directory whose path holds whitespace, or
+# its skeleton is missing or built for another DSP architecture.
+# shellcheck disable=SC2034 # FASTRPC_APP_*, FASTRPC_SKEL_* and FASTRPC_PAYLOAD_REASON are read by the caller.
+fastrpc_payload_prepare() {
+    fpp_entry="$1"
+    fpp_skel="$2"
+    fpp_domain="$3"
+    fpp_work="$4"
+    fpp_explicit="${5:-}"
+    fpp_staged="${6:-}"
+    if [ "$#" -ge 6 ]; then
+        shift 6
+    else
+        shift "$#"
+    fi
+    FASTRPC_APP_BIN=""
+    FASTRPC_APP_DIR=""
+    FASTRPC_APP_SOURCE=""
+    FASTRPC_SKEL_DIR=""
+    FASTRPC_SKEL_ARCH=""
+    FASTRPC_DSP_ARCH=""
+    FASTRPC_DSP_ARCH_SOURCE=""
+    FASTRPC_PAYLOAD_REASON=""
+
+    test_resolve_payload "$fpp_entry" "$fpp_explicit" "$fpp_staged" "$@"
+    fpp_rc=$?
+    if [ "$fpp_rc" -ne 0 ]; then
+        FASTRPC_PAYLOAD_REASON="$TEST_PAYLOAD_REASON"
+        return "$fpp_rc"
+    fi
+    FASTRPC_APP_SOURCE="$TEST_PAYLOAD_SOURCE"
+    if ! FASTRPC_APP_BIN=$(test_resolve_executable "${fpp_entry##*/}" "$TEST_PAYLOAD_PATH" 2>/dev/null); then
+        FASTRPC_APP_BIN=""
+        FASTRPC_PAYLOAD_REASON="$TEST_PAYLOAD_PATH ($TEST_PAYLOAD_SOURCE) is not a usable executable"
+        return 3
+    fi
+    # Absolute paths, so a relative user path keeps working after the caller
+    # changes directory to run the application.
+    if ! FASTRPC_APP_DIR=$(cd "$(dirname "$FASTRPC_APP_BIN")" 2>/dev/null && pwd -P); then
+        FASTRPC_PAYLOAD_REASON="cannot enter the directory of $FASTRPC_APP_BIN"
+        FASTRPC_APP_BIN=""
+        FASTRPC_APP_DIR=""
+        return 3
+    fi
+    case "$FASTRPC_APP_DIR" in
+        *[[:space:]]*)
+            FASTRPC_PAYLOAD_REASON="payload directory '$FASTRPC_APP_DIR' holds whitespace, which the per-domain skeleton and target lists cannot carry; move the payload to a path without spaces"
+            FASTRPC_APP_BIN=""
+            FASTRPC_APP_DIR=""
+            return 3
+            ;;
+    esac
+    FASTRPC_APP_BIN="$FASTRPC_APP_DIR/${FASTRPC_APP_BIN##*/}"
+    [ -n "$fpp_skel" ] || return 0
+    fastrpc_select_skel_dir "$FASTRPC_APP_DIR" "$fpp_skel" "$fpp_domain" "$fpp_work"
+    fpp_rc=$?
+    if [ "$fpp_rc" -ne 0 ]; then
+        FASTRPC_PAYLOAD_REASON="$FASTRPC_SKEL_REASON"
+        return 3
+    fi
+    return 0
+}
+
+# fastrpc_payload_env APP_DIR SKEL_DIR
+# Export the search paths an application from fastrpc_payload_prepare needs:
+# APP_DIR (its stub library) ahead of LD_LIBRARY_PATH, and SKEL_DIR (its DSP
+# skeleton) ahead of DSP_LIBRARY_PATH, ADSP_LIBRARY_PATH, CDSP_LIBRARY_PATH and
+# SDSP_LIBRARY_PATH. Call it in the subshell that runs one domain, so the
+# skeleton of another architecture never precedes it.
+# Returns: 0. Side effects: mutates the current shell environment.
+fastrpc_payload_env() {
+    if [ -n "$1" ]; then
+        LD_LIBRARY_PATH="$1${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        export LD_LIBRARY_PATH
+    fi
+    [ -n "$2" ] || return 0
+    DSP_LIBRARY_PATH=$(fastrpc_merge_dsp_paths "$2" "${DSP_LIBRARY_PATH:-}")
+    ADSP_LIBRARY_PATH=$(fastrpc_merge_dsp_paths "$2" "${ADSP_LIBRARY_PATH:-}")
+    CDSP_LIBRARY_PATH=$(fastrpc_merge_dsp_paths "$2" "${CDSP_LIBRARY_PATH:-}")
+    SDSP_LIBRARY_PATH=$(fastrpc_merge_dsp_paths "$2" "${SDSP_LIBRARY_PATH:-}")
+    export DSP_LIBRARY_PATH ADSP_LIBRARY_PATH CDSP_LIBRARY_PATH SDSP_LIBRARY_PATH
+}
+
+# Kernel modules whose fault blocks are attributed to a FastRPC client run.
+# SMMU is left out: an arm-smmu "Unhandled context fault" line names only the
+# IOMMU and the stream ID, not the client, so a fault of another master (GPU,
+# display) cannot be told from a DSP one and must not fail a FastRPC run. SMMU
+# context faults are therefore not judged; they stay in kernel-window.log.
+FASTRPC_KERNEL_FAULT_MODULES='fastrpc|adsprpc|cdsprpc|remoteproc|rproc|q6v5|glink|rpmsg|qrtr'
+
+# fastrpc_kernel_window_check MARK DOMAIN_ID OUTDIR LABEL
+# Judge the kernel log written since MARK (from kernel_log_mark) for one
+# FastRPC client run: a fault block attributed to FastRPC, remoteproc or the
+# DSP transport (kernel_fault_report with FASTRPC_KERNEL_FAULT_MODULES), and a
+# crash, fatal error, recovery or context fault line of the DSP of DOMAIN_ID,
+# matched as a whole word by its name, remoteproc instance or device. Faults of
+# other subsystems are only reported by kernel_fault_report. Evidence goes to
+# OUTDIR: kernel-window.log, kernel-faults.log and dsp-events.log.
+# Output: the decisive reason on stdout when the window is not clean.
+# Returns: 0 clean, 1 fault or DSP crash, 2 the window is unreadable and a
+# clean result cannot be claimed.
+fastrpc_kernel_window_check() {
+    fkwc_win="$3/kernel-window.log"
+    mkdir -p "$3" 2>/dev/null
+    if [ -z "$1" ] || ! kernel_log_since "$1" "$fkwc_win"; then
+        echo "kernel log window for $4 unreadable (no mark or dmesg unavailable), faults cannot be ruled out"
+        return 2
+    fi
+    log_info "[FASTRPC-KLOG] $4: $(wc -l <"$fkwc_win" | tr -d ' ') kernel log line(s) in the window (${KERNEL_LOG_SINCE_STATUS:-unknown})" >&2
+    fkwc_why=""
+    kernel_fault_report "$fkwc_win" "$FASTRPC_KERNEL_FAULT_MODULES" "$3" "$4" >&2
+    case $? in
+        0) fkwc_why="kernel fault block attributed to FastRPC/remoteproc ($3/kernel-faults.log)" ;;
+        2)
+            echo "kernel log window for $4 unreadable, faults cannot be ruled out"
+            return 2
+            ;;
+    esac
+    fkwc_name=$(domain_to_name "$2" | tr '[:upper:]' '[:lower:]')
+    fkwc_ids="$fkwc_name"
+    fkwc_rp=$(fastrpc_remoteproc_domain_state "$2" 2>/dev/null | head -n 1 | cut -d '|' -f 2)
+    if [ -n "$fkwc_rp" ]; then
+        fkwc_ids="$fkwc_ids|${fkwc_rp##*/}"
+        fkwc_dev=$(readlink -f "$fkwc_rp/device" 2>/dev/null)
+        if [ -n "$fkwc_dev" ]; then
+            fkwc_ids="$fkwc_ids|$(printf '%s' "${fkwc_dev##*/}" | sed 's/[.]/[.]/g')"
+        fi
+    fi
+    # Whole identifiers only: cdsp must not match cdsp1, nor remoteproc1
+    # remoteproc10.
+    grep -Ei 'remoteproc|q6v5|fastrpc|adsprpc|cdsprpc' "$fkwc_win" 2>/dev/null |
+        grep -Ei 'crash|fatal error|recover|watchdog bite|(context|translation) fault' |
+        grep -Ei "(^|[^[:alnum:]_])($fkwc_ids)([^[:alnum:]_]|$)" >"$3/dsp-events.log" 2>/dev/null
+    if [ -s "$3/dsp-events.log" ]; then
+        log_file_with_label_escaped DSP-EVENT "$3/dsp-events.log" 20 >&2
+        fkwc_line=$(head -n 1 "$3/dsp-events.log" | cut -c1-200)
+        fkwc_crash="$fkwc_name DSP crash or recovery: $fkwc_line"
+        if [ -n "$fkwc_why" ]; then
+            fkwc_why="$fkwc_why, $fkwc_crash"
+        else
+            fkwc_why=$fkwc_crash
+        fi
+    fi
+    [ -z "$fkwc_why" ] && return 0
+    printf '%s\n' "$fkwc_why"
+    return 1
+}
+
+# fastrpc_domain_session_count DOMAIN_ID
+# Print how many FastRPC sessions the kernel can hand to clients of a domain:
+# the qcom,fastrpc-compute-cb children of the devicetree qcom,fastrpc node
+# labelled with the domain name. drivers/misc/fastrpc.c gives each client
+# session one of them (at most FASTRPC_MAX_SESSIONS).
+# Returns: 0 counted, 1 no fastrpc node with that label.
+fastrpc_domain_session_count() {
+    fdsc_name=$(domain_to_name "$1" | tr '[:upper:]' '[:lower:]')
+    fdsc_out=$(find /proc/device-tree/ -maxdepth 8 -path '*fastrpc*' -name label 2>/dev/null |
+        while read -r fdsc_label; do
+            [ "$(tr -d '\000' <"$fdsc_label" 2>/dev/null)" = "$fdsc_name" ] || continue
+            fdsc_node=${fdsc_label%/label}
+            tr '\000' '\n' <"$fdsc_node/compatible" 2>/dev/null | grep -qx 'qcom,fastrpc' || continue
+            fdsc_n=0
+            for fdsc_cb in "$fdsc_node"/*/compatible; do
+                tr '\000' '\n' <"$fdsc_cb" 2>/dev/null | grep -qx 'qcom,fastrpc-compute-cb' || continue
+                fdsc_n=$((fdsc_n + 1))
+            done
+            echo "$fdsc_n"
+            break
+        done)
+    [ -n "$fdsc_out" ] || return 1
+    printf '%s\n' "$fdsc_out"
+}
+
+# fastrpc_daemon_pids: print the PIDs of the FastRPC daemons (adsprpcd,
+# cdsprpcd, gdsprpcd, sdsprpcd, audiopd), one per line.
+fastrpc_daemon_pids() {
+    for fdp_f in /proc/[0-9]*/comm; do
+        [ -r "$fdp_f" ] || continue
+        fdp_c=$(cat "$fdp_f" 2>/dev/null)
+        case "$fdp_c" in
+            adsprpcd*|cdsprpcd*|gdsprpcd*|sdsprpcd*|audiopd*)
+                fdp_p=${fdp_f#/proc/}
+                echo "${fdp_p%%/*}"
+                ;;
+        esac
+    done
+}
+
+# fastrpc_daemon_usage: print "<daemons> <fds> <threads>" summed over the
+# FastRPC daemons, the processes that hold the DSP sessions between client
+# runs, for leak checks against a warm-up baseline.
+fastrpc_daemon_usage() {
+    fdu_n=0
+    fdu_fd=0
+    fdu_th=0
+    for fdu_p in $(fastrpc_daemon_pids); do
+        [ -d "/proc/$fdu_p/fd" ] || continue
+        fdu_a=$(find "/proc/$fdu_p/fd/" -maxdepth 1 -type l 2>/dev/null | wc -l | tr -d ' ')
+        fdu_t=$(awk '/^Threads:/ { print $2 }' "/proc/$fdu_p/status" 2>/dev/null)
+        fdu_n=$((fdu_n + 1))
+        fdu_fd=$((fdu_fd + fdu_a))
+        fdu_th=$((fdu_th + ${fdu_t:-0}))
+    done
+    echo "$fdu_n $fdu_fd $fdu_th"
+}
+
 # fastrpc_capture_qrtr_evidence <result-dir>
 # Capture optional QRTR service topology alongside FastRPC artifacts without
 # making QRTR a prerequisite for platforms whose FastRPC transport differs.
