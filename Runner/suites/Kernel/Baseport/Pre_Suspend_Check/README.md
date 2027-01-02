@@ -70,7 +70,10 @@ do not need the lock.
 A single result, `Pre_Suspend_Check PASS|FAIL`, is written to
 `Pre_Suspend_Check.res`. With `--suspend-mode MODE` the result is named
 `Pre_Suspend_Check_MODE` instead, e.g. `Pre_Suspend_Check_s2idle`, so that
-the result shows which mode the job tests. Invalid options are reported as a
+the result shows which mode the job tests. `--res-suffix NAME` appends
+`_NAME` after that, e.g. `Pre_Suspend_Check_s2idle_rtc`, for jobs that test
+the same mode in different ways (such as the wake source); letters, digits,
+`_` and `-` only. Invalid options are reported as a
 FAIL under the same name, and the result of an earlier run is removed first.
 
 ## Usage
@@ -78,13 +81,13 @@ FAIL under the same name, and the result of an earlier run is removed first.
 ```sh
 ./run.sh [--state-file PATH] [--sleep-mode mem|freeze|standby|disk] \
          [--suspend-mode default|s2idle|shallow|deep] \
-         [--inhibit-power-key SECONDS]
+         [--inhibit-power-key SECONDS] [--res-suffix NAME]
 ```
 
 The same values can be passed through the `STATE_FILE`, `SLEEP_MODE`,
-`SUSPEND_MODE` and `INHIBIT_POWER_KEY` environment variables; command line
-options take precedence. An empty option value counts as not given, so the
-environment variable or the default applies. An empty or zero
+`SUSPEND_MODE`, `INHIBIT_POWER_KEY` and `SUSPEND_RES_SUFFIX` environment
+variables; command line options take precedence. An empty option value counts
+as not given, so the environment variable or the default applies. An empty or zero
 `INHIBIT_POWER_KEY` takes no lock.
 
 ## Example LAVA job

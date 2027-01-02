@@ -84,6 +84,10 @@ BASELINE_FAIL="${BASELINE_FAIL:-0}"
 # When set, it is appended to the result name, and a mode other than default
 # must be the one the cycle ran in.
 SUSPEND_MODE="${SUSPEND_MODE:-}"
+# Extra tag appended to the result name after the mode, e.g. the wake source
+# (rtc, button), so that jobs testing the same mode differently report
+# different results. Letters, digits, _ and - only.
+SUSPEND_RES_SUFFIX="${SUSPEND_RES_SUFFIX:-}"
 # Extended regexp of kernel messages treated as suspend/resume failures.
 ERROR_PATTERN="${ERROR_PATTERN:-PM: [Ss]uspend[- ].*(fail|abort)|Freezing of tasks failed|did not resume|failed to suspend|Call Trace|BUG:|WARNING:|Oops|kernel panic}"
 
@@ -106,6 +110,7 @@ usage() {
         "  --baseline-fail N     failed cycles before suspend, used without a state file (default: 0)" \
         "  --error-pattern RE    extended regexp of kernel messages treated as failures" \
         "  --suspend-mode MODE   suspend-to-RAM variant (default|s2idle|shallow|deep), appended to the result name" \
+        "  --res-suffix NAME     appends _NAME to the result name, after the mode" \
         "  -h, --help" \
         "CLI options override environment variables; an empty value counts as not given."
 }
@@ -115,7 +120,7 @@ usage() {
 arg_error=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
-    --state-file | --baseline-success | --baseline-fail | --error-pattern | --suspend-mode)
+    --state-file | --baseline-success | --baseline-fail | --error-pattern | --suspend-mode | --res-suffix)
         if [ "$#" -lt 2 ]; then
             arg_error="option $1 requires a value"
             break
@@ -129,6 +134,7 @@ while [ "$#" -gt 0 ]; do
             --baseline-fail) BASELINE_FAIL="$2" ;;
             --error-pattern) ERROR_PATTERN="$2" ;;
             --suspend-mode) SUSPEND_MODE="$2" ;;
+            --res-suffix) SUSPEND_RES_SUFFIX="$2" ;;
             esac
         fi
         shift 2
@@ -144,12 +150,24 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+result_name="$TESTNAME"
 if [ -n "$SUSPEND_MODE" ]; then
     if suspend_mode_is_valid "$SUSPEND_MODE"; then
-        test_result_init "${TESTNAME}_$SUSPEND_MODE" "$RES_FILE" || exit 1
+        result_name="${result_name}_$SUSPEND_MODE"
     else
         arg_error="${arg_error:-unknown suspend mode: $SUSPEND_MODE}"
     fi
+fi
+case "$SUSPEND_RES_SUFFIX" in
+*[!A-Za-z0-9_-]*)
+    arg_error="${arg_error:-invalid result suffix: $SUSPEND_RES_SUFFIX}"
+    ;;
+?*)
+    result_name="${result_name}_$SUSPEND_RES_SUFFIX"
+    ;;
+esac
+if [ "$result_name" != "$TESTNAME" ]; then
+    test_result_init "$result_name" "$RES_FILE" || exit 1
 fi
 
 cli_success="$(suspend_uint "$BASELINE_SUCCESS")" ||
