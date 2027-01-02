@@ -821,6 +821,39 @@ pkg_installed_package_version() {
     esac
 }
 
+# Print the package names an installed package depends on, one per line,
+# for the apt and opkg providers: every alternative is listed, version
+# constraints and architecture qualifiers are removed. Prints nothing for a
+# package that is not installed. Returns 1 for any other provider: rpm
+# lists requirement capabilities (files, sonames, rpmlib() entries), not
+# package names.
+pkg_installed_package_depends() {
+    depends_pkg="$1"
+    depends_provider="$(pkg_active_provider)"
+
+    [ -n "$depends_pkg" ] || return 1
+    case "$depends_provider" in
+        apt|opkg) ;;
+        *) return 1 ;;
+    esac
+    pkg_have_package "$depends_pkg" || return 0
+
+    case "$depends_provider" in
+        apt)
+            dpkg-query -W -f='${Pre-Depends}, ${Depends}\n' "$depends_pkg" 2>/dev/null |
+                sed -n '1p'
+            ;;
+        opkg)
+            opkg status "$depends_pkg" 2>/dev/null |
+                sed -n 's/^Depends:[[:space:]]*//p'
+            ;;
+    esac |
+        tr '|' ',' |
+        tr ',' '\n' |
+        awk '{ sub(/:.*/, "", $1); if ($1 != "") print $1 }' |
+        sort -u
+}
+
 # Log package presence and include installed version when available.
 pkg_log_package_present() {
     present_pkg="$1"
