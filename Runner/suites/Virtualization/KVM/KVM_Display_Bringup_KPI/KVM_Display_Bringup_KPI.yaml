@@ -1,0 +1,33 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: KVM_Display_Bringup_KPI
+    description: >-
+        Base build. Measures the display interrupt rate (irq/s, median/min/max over SAMPLES windows) idle and with a KVM guest looping; optional goal MIN_RATIO_PCT of the idle rate.
+    maintainer:
+        - smuppand@qualcomm.com
+    os:
+        - openembedded
+    scope:
+        - kpi
+    level: kpi
+    area: Virtualization/KVM
+    requirements:
+        - FR94995
+        - FR94996
+
+params:
+    SAMPLES: "5"
+    WINDOW_SECONDS: "4"
+    MIN_RATIO_PCT: ""
+
+run:
+    steps:
+        - REPO_PATH=$(pwd)
+        - cd "$REPO_PATH/Runner/suites/Virtualization/KVM/KVM_Display_Bringup_KPI"
+        - |
+          set --
+          [ -n "${SAMPLES}" ] && set -- "$@" --samples "${SAMPLES}"
+          [ -n "${WINDOW_SECONDS}" ] && set -- "$@" --window-seconds "${WINDOW_SECONDS}"
+          [ -n "${MIN_RATIO_PCT}" ] && set -- "$@" --min-ratio-pct "${MIN_RATIO_PCT}"
+          ./run.sh "$@"
+        - '"$REPO_PATH/Runner/utils/send-to-lava.sh" "KVM_Display_Bringup_KPI.res"'
