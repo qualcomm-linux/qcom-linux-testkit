@@ -6756,55 +6756,6 @@ cpufreq_policy_cur_source() {
     esac
 }
 
-# cpufreq_policy_cooling_devices <policy-path>
-# Print the sysfs directory of every thermal cooling device of type
-# "cpufreq-cpuN" for a CPU of the policy, one per line. cpufreq_cooling
-# names its device after a CPU of the policy ("cpufreq-" and the CPU device
-# name) and caps the policy through a freq QoS maximum request, which
-# scaling_max_freq includes. The thermal class root is CPUFREQ_THERMAL_ROOT
-# when set. Read-only. Returns 1 when the policy has none.
-cpufreq_policy_cooling_devices() {
-    cpcd_rel=$(cat "$1/related_cpus" 2>/dev/null)
-    cpcd_rc=1
-    for cpcd_dev in "${CPUFREQ_THERMAL_ROOT:-/sys/class/thermal}"/cooling_device*; do
-        [ -r "$cpcd_dev/type" ] || continue
-        cpcd_type=$(cat "$cpcd_dev/type" 2>/dev/null)
-        case "$cpcd_type" in
-            cpufreq-cpu*) ;;
-            *) continue ;;
-        esac
-        case " $cpcd_rel " in
-            *" ${cpcd_type#cpufreq-cpu} "*) ;;
-            *) continue ;;
-        esac
-        printf '%s\n' "$cpcd_dev"
-        cpcd_rc=0
-    done
-    return "$cpcd_rc"
-}
-
-# cpufreq_policy_cooling_active <policy-path>
-# Print "<cooling_device>:<cur_state>/<max_state>", comma separated, for each
-# cpufreq cooling device of the policy (cpufreq_policy_cooling_devices) whose
-# cur_state is above 0. Each one holds a freq QoS cap on the policy, so
-# scaling_max_freq can read below the user limit while it is active.
-# Read-only. Returns 0 when one is active, 1 otherwise.
-cpufreq_policy_cooling_active() {
-    cpca_devs=$(cpufreq_policy_cooling_devices "$1") || return 1
-    cpca_list=""
-    while IFS= read -r cpca_dev; do
-        cpca_cur=$(cat "$cpca_dev/cur_state" 2>/dev/null)
-        if ! is_unsigned_number "$cpca_cur" || [ "$cpca_cur" -eq 0 ]; then
-            continue
-        fi
-        cpca_list="${cpca_list:+$cpca_list,}${cpca_dev##*/}:$cpca_cur/$(cat "$cpca_dev/max_state" 2>/dev/null)"
-    done <<EOF
-$cpca_devs
-EOF
-    [ -n "$cpca_list" ] || return 1
-    printf '%s\n' "$cpca_list"
-}
-
 # cpufreq_policy_cooling_cap_khz <policy-path>
 # Print the kHz cap that the active cpufreq cooling devices of the policy
 # (cpufreq_policy_cooling_active) hold on it: the lowest, over the devices,

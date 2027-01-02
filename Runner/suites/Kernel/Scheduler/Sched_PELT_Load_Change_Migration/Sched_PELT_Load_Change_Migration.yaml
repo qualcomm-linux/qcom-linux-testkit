@@ -1,0 +1,29 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: Sched_PELT_Load_Change_Migration
+    description: "Check that a CFS task migrates with its PELT utilization on an asymmetric CPU capacity SoC: started light on the minimum-capacity CPUs and then made 100% busy, its util_avg must pass the fits_capacity() margin and misfit load balancing must move it to a higher-capacity CPU within a timeout; light again, util_avg must decay. Where the light task then runs is reported, not judged. Repeated cycles, sched_migrate_task trace cross-check, upmigration time KPI. SKIP on symmetric SoCs; FAIL when the CPUs differ in max frequency or core type but the DT gives every CPU capacity 1024 (no capacity-dmips-mhz). Default build."
+    os:
+        - linux
+    scope:
+        - functional
+        - performance
+    level: functional
+    area: Kernel/Scheduler
+    requirements:
+        - PR54687
+
+params:
+    PELT_ITERATIONS: "3"  # judged load-change cycles
+    PELT_WARM_MS: "1500"  # light warm-up on the minimum-capacity CPUs
+    PELT_HEAVY_MS: "3000"  # busy phase
+    PELT_LIGHT_MS: "3000"  # light phase after the busy phase
+    PELT_UP_TIMEOUT_MS: "2000"  # the busy task must reach a higher-capacity CPU within this
+    PELT_QUIET_MAX: "50"  # wait for every CPU to be at most this busy (percent) before a cycle
+    PELT_BUSY_MAX: "50"  # a higher-capacity CPU counts as available up to this foreign busy percent
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Scheduler/Sched_PELT_Load_Change_Migration
+        - ./run.sh ${PELT_ITERATIONS:+--iterations "${PELT_ITERATIONS}"} ${PELT_WARM_MS:+--warm-ms "${PELT_WARM_MS}"} ${PELT_HEAVY_MS:+--heavy-ms "${PELT_HEAVY_MS}"} ${PELT_LIGHT_MS:+--light-ms "${PELT_LIGHT_MS}"} ${PELT_UP_TIMEOUT_MS:+--up-timeout-ms "${PELT_UP_TIMEOUT_MS}"} ${PELT_QUIET_MAX:+--quiet-max "${PELT_QUIET_MAX}"} ${PELT_BUSY_MAX:+--busy-max "${PELT_BUSY_MAX}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Sched_PELT_Load_Change_Migration.res || true
