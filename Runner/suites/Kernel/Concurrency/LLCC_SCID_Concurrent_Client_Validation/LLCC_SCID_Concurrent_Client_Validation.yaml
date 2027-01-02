@@ -1,0 +1,24 @@
+metadata:
+  name: LLCC_SCID_Concurrent_Client_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Overlap concurrent LLCC state readers with concurrent memory-copy clients of the system cache and check that the provider state never changes and EDAC reports no new uncorrectable error. Base and overlay build."
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: Kernel/Concurrency
+  requirements:
+    - PR78234
+
+params:
+  WORKERS: null  # readers; null or auto detects from nproc (max 8)
+  LOADERS: null  # memory-copy clients; null or auto detects from nproc (max 4)
+  DURATION: "20"  # seconds of overlap
+  LOAD_MB: "64"  # MiB per loader pass
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Concurrency/LLCC_SCID_Concurrent_Client_Validation
+    - ./run.sh ${WORKERS:+--workers "${WORKERS}"} ${LOADERS:+--loaders "${LOADERS}"} ${DURATION:+--duration "${DURATION}"} ${LOAD_MB:+--load-mb "${LOAD_MB}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh LLCC_SCID_Concurrent_Client_Validation.res || true
