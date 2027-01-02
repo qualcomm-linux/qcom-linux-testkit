@@ -12969,6 +12969,155 @@ storage_target_describe() {
     return 0
 }
 
+# storage_nvme_list_controllers
+# Print the name of every NVMe controller registered in /sys/class/nvme, such
+# as nvme0, one per line in glob order. Prints nothing when there is none.
+storage_nvme_list_controllers() (
+    for snlc_ctrl in /sys/class/nvme/nvme*; do
+        [ -e "$snlc_ctrl" ] || continue
+        printf '%s\n' "${snlc_ctrl##*/}"
+    done
+)
+
+# storage_nvme_namespaces <controller>
+# Print the name of every namespace block device of the NVMe controller
+# <controller> (for example nvme0), such as nvme0n1, one per line. Without
+# native multipath the namespace sits beneath its controller in sysfs. With
+# it the namespace sits beneath the NVMe subsystem, which lists the controller
+# as a member. Partitions are not namespaces and are skipped.
+storage_nvme_namespaces() (
+    for snn_blk in /sys/class/block/nvme*; do
+        [ -e "$snn_blk" ] || continue
+        [ -e "$snn_blk/partition" ] && continue
+        snn_path=$(readlink -f "$snn_blk") || continue
+        case "$snn_path" in
+            */"$1"/*)
+                printf '%s\n' "${snn_blk##*/}"
+                ;;
+            */nvme-subsystem/nvme-subsys*/*)
+                [ -e "${snn_path%/*}/$1" ] && printf '%s\n' "${snn_blk##*/}"
+                ;;
+        esac
+    done
+)
+
+# storage_nvme_partitions <namespace>
+# Print the name of every partition of the namespace block device <namespace>
+# (for example nvme0n1), such as nvme0n1p1, one per line.
+storage_nvme_partitions() (
+    for snp_part in /sys/class/block/"$1"/"$1"p*; do
+        [ -e "$snp_part/partition" ] || continue
+        printf '%s\n' "${snp_part##*/}"
+    done
+)
+
+# storage_nvme_role <controller> <boot-disks>
+# Print boot when a namespace of the NVMe controller <controller> is one of
+# <boot-disks>, the space separated whole disks that hold the root file
+# system (STORAGE_PHYS_DISKS after storage_target_describe /). Print secondary
+# otherwise, for an NVMe device that does not hold the root file system.
+storage_nvme_role() (
+    snr_namespaces=$(storage_nvme_namespaces "$1")
+    for snr_ns in $snr_namespaces; do
+        case " $2 " in
+            *" $snr_ns "*)
+                printf 'boot\n'
+                return 0
+                ;;
+        esac
+    done
+    printf 'secondary\n'
+)
+
+# storage_nvme_pci_device <controller>
+# Print the sysfs directory of the PCI function behind the NVMe controller
+# <controller> (for example nvme0). Returns 1 when the controller is not on
+# PCIe (transport tcp, fc, loop and so on) or its device cannot be resolved.
+storage_nvme_pci_device() (
+    snpd_transport=$(sysfs_attr_read "/sys/class/nvme/$1/transport") || return 1
+    [ "$snpd_transport" = "pcie" ] || return 1
+    readlink -f "/sys/class/nvme/$1/device"
+)
+
+# pci_link_attr <pci-device-dir> <attribute>
+# Print the number in a PCI link attribute of <pci-device-dir>: the speed in
+# GT/s (such as 16.0) for max_link_speed or current_link_speed, the width in
+# lanes (such as 4) for max_link_width or current_link_width. Returns 1 when
+# the attribute is missing or holds no number, as the kernel reports an
+# unknown speed.
+pci_link_attr() {
+    pla_text=$(cat "$1/$2" 2>/dev/null) || return 1
+    printf '%s\n' "$pla_text" | awk '
+        $1 ~ /^[0-9]+(\.[0-9]+)?$/ { print $1; found = 1; exit }
+        END { exit !found }
+    '
+}
+
+# pci_link_check <pci-device-dir>
+# Check that the PCIe link of the PCI function <pci-device-dir> trained to the
+# best link both ends support: the lower of the maximum speed (and width) of
+# the function and of its upstream port, the parent directory. When the parent
+# reports no maximum, the function's own maximum is used.
+# Returns: 0 trained to the expected speed and width, 1 below it (or not
+# equal to it), 2 an attribute is missing or not a number.
+# Output variables: PCI_LINK_REASON, PCI_LINK_SPEED and PCI_LINK_WIDTH (the
+# current link), PCI_LINK_EXPECTED_SPEED and PCI_LINK_EXPECTED_WIDTH,
+# PCI_LINK_MAX_SPEED and PCI_LINK_MAX_WIDTH (the function), PCI_LINK_PORT (the
+# upstream port, empty when it reports no maximum), PCI_LINK_PORT_MAX_SPEED
+# and PCI_LINK_PORT_MAX_WIDTH.
+# shellcheck disable=SC2034 # PCI_LINK_* are read by callers.
+pci_link_check() {
+    plc_dev="$1"
+    plc_port=${plc_dev%/*}
+    PCI_LINK_REASON=""
+    PCI_LINK_SPEED=""
+    PCI_LINK_WIDTH=""
+    PCI_LINK_EXPECTED_SPEED=""
+    PCI_LINK_EXPECTED_WIDTH=""
+    PCI_LINK_MAX_SPEED=""
+    PCI_LINK_MAX_WIDTH=""
+    PCI_LINK_PORT=""
+    PCI_LINK_PORT_MAX_SPEED=""
+    PCI_LINK_PORT_MAX_WIDTH=""
+
+    for plc_attr in max_link_speed current_link_speed max_link_width current_link_width; do
+        if ! plc_value=$(pci_link_attr "$plc_dev" "$plc_attr"); then
+            PCI_LINK_REASON="$plc_attr of ${plc_dev##*/} is missing or not a number"
+            return 2
+        fi
+        case "$plc_attr" in
+            max_link_speed) PCI_LINK_MAX_SPEED="$plc_value" ;;
+            current_link_speed) PCI_LINK_SPEED="$plc_value" ;;
+            max_link_width) PCI_LINK_MAX_WIDTH="$plc_value" ;;
+            current_link_width) PCI_LINK_WIDTH="$plc_value" ;;
+        esac
+    done
+
+    PCI_LINK_EXPECTED_SPEED="$PCI_LINK_MAX_SPEED"
+    PCI_LINK_EXPECTED_WIDTH="$PCI_LINK_MAX_WIDTH"
+    if plc_port_speed=$(pci_link_attr "$plc_port" max_link_speed) &&
+        plc_port_width=$(pci_link_attr "$plc_port" max_link_width); then
+        PCI_LINK_PORT="${plc_port##*/}"
+        PCI_LINK_PORT_MAX_SPEED="$plc_port_speed"
+        PCI_LINK_PORT_MAX_WIDTH="$plc_port_width"
+        PCI_LINK_EXPECTED_SPEED=$(awk -v a="$PCI_LINK_MAX_SPEED" -v b="$plc_port_speed" \
+            'BEGIN { print (a + 0 < b + 0) ? a : b }')
+        PCI_LINK_EXPECTED_WIDTH=$(awk -v a="$PCI_LINK_MAX_WIDTH" -v b="$plc_port_width" \
+            'BEGIN { print (a + 0 < b + 0) ? a : b }')
+    fi
+
+    plc_rc=0
+    if ! awk -v a="$PCI_LINK_SPEED" -v b="$PCI_LINK_EXPECTED_SPEED" 'BEGIN { exit !(a + 0 == b + 0) }'; then
+        PCI_LINK_REASON="the link speed is $PCI_LINK_SPEED GT/s, expected $PCI_LINK_EXPECTED_SPEED GT/s"
+        plc_rc=1
+    fi
+    if ! awk -v a="$PCI_LINK_WIDTH" -v b="$PCI_LINK_EXPECTED_WIDTH" 'BEGIN { exit !(a + 0 == b + 0) }'; then
+        PCI_LINK_REASON="${PCI_LINK_REASON:+$PCI_LINK_REASON, }the link width is x$PCI_LINK_WIDTH, expected x$PCI_LINK_EXPECTED_WIDTH"
+        plc_rc=1
+    fi
+    return "$plc_rc"
+}
+
 # file_write_pattern <path> <seed> <bytes> <log> <timeout-s> [append]
 # Write <bytes> bytes to <path> (appending with "append"), make them durable
 # and set FILE_WRITE_SHA256 to the SHA-256 of the bytes written, computed
