@@ -1144,13 +1144,20 @@ coresight_log_device() {
 coresight_log_tmc() {
     for clt_dev in "$1"/*; do
         [ -r "$clt_dev/mgmt/ctl" ] || continue
-        clt_line=""
-        for clt_reg in ctl mode sts rwp rrp ffsr; do
-            clt_v=$(cat "$clt_dev/mgmt/$clt_reg" 2>/dev/null || printf '?')
-            clt_line="$clt_line $clt_reg=$clt_v"
-        done
-        log_info "[$2] ${clt_dev##*/}:$clt_line enable_sink=$(cat "$clt_dev/enable_sink" 2>/dev/null || printf '-')"
+        log_info "[$2] ${clt_dev##*/}:$(coresight_tmc_reg_line "$clt_dev") enable_sink=$(cat "$clt_dev/enable_sink" 2>/dev/null || printf '-')"
     done
+}
+
+# coresight_tmc_reg_line <tmc-dir> [registers]
+# Print " <reg>=<value>" for each named management register of one TMC
+# (default: ctl mode sts rwp rrp ffsr), "?" for a register it does not export.
+coresight_tmc_reg_line() {
+    ctrl_line=""
+    for ctrl_reg in ${2:-ctl mode sts rwp rrp ffsr}; do
+        ctrl_v=$(cat "$1/mgmt/$ctrl_reg" 2>/dev/null || printf '?')
+        ctrl_line="$ctrl_line $ctrl_reg=$ctrl_v"
+    done
+    printf '%s\n' "$ctrl_line"
 }
 
 # coresight_log_ids <label> <trace-ids-file>
@@ -1164,11 +1171,12 @@ coresight_log_ids() {
     fi
 }
 
-# coresight_log_hex <label> <file> [max-bytes]
-# Log a bounded hexdump of a trace file (default the first 128 bytes) with
-# a truncation note naming the full size and file.
+# coresight_log_hex <label> <file> [max-bytes] [max-lines]
+# Log a bounded hexdump of a trace file (default the first 128 bytes, at
+# most 16 dump lines) with a truncation note naming the full size and file.
 coresight_log_hex() {
     clh_max=${3:-128}
+    clh_lines=${4:-16}
     clh_total=$(wc -c <"$2" 2>/dev/null | tr -d ' ')
     case "$clh_total" in ''|*[!0-9]*) clh_total=0 ;; esac
     if [ "$clh_total" -eq 0 ]; then
@@ -1176,7 +1184,7 @@ coresight_log_hex() {
         return 0
     fi
     od -A x -t x1 -v -N "$clh_max" "$2" 2>/dev/null >"$2.hex" || return 0
-    log_file_with_label "$1" "$2.hex" 16
+    log_file_with_label "$1" "$2.hex" "$clh_lines"
     rm -f "$2.hex"
     [ "$clh_total" -le "$clh_max" ] ||
         log_info "[$1] first $clh_max of $clh_total bytes shown, full trace at $2"
@@ -1731,6 +1739,8 @@ coresight_frame_id_summary() {
 # A TMC that then fails to enable still logs "Failed to enable", a fault.
 CORESIGHT_KNOWN_FAULT_REGEX='(^|[] ])coresight tmc_etf[0-9]+: timeout while waiting for TMC to be Ready'
 CORESIGHT_KNOWN_FAULT_ISSUE='qualcomm-linux/kernel#1726'
+# Modules whose kernel_log_filter_faults blocks count as CoreSight faults.
+CORESIGHT_FAULT_MODULE_REGEX='coresight|tmc_|etm4|etm_|ete_|stm_|tpdm|tpda|tnoc|ctcu|funnel|replicator'
 
 # coresight_kernel_faults <kernel-log> <output-file> [known-file]
 # Save CoreSight fault evidence from a kernel log window: fault blocks
@@ -1743,7 +1753,7 @@ CORESIGHT_KNOWN_FAULT_ISSUE='qualcomm-linux/kernel#1726'
 # with [known-file], saved there. Return 0 when fault evidence was found.
 coresight_kernel_faults() {
     {
-        kernel_log_filter_faults "$1" 'coresight|tmc_|etm4|etm_|ete_|stm_|tpdm|tpda|tnoc|ctcu|funnel|replicator' 2>/dev/null
+        kernel_log_filter_faults "$1" "$CORESIGHT_FAULT_MODULE_REGEX" 2>/dev/null
         grep -E '(^|[] ])coresight(-[a-z0-9-]+)? [^ :]+: .*([Ee]rror|[Ff]ail|[Tt]imeout|[Uu]nable)' "$1" 2>/dev/null |
             grep -vE -- "$CORESIGHT_KNOWN_FAULT_REGEX"
     } >"$2"
@@ -1754,6 +1764,25 @@ coresight_kernel_faults() {
         log_warn "Known kernel issue $CORESIGHT_KNOWN_FAULT_ISSUE, not counted as a test failure: $ckf_known 'timeout while waiting for TMC to be Ready' messages from an ETF, the end of a capture can be truncated; first: $ckf_first${3:+, see $3}"
     fi
     [ -s "$2" ]
+}
+
+# coresight_kernel_faults_report <kernel-log> <faults-file> <known-file> <label>
+# Run coresight_kernel_faults over <kernel-log> and log the scan: its
+# source, the lines read, the counting and benign rules, every benign line
+# with the rule that dropped it, every counted line with the rule that
+# matched it, and a collected/benign/counted summary. Return as
+# coresight_kernel_faults: 0 when a counted fault was found.
+coresight_kernel_faults_report() {
+    ckfr_rc=1
+    coresight_kernel_faults "$1" "$2" "$3" && ckfr_rc=0
+    ckfr_read=$(wc -l <"$1" 2>/dev/null | tr -d ' ')
+    ckfr_benign=$(wc -l <"$3" 2>/dev/null | tr -d ' ')
+    ckfr_counted=$(wc -l <"$2" 2>/dev/null | tr -d ' ')
+    log_info "[$4] kernel fault scan of $1 (kernel log since the capture mark): ${ckfr_read:-0} lines read; counted rule: kernel_log_filter_faults blocks of modules /$CORESIGHT_FAULT_MODULE_REGEX/ and coresight driver lines with Error, Fail, Timeout or Unable; benign rule: /$CORESIGHT_KNOWN_FAULT_REGEX/ ($CORESIGHT_KNOWN_FAULT_ISSUE)"
+    [ "${ckfr_benign:-0}" -eq 0 ] || log_file_with_label_escaped "$4 benign, known-issue rule $CORESIGHT_KNOWN_FAULT_ISSUE" "$3" 20
+    [ "${ckfr_counted:-0}" -eq 0 ] || coresight_log_faults "$2" "$4 counted, CoreSight fault rule"
+    log_info "[$4] kernel fault scan summary: collected ${ckfr_read:-0}, benign ${ckfr_benign:-0}, counted ${ckfr_counted:-0}"
+    return "$ckfr_rc"
 }
 
 # coresight_tpdm_tnoc_routes <sysfs-root> <device-names>
@@ -2032,4 +2061,733 @@ coresight_restore_attrs() {
     rm -f "$1.rev"
     : >"$1"
     return "$cra_rc"
+}
+# coresight_stm_ftrace_capture <sysfs-root> <dev-root> <stm> <sink> <outdir> <markers> <settle-s> [workers]
+# Route ftrace trace_marker writes through the STM into one TMC sink. With
+# every sink and source idle, links the ftrace STM source to <stm>
+# (/sys/class/stm_source/ftrace/stm_source_link), enables <sink> and <stm>,
+# writes <markers> trace_marker lines split over [workers] concurrent writer
+# processes (default 1, each PID waited for), waits <settle-s> seconds, stops
+# tracing and the STM, and reads the sink into <outdir>/trace.bin. Writer <w>
+# writes "STM_TEST_W<ww>_<n>" (<ww> two digits) and stores the number of lines
+# it wrote in <outdir>/writer-<w>.done, for coresight_stm_marker_verdict. The
+# STM ftrace export also carries function and event records (stm/ftrace.c),
+# and a busy event such as sched_switch fills the circular sink and overwrites
+# the markers. Events enabled in the top-level set_event (the debug build
+# enables many with trace_event= on the kernel command line) are therefore
+# saved to <outdir>/set_event.saved, cleared for the capture and written back
+# one per write on every exit; a restore that does not read back fails the
+# capture. A tracer other than nop, or a trace instance with its own tracer or
+# events, or an event in trigger soft mode (its enable file reads "1*" or
+# "0*"), belongs to another owner and is left untouched (return 5). Saves the
+# STM trace ID (decimal) in <outdir>/stm-id.txt when the STM exports one.
+# Restores tracing_on, the STM port mask, the STM source and sink enables and
+# the ftrace link on every exit. Logs stdout. Return 0 captured, 1 failed, 4
+# when a prerequisite (tracefs, ftrace STM source, a route) is absent, 5 when
+# another owner holds a CoreSight component or ftrace.
+coresight_stm_ftrace_capture() (
+    csf_root=$1
+    csf_devs=$2
+    csf_stm=$3
+    csf_sink=$4
+    csf_out=$5
+    csf_markers=$6
+    csf_settle=$7
+    csf_link=${STM_FTRACE_LINK:-/sys/class/stm_source/ftrace/stm_source_link}
+    rm -f "$csf_out/restore.fail" "$csf_out/restore.log"
+    csf_tf=$(tracefs_root) || {
+        echo "tracefs is not available, the kernel needs CONFIG_FTRACE"
+        exit 4
+    }
+    [ -w "$csf_tf/trace_marker" ] || {
+        echo "$csf_tf/trace_marker is not writable"
+        exit 4
+    }
+    for csf_flag in "$csf_root"/*/enable_source "$csf_root"/*/enable_sink; do
+        [ -e "$csf_flag" ] || continue
+        if [ "$(cat "$csf_flag" 2>/dev/null)" != 0 ]; then
+            echo "Trace component already active: $csf_flag, leave existing tracing untouched"
+            exit 5
+        fi
+    done
+    csf_tr=$(cat "$csf_tf/current_tracer" 2>/dev/null || printf 'nop\n')
+    if [ "$csf_tr" != nop ]; then
+        echo "ftrace already in use: current_tracer=$csf_tr, the STM ftrace export would carry its records and overwrite the markers, leave existing tracing untouched"
+        exit 5
+    fi
+    for csf_inst in "$csf_tf"/instances/*; do
+        [ -d "$csf_inst" ] || continue
+        csf_itr=$(cat "$csf_inst/current_tracer" 2>/dev/null || printf 'nop\n')
+        csf_iev=$(awk 'NF' "$csf_inst/set_event" 2>/dev/null | wc -l | tr -d ' ')
+        if [ "$csf_itr" != nop ] || [ "${csf_iev:-0}" -gt 0 ]; then
+            echo "trace instance ${csf_inst##*/} in use: current_tracer=$csf_itr, ${csf_iev:-0} enabled events, the STM ftrace export would carry them, leave existing tracing untouched"
+            exit 5
+        fi
+    done
+    csf_sd="$csf_root/$csf_stm"
+    csf_sk="$csf_root/$csf_sink"
+    # coresight_find_sink compares resolved paths and the bus entries are
+    # symlinks, so the wanted sink is resolved first.
+    csf_skr=$(CDPATH='' cd "$csf_sk" 2>/dev/null && pwd -P) || {
+        echo "$csf_sink is not registered under $csf_root"
+        exit 4
+    }
+    if ! coresight_find_sink "$csf_sd" "$csf_devs" "" "$csf_skr" >/dev/null 2>&1; then
+        echo "$csf_stm has no output route to $csf_sink"
+        exit 4
+    fi
+    csf_modloaded=0
+    if [ ! -e "$csf_link" ]; then
+        # CONFIG_STM_SOURCE_FTRACE is tristate: stm_ftrace registers the
+        # stm_source class device only once the module is loaded.
+        csf_cfg=$(kernel_config_state CONFIG_STM_SOURCE_FTRACE 2>/dev/null || printf 'unknown\n')
+        kernel_module_ensure_loaded stm_ftrace "$csf_cfg" "$csf_out/stm_ftrace.modprobe"
+        csf_mrc=$?
+        if [ "$csf_mrc" -eq 0 ]; then
+            [ "$KERNEL_MODULE_LOADED" != 1 ] || csf_modloaded=1
+        elif [ "$csf_mrc" -eq 2 ]; then
+            echo "$csf_link is missing and stm_ftrace is unavailable: ${KERNEL_MODULE_REASON:-module absent} (CONFIG_STM_SOURCE_FTRACE=$csf_cfg)"
+            exit 4
+        else
+            # The provider exists in the image but cannot be loaded: a defect, not a SKIP.
+            echo "stm_ftrace is present but cannot be loaded: ${KERNEL_MODULE_REASON:-load failed} (CONFIG_STM_SOURCE_FTRACE=$csf_cfg)"
+            echo "modprobe output:"
+            head -n 20 "$csf_out/stm_ftrace.modprobe" 2>/dev/null
+            echo "dmesg tail:"
+            dmesg 2>/dev/null | tail -n 20
+            exit 1
+        fi
+    fi
+    if [ ! -e "$csf_link" ]; then
+        echo "$csf_link is missing after loading stm_ftrace, the kernel needs CONFIG_STM_SOURCE_FTRACE"
+        [ "$csf_modloaded" -eq 0 ] || modprobe -r stm_ftrace >/dev/null 2>&1
+        exit 4
+    fi
+    csf_old_on=$(cat "$csf_tf/tracing_on" 2>/dev/null || printf '1\n')
+    csf_old_link=$(cat "$csf_link" 2>/dev/null || true)
+    csf_old_ports=$(cat "$csf_sd/port_enable" 2>/dev/null || true)
+    csf_sink_on=0
+    csf_src_on=0
+    csf_linked=0
+    csf_relink=0
+    csf_ev_cleared=0
+    csf_e=""
+    trap 'csf_rc=$?
+        trap - 0
+        echo 0 >"$csf_tf/tracing_on" 2>/dev/null
+        if [ "$csf_linked" -eq 1 ]; then
+            echo none >"$csf_link" 2>/dev/null
+            csf_linked=0
+            csf_relink=1
+        fi
+        [ "$csf_src_on" -eq 0 ] || coresight_write "$csf_sd/enable_source" 0 || { echo "cannot disable $csf_stm" | tee -a "$csf_out/restore.fail" >&2; csf_rc=1; }
+        [ "$csf_sink_on" -eq 0 ] || coresight_write "$csf_sk/enable_sink" 0 || { echo "cannot disable $csf_sink" | tee -a "$csf_out/restore.fail" >&2; csf_rc=1; }
+        [ -z "$csf_old_ports" ] || echo "$csf_old_ports" >"$csf_sd/port_enable" 2>/dev/null
+        if [ "$csf_relink" -eq 1 ]; then
+            case "$csf_old_link" in
+                ""|"<none>") ;;
+                *)
+                    echo "[restore] restoring pre-existing ftrace link $csf_old_link after sink restore" | tee -a "$csf_out/restore.log"
+                    echo "$csf_old_link" >"$csf_link" 2>/dev/null ;;
+            esac
+        fi
+        echo "$csf_old_on" >"$csf_tf/tracing_on" 2>/dev/null
+        if [ "$csf_ev_cleared" -eq 1 ]; then
+            # ftrace_event_write() parses one event per write(), so each line
+            # is its own append.
+            while IFS= read -r csf_e; do
+                printf "%s\n" "$csf_e" 2>/dev/null >>"$csf_tf/set_event"
+            done <"$csf_out/set_event.restore"
+            awk "NF" "$csf_tf/set_event" >"$csf_out/set_event.after" 2>/dev/null
+            if awk "FILENAME == ARGV[1] { want[\$0] = 1; n++; next } NF { if (\$0 in want) got++; else extra++ } END { exit !(got == n && extra == 0) }" "$csf_out/set_event.saved" "$csf_out/set_event.after"; then
+                echo "[restore] restored $(wc -l <"$csf_out/set_event.restore" | tr -d " ") trace events, set_event reads back the saved list" | tee -a "$csf_out/restore.log"
+            else
+                echo "set_event did not read back after the restore; missing: $(awk "FILENAME == ARGV[1] { got[\$0] = 1; next } NF && !(\$0 in got)" "$csf_out/set_event.after" "$csf_out/set_event.saved" | head -n 5 | tr "\n" " ")" | tee -a "$csf_out/restore.fail"
+                csf_rc=1
+            fi
+        fi
+        [ "$csf_modloaded" -eq 0 ] || modprobe -r stm_ftrace >/dev/null 2>&1
+        exit "$csf_rc"' 0
+    trap 'exit 1' HUP INT TERM
+    echo "stm=$csf_stm sink=$csf_sink markers=$csf_markers settle=${csf_settle}s tracefs=$csf_tf"
+    awk 'NF' "$csf_tf/set_event" >"$csf_out/set_event.saved" 2>/dev/null
+    if [ -s "$csf_out/set_event.saved" ]; then
+        # An event in trigger soft mode reads "1*" or "0*" in its enable
+        # file (event_enable_read). Clearing set_event would soft-disable
+        # it and nothing here could put its trigger state back, so such an
+        # event belongs to another owner: stop before touching set_event.
+        : >"$csf_out/set_event.soft"
+        while IFS= read -r csf_e; do
+            case "$csf_e" in
+                *:*:*|"") continue ;;
+                *:*) ;;
+                *) continue ;;
+            esac
+            csf_en=$(cat "$csf_tf/events/${csf_e%%:*}/${csf_e#*:}/enable" 2>/dev/null) || continue
+            case "$csf_en" in
+                *'*') printf '%s=%s\n' "$csf_e" "$csf_en" >>"$csf_out/set_event.soft" ;;
+            esac
+        done <"$csf_out/set_event.saved"
+        if [ -s "$csf_out/set_event.soft" ]; then
+            echo "trace events in trigger soft mode belong to another owner: $(head -n 3 "$csf_out/set_event.soft" | tr '\n' ' '), leave existing tracing untouched"
+            exit 5
+        fi
+        cp "$csf_out/set_event.saved" "$csf_out/set_event.restore" || { echo "cannot save the enabled trace events under $csf_out"; exit 1; }
+        csf_ev_cleared=1
+        # An O_TRUNC open of set_event disables every top-level event
+        # (ftrace_event_set_open -> ftrace_clear_events).
+        if ! (: >"$csf_tf/set_event") 2>"$csf_out/set_event.err"; then
+            echo "clearing $csf_tf/set_event failed: $(tr '\n' ' ' <"$csf_out/set_event.err")"
+            exit 1
+        fi
+        awk 'NF' "$csf_tf/set_event" >"$csf_out/set_event.left" 2>/dev/null
+        csf_left=$(wc -l <"$csf_out/set_event.left" | tr -d ' ')
+        echo "suspended $(wc -l <"$csf_out/set_event.saved" | tr -d ' ') enabled trace events for the capture ($(head -n 3 "$csf_out/set_event.saved" | tr '\n' ' ')...), ${csf_left:-?} still enabled"
+        if [ "${csf_left:-0}" -gt 0 ]; then
+            echo "trace events still enabled after clearing set_event: $(head -n 3 "$csf_out/set_event.left" | tr '\n' ' ')"
+            exit 1
+        fi
+    else
+        echo "no trace event enabled, current_tracer=$csf_tr"
+    fi
+    csf_sink_on=1
+    coresight_write "$csf_sk/enable_sink" 1 || { echo "$csf_sink enable_sink did not read back 1"; exit 1; }
+    csf_linked=1
+    if ! echo "$csf_stm" >"$csf_link" 2>"$csf_out/link.err"; then
+        echo "linking the ftrace STM source to $csf_stm failed: $(tr '\n' ' ' <"$csf_out/link.err")"
+        exit 1
+    fi
+    echo "$csf_link reads: $(cat "$csf_link" 2>/dev/null)"
+    # Open every STM port so the ftrace channel is not masked.
+    echo 0xffffffff >"$csf_sd/port_enable" 2>/dev/null || true
+    csf_src_on=1
+    coresight_write "$csf_sd/enable_source" 1 || { echo "$csf_stm enable_source did not read back 1"; exit 1; }
+    csf_id=$(coresight_source_traceid "$csf_sd") || csf_id=""
+    printf '%s\n' "$csf_id" >"$csf_out/stm-id.txt"
+    echo "$csf_stm trace ID: ${csf_id:-not exported}"
+    echo 1 >"$csf_tf/tracing_on" 2>/dev/null
+    csf_workers=${8:-1}
+    csf_per=$(((csf_markers + csf_workers - 1) / csf_workers))
+    csf_pids=""
+    csf_w=0
+    while [ "$csf_w" -lt "$csf_workers" ]; do
+        csf_w=$((csf_w + 1))
+        (
+            csf_tag=$(printf 'W%02d' "$csf_w")
+            csf_n=0
+            while [ "$csf_n" -lt "$csf_per" ]; do
+                csf_n=$((csf_n + 1))
+                if ! echo "STM_TEST_${csf_tag}_$csf_n" >"$csf_tf/trace_marker" 2>"$csf_out/marker-$csf_w.err"; then
+                    echo "writer $csf_w: trace_marker write $csf_n failed: $(tr '\n' ' ' <"$csf_out/marker-$csf_w.err")" >"$csf_out/writer-$csf_w.fail"
+                    exit 1
+                fi
+            done
+            echo "$csf_n" >"$csf_out/writer-$csf_w.done"
+        ) &
+        csf_pids="$csf_pids $!"
+    done
+    csf_wfail=0
+    for csf_p in $csf_pids; do
+        wait "$csf_p" || csf_wfail=1
+    done
+    if [ "$csf_wfail" -ne 0 ]; then
+        cat "$csf_out"/writer-*.fail 2>/dev/null
+        exit 1
+    fi
+    echo "$csf_workers writer(s) wrote $((csf_per * csf_workers)) trace_marker lines (STM_TEST_W<ww>_<n>, $csf_per per writer)"
+    sleep "$csf_settle"
+    echo 0 >"$csf_tf/tracing_on" 2>/dev/null
+    # Linking the ftrace source makes coresight-stm take its own reference on
+    # the source (stm_generic_link -> coresight_enable_sysfs), so enable_source
+    # keeps reading 1 until the link is dropped (stm_generic_unlink).
+    # stm_source_link_store() drops the current link first and then returns
+    # -EINVAL because "none" names no STM device (drivers/hwtracing/stm/core.c),
+    # so the write error is expected; the readback decides.
+    echo none >"$csf_link" 2>"$csf_out/unlink.err" || true
+    csf_after=$(cat "$csf_link" 2>/dev/null || true)
+    if [ "$csf_after" != "<none>" ] && [ "$csf_after" != "none" ]; then
+        echo "unlinking the ftrace STM source failed: link still reads '$csf_after' ($(tr '\n' ' ' <"$csf_out/unlink.err"))"
+        exit 1
+    fi
+    echo "$csf_link reads after unlink: $(cat "$csf_link" 2>/dev/null)"
+    coresight_write "$csf_sd/enable_source" 0 || { echo "$csf_stm enable_source did not read back 0 after unlink (reads $(cat "$csf_sd/enable_source" 2>/dev/null))"; exit 1; }
+    csf_src_on=0
+    echo "$csf_sink registers before the read:$(coresight_tmc_reg_line "$csf_sk" "sts rrp rwp dba ffsr ffcr mode ctl")"
+    run_with_managed_timeout 30 "$csf_out" stm-sink-read cat "$csf_devs/$csf_sink" >"$csf_out/trace.bin" 2>"$csf_out/read.err"
+    csf_rc=$?
+    if [ "$csf_rc" -ne 0 ]; then
+        echo "reading $csf_devs/$csf_sink failed (rc=$csf_rc): $(tr '\n' ' ' <"$csf_out/read.err")"
+        exit 1
+    fi
+    echo "Read $(wc -c <"$csf_out/trace.bin" | tr -d ' ') bytes from $csf_sink"
+)
+
+# coresight_stm_capture_reason <capture-log>
+# Print the reason of a coresight_stm_ftrace_capture SKIP or FAIL: the last
+# line of restore.fail next to <capture-log> when the exit trap could not
+# restore a control, else the last line of the log that is not a "[restore]"
+# note. The trap also writes its notes to files because BusyBox ash runs a
+# subshell's EXIT trap after the caller's redirection is undone.
+coresight_stm_capture_reason() {
+    if [ -s "${1%/*}/restore.fail" ]; then
+        tail -n 1 "${1%/*}/restore.fail"
+        return 0
+    fi
+    awk '!/^\[restore\]/ && NF { last = $0 } END { print last }' "$1" 2>/dev/null
+}
+
+# coresight_stm_marker_hits <trace-file> <trace-id> <workers>
+# Count the coresight_stm_ftrace_capture markers in the de-formatted stream of
+# one trace ID (coresight_frame_stream). The STM class sends the ftrace record
+# in 4 or 8 byte chunks from its start (stm_data_write), each as one STP data
+# packet of nibbles, so the marker text is no plain byte string in the trace.
+# The stream is scanned nibble by nibble, with the nibbles of each trace byte
+# taken low first (a) and high first (b), for the 4-byte words "STM_" and
+# "_W<ww>" of the marker in four encodings: e1 reversed bytes with each byte's
+# high nibble first (a little-endian word sent most significant nibble first),
+# e2 reversed bytes low nibble first, e3 memory order high nibble first, e4
+# memory order low nibble first. A 32-bit pattern matches random data about
+# once per 4*10^9 positions. Prints "total <n> <stream>-<encoding>" and
+# "writer <w> <n>" for writers 1..<workers>, all for the encoding that found
+# the most "STM_" words.
+coresight_stm_marker_hits() {
+    csmh_grams="STM_"
+    csmh_w=0
+    while [ "$csmh_w" -lt "$3" ]; do
+        csmh_w=$((csmh_w + 1))
+        csmh_grams="$csmh_grams $(printf '_W%02d' "$csmh_w")"
+    done
+    coresight_frame_stream "$1" "$2" | awk -v grams="$csmh_grams" '
+        function hit(s, w,    n, i, lst, ek) {
+            n = split(pat[w], lst, " ")
+            for (i = 1; i <= n; i++) {
+                split(lst[i], ek, ":")
+                cnt[s "-e" ek[1], ek[2]]++
+            }
+        }
+        BEGIN {
+            for (i = 32; i < 127; i++) ord[sprintf("%c", i)] = i
+            hx = "0123456789ABCDEF"
+            ng = split(grams, g, " ")
+            for (k = 1; k <= ng; k++) {
+                for (e = 1; e <= 4; e++) {
+                    p = ""
+                    for (j = 1; j <= 4; j++) {
+                        c = (e <= 2) ? substr(g[k], 5 - j, 1) : substr(g[k], j, 1)
+                        v = ord[c]
+                        hi = substr(hx, int(v / 16) + 1, 1)
+                        lo = substr(hx, v % 16 + 1, 1)
+                        q = (e % 2) ? hi lo : lo hi
+                        p = p q
+                    }
+                    pat[p] = pat[p] " " e ":" k
+                }
+            }
+            wa = ""
+            wb = ""
+        }
+        {
+            v = $1 + 0
+            lo = substr(hx, v % 16 + 1, 1)
+            hi = substr(hx, int(v / 16) + 1, 1)
+            wa = wa lo
+            if (length(wa) > 8) wa = substr(wa, 2)
+            if (wa in pat) hit("a", wa)
+            wa = wa hi
+            if (length(wa) > 8) wa = substr(wa, 2)
+            if (wa in pat) hit("a", wa)
+            wb = wb hi
+            if (length(wb) > 8) wb = substr(wb, 2)
+            if (wb in pat) hit("b", wb)
+            wb = wb lo
+            if (length(wb) > 8) wb = substr(wb, 2)
+            if (wb in pat) hit("b", wb)
+        }
+        END {
+            best = "a-e1"
+            bn = -1
+            for (s = 1; s <= 2; s++) {
+                for (e = 1; e <= 4; e++) {
+                    key = (s == 1 ? "a" : "b") "-e" e
+                    if (cnt[key, 1] + 0 > bn) {
+                        bn = cnt[key, 1] + 0
+                        best = key
+                    }
+                }
+            }
+            printf "total %d %s\n", bn, best
+            for (k = 2; k <= ng; k++) printf "writer %d %d\n", k - 1, cnt[best, k] + 0
+        }'
+}
+
+# coresight_stm_marker_gaps <trace-file> <trace-id> <stream-encoding> <typical-bytes> "<w>:<written> ..."
+# Evidence for a marker shortfall, for the encoding coresight_stm_marker_hits
+# chose (a-e1 and so on). Each "_W<ww>" word is followed in the ftrace record
+# by "_<n>", which sits in the same 8-byte STM data packet (bytes 4 to 7 of
+# the chunk), so the marker number is read from the 8 nibbles beside the
+# match. Prints "missing <w> <count>: <numbers>" per writer (writers with
+# more than 999 markers are not listed, a 3-digit number fills the chunk),
+# "unnumbered <count>" for writer words without a readable number (4-byte
+# STM writes put the number in another packet), up to five "gap" lines where
+# two numbered markers are more than 1.5 times <typical-bytes> apart in the
+# stream, and a hex excerpt of the stream before the first gap. A missing
+# number with no gap means the bytes never reached the sink; a gap means the
+# bytes are there but do not decode as a marker.
+coresight_stm_marker_gaps() {
+    csmg_tr=$1
+    csmg_id=$2
+    csmg_enc=$3
+    csmg_typ=$4
+    csmg_wr=$5
+    coresight_frame_stream "$csmg_tr" "$csmg_id" | awk -v wr="$csmg_wr" -v enc="$csmg_enc" -v typ="$csmg_typ" '
+        function bv(str, i) {
+            if (e % 2) return nv[substr(str, i, 1)] * 16 + nv[substr(str, i + 1, 1)]
+            return nv[substr(str, i + 1, 1)] * 16 + nv[substr(str, i, 1)]
+        }
+        function num(b4, b5, b6, b7,    t) {
+            if (b4 != 95) return -1
+            t = ""
+            if (b5 >= 48 && b5 <= 57) t = t sprintf("%c", b5); else return -1
+            if (b6 >= 48 && b6 <= 57) t = t sprintf("%c", b6); else return t + 0
+            if (b7 >= 48 && b7 <= 57) t = t sprintf("%c", b7)
+            return t + 0
+        }
+        function mark(k, str,    n) {
+            if (e <= 2) n = num(bv(str, 7), bv(str, 5), bv(str, 3), bv(str, 1))
+            else n = num(bv(str, 1), bv(str, 3), bv(str, 5), bv(str, 7))
+            if (n < 1) {
+                un++
+                return
+            }
+            seen[k, n] = 1
+            nk[k]++
+            if (lastpos > 0 && 2 * (mpos[k] - lastpos) > 3 * typ) {
+                ngap++
+                if (ngap <= 5) printf "gap %d: stream bytes %d to %d (%d bytes, about %d per marker) between markers W%02d_%d and W%02d_%d\n", ngap, lastpos, mpos[k], mpos[k] - lastpos, typ, lastk, lastn, k, n
+                if (ngap == 1) {
+                    from = mpos[k] - 47
+                    if (from <= lastpos) from = lastpos + 1
+                    if (from < 1) from = 1
+                    line = ""
+                    for (j = from; j <= mpos[k]; j++) line = line sprintf(" %02x", rb[j % 64])
+                    printf "gap 1 stream bytes %d to %d:%s\n", from, mpos[k], line
+                }
+            }
+            lastpos = mpos[k]
+            lastk = k
+            lastn = n
+        }
+        function feed(c,    k) {
+            win = win c
+            if (length(win) > 16) win = substr(win, 2)
+            for (k in left) {
+                left[k]--
+                if (left[k] == 0) {
+                    delete left[k]
+                    mark(k, substr(win, 9))
+                }
+            }
+            if (substr(win, length(win) - 7) in pat) {
+                k = pat[substr(win, length(win) - 7)]
+                mpos[k] = NR
+                if (e <= 2) {
+                    if (length(win) == 16) mark(k, win)
+                    else un++
+                } else {
+                    left[k] = 8
+                }
+            }
+        }
+        BEGIN {
+            for (i = 32; i < 127; i++) ord[sprintf("%c", i)] = i
+            hx = "0123456789ABCDEF"
+            for (i = 0; i < 16; i++) nv[substr(hx, i + 1, 1)] = i
+            pk = substr(enc, 1, 1)
+            e = substr(enc, 4) + 0
+            nw = split(wr, ws, " ")
+            for (k = 1; k <= nw; k++) {
+                split(ws[k], kv, ":")
+                gk = sprintf("_W%02d", kv[1])
+                p = ""
+                for (j = 1; j <= 4; j++) {
+                    c = (e <= 2) ? substr(gk, 5 - j, 1) : substr(gk, j, 1)
+                    v = ord[c]
+                    hi = substr(hx, int(v / 16) + 1, 1)
+                    lo = substr(hx, v % 16 + 1, 1)
+                    q = (e % 2) ? hi lo : lo hi
+                    p = p q
+                }
+                pat[p] = kv[1] + 0
+            }
+            win = ""
+            lastpos = 0
+            ngap = 0
+            un = 0
+        }
+        {
+            v = $1 + 0
+            rb[NR % 64] = v
+            lo = substr(hx, v % 16 + 1, 1)
+            hi = substr(hx, int(v / 16) + 1, 1)
+            if (pk == "a") {
+                feed(lo)
+                feed(hi)
+            } else {
+                feed(hi)
+                feed(lo)
+            }
+        }
+        END {
+            for (i = 1; i <= nw; i++) {
+                split(ws[i], kv, ":")
+                w = kv[1] + 0
+                want = kv[2] + 0
+                if (want > 999) {
+                    printf "missing %d not listed: %d markers written, numbers above 999 do not fit one packet\n", w, want
+                    continue
+                }
+                if (nk[w] + 0 == 0 && un > 0) {
+                    printf "missing %d not listed: no writer word carries a readable number\n", w
+                    continue
+                }
+                m = 0
+                lst = ""
+                for (n = 1; n <= want; n++) {
+                    if ((w, n) in seen) continue
+                    m++
+                    if (m <= 30) lst = lst " " n
+                }
+                printf "missing %d %d:%s%s\n", w, m, lst, (m > 30 ? " ..." : "")
+            }
+            printf "unnumbered %d\n", un
+            printf "gaps %d\n", ngap
+        }'
+}
+
+# coresight_stm_fit_markers <markers> <sink-capacity|""> [<workers>]
+# Print the marker count for one sink: <markers>, lowered to one marker per
+# 80 bytes of the sink capacity (a marker takes 48 to 57 bytes of trace) so a
+# small sink such as an 8 KiB ETF does not wrap and every marker can be
+# required, but never below <workers>. Unknown capacity keeps <markers>.
+coresight_stm_fit_markers() {
+    csfm_n=$1
+    csfm_w=${3:-1}
+    case "${2:-}" in
+        ""|*[!0-9]*) printf '%s\n' "$csfm_n"; return 0 ;;
+    esac
+    csfm_fit=$(($2 / 80))
+    [ "$csfm_fit" -ge "$csfm_w" ] || csfm_fit=$csfm_w
+    [ "$csfm_fit" -lt "$csfm_n" ] || csfm_fit=$csfm_n
+    printf '%s\n' "$csfm_fit"
+}
+
+# coresight_stm_marker_verdict <trace-file> <stm-id|""> <min-bytes> [<sink-dir>]
+# Judge a coresight_stm_ftrace_capture result, using the writer-<w>.done
+# files next to <trace-file>. The capture must hold at least <min-bytes>
+# bytes, lowered to half of the sink capacity (coresight_sink_capacity of
+# <sink-dir>) when that is smaller, CoreSight frames carrying the STM trace
+# ID, and the markers of every writer in that ID's stream
+# (coresight_stm_marker_hits). A read below the sink capacity did not wrap, so
+# every written marker must be found; when the sink wrapped, or its capacity
+# is unknown, older markers may be overwritten and each writer needs at least
+# one. Without a known STM ID the trace ID holding the most markers is judged
+# and the summary says so. A shortfall in a sink that did not wrap appends
+# the missing marker numbers and stream gaps (coresight_stm_marker_gaps) to
+# <trace-file>.markers and names them in the summary. Writes <trace-file>.ids and <trace-file>.markers
+# and prints a one-line summary. Return 0 good, 1 short, 2 no STM data, 3
+# markers missing.
+coresight_stm_marker_verdict() {
+    csv_size=$(wc -c <"$1" | tr -d ' ')
+    csv_dir=$(dirname "$1")
+    csv_min=$3
+    csv_cap=""
+    csv_note=""
+    if [ -n "${4:-}" ] && csv_cap=$(coresight_sink_capacity "$4" 2>/dev/null) && [ "$((csv_cap / 2))" -ge 1 ]; then
+        if [ "$((csv_cap / 2))" -lt "$csv_min" ]; then
+            csv_min=$((csv_cap / 2))
+        fi
+        csv_note=" [sink capacity ${csv_cap} bytes, effective minimum ${csv_min}]"
+    else
+        csv_cap=""
+    fi
+    coresight_frame_id_bytes "$1" >"$1.ids"
+    csv_ids=$(tr '\n' ';' <"$1.ids")
+    if [ "$csv_size" -lt "$csv_min" ]; then
+        printf '%s bytes read, below the %s byte minimum%s (trace IDs and bytes: %s)\n' "$csv_size" "$csv_min" "$csv_note" "${csv_ids:-none}"
+        return 1
+    fi
+    csv_workers=0
+    while [ -r "$csv_dir/writer-$((csv_workers + 1)).done" ]; do
+        csv_workers=$((csv_workers + 1))
+    done
+    if [ "$csv_workers" -eq 0 ]; then
+        printf '%s bytes but no writer-<w>.done record in %s, nothing to compare\n' "$csv_size" "$csv_dir"
+        return 3
+    fi
+    csv_id=$2
+    csv_idnote=""
+    if [ -z "$csv_id" ]; then
+        if [ ! -s "$1.ids" ]; then
+            printf '%s bytes but no trace ID frames at all (STM trace ID not exported)\n' "$csv_size"
+            return 2
+        fi
+        csv_best=-1
+        while read -r csv_cand _; do
+            [ -n "$csv_cand" ] || continue
+            coresight_stm_marker_hits "$1" "$csv_cand" "$csv_workers" >"$1.markers.$csv_cand"
+            csv_t=$(awk '$1 == "total" { print $2 }' "$1.markers.$csv_cand")
+            if [ "${csv_t:-0}" -gt "$csv_best" ]; then
+                csv_best=${csv_t:-0}
+                csv_id=$csv_cand
+            fi
+        done <"$1.ids"
+        mv "$1.markers.$csv_id" "$1.markers"
+        rm -f "$1".markers.*
+        csv_idnote=" (STM trace ID not exported, judged trace ID $csv_id, the one with the most markers)"
+    else
+        csv_idb=$(coresight_id_bytes "$1.ids" "$csv_id")
+        if [ "$csv_idb" -le 0 ]; then
+            printf '%s bytes but none for STM trace ID %s (trace IDs and bytes: %s)\n' "$csv_size" "$csv_id" "${csv_ids:-none}"
+            return 2
+        fi
+        coresight_stm_marker_hits "$1" "$csv_id" "$csv_workers" >"$1.markers"
+    fi
+    csv_total=$(awk '$1 == "total" { print $2 }' "$1.markers")
+    csv_enc=$(awk '$1 == "total" { print $3 }' "$1.markers")
+    csv_wrapped=1
+    if [ -n "$csv_cap" ] && [ "$csv_size" -lt "$csv_cap" ]; then
+        csv_wrapped=0
+    fi
+    csv_written=0
+    csv_per=""
+    csv_specs=""
+    csv_bad=""
+    csv_w=0
+    while [ "$csv_w" -lt "$csv_workers" ]; do
+        csv_w=$((csv_w + 1))
+        csv_want=0
+        read -r csv_want <"$csv_dir/writer-$csv_w.done" || csv_want=0
+        csv_written=$((csv_written + csv_want))
+        csv_got=$(awk -v w="$csv_w" '$1 == "writer" && $2 == w { print $3 }' "$1.markers")
+        csv_got=${csv_got:-0}
+        csv_per="$csv_per $csv_w:$csv_got/$csv_want"
+        csv_specs="$csv_specs $csv_w:$csv_want"
+        if [ "$csv_wrapped" -eq 0 ]; then
+            [ "$csv_got" -ge "$csv_want" ] || csv_bad="$csv_bad $csv_w:$csv_got/$csv_want"
+        else
+            [ "$csv_got" -ge 1 ] || csv_bad="$csv_bad $csv_w:$csv_got/$csv_want"
+        fi
+    done
+    if [ "$csv_wrapped" -eq 0 ]; then
+        csv_rule="sink not wrapped ($csv_size < capacity), every marker required"
+    elif [ -n "$csv_cap" ]; then
+        csv_rule="sink wrapped ($csv_size bytes = capacity), older markers may be overwritten, at least one per writer required"
+    else
+        csv_rule="sink capacity unknown, at least one marker per writer required"
+    fi
+    csv_rc=0
+    csv_missing=""
+    if [ -n "$csv_bad" ] || [ "${csv_total:-0}" -le 0 ]; then
+        csv_rc=3
+        csv_missing="; trace_marker lines missing from the STM stream (\"STM_\" words found: ${csv_total:-0}, short writers found/written:${csv_bad:- none})"
+        if [ "$csv_wrapped" -eq 0 ] && [ "${csv_total:-0}" -gt 0 ]; then
+            coresight_stm_marker_gaps "$1" "$csv_id" "$csv_enc" "$(($(coresight_id_bytes "$1.ids" "$csv_id") / csv_total))" "$csv_specs" >>"$1.markers"
+            csv_missing="$csv_missing; $(awk '
+                $1 == "missing" && $3 == "not" { printf "%swriter %s numbers not listed", sep, $2; sep = ", " }
+                $1 == "missing" && $3 != "not" && $3 != "0:" {
+                    t = $0
+                    sub(/^missing [0-9]+ [0-9]+:/, "", t)
+                    printf "%swriter %s lost %s numbers:%s", sep, $2, substr($3, 1, length($3) - 1), substr(t, 1, 80)
+                    sep = ", "
+                }
+                $1 == "unnumbered" { u = $2 }
+                $1 == "gaps" { g = $2 }
+                END { printf "%s%d stream gaps, %d writer words without a number", sep, g, u }' "$1.markers")"
+        fi
+    fi
+    printf '%s bytes, %s bytes for STM trace ID %s%s%s; markers found %s of %s written (encoding %s), per writer found/written:%s; %s%s (trace IDs and bytes: %s)\n' \
+        "$csv_size" "$(coresight_id_bytes "$1.ids" "$csv_id")" "$csv_id" "$csv_idnote" "$csv_note" "${csv_total:-0}" "$csv_written" "$csv_enc" "$csv_per" "$csv_rule" "$csv_missing" "$csv_ids"
+    return "$csv_rc"
+}
+
+# coresight_stm_loss_evidence <trace-file> <sink-dir> <label> [max-bytes]
+# Log the bytes behind an STM marker shortfall, so the console alone tells
+# lost records from a replaced region: the TMC management registers of
+# <sink-dir> now, the count and offsets (first 32) of all-zero 64-byte lines
+# in <trace-file>, and a hexdump of the capture bounded to <max-bytes>
+# (default 65536).
+coresight_stm_loss_evidence() {
+    csle_max=${4:-65536}
+    log_info "[$3] ${2##*/} registers after the read:$(coresight_tmc_reg_line "$2" "sts rrp rwp dba ffsr ffcr mode ctl")"
+    csle_zero=$(od -An -v -tx1 "$1" 2>/dev/null | awk '
+        { for (i = 1; i <= NF; i++) { if ($i != "00") nz[int(n / 64)] = 1; n++ } }
+        END {
+            full = int(n / 64)
+            for (b = 0; b < full; b++) if (!(b in nz)) { z++; if (z <= 32) list = list sprintf(" 0x%x", b * 64) }
+            printf "%d of %d full 64-byte lines are all zero%s%s", z, full, (z ? ", offsets:" list : ""), (z > 32 ? " ..." : "")
+        }')
+    log_info "[$3] ${csle_zero:-zero-line count unavailable (od failed)}"
+    coresight_log_hex "$3 hex" "$1" "$csle_max" "$((csle_max / 16 + 1))"
+}
+
+# coresight_stm_absent_reason
+# For a CoreSight bus with no usable STM source, print why and return 0 when
+# the live device tree has no enabled arm,coresight-stm node (the board has
+# no STM to test), 1 when it has one that the kernel did not register as an
+# STM source with an STM class device (a defect), 2 when no device tree can be
+# inspected.
+coresight_stm_absent_reason() {
+    if [ ! -d /proc/device-tree ] && [ ! -d /sys/firmware/devicetree/base ]; then
+        printf 'No CoreSight STM source with an STM class device and no device tree to inspect\n'
+        return 2
+    fi
+    csar_nodes=$(dt_list_compatible_nodes 'arm,coresight-stm' fixed 2>/dev/null | awk 'NF')
+    if [ -z "$csar_nodes" ]; then
+        printf 'No CoreSight STM source registered and the live device tree has no enabled arm,coresight-stm node, this board has no STM\n'
+        return 0
+    fi
+    printf 'The live device tree has an enabled arm,coresight-stm node (%s) but no CoreSight STM source with an STM class device (/dev/stm*) registered, CONFIG_CORESIGHT_STM=%s CONFIG_STM=%s\n' \
+        "$(printf '%s\n' "$csar_nodes" | tr '\n' ' ' | sed 's/ $//')" \
+        "$(kernel_config_state CONFIG_CORESIGHT_STM 2>/dev/null || printf 'unknown')" \
+        "$(kernel_config_state CONFIG_STM 2>/dev/null || printf 'unknown')"
+    return 1
+}
+
+# coresight_stm_reachable_sinks <sysfs-root> <dev-root> <stm>
+# Print the name of every sink with a character device (TMC-ETF, TMC-ETR,
+# ETB) that <stm> reaches along its output connections: sinks without
+# buf_modes_available (ETF, ETB) first, then ETRs. Return 1 when none.
+coresight_stm_reachable_sinks() {
+    csr_found=1
+    for csr_kind in buffer etr; do
+        for csr_s in "$1"/*; do
+            [ -r "$csr_s/enable_sink" ] || continue
+            if [ -e "$csr_s/buf_modes_available" ]; then
+                [ "$csr_kind" = etr ] || continue
+            else
+                [ "$csr_kind" = buffer ] || continue
+            fi
+            [ -c "$2/${csr_s##*/}" ] || continue
+            # coresight_find_sink compares resolved paths and the bus entries
+            # are symlinks, so resolve the wanted sink the way
+            # coresight_find_pair does.
+            csr_real=$(CDPATH='' cd "$csr_s" && pwd -P) || continue
+            coresight_find_sink "$1/$3" "$2" "" "$csr_real" >/dev/null 2>&1 || continue
+            printf '%s\n' "${csr_s##*/}"
+            csr_found=0
+        done
+    done
+    return "$csr_found"
+}
+
+# coresight_stm_select_sinks <sysfs-root> <dev-root> <stm> <only-sink|""> <out-file>
+# Write the sinks <stm> reaches (coresight_stm_reachable_sinks), or only
+# <only-sink> when given, one per line to <out-file>. Return 0 selected, 1
+# when <stm> reaches no sink, 2 when <only-sink> is not a reachable sink
+# (<out-file> then lists the reachable ones).
+coresight_stm_select_sinks() {
+    coresight_stm_reachable_sinks "$1" "$2" "$3" >"$5" || return 1
+    [ -n "$4" ] || return 0
+    grep -x -- "$4" "$5" >"$5.sel" || { rm -f "$5.sel"; return 2; }
+    mv "$5.sel" "$5"
 }
