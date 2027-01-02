@@ -1,0 +1,32 @@
+metadata:
+  name: KVM_Guest_VNC_Console_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base and overlay builds. Sustained VNC use of a KVM guest console: repeated connect, handshake, full update and disconnect sessions against one guest (ITERATIONS per cycle, optional DURATION), with the guest started and stopped RESTARTS times; every session must return the same framebuffer size, the guest output must be drawn each cycle, QEMU file descriptors must not grow beyond FD_SLACK, every stop must be clean and no QEMU may be left behind."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Virtualization/KVM
+  requirements:
+    - PR78571
+
+params:
+  ITERATIONS: "30"  # client sessions per guest cycle
+  RESTARTS: "2"  # guest start and stop cycles
+  DURATION: "0"  # keep iterating until this many seconds have passed (0 = ITERATIONS only); must be below BUDGET
+  FD_SLACK: "4"  # allowed QEMU file descriptor growth over the sessions of a cycle
+  BUDGET: "900"  # run time budget in seconds (monotonic), kept under the 1200 s test-shell timeout
+  UPDATE_TIMEOUT: "30"  # seconds to wait for the framebuffer to show the guest output
+  GUEST_KERNEL: ""  # boot this guest kernel instead of the built-in console guest
+  GUEST_ROOTFS: ""  # guest initrd (cpio) or raw disk image for GUEST_KERNEL
+  GUEST_CMDLINE: ""  # guest kernel command line for GUEST_KERNEL (the marker is appended)
+  GUEST_BOOT_TIMEOUT: "90"  # seconds to wait for the guest console marker on serial
+  SHUTDOWN_TIMEOUT: "8"  # GUEST_KERNEL guests: seconds after system_powerdown (virt GPIO power key) before QMP quit
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Virtualization/KVM/KVM_Guest_VNC_Console_Stability
+    - ./run.sh ${ITERATIONS:+--iterations "${ITERATIONS}"} ${RESTARTS:+--restarts "${RESTARTS}"} ${DURATION:+--duration "${DURATION}"} ${FD_SLACK:+--fd-slack "${FD_SLACK}"} ${BUDGET:+--budget "${BUDGET}"} ${UPDATE_TIMEOUT:+--update-timeout "${UPDATE_TIMEOUT}"} ${GUEST_KERNEL:+--kernel "${GUEST_KERNEL}"} ${GUEST_ROOTFS:+--rootfs "${GUEST_ROOTFS}"} ${GUEST_CMDLINE:+--cmdline "${GUEST_CMDLINE}"} ${GUEST_BOOT_TIMEOUT:+--boot-timeout "${GUEST_BOOT_TIMEOUT}"} ${SHUTDOWN_TIMEOUT:+--shutdown-timeout "${SHUTDOWN_TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KVM_Guest_VNC_Console_Stability.res || true

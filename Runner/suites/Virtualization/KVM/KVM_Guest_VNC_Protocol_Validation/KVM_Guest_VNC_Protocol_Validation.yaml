@@ -1,0 +1,27 @@
+metadata:
+  name: KVM_Guest_VNC_Protocol_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base and overlay builds. Error and boundary paths of the QEMU VNC server of a KVM guest: RFB 3.3, 3.7 and 3.8 handshakes, client versions the server does not implement and malformed ones, an unknown client message type and an unknown QEMU extension sub-message, unknown encodings, out-of-range and partial update rectangles and abrupt client disconnects, each followed by a check that a fresh client is still served."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Virtualization/KVM
+  requirements:
+    - PR78571
+
+params:
+  ABORT_CLIENTS: ""  # clients that disconnect right after an update request (a chosen test count, not target-dependent)
+  GUEST_KERNEL: ""  # boot this guest kernel instead of the built-in console guest
+  GUEST_ROOTFS: ""  # guest initrd (cpio) or raw disk image for GUEST_KERNEL
+  GUEST_CMDLINE: ""  # guest kernel command line for GUEST_KERNEL (the marker is appended)
+  GUEST_BOOT_TIMEOUT: "90"  # seconds to wait for the guest console marker on serial
+  SHUTDOWN_TIMEOUT: "8"  # GUEST_KERNEL guests: seconds after system_powerdown (virt GPIO power key) before QMP quit
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Virtualization/KVM/KVM_Guest_VNC_Protocol_Validation
+    - ./run.sh ${ABORT_CLIENTS:+--abort-clients "${ABORT_CLIENTS}"} ${GUEST_KERNEL:+--kernel "${GUEST_KERNEL}"} ${GUEST_ROOTFS:+--rootfs "${GUEST_ROOTFS}"} ${GUEST_CMDLINE:+--cmdline "${GUEST_CMDLINE}"} ${GUEST_BOOT_TIMEOUT:+--boot-timeout "${GUEST_BOOT_TIMEOUT}"} ${SHUTDOWN_TIMEOUT:+--shutdown-timeout "${SHUTDOWN_TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KVM_Guest_VNC_Protocol_Validation.res || true
