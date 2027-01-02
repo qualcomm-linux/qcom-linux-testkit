@@ -1,0 +1,26 @@
+metadata:
+  name: CoreSight-Dual-ETR-Sink-Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of each TMC-ETR on a two-ETR system, one at a time: enable_sink toggling with readback, buffer_size write and readback, and a single CPU ETM/ETE source captured into that ETR with BUFFER_SIZE configured, the oldest and newest DECODE_BYTES of the read decoded for its trace ID and an alignment synchronization packet; a TIME_BUDGET guard publishes the verdict and the CoreSight kernel log is checked"
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/DEBUG
+  requirements:
+    - FR60359
+  build_requirement: debug
+
+params:
+  ITERATIONS: "20"
+  BUFFER_SIZE: "0x1000000"
+  DECODE_BYTES: "0x100000"
+  TIME_BUDGET: "840"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/CoreSight-Dual-ETR-Sink-Validation
+    - ./run.sh --iterations "${ITERATIONS}" --buffer-size "${BUFFER_SIZE}" --decode-bytes "${DECODE_BYTES}" --time-budget "${TIME_BUDGET}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CoreSight-Dual-ETR-Sink-Validation.res || true
