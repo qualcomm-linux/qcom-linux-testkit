@@ -1,0 +1,32 @@
+metadata:
+  name: KVM_QEMU_Guest_Watchdog_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base build validation of several simultaneous QEMU/KVM guests, each with its own emulated i6300esb watchdog action"
+  maintainer:
+    - smuppand@qualcomm.com
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: Virtualization/KVM
+  requirements:
+    - FR99786
+
+params:
+  ACTIONS: "pause reset poweroff shutdown"
+  GUESTS: "2"
+  WDT_TIMEOUT: "5"
+  MARGIN: "30"
+  BOOT_TIMEOUT: "180"
+  GUEST_KERNEL: ""
+  GUEST_INITRD: ""
+  GUEST_MEM: "256"
+  QEMU_BIN: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Virtualization/KVM/KVM_QEMU_Guest_Watchdog_Concurrency
+    - ./run.sh --guests "${GUESTS}" --actions "${ACTIONS}" --wdt-timeout "${WDT_TIMEOUT}" --margin "${MARGIN}" --boot-timeout "${BOOT_TIMEOUT}" --kernel "${GUEST_KERNEL}" --initrd "${GUEST_INITRD}" --memory "${GUEST_MEM}" --qemu "${QEMU_BIN}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KVM_QEMU_Guest_Watchdog_Concurrency.res

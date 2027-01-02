@@ -1,0 +1,31 @@
+metadata:
+  name: KVM_QEMU_Guest_Watchdog_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base build validation of QEMU/KVM guest watchdog actions (pause, reset, shutdown, poweroff) with an emulated i6300esb that the guest arms and stops feeding"
+  maintainer:
+    - smuppand@qualcomm.com
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Virtualization/KVM
+  requirements:
+    - FR99786
+
+params:
+  ACTIONS: "pause reset shutdown poweroff"
+  WDT_TIMEOUT: "5"
+  MARGIN: "30"
+  BOOT_TIMEOUT: "180"
+  GUEST_KERNEL: ""
+  GUEST_INITRD: ""
+  GUEST_MEM: "256"
+  QEMU_BIN: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Virtualization/KVM/KVM_QEMU_Guest_Watchdog_Validation
+    - ./run.sh --actions "${ACTIONS}" --wdt-timeout "${WDT_TIMEOUT}" --margin "${MARGIN}" --boot-timeout "${BOOT_TIMEOUT}" --kernel "${GUEST_KERNEL}" --initrd "${GUEST_INITRD}" --memory "${GUEST_MEM}" --qemu "${QEMU_BIN}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KVM_QEMU_Guest_Watchdog_Validation.res
