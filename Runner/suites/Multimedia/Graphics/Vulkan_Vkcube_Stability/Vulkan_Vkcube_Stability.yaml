@@ -1,0 +1,32 @@
+metadata:
+  name: vulkan-vkcube-stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Stability of vkcube and vkcubepp on the hardware Vulkan device (Adreno or Turnip) under Weston: ITERATIONS launches per client, each must render all frames and leave no process or /dev/kgsl-3d0 holder behind, and no kernel fault may be logged. Base and overlay builds. Client from BINARY (pushed to the target), the staged hosted vkcube (APP_FALLBACK_DIR) or PATH."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Multimedia/Graphics
+  requirements:
+    - PR39632
+    - PR55095
+
+params:
+  VK_ITERATIONS: "5"
+  VK_FRAMES: "300"
+  VK_TIMEOUT: "120"
+  VK_BINARIES: "vkcube vkcubepp"
+  VK_PRESENT: "fifo"
+  VK_WAIT_SECS: "10"
+  # Optional vkcube pushed to the target (any path), used before APP_FALLBACK_DIR and PATH.
+  BINARY: null
+  # Directory the CI controller staged the hosted standalone vkcube in.
+  APP_FALLBACK_DIR: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/Vulkan_Vkcube_Stability
+    - ./run.sh ${VK_ITERATIONS:+--iterations "${VK_ITERATIONS}"} ${VK_FRAMES:+--frames "${VK_FRAMES}"} ${VK_TIMEOUT:+--timeout "${VK_TIMEOUT}"} ${VK_BINARIES:+--binaries "${VK_BINARIES}"} ${VK_PRESENT:+--present "${VK_PRESENT}"} ${VK_WAIT_SECS:+--wait-secs "${VK_WAIT_SECS}"} ${BINARY:+--binary "${BINARY}"} ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Vulkan_Vkcube_Stability.res || true
