@@ -1,0 +1,39 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+name: DSP_AudioPD Host Tests
+
+on:
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - "Runner/utils/functestlib.sh"
+      - "Runner/suites/Multimedia/DSP_AudioPD/run.sh"
+      - "tests/fastrpc_allocator_discovery.sh"
+      - "tests/dsp_audiopd_kernel_log_scope.sh"
+      - ".github/workflows/fastrpc-allocator-tests.yml"
+
+  push:
+    branches: [ "main" ]
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fastrpc-allocator:
+    name: DSP_AudioPD helpers against fake devicetree, sysfs and dmesg
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Run FastRPC allocator cases with dash
+        run: dash tests/fastrpc_allocator_discovery.sh
+
+      - name: Run kernel log scope cases with dash
+        run: dash tests/dsp_audiopd_kernel_log_scope.sh
