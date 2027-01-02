@@ -237,22 +237,31 @@ sched_capacity_symmetry_reason() {
         }'
 }
 
+# Fault headers sched_scan_kernel_faults collects from the kernel log.
+SCHED_FAULT_HEADER_RE='BUG:|WARNING:|Oops|Internal error:|Unable to handle kernel|Kernel panic|kernel BUG at|soft lockup|hard LOCKUP|rcu: INFO: .*stall|blocked for more than'
+# A fault block is attributed to the scheduler when its header or a stack
+# frame ("<symbol>+0x") names a kernel/sched/ source or one of these
+# placement, load balancing, PELT, uclamp and schedutil functions.
+SCHED_FAULT_ATTR_RE='kernel/sched/[a-z_]+\.[ch]|(^|[^[:alnum:]_])(sched_balance_[a-z_]+|load_balance|active_load_balance_cpu_stop|update_misfit_status|find_energy_efficient_cpu|select_task_rq_(fair|rt)|set_task_cpu|migrate_task_rq_fair|move_queued_task|__migrate_task|migration_cpu_stop|affine_move_task|update_load_avg|__update_load_avg_[a-z_]+|util_est_[a-z_]+|attach_entity_load_avg|detach_entity_load_avg|enqueue_task_fair|dequeue_task_fair|task_tick_fair|nohz_[a-z_]+|update_blocked_averages|sugov_[a-z_]+|cpufreq_driver_fast_switch|uclamp_[a-z_]+|__sched_setscheduler|sched_setattr|__do_sys_sched_setattr|compute_energy|em_cpu_energy|cpu_util|effective_cpu_util|build_perf_domains|partition_sched_domains[a-z_]*)\+'
+# Blocks with one of these frames are never attributed (sleep-in-atomic
+# splats name the caller, not the scheduler).
+SCHED_FAULT_EXCLUDE_RE='(^|[^[:alnum:]_])__might_(sleep|resched)\+'
+
 # sched_scan_kernel_faults <kernel-log> <output-file> [other-faults-file]
 # Save to <output-file> the BUG/WARNING/Oops/panic blocks
-# (kernel_log_filter_faults) whose header or stack names a kernel/sched/
-# source or a function of the CPU scheduler's placement, load balancing,
-# PELT, uclamp or schedutil paths. Symbols are matched as whole stack frames
-# ("<symbol>+0x"), so generic sleep frames such as schedule() or __schedule()
-# do not attribute another subsystem's fault. RCU stalls, lockups and hung
-# tasks are not BUG/WARNING blocks: like every unattributed fault header they
-# only go to [other-faults-file]. Returns 0 when <output-file> is not empty,
-# 1 when no attributed fault was found.
+# (kernel_log_filter_faults) that SCHED_FAULT_ATTR_RE attributes to the CPU
+# scheduler, leaving out blocks with a SCHED_FAULT_EXCLUDE_RE frame. Symbols
+# are matched as whole stack frames ("<symbol>+0x"), so generic sleep frames
+# such as schedule() or __schedule() do not attribute another subsystem's
+# fault. Every SCHED_FAULT_HEADER_RE line that is not in <output-file> goes
+# to [other-faults-file]: unattributed and excluded faults, RCU stalls,
+# lockups and hung tasks. Returns 0 when <output-file> is not empty, 1 when
+# no attributed fault was found.
 # shellcheck disable=SC2317
 sched_scan_kernel_faults() {
-    ssk_re='kernel/sched/[a-z_]+\.[ch]|(^|[^[:alnum:]_])(sched_balance_[a-z_]+|load_balance|active_load_balance_cpu_stop|update_misfit_status|find_energy_efficient_cpu|select_task_rq_(fair|rt)|set_task_cpu|migrate_task_rq_fair|move_queued_task|__migrate_task|migration_cpu_stop|affine_move_task|update_load_avg|__update_load_avg_[a-z_]+|util_est_[a-z_]+|attach_entity_load_avg|detach_entity_load_avg|enqueue_task_fair|dequeue_task_fair|task_tick_fair|nohz_[a-z_]+|update_blocked_averages|sugov_[a-z_]+|cpufreq_driver_fast_switch|uclamp_[a-z_]+|__sched_setscheduler|sched_setattr|__do_sys_sched_setattr|compute_energy|em_cpu_energy|cpu_util|effective_cpu_util|build_perf_domains|partition_sched_domains[a-z_]*)\+'
-    kernel_log_filter_faults "$1" "$ssk_re" '(^|[^[:alnum:]_])__might_(sleep|resched)\+' >"$2" 2>/dev/null || true
+    kernel_log_filter_faults "$1" "$SCHED_FAULT_ATTR_RE" "$SCHED_FAULT_EXCLUDE_RE" >"$2" 2>/dev/null || true
     if [ -n "${3:-}" ]; then
-        grep -E 'BUG:|WARNING:|Oops|Internal error:|Unable to handle kernel|Kernel panic|kernel BUG at|soft lockup|hard LOCKUP|rcu: INFO: .*stall|blocked for more than' "$1" 2>/dev/null >"$3.all" || true
+        grep -E "$SCHED_FAULT_HEADER_RE" "$1" 2>/dev/null >"$3.all" || true
         if [ -s "$2" ]; then
             # an empty pattern file matches every line in some greps
             grep -vxF -f "$2" "$3.all" >"$3" 2>/dev/null || true
@@ -285,26 +294,97 @@ sched_note_unavailable() {
 
 # sched_kernel_fault_check <log-mark> <evidence-dir> <what>
 # Scan the kernel log since <log-mark> (kernel_log_mark) with
-# sched_scan_kernel_faults. An attributed fault is printed and recorded as a
-# FAIL naming <what>; other fault lines are reported with a warning only.
+# sched_scan_kernel_faults and print the scan: its source, window, lines
+# read and patterns; every counted fault line (an attributed block, printed
+# in full) and every collected fault line it did not count, each under the
+# rule that decided it; and a "lines read, collected, not counted, counted"
+# summary, also when the log is clean. An attributed fault is recorded as a
+# FAIL naming <what> and the first counted line.
 # Returns 0 when the log was clean, 1 after a FAIL, 2 when the kernel log is
 # unavailable (warned, nothing recorded).
 # shellcheck disable=SC2317
 sched_kernel_fault_check() {
     if [ -z "$1" ] || ! kernel_log_since "$1" "$2/kernel-during-test.log" 2>/dev/null; then
-        log_warn "Kernel log is unavailable, scheduler faults during the test were not checked"
+        log_warn "Kernel fault scan ($3): the kernel log since mark '${1:-none}' is unavailable (kernel_log_since), so scheduler faults during the test were not checked"
         return 2
     fi
+    skfc_read=$(wc -l <"$2/kernel-during-test.log" | tr -d ' ')
+    log_info "Kernel fault scan ($3): source kernel log since mark '$1' (kernel_log_since), $skfc_read lines read, saved as $2/kernel-during-test.log"
+    log_info "Kernel fault scan ($3): collected = lines matching '$SCHED_FAULT_HEADER_RE'"
+    log_info "Kernel fault scan ($3): counted = fault blocks whose header or a stack frame matches '$SCHED_FAULT_ATTR_RE'; not counted = other collected lines and blocks with a frame matching '$SCHED_FAULT_EXCLUDE_RE'"
     skfc_rc=0
     if sched_scan_kernel_faults "$2/kernel-during-test.log" "$2/kernel-faults.log" "$2/kernel-other-faults.log"; then
-        log_file_with_label_escaped SCHED-KERNEL-FAULT "$2/kernel-faults.log"
-        test_result_record FAIL "the kernel logged a fault in the $3 path during the test: $(head -n 1 "$2/kernel-faults.log")"
         skfc_rc=1
     fi
-    if [ -s "$2/kernel-other-faults.log" ]; then
-        log_warn "the kernel logged $(wc -l <"$2/kernel-other-faults.log" | tr -d ' ') fault lines not attributed to the $3 path, not counted: $(head -n 1 "$2/kernel-other-faults.log")"
+    grep -E "$SCHED_FAULT_HEADER_RE" "$2/kernel-faults.log" 2>/dev/null >"$2/kernel-faults-counted.log" || true
+    skfc_counted=$(wc -l <"$2/kernel-faults-counted.log" | tr -d ' ')
+    skfc_other=$(wc -l <"$2/kernel-other-faults.log" 2>/dev/null | tr -d ' ')
+    [ -n "$skfc_other" ] || skfc_other=0
+    if [ "$skfc_other" -gt 0 ]; then
+        log_info "Kernel fault scan ($3): $skfc_other collected lines not counted (rule: the block names no kernel/sched/ source or scheduler stack frame, or has a __might_sleep/__might_resched frame), first 40:"
+        log_file_with_label_escaped KFAULT-NOT-COUNTED "$2/kernel-other-faults.log" 40
+    fi
+    if [ "$skfc_rc" = 1 ]; then
+        log_info "Kernel fault scan ($3): counted fault lines (rule: header or stack frame attributed to the scheduler):"
+        log_file_with_label_escaped KFAULT-COUNTED "$2/kernel-faults-counted.log" 40
+        log_info "Kernel fault scan ($3): attributed fault blocks in full:"
+        log_file_with_label_escaped SCHED-KERNEL-FAULT "$2/kernel-faults.log"
+    fi
+    log_info "Kernel fault scan ($3) summary: lines read $skfc_read, collected $((skfc_other + skfc_counted)), not counted $skfc_other, counted $skfc_counted"
+    if [ "$skfc_rc" = 1 ]; then
+        skfc_first=$(head -n 1 "$2/kernel-faults-counted.log")
+        [ -n "$skfc_first" ] || skfc_first=$(head -n 1 "$2/kernel-faults.log")
+        test_result_record FAIL "the kernel logged a fault in the $3 path during the test: $skfc_first"
     fi
     return "$skfc_rc"
+}
+
+# sched_load_client_run <deadline-s> <stdout-file> <stderr-file> <arg>...
+# Run Runner/utils/sched_load_client.py <arg>... with python3 under
+# run_with_bounded_timeout <deadline-s>, its stdout and stderr in the given
+# files. Before it starts, print the command line (log_command_line), the
+# deadline, the files and the working directory; after it, the exit status
+# and the duration. On a deadline expiry print the process state captured
+# before the kill (bounded_timeout_capture_process_state); on a death by
+# signal print its stack (coredump_log_backtrace, with the PID from the
+# client's CLIENT line). Call it directly, not in a command substitution.
+# Returns the client's exit status, 124 on expiry.
+# shellcheck disable=SC2317
+sched_load_client_run() {
+    slcr_deadline="$1"
+    slcr_out="$2"
+    slcr_err="$3"
+    shift 3
+    slcr_py=$(command -v python3 2>/dev/null) || slcr_py=python3
+    set -- "$slcr_py" "$TOOLS/sched_load_client.py" "$@"
+    log_command_line sched_load_client "$@"
+    log_info "sched_load_client: deadline ${slcr_deadline} s, stdout $slcr_out, stderr $slcr_err, cwd $PWD"
+    slcr_state="${slcr_err%.err}.timeout-state.txt"
+    slcr_t0=$(get_monotonic_ms)
+    # shellcheck disable=SC2034 # read by run_with_bounded_timeout
+    BOUNDED_TIMEOUT_DIAGNOSTIC_FILE="$slcr_state"
+    run_with_bounded_timeout "$slcr_deadline" "$@" >"$slcr_out" 2>"$slcr_err"
+    slcr_rc=$?
+    slcr_expired="${BOUNDED_TIMEOUT_EXPIRED:-0}"
+    # shellcheck disable=SC2034 # read by run_with_bounded_timeout
+    BOUNDED_TIMEOUT_DIAGNOSTIC_FILE=""
+    log_info "sched_load_client: exit $slcr_rc after $(($(get_monotonic_ms) - slcr_t0)) ms"
+    if [ "$slcr_expired" = 1 ]; then
+        log_warn "sched_load_client ran past its ${slcr_deadline} s deadline and was stopped; its state before the kill (State line, stat, wchan, syscall and kernel stack; full capture in $slcr_state):"
+        awk '/^--- / { keep = ($0 ~ /\/(stat|wchan|syscall|stack) ---$/) }
+             keep || /^State:/' "$slcr_state" >"$slcr_state.brief" 2>/dev/null || true
+        log_file_with_label_escaped CLIENT-STATE "$slcr_state.brief" 60
+    elif [ "$slcr_rc" -gt 128 ] && [ "$slcr_rc" -lt 192 ]; then
+        slcr_pid=$(sed -n 's/^CLIENT pid=\([0-9]*\).*/\1/p' "$slcr_out" | head -n 1)
+        log_warn "sched_load_client died from signal $((slcr_rc - 128)) (pid ${slcr_pid:-unknown})"
+        if [ -n "$slcr_pid" ]; then
+            coredump_log_backtrace "$slcr_pid" sched_load_client "${slcr_out%/*}" ||
+                log_warn "no stack trace of sched_load_client pid $slcr_pid (see the coredump lines above)"
+        else
+            log_warn "the client printed no CLIENT pid line, so no stack trace was looked up"
+        fi
+    fi
+    return "$slcr_rc"
 }
 
 # sched_trace_open <instance-name> <buffer-kb> <comm> <system/event>...

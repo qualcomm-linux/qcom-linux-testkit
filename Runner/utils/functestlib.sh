@@ -4357,6 +4357,40 @@ bounded_timeout_cancel() {
     return 1
 }
 
+# shell_quote_arg <arg>
+# Print <arg> as one POSIX shell word that reads back as the same argument:
+# unchanged when it has only characters from a safe set, otherwise in single
+# quotes with each ' written as '\''. An empty argument prints '', and an
+# argument that begins with # or ~ is quoted, so pasting the line back does
+# not turn it into a comment or a home directory. No newline is printed.
+shell_quote_arg() {
+    case "$1" in
+        '')
+            printf "''"
+            ;;
+        [#~]*|*[!A-Za-z0-9_./:=,+%@-]*)
+            printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+            ;;
+        *)
+            printf '%s' "$1"
+            ;;
+    esac
+}
+
+# log_command_line <label> <command> [arg...]
+# Log "<label> RUN: <command line>" with every word quoted by
+# shell_quote_arg, so the line can be copied and rerun by hand. Print it from
+# the shell that starts the command, before it starts.
+log_command_line() {
+    lcl_label="$1"
+    shift
+    lcl_line=""
+    for lcl_arg in "$@"; do
+        lcl_line="${lcl_line:+$lcl_line }$(shell_quote_arg "$lcl_arg")"
+    done
+    log_info "$lcl_label RUN: $lcl_line"
+}
+
 # run_with_bounded_timeout SECONDS COMMAND [ARG...]
 # Opt-in deadline for a single executable, without an unbounded wait after KILL.
 # Preserve stdin and the process group. The command must not daemonize or spawn

@@ -604,6 +604,10 @@ def main():
 
 
     args = parser.parse_args()
+    # The launcher looks up a crash backtrace by this PID; flushed now so
+    # the line survives a death by signal.
+    emit("CLIENT", pid=os.getpid(), cmd=args.cmd)
+    sys.stdout.flush()
     # A TERM (bounded timeout) unwinds through the finally blocks, which
     # reap the tasks.
     signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(3))
