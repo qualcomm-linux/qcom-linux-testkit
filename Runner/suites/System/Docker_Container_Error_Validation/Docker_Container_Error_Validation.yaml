@@ -1,0 +1,25 @@
+metadata:
+  name: Docker_Container_Error_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Docker container error and boundary paths on images that ship docker (qcom-multimedia-image and the overlay image built on it): missing containers, duplicate names, rm without -f, stopped-container operations, exit status mapping 7 and 127, stop timeout for a SIGTERM-ignoring process"
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR78561
+
+params:
+  IMAGE: ""  # image to use, pulled when absent; empty builds a local image from the DUT busybox or binaries
+  REQUIRE_DOCKER: "false"  # true turns a missing docker or image source into FAIL
+  PULL_TIMEOUT: "60"
+  STOP_TIMEOUT: "5"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Docker_Container_Error_Validation
+    - ./run.sh ${IMAGE:+--image "${IMAGE}"} --require-docker "${REQUIRE_DOCKER}" --pull-timeout "${PULL_TIMEOUT}" --stop-timeout "${STOP_TIMEOUT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Docker_Container_Error_Validation.res || true

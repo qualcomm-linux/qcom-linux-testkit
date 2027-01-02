@@ -1,0 +1,25 @@
+metadata:
+  name: Docker_Container_Lifecycle_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Docker container lifecycle sanity on images that ship docker (qcom-multimedia-image and the overlay image built on it) (packagegroup-container, virtualization distro feature): run -d and ps Up, one-shot Exited (0), logs, exec plus diff, stop, start, kill (137), rm, with kernel fault check; local busybox image when no registry"
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR78561
+
+params:
+  IMAGE: ""  # image to use, pulled when absent; empty builds a local image from the DUT busybox or binaries
+  REQUIRE_DOCKER: "false"  # true turns a missing docker or image source into FAIL
+  PULL_TIMEOUT: "60"
+  STOP_TIMEOUT: "5"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Docker_Container_Lifecycle_Validation
+    - ./run.sh ${IMAGE:+--image "${IMAGE}"} --require-docker "${REQUIRE_DOCKER}" --pull-timeout "${PULL_TIMEOUT}" --stop-timeout "${STOP_TIMEOUT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Docker_Container_Lifecycle_Validation.res || true

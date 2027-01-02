@@ -1,0 +1,28 @@
+metadata:
+  name: Docker_Container_Lifecycle_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Docker container lifecycle latency KPI on images that ship docker (qcom-multimedia-image and the overlay image built on it): run -d, exec, stop, start, kill, rm and run --rm, median/min/max in ms; without MAX_MEDIAN_MS goals it measures only and gives no latency verdict"
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: System
+  requirements:
+    - PR78561
+
+params:
+  IMAGE: ""  # image to use, pulled when absent; empty builds a local image from the DUT busybox or binaries
+  REQUIRE_DOCKER: "false"  # true turns a missing docker or image source into FAIL
+  PULL_TIMEOUT: "60"
+  STOP_TIMEOUT: "5"
+  SAMPLES: "7"
+  WARMUP: "2"
+  MAX_MEDIAN_MS: ""  # optional goal, no default
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Docker_Container_Lifecycle_KPI
+    - ./run.sh ${IMAGE:+--image "${IMAGE}"} --require-docker "${REQUIRE_DOCKER}" --pull-timeout "${PULL_TIMEOUT}" --stop-timeout "${STOP_TIMEOUT}" --samples "${SAMPLES}" --warmup "${WARMUP}" ${MAX_MEDIAN_MS:+--max-median-ms "${MAX_MEDIAN_MS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Docker_Container_Lifecycle_KPI.res || true

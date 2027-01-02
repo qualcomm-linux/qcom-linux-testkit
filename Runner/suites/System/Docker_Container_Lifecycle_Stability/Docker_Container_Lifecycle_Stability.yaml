@@ -1,0 +1,29 @@
+metadata:
+  name: Docker_Container_Lifecycle_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Docker container lifecycle repetition on images that ship docker (qcom-multimedia-image and the overlay image built on it): every step verified on each iteration, no veth or mount leak, daemon identity unchanged"
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: System
+  requirements:
+    - PR78561
+
+params:
+  IMAGE: ""  # image to use, pulled when absent; empty builds a local image from the DUT busybox or binaries
+  REQUIRE_DOCKER: "false"  # true turns a missing docker or image source into FAIL
+  PULL_TIMEOUT: "60"
+  STOP_TIMEOUT: "5"
+  ITERATIONS: "10"
+  DURATION: "0"
+  BUDGET: "600"
+  FD_GROWTH_MAX: ""  # optional goal, no default
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Docker_Container_Lifecycle_Stability
+    - ./run.sh ${IMAGE:+--image "${IMAGE}"} --require-docker "${REQUIRE_DOCKER}" --pull-timeout "${PULL_TIMEOUT}" --stop-timeout "${STOP_TIMEOUT}" --iterations "${ITERATIONS}" --duration "${DURATION}" --budget "${BUDGET}" ${FD_GROWTH_MAX:+--fd-growth-max "${FD_GROWTH_MAX}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Docker_Container_Lifecycle_Stability.res || true

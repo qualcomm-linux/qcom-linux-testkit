@@ -19332,6 +19332,23 @@ path_executable_file() {
     printf '%s\n' "$pef_path"
 }
 
+# shell_quote_args <args...>
+# Print the arguments on one line, each one shell-quoted when it holds
+# anything beyond [A-Za-z0-9_./:=,+%@-], so a logged command line can be
+# pasted back into a shell and runs the same argv.
+shell_quote_args() {
+    sqa_line=""
+    for sqa_arg in "$@"; do
+        case "$sqa_arg" in
+            "") sqa_q="''" ;;
+            *[!A-Za-z0-9_./:=,+%@-]*) sqa_q="'$(printf '%s' "$sqa_arg" | sed "s/'/'\\\\''/g")'" ;;
+            *) sqa_q="$sqa_arg" ;;
+        esac
+        sqa_line="${sqa_line:+$sqa_line }$sqa_q"
+    done
+    printf '%s\n' "$sqa_line"
+}
+
 # elf_file_type <path>
 # Print the ELF object type of a file: exec (ET_EXEC), dyn (ET_DYN, PIE or
 # shared object) or other. Only little-endian files are decoded. Returns 1

@@ -1,0 +1,28 @@
+metadata:
+  name: Docker_Container_Lifecycle_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Overlapping docker container lifecycles on images that ship docker (qcom-multimedia-image and the overlay image built on it): isolated logs, diffs and ids across clients, same-name creation race, repeat under CPU busy loops"
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: System
+  requirements:
+    - PR78561
+
+params:
+  IMAGE: ""  # image to use, pulled when absent; empty builds a local image from the DUT busybox or binaries
+  REQUIRE_DOCKER: "false"  # true turns a missing docker or image source into FAIL
+  PULL_TIMEOUT: "60"
+  STOP_TIMEOUT: "5"
+  WORKERS: "auto"  # overlapping clients: auto = one per online CPU (nproc), bounded to 2..16; a number 2..16 overrides
+  ROUNDS: "2"
+  BG_LOAD: "1"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Docker_Container_Lifecycle_Concurrency
+    - ./run.sh ${IMAGE:+--image "${IMAGE}"} --require-docker "${REQUIRE_DOCKER}" --pull-timeout "${PULL_TIMEOUT}" --stop-timeout "${STOP_TIMEOUT}" --workers "${WORKERS}" --rounds "${ROUNDS}" --bg-load "${BG_LOAD}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Docker_Container_Lifecycle_Concurrency.res || true
