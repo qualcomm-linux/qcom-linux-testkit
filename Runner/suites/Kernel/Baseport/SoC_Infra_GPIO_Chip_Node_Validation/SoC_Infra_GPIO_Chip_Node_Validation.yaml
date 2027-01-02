@@ -1,0 +1,18 @@
+metadata:
+  name: soc-infra-gpio-chip-node-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Smoke test: the expected GPIO chip (gpiochip0 by default) is registered and listed in the debugfs gpio file (/sys/kernel/debug/gpio)"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  EXPECTED_GPIOCHIP: "gpiochip0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/SoC_Infra_GPIO_Chip_Node_Validation
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh SoC_Infra_GPIO_Chip_Node_Validation.res --strict --expected-testcase-id SoC_Infra_GPIO_Chip_Node_Validation
