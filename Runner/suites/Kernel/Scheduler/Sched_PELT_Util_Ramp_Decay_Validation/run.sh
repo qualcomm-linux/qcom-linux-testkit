@@ -70,9 +70,12 @@ LIGHT_WIN_MS=480
 FOREIGN_MAX=10
 # update_idle_rq_clock_pelt() (kernel/sched/pelt.h) counts the time a busy
 # rq ran below full rate as lost idle time only once its util_sum reached
-# the maximum; below that, clock_pelt jumps to clock_task at the first idle.
-# A light-phase start below SAT_UTIL may come from such an rq.
-SAT_UTIL=1012
+# ((LOAD_AVG_MAX - 1024) << 10) - LOAD_AVG_MAX = 47791490; below that,
+# clock_pelt jumps to clock_task at the first idle and util_avg drops at
+# once. util_avg is util_sum / (46718 + period_contrib), so that threshold
+# is util_avg 1001 to 1023 depending on period_contrib. Only util_avg 1023
+# (1023 * 46718 = 47792514) proves the rq saturated for any period_contrib.
+SAT_UTIL=1023
 COMM="tkpeltrd$$"
 
 usage() {
@@ -449,7 +452,7 @@ while [ "$judged" -lt "$ITERATIONS" ] && [ "$attempt" -lt $((ITERATIONS * 2)) ];
     sat=1
     if decimal_compare "$u_l0" lt "$SAT_UTIL"; then
         sat=0
-        log_info "cycle $attempt decay lower bound not applied: util_avg started the light phase at $u_l0, below $SAT_UTIL, so the rq may not have saturated in the busy phase; update_idle_rq_clock_pelt() (kernel/sched/pelt.h) then moves clock_pelt to clock_task at the first idle and util_avg drops at once"
+        log_info "cycle $attempt decay lower bound not applied: util_avg started the light phase at $u_l0, below $SAT_UTIL (util_sum >= 47791490 holds for every period_contrib only from util_avg 1023), so the rq may not have saturated in the busy phase; update_idle_rq_clock_pelt() (kernel/sched/pelt.h) then moves clock_pelt to clock_task at the first idle and util_avg drops at once; the upper bound is still judged"
     fi
     floor=""
     dhi="-"

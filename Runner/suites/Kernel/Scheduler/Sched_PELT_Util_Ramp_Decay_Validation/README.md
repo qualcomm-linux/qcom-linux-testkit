@@ -82,12 +82,15 @@ The bounds are computed from the kernel's PELT model, not fixed numbers.
   value the decay starts from and util_est resets to, even when another
   task ran on the CPU just before the light phase.
   - The lower bound is 80% of two half-lives. It applies only when the
-    light phase starts at util_avg 1012 or more. Below that the rq may not
+    light phase starts at util_avg 1023 or more. Below that the rq may not
     have saturated: `update_idle_rq_clock_pelt()` (`kernel/sched/pelt.h`)
     counts the time a busy rq ran below full rate as lost idle time only
-    once its util_sum reached the maximum, and otherwise moves
-    `clock_pelt` to `clock_task` at the first idle, so util_avg drops at
-    once. The log says when the lower bound was not applied.
+    once its util_sum reached `((LOAD_AVG_MAX - 1024) << 10) - LOAD_AVG_MAX`,
+    and otherwise moves `clock_pelt` to `clock_task` at the first idle, so
+    util_avg drops at once. Because util_avg is util_sum divided by
+    `46718 + period_contrib`, that threshold lies between util_avg 1001 and
+    1023, and only 1023 proves it for every `period_contrib`. The log says
+    when the lower bound was not applied; the upper bound is still judged.
   - The upper bound is the decay from that value toward the level the
     light load can hold, 1024 times its measured run share, plus 20%, the
     margin above and one 16 ms period.
