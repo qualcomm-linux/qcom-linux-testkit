@@ -131,6 +131,12 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+
+# Seed the wall clock before the first step so the console timestamps
+# are real; every duration below stays on the monotonic clock.
+ensure_reasonable_clock || log_warn "System clock is still before 2020; durations stay monotonic"
+wait_for_time_sync || log_info "System clock is not synchronized; durations stay monotonic"
+
 for spec in "samples:$SAMPLES:5" "warmup:$WARMUP:0" "toggles:$TOGGLES:2" "client-timeout:$CLIENT_TIMEOUT:1" \
             "max-request-us:${MAX_REQUEST_US:-0}:0" "max-get-us:${MAX_GET_US:-0}:0" "max-set-us:${MAX_SET_US:-0}:0" \
             "max-reconfigure-us:${MAX_RECONFIGURE_US:-0}:0" "max-release-us:${MAX_RELEASE_US:-0}:0" "max-edge-us:${MAX_EDGE_US:-0}:0"; do

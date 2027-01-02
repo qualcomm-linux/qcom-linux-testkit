@@ -88,6 +88,12 @@ parse_args() {
 }
 
 parse_args "$@"
+
+# Seed the wall clock before the first step so the console timestamps
+# are real; every duration below stays on the monotonic clock.
+ensure_reasonable_clock || log_warn "System clock is still before 2020; durations stay monotonic"
+wait_for_time_sync || log_info "System clock is not synchronized; durations stay monotonic"
+
 if ! is_unsigned_number "$LAUNCHES" || [ "$LAUNCHES" -lt 32 ] || [ "$LAUNCHES" -gt 4096 ]; then
     test_result_finish FAIL "--launches must be an integer from 32 to 4096, got '$LAUNCHES'"
 fi

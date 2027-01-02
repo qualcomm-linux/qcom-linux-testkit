@@ -110,6 +110,12 @@ parse_args() {
 }
 
 parse_args "$@"
+
+# Seed the wall clock before the first step so the console timestamps
+# are real; every duration below stays on the monotonic clock.
+ensure_reasonable_clock || log_warn "System clock is still before 2020; durations stay monotonic"
+wait_for_time_sync || log_info "System clock is not synchronized; durations stay monotonic"
+
 if ! is_unsigned_number "$ITERATIONS" || [ "$ITERATIONS" -lt 1 ] || [ "$ITERATIONS" -gt 10000 ]; then
     test_result_finish FAIL "--iterations must be an integer from 1 to 10000, got '$ITERATIONS'"
 fi

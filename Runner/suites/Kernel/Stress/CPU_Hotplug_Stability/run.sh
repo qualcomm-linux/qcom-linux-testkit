@@ -113,6 +113,12 @@ check_range() {
 }
 
 parse_args "$@"
+
+# Seed the wall clock before the first step so the console timestamps
+# are real; every duration below stays on the monotonic clock.
+ensure_reasonable_clock || log_warn "System clock is still before 2020; durations stay monotonic"
+wait_for_time_sync || log_info "System clock is not synchronized; durations stay monotonic"
+
 check_range --iterations "$ITERATIONS" 1 10000
 check_range --duration "$DURATION" 0 86400
 check_range --include-boot-cpu "$INCLUDE_BOOT_CPU" 0 1

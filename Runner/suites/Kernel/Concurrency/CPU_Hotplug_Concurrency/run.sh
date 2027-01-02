@@ -97,6 +97,12 @@ check_range() {
 }
 
 parse_args "$@"
+
+# Seed the wall clock before the first step so the console timestamps
+# are real; every duration below stays on the monotonic clock.
+ensure_reasonable_clock || log_warn "System clock is still before 2020; durations stay monotonic"
+wait_for_time_sync || log_info "System clock is not synchronized; durations stay monotonic"
+
 check_range --iterations "$ITERATIONS" 1 1000
 check_range --load "$LOAD" 0 1
 check_range --timeout "$TIMEOUT" 60 86400

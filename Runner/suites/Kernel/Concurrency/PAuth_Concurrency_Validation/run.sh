@@ -85,6 +85,12 @@ parse_args() {
 }
 
 parse_args "$@"
+
+# Seed the wall clock before the first step so the console timestamps
+# are real; every duration below stays on the monotonic clock.
+ensure_reasonable_clock || log_warn "System clock is still before 2020; durations stay monotonic"
+wait_for_time_sync || log_info "System clock is not synchronized; durations stay monotonic"
+
 for spec in "workers-per-cpu:$WORKERS_PER_CPU:1" "passes:$PASSES:1" "load-seconds:$LOAD_SECONDS:0" "timeout:$TIMEOUT:10"; do
     name=${spec%%:*}
     val=${spec#*:}

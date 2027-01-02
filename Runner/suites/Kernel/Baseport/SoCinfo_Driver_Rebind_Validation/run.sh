@@ -93,6 +93,12 @@ parse_args() {
 }
 
 parse_args "$@"
+
+# Seed the wall clock before the first step so the console timestamps
+# are real; every duration below stays on the monotonic clock.
+ensure_reasonable_clock || log_warn "System clock is still before 2020; durations stay monotonic"
+wait_for_time_sync || log_info "System clock is not synchronized; durations stay monotonic"
+
 if ! is_unsigned_number "$CYCLES" || [ "$CYCLES" -lt 1 ] || [ "$CYCLES" -gt 1000 ]; then
     test_result_finish FAIL "--cycles must be an integer from 1 to 1000, got '$CYCLES'"
 fi

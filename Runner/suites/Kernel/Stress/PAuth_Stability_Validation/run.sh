@@ -102,6 +102,12 @@ parse_args() {
 }
 
 parse_args "$@"
+
+# Seed the wall clock before the first step so the console timestamps
+# are real; every duration below stays on the monotonic clock.
+ensure_reasonable_clock || log_warn "System clock is still before 2020; durations stay monotonic"
+wait_for_time_sync || log_info "System clock is not synchronized; durations stay monotonic"
+
 for spec in "iterations:$ITERATIONS:0" "duration:$DURATION:0" "hotplug-every:$HOTPLUG_EVERY:0" "health-every:$HEALTH_EVERY:1" \
             "max-file-growth:$MAX_FILE_GROWTH:0" "max-slab-growth-kb:$MAX_SLAB_GROWTH_KB:0" \
             "max-task-growth:$MAX_TASK_GROWTH:0" "timeout:$TIMEOUT:10"; do

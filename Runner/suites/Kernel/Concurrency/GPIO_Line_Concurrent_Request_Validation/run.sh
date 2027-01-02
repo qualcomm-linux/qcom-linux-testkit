@@ -110,6 +110,12 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+
+# Seed the wall clock before the first step so the console timestamps
+# are real; every duration below stays on the monotonic clock.
+ensure_reasonable_clock || log_warn "System clock is still before 2020; durations stay monotonic"
+wait_for_time_sync || log_info "System clock is not synchronized; durations stay monotonic"
+
 for spec in "workers:$WORKERS:2" "cycles:$CYCLES:1" "racers:$RACERS:2" "race-rounds:$RACE_ROUNDS:1" \
             "watch-seconds:$WATCH_SECONDS:1" "timeout:$TIMEOUT:10"; do
     name=${spec%%:*}

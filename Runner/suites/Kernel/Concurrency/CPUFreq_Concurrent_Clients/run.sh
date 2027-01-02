@@ -82,6 +82,11 @@ parse_args() {
 }
 parse_args "$@"
 
+# Seed the wall clock before the first step so the console timestamps
+# are real; every duration below stays on the monotonic clock.
+ensure_reasonable_clock || log_warn "System clock is still before 2020; durations stay monotonic"
+wait_for_time_sync || log_info "System clock is not synchronized; durations stay monotonic"
+
 if [ -z "$LOADERS" ]; then
     LOADERS=$(nproc 2>/dev/null || echo 1)
     [ "$LOADERS" -le 4 ] || LOADERS=4

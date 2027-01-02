@@ -86,6 +86,12 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+
+# Seed the wall clock before the first step so the console timestamps
+# are real; every duration below stays on the monotonic clock.
+ensure_reasonable_clock || log_warn "System clock is still before 2020; durations stay monotonic"
+wait_for_time_sync || log_info "System clock is not synchronized; durations stay monotonic"
+
 if ! cma_ispos "$WORKERS" || [ "$WORKERS" -lt 2 ]; then
     test_result_finish FAIL "--workers '$WORKERS' must be a number >= 2"
 fi

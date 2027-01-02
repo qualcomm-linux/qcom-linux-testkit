@@ -86,6 +86,12 @@ parse_args() {
 }
 
 parse_args "$@"
+
+# Seed the wall clock before the first step so the console timestamps
+# are real; every duration below stays on the monotonic clock.
+ensure_reasonable_clock || log_warn "System clock is still before 2020; durations stay monotonic"
+wait_for_time_sync || log_info "System clock is not synchronized; durations stay monotonic"
+
 for spec in "samples:$SAMPLES:3" "warmup:$WARMUP:0" "kpi-iterations:$KPI_ITERATIONS:1000" \
             "max-uncontended-ns:${MAX_UNCONTENDED_NS:-1}:1" "max-contended-ns:${MAX_CONTENDED_NS:-1}:1"; do
     name=${spec%%:*}

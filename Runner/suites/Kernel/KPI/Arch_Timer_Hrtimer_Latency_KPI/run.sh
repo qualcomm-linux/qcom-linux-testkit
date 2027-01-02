@@ -127,6 +127,12 @@ if ! parse_args "$@"; then
     usage
     test_result_finish FAIL "invalid command line option: $*, see --help for the ranges"
 fi
+
+# Seed the wall clock before the first step so the console timestamps
+# are real; every duration below stays on the monotonic clock.
+ensure_reasonable_clock || log_warn "System clock is still before 2020; durations stay monotonic"
+wait_for_time_sync || log_info "System clock is not synchronized; durations stay monotonic"
+
 OUT_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") ||
     test_result_finish FAIL "cannot create the evidence directory under $PWD/results/$TESTNAME"
 log_info "Evidence: $OUT_DIR"

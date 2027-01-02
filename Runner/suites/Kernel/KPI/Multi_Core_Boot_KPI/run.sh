@@ -77,6 +77,11 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+# Seed the wall clock before the first step so the console timestamps
+# are real; every duration below stays on the monotonic clock.
+ensure_reasonable_clock || log_warn "System clock is still before 2020; durations stay monotonic"
+wait_for_time_sync || log_info "System clock is not synchronized; durations stay monotonic"
+
 if ! CHECK_DEPS_NO_EXIT=1 check_dependencies awk grep sed tr cat sort wc; then
     test_result_finish SKIP "Image-provided utilities for the multi-core boot KPI are unavailable (awk grep sed tr cat sort wc)"
 fi
