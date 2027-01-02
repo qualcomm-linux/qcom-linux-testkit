@@ -2,10 +2,13 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: BSD-3-Clause
 # --- Logging helpers ---
+# log <level> <message>...
+# Print one log line. printf keeps the message literal: echo would decode
+# backslash escapes such as \0137 under dash.
 log() {
     level=$1
     shift
-    echo "[$level] $(date '+%Y-%m-%d %H:%M:%S') - $*"
+    printf '[%s] %s - %s\n' "$level" "$(date '+%Y-%m-%d %H:%M:%S')" "$*"
 }
 log_info()  { log "INFO"  "$@"; }
 log_pass()  { log "PASS"  "$@"; }
