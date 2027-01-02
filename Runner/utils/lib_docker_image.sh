@@ -81,6 +81,7 @@ dimg_tail_out() {
 dimg_run() {
     DIMG_CMD_N=$((DIMG_CMD_N + 1))
     DIMG_OUT="$DIMG_WORK/cmd.${DIMG_OUT_TAG}${DIMG_CMD_N}.out"
+    log_info "RUN: $* (deadline ${DIMG_TIMEOUT}s)"
     dr_t0=$(get_monotonic_ms)
     run_with_bounded_timeout "$DIMG_TIMEOUT" "$@" >"$DIMG_OUT" 2>&1
     DIMG_RC=$?
@@ -93,6 +94,14 @@ dimg_run() {
     log_info "CMD: $* -> rc=$DIMG_RC in ${DIMG_MS} ms${dr_note}"
     dimg_tail_out 12
     return 0
+}
+
+# dimg_out_last
+# Print the last non-empty line of the last command output (200 chars), the
+# line that a FAIL or SKIP of that command quotes; "no output" when empty.
+dimg_out_last() {
+    dol_l=$(grep -v '^[[:space:]]*$' "$DIMG_OUT" 2>/dev/null | tail -n 1 | tr -d '\r' | cut -c1-200)
+    printf '%s\n' "${dol_l:-no output}"
 }
 
 # dimg_out_has <ere>
@@ -522,7 +531,7 @@ dimg_require_docker() {
     fi
     dimg_run docker version --format 'client={{.Client.Version}} server={{.Server.Version}} os/arch={{.Server.Os}}/{{.Server.Arch}}'
     if [ "$DIMG_RC" -ne 0 ]; then
-        test_result_finish SKIP "docker daemon is not reachable (docker version rc=$DIMG_RC), see the output above"
+        test_result_finish SKIP "docker daemon is not reachable (docker version rc=$DIMG_RC): $(dimg_out_last)"
     fi
     dimg_run docker info --format 'storage={{.Driver}} root={{.DockerRootDir}} images={{.Images}} containers={{.Containers}}'
 }
@@ -641,7 +650,7 @@ dimg_build_offline_source() {
     fi
     if [ "$DIMG_RC" -ne 0 ]; then
         dimg_dmesg_tail 20
-        test_result_finish FAIL "docker import of the offline source tree ($dbo_bytes bytes) failed with rc=$DIMG_RC, see the output above"
+        test_result_finish FAIL "docker import of the offline source tree ($dbo_bytes bytes) failed with rc=$DIMG_RC: $(dimg_out_last)"
     fi
     DIMG_LOADED_SRC=$dbo_ref
     DIMG_OPT_IMAGE=$dbo_ref
@@ -763,8 +772,12 @@ dimg_make_scratch() {
 }
 
 # dimg_begin
-# Common start of every suite: work directory, docker prerequisites, source.
+# Common start of every suite: a seeded clock so that the console timestamps
+# can be matched with the job, work directory, docker prerequisites, source.
 dimg_begin() {
+    ensure_reasonable_clock || log_warn "system clock still before 2020 ($(date '+%F %T')), console timestamps cannot be matched with the job; durations use the monotonic clock"
+    wait_for_time_sync || log_info "continuing without a synchronized clock; durations use the monotonic clock"
+    log_info "Clock: $(date '+%F %T %Z')"
     dimg_init_run || test_result_finish FAIL "cannot create a work directory under ${DIMG_OPT_WORK_DIR:-$PWD} (see the error above), pass --work-dir DIR on a writable filesystem"
     dimg_require_docker
     dimg_select_source
@@ -794,11 +807,17 @@ dimg_kernel_end() {
         return 0
     fi
     tail -n "+$((DIMG_DMESG_LINES + 1))" "$DIMG_WORK/dmesg.after" >"$DIMG_WORK/kernel-during.log"
+    dke_new=$((dke_n - DIMG_DMESG_LINES))
+    log_info "Kernel fault scan: source dmesg, window lines $((DIMG_DMESG_LINES + 1))-$dke_n ($dke_new new lines since the suite started), fault headers: $KERNEL_FAULT_HEADER_ERE, counted when attributed to: $DIMG_FAULT_MODULES"
     mkdir -p "$OUT_DIR"
     kernel_fault_report "$DIMG_WORK/kernel-during.log" "$DIMG_FAULT_MODULES" "$OUT_DIR" "the docker image path"
     dke_rc=$?
+    dke_counted=$(grep -c -E "$KERNEL_FAULT_HEADER_ERE" "$OUT_DIR/kernel-faults.log" 2>/dev/null) || dke_counted=0
+    dke_other=$(grep -c -E "$KERNEL_FAULT_HEADER_ERE" "$OUT_DIR/kernel-other-faults.log" 2>/dev/null) || dke_other=0
+    log_info "Kernel fault scan summary: $dke_new lines collected, $dke_other fault header(s) outside the image path not counted, $dke_counted fault header(s) counted"
     if [ "$dke_rc" -eq 0 ]; then
-        test_result_record FAIL "kernel fault attributed to overlay, filesystem, docker or container code during the run, see the KERNEL-FAULT lines above"
+        dke_first=$(grep -m 1 -E "$KERNEL_FAULT_HEADER_ERE" "$OUT_DIR/kernel-faults.log" 2>/dev/null | cut -c1-200)
+        test_result_record FAIL "kernel fault attributed to overlay, filesystem, docker or container code during the run, first counted line: ${dke_first:-see the KERNEL-FAULT lines above}"
     elif [ "$dke_rc" -eq 1 ]; then
         test_result_record PASS "no kernel fault attributed to the image storage path ($dke_n kernel log lines, $((dke_n - DIMG_DMESG_LINES)) new)"
     fi
