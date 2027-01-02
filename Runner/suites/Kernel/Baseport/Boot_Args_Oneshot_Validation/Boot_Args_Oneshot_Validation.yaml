@@ -1,0 +1,43 @@
+metadata:
+  name: Boot_Args_Oneshot_Validation
+  format: Lava-Test Test Definition 1.0
+  description: |
+    Validate that kernel arguments set from Linux apply to the next boot
+    and are restored: the arm phase sets a marker argument for one boot
+    (OSTree "ostree admin instutil set-kargs", a one-shot systemd-boot Type #1
+    entry, with Secure Boot off for a UKI, or a one-shot GRUB entry), the first verify
+    phase requires it on /proc/cmdline and restores the boot configuration,
+    the second verify phase requires the baseline command line. The OSTree
+    kargs and the loader.conf fallback persist until that first verify phase
+    (or PHASE=restore) undoes them. DESTRUCTIVE in PHASE=arm and
+    PHASE=verify: writes the boot configuration and reboots the target.
+    PHASE=check (default) never changes anything. The PR controller runs it as
+    a warm reboot suite with two verify cycles (testkit.reboot).
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+
+testkit:
+  reboot:
+    mode: warm
+    minutes: 10
+    cycles: REBOOT_CYCLES
+
+params:
+  PHASE: check # check, arm, verify, restore (trigger is the last step)
+  STATE_DIR: /var/lib/testkit/Boot_Args_Oneshot_Validation # persistent across the reboots (tmpfs is refused)
+  BOOT_ARGS: auto # arguments to arm, auto = marker testkit.oneshot=<boot id prefix>
+  REBOOT_DELAY: 20 # s between the trigger step returning and the reboot
+  REBOOT_CYCLES: 2 # fixed: the argument boot, then the restored boot
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Boot_Args_Oneshot_Validation
+    - ./run.sh --phase "${PHASE}" --state-dir "${STATE_DIR}" --args "${BOOT_ARGS}" --reboot-delay "${REBOOT_DELAY}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Boot_Args_Oneshot_Validation.res
+    # Last step: reboot only when this boot's phase left a reboot pending
+    - ./run.sh --phase trigger --state-dir "${STATE_DIR}" --reboot-delay "${REBOOT_DELAY}" || true
