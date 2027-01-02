@@ -13259,7 +13259,7 @@ kernel_log_is_module_list() (
     [ "$klml_seen" -eq 1 ] && { [ "$klml_state" = module ] || [ "$klml_state" = last_done ]; }
 )
 
-# kernel_log_filter_faults SNAPSHOT MODULE_REGEX [EXCLUDE_REGEX] [OTHER_OUT] [TASK_REGEX] [HEADS_OUT]
+# kernel_log_filter_faults SNAPSHOT MODULE_REGEX [EXCLUDE_REGEX] [OTHER_OUT] [TASK_REGEX] [HEADS_OUT] [STARTS_OUT]
 # Print retained kernel fault blocks attributed to the selected module through
 # their header, stack symbols or Workqueue work function. Ignore unrelated
 # module lists and later logs. A block starts at an oops, BUG, WARNING, panic,
@@ -13282,6 +13282,12 @@ kernel_log_is_module_list() (
 # When HEADS_OUT is given, the first line of every printed block is appended to
 # it, one line per block, so a caller can count blocks: a joined outcome line
 # or a header word inside a block never opens one.
+# When STARTS_OUT is given, one "attributed <n>" or "other <n>" line is appended
+# to it per block, <n> being the line the block starts at in the output of this
+# call (or in what it appended to OTHER_OUT), and one "benign <n>" line per
+# header EXCLUDE_REGEX dropped, <n> being its line in SNAPSHOT, so a caller can
+# show the blocks and the dropped headers as they were split without deriving
+# them again.
 # Accept optional timestamp/thread prefixes, preserving the original evidence.
 # Use image-provided shell and grep, without reading the kernel or changing state.
 kernel_log_filter_faults() (
@@ -13291,7 +13297,12 @@ kernel_log_filter_faults() (
     kff_other="${4:-}"
     kff_task="${5:-}"
     kff_heads="${6:-}"
+    kff_starts="${7:-}"
     [ -r "$kff_snapshot" ] || exit 1
+    kff_nr=0
+    kff_blines=0
+    kff_aout=0
+    kff_oout=0
     kff_block=""
     kff_matched=0
     kff_taskhit=0
@@ -13303,6 +13314,7 @@ kernel_log_filter_faults() (
     kff_noattr=0
 
     while IFS= read -r kff_raw || [ -n "$kff_raw" ]; do
+        kff_nr=$((kff_nr + 1))
         kff_text="$kff_raw"
         kff_line_thread=""
         while :; do
@@ -13460,8 +13472,12 @@ kernel_log_filter_faults() (
                 printf '%s\n' "$kff_block"
                 [ -z "$kff_heads" ] || printf '%s\n' "${kff_block%%
 *}" >>"$kff_heads"
+                [ -z "$kff_starts" ] || printf 'attributed %s\n' "$((kff_aout + 1))" >>"$kff_starts"
+                kff_aout=$((kff_aout + kff_blines))
             elif [ -n "$kff_other" ]; then
                 printf '%s\n' "$kff_block" >>"$kff_other"
+                [ -z "$kff_starts" ] || printf 'other %s\n' "$((kff_oout + 1))" >>"$kff_starts"
+                kff_oout=$((kff_oout + kff_blines))
             fi
             kff_block=""
             kff_matched=0
@@ -13476,9 +13492,11 @@ kernel_log_filter_faults() (
         if [ "$kff_header" -eq 1 ]; then
             if [ -n "$kff_exclude" ] &&
                printf '%s\n' "$kff_raw" | grep -qiE -- "$kff_exclude"; then
+                [ -z "$kff_starts" ] || printf 'benign %s\n' "$kff_nr" >>"$kff_starts"
                 continue
             fi
             kff_block="$kff_raw"
+            kff_blines=1
             if printf '%s\n' "$kff_raw" | grep -qiE -- "$kff_module"; then
                 kff_matched=1
             fi
@@ -13541,6 +13559,7 @@ kernel_log_filter_faults() (
             if [ "$kff_keep" -eq 1 ]; then
                 kff_block="$kff_block
 $kff_raw"
+                kff_blines=$((kff_blines + 1))
             fi
             kff_count=$((kff_count + 1))
         fi
@@ -13552,19 +13571,25 @@ $kff_raw"
         printf '%s\n' "$kff_block"
         [ -z "$kff_heads" ] || printf '%s\n' "${kff_block%%
 *}" >>"$kff_heads"
+        [ -z "$kff_starts" ] || printf 'attributed %s\n' "$((kff_aout + 1))" >>"$kff_starts"
     elif [ -n "$kff_block" ] && [ -n "$kff_other" ]; then
         printf '%s\n' "$kff_block" >>"$kff_other"
+        [ -z "$kff_starts" ] || printf 'other %s\n' "$((kff_oout + 1))" >>"$kff_starts"
     fi
     exit 0
 )
 
-# kernel_log_split_faults <kernel-log> <module-regex> <attributed-out> <other-out> [exclude-regex] [task-regex]
+# kernel_log_split_faults <kernel-log> <module-regex> <attributed-out> <other-out> [exclude-regex] [task-regex] [starts-out]
 # Split the fault blocks of <kernel-log> (kernel_log_filter_faults) block by
 # block: those attributed to <module-regex> through their header, stack symbols
 # or work function, or to [task-regex] through the task that raised them, go
 # to <attributed-out>, every other fault block to
 # <other-out>. A suite fails on faults in the paths it exercises and reports the
-# rest without counting them. Both outputs are truncated first. Returns 0 when
+# rest without counting them. [starts-out] receives the line each block starts
+# at, as "attributed <n>" or "other <n>", and the <kernel-log> line of every
+# header [exclude-regex] dropped, as "benign <n>" (kernel_log_filter_faults
+# STARTS_OUT).
+# The outputs are truncated first. Returns 0 when
 # an attributed fault was found, 1 when none was, 2 when the log is unreadable
 # or an output cannot be written.
 # shellcheck disable=SC2317
@@ -13572,10 +13597,111 @@ kernel_log_split_faults() {
     # A redirection error on ":" would exit a POSIX shell, printf only fails.
     printf '' 2>/dev/null >"$3" || return 2
     printf '' 2>/dev/null >"$4" || return 2
+    if [ -n "${7:-}" ]; then
+        printf '' 2>/dev/null >"$7" || return 2
+    fi
     [ -r "$1" ] || return 2
-    kernel_log_filter_faults "$1" "$2" "${5:-}" "$4" "${6:-}" >"$3" 2>/dev/null || return 2
+    kernel_log_filter_faults "$1" "$2" "${5:-}" "$4" "${6:-}" "" "${7:-}" >"$3" 2>/dev/null || return 2
     [ -s "$3" ] && return 0
     return 1
+}
+
+# kernel_log_fault_header_lines <kernel-log> [numbered]
+# Print the fault header lines of <kernel-log> (KERNEL_FAULT_HEADER_ERE, after
+# the timestamp and thread prefixes), the lines kernel_log_filter_faults starts
+# a block at. With [numbered] set to 1 each line is printed as "<line>:<text>".
+# shellcheck disable=SC2317
+kernel_log_fault_header_lines() {
+    [ -r "$1" ] || return 0
+    awk -v headers="^$KERNEL_FAULT_HEADER_ERE" -v numbered="${2:-0}" '
+        {
+            text = $0
+            sub(/^[[:space:]]*/, "", text)
+            while (text ~ /^\[[^]]*\]/) {
+                sub(/^\[[^]]*\][[:space:]]*/, "", text)
+            }
+            if (text ~ headers) {
+                if (numbered == 1) { print NR ":" $0 } else { print }
+            }
+        }' "$1"
+}
+
+# kernel_log_fault_annotate <label> <file> <class> <rule-name> [rule-regex] [starts]
+# Print the fault entries of <file> on the console, so a log scan shows each
+# one it treated as benign, counted or not judged, with the rule behind the
+# decision. [starts] is a file of the lines the blocks of <file> start at, one
+# number per line (the STARTS_OUT of kernel_log_filter_faults for <file>): each
+# block is printed once at its first line, and every other fault header line
+# in it (kernel_log_fault_header_lines) as joined to it:
+#   [<label>] <class> block <n>: <first line> | rule=<rule-name> matched='<text>'
+#   [<label>] <class> block <n>: <header> | joined to block <n> (<first line>)
+# Without [starts] every fault header line of <file> is its own entry
+# ("<class> line <n>"), for a file of header lines that were dropped one by
+# one. With [rule-regex] (extended, case-insensitive as kernel_log_filter_faults
+# matches it) the first text it matches in the entry is quoted. "<LAVA_" is
+# escaped as log_file_with_label_escaped does. Sets KLFA_COUNT to the number of
+# entries, KLFA_HEADERS to the number of fault header lines and KLFA_FIRST to
+# the first line of the first entry (200 characters).
+# shellcheck disable=SC2317
+kernel_log_fault_annotate() {
+    KLFA_COUNT=0
+    KLFA_HEADERS=0
+    KLFA_FIRST=""
+    [ -s "$2" ] || return 0
+    klfa_unit=line
+    [ -z "${6:-}" ] || klfa_unit=block
+    # "<B|J> <line> <last line of the entry, or ->", B for the first line of
+    # an entry, J for a header joined to the entry before it.
+    klfa_rows=$(kernel_log_fault_header_lines "$2" 1 | cut -d: -f1 |
+        awk -v last="$(awk 'END { print NR }' "$2")" -v starts="${6:-}" '
+            BEGIN {
+                if (starts != "") {
+                    while ((getline s < starts) > 0) { if (s ~ /^[0-9]+$/) { first[s + 0] = 1 } }
+                    close(starts)
+                }
+            }
+            { head[$1 + 0] = 1 }
+            END {
+                n = 0
+                open = 0
+                for (i = 1; i <= last; i++) {
+                    if (!(i in head) && !(i in first)) { continue }
+                    n++
+                    line[n] = i
+                    kind[n] = (starts == "" || (i in first) || !open) ? "B" : "J"
+                    hdr[n] = (i in head) ? 1 : 0
+                    open = 1
+                }
+                end = last
+                for (k = n; k >= 1; k--) {
+                    if (kind[k] == "B") { stop[k] = end; end = line[k] - 1 }
+                }
+                for (k = 1; k <= n; k++) {
+                    print kind[k], line[k], (kind[k] == "B" ? stop[k] : "-"), hdr[k]
+                }
+            }')
+    klfa_head=""
+    while read -r klfa_kind klfa_from klfa_to klfa_hdr; do
+        [ -n "$klfa_from" ] || continue
+        [ "$klfa_hdr" != 1 ] || KLFA_HEADERS=$((KLFA_HEADERS + 1))
+        klfa_line=$(sed -n "${klfa_from}p" "$2" | cut -c1-200 | sed 's/<LAVA_/< LAVA_/g')
+        if [ "$klfa_kind" = J ]; then
+            log_info "[$1] $3 $klfa_unit $KLFA_COUNT: $klfa_line | joined to $klfa_unit $KLFA_COUNT ($(printf '%s' "$klfa_head" | cut -c1-80))"
+            continue
+        fi
+        KLFA_COUNT=$((KLFA_COUNT + 1))
+        klfa_head="$klfa_line"
+        [ -n "$KLFA_FIRST" ] || KLFA_FIRST="$klfa_line"
+        klfa_note="rule=$4"
+        if [ -n "${5:-}" ]; then
+            klfa_hit=$(sed -n "${klfa_from},${klfa_to}p" "$2" | grep -m 1 -oiE -- "$5" | head -n 1 | cut -c1-120 | sed 's/<LAVA_/< LAVA_/g')
+            [ -z "$klfa_hit" ] || klfa_note="$klfa_note matched='$klfa_hit'"
+        fi
+        log_info "[$1] $3 $klfa_unit $KLFA_COUNT: $klfa_line | $klfa_note"
+    done <<KLFA_ROWS
+$klfa_rows
+KLFA_ROWS
+    return 0
 }
 
 # kernel_fault_report <kernel-log> <module-regex> <out-dir> [what] [exclude-regex] [task-regex]
@@ -20484,6 +20610,122 @@ decimal_greater_than() {
         }
         exit !(a + 0 > b + 0)
     }'
+}
+
+# is_unsigned_decimal <value>
+# Return 0 for a non-negative decimal number such as 0.6, 1 or 12.50, 1 for
+# anything else (sign, exponent, empty, lone dot).
+# shellcheck disable=SC2317
+is_unsigned_decimal() {
+    case "$1" in
+        ''|.|*[!0-9.]*|*.*.*|.*|*.) return 1 ;;
+    esac
+    return 0
+}
+
+# decimal_at_least <a> <b>
+# Return 0 when the decimal number a is greater than or equal to b, 1
+# otherwise or when either value is not a non-negative decimal number.
+# shellcheck disable=SC2317
+decimal_at_least() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        if (a !~ /^[0-9]+(\.[0-9]+)?$/ || b !~ /^[0-9]+(\.[0-9]+)?$/) {
+            exit 1
+        }
+        exit !(a + 0 >= b + 0)
+    }'
+}
+
+# kv_file_value <file> <key> [default]
+# Print the value of the first "key=value" line of <file>, or <default>
+# (empty when not given) when the key or the file is missing.
+# shellcheck disable=SC2317
+kv_file_value() {
+    kfv_value=$(awk -F= -v k="$2" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$1" 2>/dev/null)
+    printf '%s\n' "${kfv_value:-${3:-}}"
+}
+
+# shell_fd_count [variable]
+# Count the open file descriptors of this shell (/proc/$$/fd). With a
+# variable name the count is stored in it without a subshell: a
+# $(shell_fd_count) child lists the parent's descriptors while the parent
+# may still hold the write end of the substitution pipe, so the printed
+# count can be one too high.
+# shellcheck disable=SC2317
+shell_fd_count() {
+    sfc_var=${1:-}
+    set -- "/proc/$$/fd"/*
+    [ -e "$1" ] || set --
+    if [ -n "$sfc_var" ]; then
+        eval "$sfc_var=\$#"
+    else
+        echo "$#"
+    fi
+}
+
+# shell_quote_arg <argument>
+# Print <argument> quoted for a POSIX shell: unchanged when it holds only
+# safe characters and does not start with "#" or "~" (a comment or a home
+# directory to the shell), otherwise in single quotes with embedded quotes
+# escaped.
+# shellcheck disable=SC2317
+shell_quote_arg() {
+    case "$1" in
+        '') printf "''" ;;
+        [#~]*|*[!A-Za-z0-9_./:=,+%@#-]*) printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+# log_command <command> [arguments...]
+# Log the command line a test is about to run as "RUN: <command line>", each
+# argument quoted with shell_quote_arg, so it can be copied and rerun.
+# shellcheck disable=SC2317
+log_command() {
+    lcmd_line=""
+    for lcmd_arg in "$@"; do
+        lcmd_line="${lcmd_line:+$lcmd_line }$(shell_quote_arg "$lcmd_arg")"
+    done
+    log_info "RUN: $lcmd_line"
+}
+
+# sched_debug_root_cfs_rq <sched-debug-file>
+# Print one line per CPU for the root CFS runqueue in the scheduler debug
+# file (debugfs sched/debug, print_cfs_rq() in kernel/sched/debug.c):
+# "cpu=<n> util_avg=<v> runnable_avg=<v> util_est=<v> h_nr_runnable=<v>
+# h_nr_queued=<v>". A field the kernel does not print is left empty.
+# Returns 1 when the file is unreadable or has no root cfs_rq section.
+# shellcheck disable=SC2317
+sched_debug_root_cfs_rq() {
+    [ -r "$1" ] || return 1
+    awk '
+        function flush() {
+            if (cur != "") {
+                printf "cpu=%s util_avg=%s runnable_avg=%s util_est=%s h_nr_runnable=%s h_nr_queued=%s\n", \
+                    cur, f["util_avg"], f["runnable_avg"], f["util_est"], f["h_nr_runnable"], f["h_nr_queued"]
+                n++
+            }
+            cur = ""
+            split("", f)
+        }
+        /^cfs_rq\[[0-9]+\]:\/?[[:space:]]*$/ {
+            flush()
+            cur = $0
+            sub(/^cfs_rq\[/, "", cur)
+            sub(/\].*/, "", cur)
+            next
+        }
+        /^(cfs_rq|rt_rq|dl_rq)\[|^cpu#|^runnable tasks:/ { flush(); next }
+        cur != "" && /^[[:space:]]*\.[a-z_.]+[[:space:]]*:/ {
+            key = $0
+            sub(/^[[:space:]]*\./, "", key)
+            sub(/[[:space:]]*:.*/, "", key)
+            val = $0
+            sub(/^[^:]*:[[:space:]]*/, "", val)
+            sub(/[[:space:]].*/, "", val)
+            f[key] = val
+        }
+        END { flush(); exit (n ? 0 : 1) }' "$1"
 }
 
 # arm64_boot_log_cpus <boot-log>

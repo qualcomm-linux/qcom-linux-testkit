@@ -1,0 +1,28 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: sched-eas-task-placement-validation
+    description: "Functional validation of Energy Aware Scheduling wakeup placement (find_energy_efficient_cpu() on WF_TTWU wakeups while the root domain is not overutilized) with sched_energy_aware=1: the wakeups of a light periodic task land on the CPUs of the perf domain the energy model makes cheapest for it (LIGHT_GOAL), and a light task settled on the big CPUs moves there once its affinity is widened (WIDEN_GOAL), which a kernel without EAS placement does not do. Every judged iteration must hold, judged on the samples outside intervals with a CPU busier than BUSY_MAX. SKIP without readable energy model costs in debugfs or when the cheapest domain holds a maximum-capacity CPU. Default build."
+    os:
+        - linux
+    scope:
+        - functional
+    level: functional
+    area: Kernel/Scheduler
+    requirements:
+        - PR54687
+
+params:
+    ITERATIONS: "3"
+    DURATION: "8"
+    LIGHT_GOAL: "0.60"
+    WINDOW_MS: "2000"
+    SETTLE_MS: "200"
+    WIDEN_GOAL: "0.60"
+    BUSY_MAX: "0.80"
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Scheduler/Sched_EAS_Task_Placement_Validation
+        - ./run.sh --iterations "${ITERATIONS}" --duration "${DURATION}" --light-goal "${LIGHT_GOAL}" --window-ms "${WINDOW_MS}" --settle-ms "${SETTLE_MS}" --widen-goal "${WIDEN_GOAL}" --busy-max "${BUSY_MAX}" || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Sched_EAS_Task_Placement_Validation.res || true

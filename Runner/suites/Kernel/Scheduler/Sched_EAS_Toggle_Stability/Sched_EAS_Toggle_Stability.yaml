@@ -1,0 +1,26 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: sched-eas-toggle-stability
+    description: "Stability validation of EAS: repeated sched_energy_aware toggles with a placement workload on each iteration, per-shell fd, kernel memory trend and kernel log health checks, then a final EAS=1 check that a light periodic task runs on the CPUs of the perf domain the energy model makes cheapest and that a light task settled on the big CPUs moves there once its affinity is widened (LIGHT_GOAL for both, judged on the samples outside intervals with a CPU busier than 0.80). Default build."
+    os:
+        - linux
+    scope:
+        - stability
+    level: stability
+    area: Kernel/Scheduler
+    requirements:
+        - PR54687
+
+params:
+    ITERATIONS: "20"
+    WORKLOAD_SECONDS: "1"
+    FINAL_SECONDS: "8"
+    LIGHT_GOAL: "0.60"
+    MEM_GROWTH_KB: "20480"
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Scheduler/Sched_EAS_Toggle_Stability
+        - ./run.sh --iterations "${ITERATIONS}" --workload-seconds "${WORKLOAD_SECONDS}" --final-seconds "${FINAL_SECONDS}" --light-goal "${LIGHT_GOAL}" --mem-growth-kb "${MEM_GROWTH_KB}" || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Sched_EAS_Toggle_Stability.res || true

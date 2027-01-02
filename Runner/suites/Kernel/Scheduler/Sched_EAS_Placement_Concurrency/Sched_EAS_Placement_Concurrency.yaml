@@ -1,0 +1,27 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: sched-eas-placement-concurrency
+    description: "Concurrency validation of EAS placement: concurrent light tasks, by default one per CPU of the perf domain the energy model makes cheapest, each judged against LIGHT_MIN on those CPUs, then light and heavy tasks together with each heavy task judged against HEAVY_MIN. Light ratios beside heavy tasks are KPI only, because a 100% busy task makes the root domain overutilized and EAS is bypassed. Light-only workers are judged on their samples outside intervals with a CPU busier than 0.80. Default build. Needs a registered energy model and asymmetric cpu_capacity."
+    os:
+        - linux
+    scope:
+        - concurrency
+    level: concurrency
+    area: Kernel/Scheduler
+    requirements:
+        - PR54687
+
+params:
+    DURATION: "8"
+    RAMP: "2"
+    LIGHT_WORKERS: null  # default one light task per expected CPU (online CPUs when unknown)
+    HEAVY_WORKERS: null  # default half of the maximum-capacity CPUs, at least 1
+    LIGHT_MIN: "0.50"
+    HEAVY_MIN: "0.60"
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Scheduler/Sched_EAS_Placement_Concurrency
+        - ./run.sh --duration "${DURATION}" --ramp "${RAMP}" ${LIGHT_WORKERS:+--light-workers "${LIGHT_WORKERS}"} ${HEAVY_WORKERS:+--heavy-workers "${HEAVY_WORKERS}"} --light-min "${LIGHT_MIN}" --heavy-min "${HEAVY_MIN}" || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Sched_EAS_Placement_Concurrency.res || true
