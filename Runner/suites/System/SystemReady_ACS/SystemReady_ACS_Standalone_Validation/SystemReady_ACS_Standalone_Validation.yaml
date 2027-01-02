@@ -1,0 +1,23 @@
+metadata:
+  name: SystemReady_ACS_Standalone_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Report one testcase per check of the ACS Linux tools: capsule update, PSCI, SMBIOS, block device read/write, ethtool, network boot, runtime device mapping and FF-A. Runs only in the Linux of the Arm SystemReady DT ACS live image, flashed with the board's firmware, after the automated ACS run; see Runner/suites/System/SystemReady_ACS/README.md for the LAVA job shape."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System/SystemReady_ACS
+  requirements:
+    - FR205751
+
+params:
+  RESULTS: null  # acs_results directory, default: the fixed ACS locations, then the BOOT_ACS partition
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/SystemReady_ACS/SystemReady_ACS_Standalone_Validation
+    - ./run.sh ${RESULTS:+--results "${RESULTS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh SystemReady_ACS_Standalone_Validation_cases.res
+    - $REPO_PATH/Runner/utils/send-to-lava.sh SystemReady_ACS_Standalone_Validation.res
