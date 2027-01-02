@@ -554,7 +554,8 @@ suspend_rtc_alarm_select() {
 # without a readable success counter the cycle is judged from its kernel
 # log instead (suspend_log_cycle_evidence). The kernel log of the cycle
 # goes to PREFIX-kernel.log, and for a cycle that did not complete its PM
-# lines to PREFIX-pm.log. Sets SUSPEND_CYCLE_ENTRY to the variant the
+# lines and the lines of the devices its PM failure lines name
+# (suspend_failed_device_lines) to PREFIX-pm.log. Sets SUSPEND_CYCLE_ENTRY to the variant the
 # kernel logged (suspend_entry_mode, "unlogged" without one),
 # SUSPEND_CYCLE_MARK to the kernel_log_mark taken before it (for a caller's
 # own kernel log judgement), SUSPEND_CYCLE_SECONDS to the time the call
@@ -615,5 +616,43 @@ suspend_rtc_wake_cycle_checked() {
     fi
     [ "$srwcc_ret" -eq 0 ] && return 0
     grep -E 'PM: |Freezing|suspend|resume|Wakeup pending|Abort' "$3-kernel.log" 2>/dev/null | tail -n 20 >"$3-pm.log" || :
+    if suspend_failed_device_lines "$3-kernel.log" "$3-pm.log" >"$3-pm-devices.log" 2>/dev/null; then
+        cat "$3-pm-devices.log" >>"$3-pm.log"
+    fi
     return "$srwcc_ret"
+}
+
+# suspend_failed_device_lines LOG [EXCLUDE]
+# Print, at most 20, the LOG lines of every device that a PM core failure
+# line in LOG names, so the driver's own line for the failed step (xhci
+# "Clearing Run/Stop bit failed", a regulator or clock error) is shown next
+# to the PM lines. The PM core prints its failures through dev_err with the
+# device prefix: "<driver> <device>: PM: failed to <verb>[ async]: error <n>"
+# (pm_dev_err) and "<driver> <device>: PM: <function>(): <callback> returns
+# <n>" (__suspend_report_result), drivers/base/power/main.c. Lines already
+# in EXCLUDE are left out. Returns 1 when no failure line names a device.
+suspend_failed_device_lines() {
+    [ -r "$1" ] || return 1
+    awk -v excl="${2:-}" '
+        BEGIN { if (excl != "") while ((getline l < excl) > 0) seen[l] = 1 }
+        FNR == NR {
+            if (match($0, /: PM: (failed to [a-z ]+: error -?[0-9]+|[A-Za-z_]+\(\): .* returns -?[0-9]+)/)) {
+                pre = substr($0, 1, RSTART - 1)
+                sub(/^.*\] /, "", pre)
+                n = split(pre, w, " ")
+                if (n > 0 && !(w[n] in dev)) { dev[w[n]] = 1; ndev++ }
+            }
+            next
+        }
+        ndev && !($0 in seen) {
+            for (d in dev) {
+                if (index($0, " " d ":") || index($0, "] " d ":")) {
+                    if (++out <= 20) print
+                    seen[$0] = 1
+                    break
+                }
+            }
+        }
+        END { exit ndev ? 0 : 1 }
+    ' "$1" "$1"
 }

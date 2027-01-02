@@ -262,12 +262,12 @@ for mode in $MODES; do
         log_info "[$tag] returned after ${SUSPEND_CYCLE_SECONDS}s $SUSPEND_CYCLE_NOTE"
         log_file_with_label "$tag-SUSPEND" "$OUT_DIR/$tag-suspend.log" 10
         if [ "$cycle_rc" -eq 2 ]; then
-            log_file_with_label_escaped "$tag-PM" "$OUT_DIR/$tag-pm.log" 20
+            log_file_with_label_escaped "$tag-PM" "$OUT_DIR/$tag-pm.log" 40
             test_result_record FAIL "[$tag] the suspend call returned 0 but nothing shows the cycle completed: $SUSPEND_CYCLE_NOTE; the kernel log of the cycle was unreadable or rotated and no suspend_stats counter is readable, keep the kernel log readable or provide /sys/power/suspend_stats"
             break 2
         fi
         if [ "$cycle_rc" -ne 0 ]; then
-            log_file_with_label_escaped "$tag-PM" "$OUT_DIR/$tag-pm.log" 20
+            log_file_with_label_escaped "$tag-PM" "$OUT_DIR/$tag-pm.log" 40
             test_result_record FAIL "[$tag] the suspend cycle did not complete: $SUSPEND_CYCLE_NOTE, see $OUT_DIR/$tag-suspend.log"
             break 2
         fi
