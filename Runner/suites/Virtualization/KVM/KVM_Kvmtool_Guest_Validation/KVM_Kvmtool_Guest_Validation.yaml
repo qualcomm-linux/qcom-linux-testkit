@@ -1,0 +1,34 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: KVM_Kvmtool_Guest_Validation
+    description: "Sanity validation of kvmtool guests: boot a minimal guest kernel under lkvm, check the serial console banner, that the guest kernel brings up exactly the requested number of vCPUs, and that lkvm stop ends it without signals. Needs /dev/kvm, lkvm (kvmtool) and a guest kernel Image on a Yocto base or overlay image. No image ships lkvm: it is staged by the controller when hosted (Virtualization/lkvm); else install lkvm or pass LKVM. SKIP when lkvm, /dev/kvm or a guest kernel is absent; the lkvm SKIP names --lkvm, LKVM and Virtualization/lkvm."
+    maintainer:
+        - smuppand@qualcomm.com
+    os:
+        - openembedded
+    scope:
+        - functional
+    level: functional
+    area: Virtualization/KVM
+    requirements:
+        - FR94995
+        - FR94996
+        - FR99729
+
+params:
+    CPU_LIST: null  # space separated vCPU counts, default 1 and min(2,nproc)
+    GUEST_KERNEL: null  # guest kernel, default autodetected
+    GUEST_INITRAMFS: null  # optional initramfs
+    GUEST_CMDLINE: null  # kernel command line, default console=ttyS0 loglevel=8 panic=0
+    GUEST_MEM_MB: null  # guest memory MiB, default 128
+    BOOT_TIMEOUT: null  # seconds to boot marker, default 120
+    STOP_TIMEOUT: null  # seconds for lkvm stop, default 20
+    LKVM: null  # lkvm binary; default the staged APP_FALLBACK_DIR/lkvm, then lkvm or kvmtool from the image
+    APP_FALLBACK_DIR: null  # staged payload directory, set by the controller when Virtualization/lkvm is hosted: lkvm or bin/lkvm (used before the image), optional Image and initramfs.cpio.gz (used after the image paths)
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Virtualization/KVM/KVM_Kvmtool_Guest_Validation
+        - APP_FALLBACK_DIR="${APP_FALLBACK_DIR:-}" ./run.sh ${CPU_LIST:+--cpu-list "${CPU_LIST}"} ${GUEST_KERNEL:+--kernel "${GUEST_KERNEL}"} ${GUEST_INITRAMFS:+--initrd "${GUEST_INITRAMFS}"} ${GUEST_CMDLINE:+--cmdline "${GUEST_CMDLINE}"} ${GUEST_MEM_MB:+--mem-mb "${GUEST_MEM_MB}"} ${BOOT_TIMEOUT:+--boot-timeout "${BOOT_TIMEOUT}"} ${STOP_TIMEOUT:+--stop-timeout "${STOP_TIMEOUT}"} ${LKVM:+--lkvm "${LKVM}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh KVM_Kvmtool_Guest_Validation.res || true
