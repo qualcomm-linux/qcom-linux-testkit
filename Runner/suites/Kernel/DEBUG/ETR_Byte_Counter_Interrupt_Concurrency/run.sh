@@ -157,6 +157,7 @@ conc_hook() {
     log_info "Load started on $ch_load CPU(s)"
     ch_i=1
     while [ "$ch_i" -le "$CLIENTS" ]; do
+        log_info "[cmd] python3 $TOOLS/byte_cntr_client.py open $BC_DEV --hold 2"
         python3 "$TOOLS/byte_cntr_client.py" open "$BC_DEV" --hold 2 >"$ch_dir/open-$ch_i.result" 2>&1 &
         ch_pids="$ch_pids $!"
         (

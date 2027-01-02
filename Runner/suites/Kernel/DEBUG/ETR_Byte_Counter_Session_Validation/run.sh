@@ -110,6 +110,7 @@ fi
 test_result_record PASS "A byte-cntr session opened on $BC_DEV while the trace runs"
 
 # Second open while the session is open.
+log_info "[cmd] python3 $TOOLS/byte_cntr_client.py open $BC_DEV --hold 1"
 python3 "$TOOLS/byte_cntr_client.py" open "$BC_DEV" --hold 1 >"$D/second.result" 2>&1
 second=$(cat "$D/second.result")
 log_info "second open: $second"
@@ -147,6 +148,7 @@ fi
 # Cycles: every open gets data within the bound.
 i=1
 while [ "$i" -le "$CYCLES" ]; do
+    log_info "[cmd] python3 $TOOLS/byte_cntr_client.py read $BC_DEV --duration $CYCLE_TIMEOUT --max-bytes 65536 --out $D/cycle-$i.bin"
     python3 "$TOOLS/byte_cntr_client.py" read "$BC_DEV" --duration "$CYCLE_TIMEOUT" --max-bytes 65536 --out "$D/cycle-$i.bin" >"$D/cycle-$i.result" 2>&1
     res=$(cat "$D/cycle-$i.result")
     log_info "cycle $i/$CYCLES: $res"

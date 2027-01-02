@@ -94,6 +94,10 @@ bc_try_write() {
 # Discover the CTCU, ETR, port, source and interrupt, or finish SKIP naming
 # what is missing. Needs TESTNAME and the result contract initialised.
 bc_require() {
+    # Seed the wall clock before the first step so console timestamps can be
+    # correlated with the job; durations stay on the monotonic helpers.
+    ensure_reasonable_clock || log_warn "System clock is still before 2020; durations stay monotonic"
+    wait_for_time_sync || log_info "Time sync not confirmed; durations stay monotonic"
     if ! CHECK_DEPS_NO_EXIT=1 check_dependencies taskset awk grep od wc readlink python3 sed tr; then
         test_result_finish SKIP "Image-provided utilities for the byte-counter test are unavailable (taskset, python3, awk, od)"
     fi
@@ -288,6 +292,7 @@ bc_trace_off() {
 bc_reader_start() {
     brs_res=${3:-$1.result}
     rm -f "$1.ready"
+    log_info "[cmd] python3 $TOOLS/byte_cntr_client.py read $BC_DEV --duration $2 --out $1 --ready-file $1.ready"
     python3 "$TOOLS/byte_cntr_client.py" read "$BC_DEV" --duration "$2" --out "$1" --ready-file "$1.ready" >"$brs_res" 2>&1 &
     BC_READER=$!
     brs_n=0
@@ -401,6 +406,7 @@ bc_stream_run() {
         log_info "[$1] the reader did not reach end of file after the trace stopped (hung=$bsr_hung eof=${bsr_eof:-none} deadline=$(bc_kv "$BC_RES" deadline))"
         return 4
     fi
+    log_info "[cmd] python3 $TOOLS/byte_cntr_client.py read $BC_DEV --duration 30 --out $BC_RUN_DIR/tail.bin"
     python3 "$TOOLS/byte_cntr_client.py" read "$BC_DEV" --duration 30 --out "$BC_RUN_DIR/tail.bin" >"$BC_RUN_DIR/tail.result" 2>&1 || true
     BC_TAIL_BYTES=$(bc_kv "$(cat "$BC_RUN_DIR/tail.result")" bytes)
     BC_TAIL_BYTES=${BC_TAIL_BYTES:-0}
@@ -509,9 +515,17 @@ bc_few_bytes_reason() {
 # fault since the start of the test.
 bc_kernel_check() {
     if kernel_log_since "$BC_KLOG_MARK" "$BC_OUT/kernel-during-test.log"; then
-        if coresight_kernel_faults "$BC_OUT/kernel-during-test.log" "$BC_OUT/kernel-faults.log" "$BC_OUT/kernel-known-issues.log"; then
-            test_result_record FAIL "$1: the kernel logged a CoreSight fault or device error: $(head -n 1 "$BC_OUT/kernel-faults.log")"
-            log_file_with_label "kernel-fault" "$BC_OUT/kernel-faults.log" 40
+        bkc_rc=0
+        coresight_kernel_faults "$BC_OUT/kernel-during-test.log" "$BC_OUT/kernel-faults.log" "$BC_OUT/kernel-known-issues.log" || bkc_rc=$?
+        bkc_read=$(($(wc -l <"$BC_OUT/kernel-during-test.log" 2>/dev/null || echo 0)))
+        bkc_benign=$(($(wc -l <"$BC_OUT/kernel-known-issues.log" 2>/dev/null || echo 0)))
+        bkc_counted=$(($(wc -l <"$BC_OUT/kernel-faults.log" 2>/dev/null || echo 0)))
+        log_info "[kernel-scan] $1: source=kernel log since the test start, lines read=$bkc_read, filter=CoreSight driver lines (coresight|tmc_|etm|ete_|stm_|tpdm|tpda|tnoc|ctcu|funnel|replicator) with error, fail, timeout or unable, benign rule=known issue $CORESIGHT_KNOWN_FAULT_ISSUE"
+        [ "$bkc_benign" -eq 0 ] || log_file_with_label "kernel-benign ($CORESIGHT_KNOWN_FAULT_ISSUE)" "$BC_OUT/kernel-known-issues.log" 20
+        [ "$bkc_counted" -eq 0 ] || log_file_with_label "kernel-counted (CoreSight fault rule)" "$BC_OUT/kernel-faults.log" 40
+        log_info "[kernel-scan] $1: collected=$((bkc_benign + bkc_counted)) benign=$bkc_benign counted=$bkc_counted"
+        if [ "$bkc_rc" -eq 0 ]; then  # 0: a counted fault line exists
+            test_result_record FAIL "$1: the kernel logged a CoreSight fault or device error ($bkc_counted counted): $(head -n 1 "$BC_OUT/kernel-faults.log")"
             return 1
         fi
         grep -iE 'byte-cntr|byte_cntr|Data overwrite|Switch buffer failed' "$BC_OUT/kernel-during-test.log" >"$BC_OUT/kernel-byte-cntr.log" 2>/dev/null || true
@@ -573,6 +587,7 @@ bc_window_run() {
     bc_sleep "$4"
     BC_MS=$(($(get_monotonic_ms) - bwr_t0))
     bc_trace_off || log_warn "[$1] disabling the trace path was refused"
+    log_info "[cmd] python3 $TOOLS/byte_cntr_client.py read $BC_DEV --duration 30 --out $BC_RUN_DIR/trace.bin"
     python3 "$TOOLS/byte_cntr_client.py" read "$BC_DEV" --duration 30 --out "$BC_RUN_DIR/trace.bin" >"$BC_RUN_DIR/read.result" 2>&1 || true
     BC_BYTES=$(bc_kv "$(cat "$BC_RUN_DIR/read.result")" bytes)
     BC_BYTES=${BC_BYTES:-0}
