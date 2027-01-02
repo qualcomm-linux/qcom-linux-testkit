@@ -1,0 +1,26 @@
+metadata:
+  name: TUN_TAP_Pcap_Replay_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Concurrent TUN/TAP data path: four TAP interfaces each replay their own runtime-generated frame sets (17 sets, 72 frames, distinct MACs per TAP) ten times at the same time with tcpreplay or the PF_PACKET engine. Every frame must come back on its own TAP only, byte-exact, in order and once, a frame of another TAP on a descriptor fails, tx counters must match what was read with no drops or errors, every TAP must disappear when its descriptor closes and no new tun kernel error may be logged. Needs CONFIG_TUN and python3; runs on every image and distro."
+  os:
+    - linux
+  scope:
+    - functional
+  level: concurrency
+  area: Kernel/Concurrency
+
+params:
+  # auto: tcpreplay from the image or the distro package provider, else the PF_PACKET engine.
+  ENGINE: "auto"
+  TAPS: "4"
+  LOOPS: "10"
+  # Comma list of frame sets; empty replays all 17.
+  SETS: ""
+  TIMEOUT_S: "30"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Concurrency/TUN_TAP_Pcap_Replay_Concurrency
+    - ./run.sh --engine "${ENGINE}" --taps "${TAPS}" --loops "${LOOPS}" --timeout "${TIMEOUT_S}" ${SETS:+--sets "${SETS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TUN_TAP_Pcap_Replay_Concurrency.res
