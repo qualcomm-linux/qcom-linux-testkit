@@ -1,0 +1,21 @@
+metadata:
+  name: OSTree_Booted_Deployment_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Sanity: on an OSTree-booted image ostree admin status exits 0 with exactly one booted deployment whose checksum.serial is the deployment the ostree= kernel argument resolves to. OSTree-booted image required (qcom-distro-catchall, qcom-distro-sota or qcom-distro-sota-cfs: the SOTA include); other images SKIP because /run/ostree-booted or ostree is absent."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR78569
+
+params: {}
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/OSTree_Booted_Deployment_Validation
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh OSTree_Booted_Deployment_Validation.res || true
