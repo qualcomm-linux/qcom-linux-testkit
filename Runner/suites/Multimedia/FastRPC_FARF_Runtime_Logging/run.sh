@@ -401,12 +401,23 @@ farf_show_errors() {
     done
 }
 
-# farf_show_distinct LABEL FILE: print the distinct digit-masked lines of FILE
-# with their counts, most frequent first, so a FAIL shows every kind of line
-# the run logged and not only the first ones
+# farf_show_distinct LABEL FILE: print the distinct kinds of line of FILE
+# (grouped with digits and hex values masked) with their counts, most frequent
+# first, so a FAIL shows every kind of line the run logged and not only the
+# first ones. Each kind is printed as its first raw instance, so the decisive
+# values (ioctl ret, flags, nErr, file:line) stay on the console.
 farf_show_distinct() {
-    log_info "$1: $2 (distinct lines, digits masked, count first, at most 40)"
-    farf_norm "$2" 2>/dev/null | sort | uniq -c | sort -rn | head -n 40 | while IFS= read -r farf_line; do
+    log_info "$1: $2 (distinct lines grouped with digits masked, count first, first raw instance shown, at most 40)"
+    [ -r "$2" ] || return 0
+    awk '{
+        k = $0
+        gsub(/0[xX][0-9a-fA-F]+/, "#", k)
+        gsub(/[0-9]+/, "#", k)
+        if (!(k in n)) { first[k] = $0; order[++kinds] = k }
+        n[k]++
+    }
+    END { for (i = 1; i <= kinds; i++) printf "%7d %s\n", n[order[i]], first[order[i]] }' "$2" |
+        sort -rn | head -n 40 | while IFS= read -r farf_line; do
         log_info "  | $farf_line"
     done
 }
