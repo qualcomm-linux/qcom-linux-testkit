@@ -300,11 +300,11 @@ while [ "$judged" -lt "$ITERATIONS" ] && [ "$attempt" -lt $((ITERATIONS * 2)) ];
         continue
     fi
     log_info "Cycle $attempt: light ${WARM_MS} ms, busy ${HEAVY_MS} ms, light ${LIGHT_MS} ms, pinned to cpu$CPU"
-    run_with_bounded_timeout "$BOUND" python3 "$TOOLS/sched_load_client.py" phase \
+    sched_load_client_run "$BOUND" "$out" "$OUT_DIR/cycle$attempt.err" phase \
         --start-cpus "$CPU" --cpus "$CPU" --caps "$CPU:$CAP" --warm-ms "$WARM_MS" \
         --heavy-ms "$HEAVY_MS" --light-ms "$LIGHT_MS" --sample-ms "$SAMPLE_MS" \
         --period-us $((PERIOD_MS * 1000)) --comm "$COMM" --quiet-max "$QUIET_MAX" \
-        --busy-max 100 --light-window-ms "$LIGHT_WIN_MS" >"$out" 2>"$OUT_DIR/cycle$attempt.err"
+        --busy-max 100 --light-window-ms "$LIGHT_WIN_MS"
     rc=$?
     line=$(grep '^PHASE ' "$out" | head -n 1)
     if [ "$rc" -ne 0 ] || [ -z "$line" ]; then

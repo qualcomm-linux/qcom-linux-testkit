@@ -92,7 +92,8 @@ tracefs, which are restored on exit. With cache-aware load balancing
 (debugfs sched/llc_balancing, CONFIG_SCHED_CACHE) enabled, a failed spread or
 steady check is followed by one round from the same CPU with it disabled;
 the setting is restored right after. When that round meets the checks, the
-verdict names cache-aware balancing as what held the tasks.
+verdict says the spread recovered with it disabled (one round, so this is
+consistent with, not proof of, cache-aware balancing holding the tasks).
 EOF
 }
 
@@ -144,13 +145,14 @@ cleanup() {
     debugfs_release_owned_mount || log_warn "Could not unmount the debugfs this test mounted"
 }
 
-# run_round <output> <start-cpu>: one spread workload run, bounded, stderr
-# next to <output> (.err). Returns the client's exit status.
+# run_round <output> <start-cpu>: one spread workload run, bounded and
+# logged (sched_load_client_run), stderr next to <output> (.err). Returns
+# the client's exit status.
 run_round() {
-    run_with_bounded_timeout "$BOUND" python3 "$TOOLS/sched_load_client.py" spread \
+    sched_load_client_run "$BOUND" "$1" "${1%.txt}.err" spread \
         --tasks "$TASKS" --start-cpu "$2" --cpus "$CPUS_ARG" --duration-ms "$DURATION_MS" \
         --comm "$COMM" --quiet-max "$QUIET_MAX" \
-        ${TRACE_DIR:+--trace-on "$TRACE_DIR/tracing_on"} >"$1" 2>"${1%.txt}.err"
+        ${TRACE_DIR:+--trace-on "$TRACE_DIR/tracing_on"}
 }
 
 # tasks_narrowed <output>: print "pid:allowed" for every TASK line of a round
@@ -466,7 +468,7 @@ if [ -n "$diag_start" ] && [ -n "$LLC_KNOB" ]; then
                 log_warn "A/B round inconclusive: other tasks used $(system_resource_field "$dline" foreign_cpu) CPUs (> $FOREIGN_MAX)"
             elif spread_progress_ok "$dline" &&
                  decimal_compare "$(system_resource_field "$dline" steady_ratio)" ge "$STEADY_MIN"; then
-                ATTRIBUTED="cache-aware balancing held tasks: from cpu$diag_start, $ab_on; $ab_off (limits: wait $STALL_MS ms, steady $STEADY_MIN)"
+                ATTRIBUTED="spread recovered with cache-aware balancing disabled (one A/B round), consistent with it holding the tasks: from cpu$diag_start, $ab_on; $ab_off (limits: wait $STALL_MS ms, steady $STEADY_MIN)"
                 log_fail "$ATTRIBUTED"
             else
                 log_info "The A/B round failed the spread or steady check too: cache-aware balancing does not explain the failure"

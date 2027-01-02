@@ -191,9 +191,9 @@ if [ "$(system_resource_field "$SUMMARY" classes)" -lt 2 ]; then
     if [ "$rrc" = 2 ]; then
         # The CPUs differ in max frequency or core type, data independent of
         # the DT capacity, but the DT does not describe their capacities:
-        # a product defect, reported as FAIL with its issue, not hidden as
-        # a SKIP.
-        test_result_finish FAIL "every allowed CPU has capacity $MIN_CAP although the CPUs differ in hardware: $reason (on sm8750 and kaanapali this is qualcomm-linux/kernel#1794). Misfit migration cannot be tested until the DT describes the capacities; $judged_by"
+        # a product defect, reported as FAIL naming the missing property,
+        # not hidden as a SKIP.
+        test_result_finish FAIL "every allowed CPU has capacity $MIN_CAP although the CPUs differ in hardware: $reason. Misfit migration cannot be tested until the DT describes the capacities; $judged_by"
     fi
     test_result_finish SKIP "every allowed CPU has capacity $MIN_CAP: $reason. Misfit migration needs asymmetric CPU capacities (update_misfit_status() returns early without sched_asym_cpucap_active()); $judged_by"
 fi
@@ -240,11 +240,11 @@ while [ "$judged" -lt "$ITERATIONS" ] && [ "$attempt" -lt $((ITERATIONS * 2)) ];
     fi
     [ -z "$TRACE_DIR" ] || : >"$TRACE_DIR/trace" 2>/dev/null || true
     log_info "Cycle $attempt: light on cpus $MIN_CPUS, then busy and light on cpus $CPUS_ARG"
-    run_with_bounded_timeout "$BOUND" python3 "$TOOLS/sched_load_client.py" phase \
+    sched_load_client_run "$BOUND" "$out" "$OUT_DIR/cycle$attempt.err" phase \
         --start-cpus "$MIN_CPUS" --cpus "$CPUS_ARG" --caps "$CAPS" --warm-ms "$WARM_MS" \
         --heavy-ms "$HEAVY_MS" --light-ms "$LIGHT_MS" --comm "$COMM" \
         --quiet-max "$QUIET_MAX" --busy-max "$BUSY_MAX" \
-        ${TRACE_DIR:+--trace-on "$TRACE_DIR/tracing_on"} >"$out" 2>"$OUT_DIR/cycle$attempt.err"
+        ${TRACE_DIR:+--trace-on "$TRACE_DIR/tracing_on"}
     rc=$?
     line=$(grep '^PHASE ' "$out" | head -n 1)
     if [ "$rc" -ne 0 ] || [ -z "$line" ]; then

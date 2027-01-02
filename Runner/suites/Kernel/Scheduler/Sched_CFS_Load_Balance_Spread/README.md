@@ -97,7 +97,10 @@ numbers side by side (total spread time, longest wait with where it
 started, steady ratio, minimum share, other tasks' CPU use), the A/B
 round's samples and its cross-LLC moves. The result stays FAIL. When the
 A/B round meets the spread and steady checks, the verdict line reads
-"cache-aware balancing held tasks", followed by those numbers. When it
+"spread recovered with cache-aware balancing disabled (one A/B round),
+consistent with it holding the tasks", followed by those numbers. One
+round cannot exclude an intermittent stall, so this names a likely cause,
+not a proven one. When it
 fails too, the log says cache-aware balancing does not explain the
 failure. With other load in the A/B round it is inconclusive.
 
