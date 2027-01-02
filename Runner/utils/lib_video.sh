@@ -21,6 +21,16 @@ VENUS_CORE_MOD="venus_core"
 VENUS_DEC_MOD="venus_dec"
 VENUS_ENC_MOD="venus_enc"
 
+# Kernel-log prefixes of the video drivers, for scan_dmesg_errors MODULE_REGEX
+# (the regex must start the line prefix, up to the first colon). dev_err of
+# the upstream drivers starts with the platform driver name, "qcom-iris <dev>:"
+# (iris_probe.c) or "qcom-venus <dev>:" / "qcom-venus-decoder <dev>:" (venus
+# core.c, vdec.c); the downstream iris-video-dlkm driver logs "msm_vidc...:".
+VIDEO_KLOG_MODULE_RE="qcom-iris[^:]*|qcom_iris[^:]*|qcom-venus[^:]*|venus_core[^:]*|[^ ]*video-codec|venus[^:]*|vcodec[^:]*|msm_vidc[^:]*|iris_vpu[^:]*|v4l2[^:]*"
+# Fault attribution (header or stack symbol) for the same drivers.
+VIDEO_KLOG_FAULT_RE="qcom[-_]iris|iris_[a-z0-9_]+|qcom[-_]venus|venus_[a-z0-9_]+|msm_vidc[a-z0-9_]*|v4l2_m2m[a-z0-9_]*"
+export VIDEO_KLOG_MODULE_RE VIDEO_KLOG_FAULT_RE
+
 # We purposely avoid persistent blacklist here (no /etc changes).
 # Session-only blocks live under /run/modprobe.d
 RUNTIME_BLOCK_DIR="/run/modprobe.d"

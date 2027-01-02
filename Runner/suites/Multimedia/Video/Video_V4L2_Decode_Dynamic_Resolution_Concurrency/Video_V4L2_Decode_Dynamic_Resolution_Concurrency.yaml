@@ -1,0 +1,27 @@
+metadata:
+  name: video-v4l2-decode-dynamic-resolution-concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Concurrent dynamic resolution change: two to four decoder instances on the same video device each decode a different resolution-changing stream at the same time, plain and under CPU load; every instance must match its own reference. Base and overlay image."
+  os:
+    - linux
+  scope:
+    - functional
+  level: concurrency
+  area: Multimedia/Video
+  requirements: [PR03151, PR03154, PR03182, PR41683]
+
+params:
+  DEV: ""
+  CODEC: "h264"
+  INSTANCES: "auto"
+  SEG_FRAMES: "30"
+  TIMEOUT: "40"
+  BG_LOAD: "1"
+  REQUIRE: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_V4L2_Decode_Dynamic_Resolution_Concurrency
+    - ./run.sh ${DEV:+--dev "${DEV}"} ${CODEC:+--codec "${CODEC}"} ${INSTANCES:+--instances "${INSTANCES}"} ${SEG_FRAMES:+--seg-frames "${SEG_FRAMES}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${BG_LOAD:+--bg-load "${BG_LOAD}"} ${REQUIRE:+--require "${REQUIRE}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_V4L2_Decode_Dynamic_Resolution_Concurrency.res || true

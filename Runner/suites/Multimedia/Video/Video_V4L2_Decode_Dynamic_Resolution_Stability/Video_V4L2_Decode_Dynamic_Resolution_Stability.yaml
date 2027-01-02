@@ -1,0 +1,29 @@
+metadata:
+  name: video-v4l2-decode-dynamic-resolution-stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Dynamic resolution change stability: repeats a 10-change decode ITERATIONS times (or DURATION seconds), asserting function every iteration plus node presence, SUnreclaim growth, decoder-client fd count and a clean kernel log. Base and overlay image."
+  os:
+    - linux
+  scope:
+    - functional
+  level: stability
+  area: Multimedia/Video
+  requirements: [PR03151, PR03154, PR03182, PR41683]
+
+params:
+  DEV: ""
+  CODEC: "h264"
+  SCENARIO: "tenchange"
+  ITERATIONS: "5"
+  DURATION: "0"
+  SEG_FRAMES: "8"
+  TIMEOUT: "30"
+  SLAB_GROWTH_KB: "16384"
+  REQUIRE: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_V4L2_Decode_Dynamic_Resolution_Stability
+    - ./run.sh ${DEV:+--dev "${DEV}"} ${CODEC:+--codec "${CODEC}"} ${SCENARIO:+--scenario "${SCENARIO}"} ${ITERATIONS:+--iterations "${ITERATIONS}"} ${DURATION:+--duration "${DURATION}"} ${SEG_FRAMES:+--seg-frames "${SEG_FRAMES}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${SLAB_GROWTH_KB:+--slab-growth-kb "${SLAB_GROWTH_KB}"} ${REQUIRE:+--require "${REQUIRE}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_V4L2_Decode_Dynamic_Resolution_Stability.res || true
