@@ -42,12 +42,14 @@ DMESG_FILE=""
 usage() {
     cat <<EOF
 Usage: $0 [--expected-mode kvm|gunyah] [--dev-root DIR] [--dt-root DIR] [--dmesg-file FILE]
-  --expected-mode  hypervisor mode the job booted: kvm, gunyah or auto (default: \$EXPECTED_MODE,
-                   unset = auto: kvm when the kernel started at EL2, gunyah when it started
-                   at EL1 and /dev/gunyah exists, SKIP for an EL1 boot without it)
+  --expected-mode  kvm, gunyah or auto (default: \$EXPECTED_MODE, unset = auto). The mode is
+                   always detected (boot EL line, kvm init line, /dev/kvm, /dev/gunyah,
+                   Gunyah watchdog marker); a set value must match it. auto PASSes the
+                   detected kvm or gunyah mode and SKIPs an EL1 boot whose EL2 owner Linux
+                   cannot identify
+  --dmesg-file     read the kernel log from FILE instead of dmesg (journalctl -k -b fallback)
   --dev-root       device node directory (default /dev)
   --dt-root        device tree root (default /proc/device-tree)
-  --dmesg-file     read the kernel log from FILE instead of dmesg
 EOF
 }
 
@@ -83,108 +85,115 @@ esac
 
 OUT_DIR="$SCRIPT_DIR/results/$TESTNAME"
 mkdir -p "$OUT_DIR" 2>/dev/null || true
-if [ -n "$DMESG_FILE" ]; then
-    if [ ! -r "$DMESG_FILE" ]; then
-        log_fail "$TESTNAME FAIL - dmesg file $DMESG_FILE is not readable"
-        test_result_finish FAIL "dmesg file unreadable"
-    fi
-    log_info "run: cat $DMESG_FILE (kernel log from --dmesg-file)"
-    LOG_TEXT=$(cat "$DMESG_FILE" 2>/dev/null)
-else
-    log_info "run: dmesg (kernel log)"
-    LOG_TEXT=$(dmesg 2>/dev/null)
+if [ -n "$DMESG_FILE" ] && [ ! -r "$DMESG_FILE" ]; then
+    log_fail "$TESTNAME FAIL - dmesg file $DMESG_FILE is not readable"
+    test_result_finish FAIL "dmesg file unreadable"
 fi
-printf '%s\n' "$LOG_TEXT" >"$OUT_DIR/kernel.log" 2>/dev/null || true
+KLOG="$OUT_DIR/kernel.log"
+hvmode_kernel_log "$KLOG" "$DMESG_FILE" || log_warn "kernel log is empty: the boot exception level and the KVM init line cannot be read"
 
-# Auto mode: the job did not name the mode, so take it from the boot exception
-# level the kernel reported (hyp_mode_check(), arch/arm64/kernel/smp.c).
-if [ "$EXPECTED_MODE" = "auto" ]; then
-    hvmode_boot_el "$OUT_DIR/kernel.log"
-    log_info "auto mode: boot exception level $HV_BOOT_EL from ${HV_BOOT_LOG_LINES:-0} kernel log line(s): ${HV_BOOT_EL_LINE:-<no hyp_mode_check line>}"
-    case "$HV_BOOT_EL" in
-        EL2)
-            EXPECTED_MODE=kvm
-            ;;
-        EL1)
-            if [ -c "$DEV_ROOT/kvm" ]; then
-                log_fail "$TESTNAME FAIL - kernel started at EL1 ('$HV_BOOT_EL_LINE') but $DEV_ROOT/kvm is a char device: KVM claims EL2 that the resident hypervisor owns"
-                test_result_finish FAIL "EL1 boot with /dev/kvm"
-            fi
-            if [ ! -c "$DEV_ROOT/gunyah" ]; then
-                log_skip "$TESTNAME SKIP - kernel started at EL1 ('$HV_BOOT_EL_LINE'): the resident hypervisor owns EL2 and this kernel exposes no Gunyah VM-manager node $DEV_ROOT/gunyah, so the booted mode has no node to verify"
-                test_result_finish SKIP "EL1 boot, no $DEV_ROOT/gunyah"
-            fi
-            EXPECTED_MODE=gunyah
-            ;;
-        mismatch)
-            log_fail "$TESTNAME FAIL - CPUs started in inconsistent exception levels ('$HV_BOOT_EL_LINE')"
-            test_result_finish FAIL "CPUs in inconsistent boot modes"
-            ;;
-        *)
-            log_skip "$TESTNAME SKIP - the kernel log (${HV_BOOT_LOG_LINES:-0} line(s)) has no 'CPU: All CPU(s) started at EL' line to derive the booted mode; pass --expected-mode kvm|gunyah"
-            test_result_finish SKIP "boot exception level unknown"
-            ;;
-    esac
-    log_info "auto mode: expected mode $EXPECTED_MODE (from $HV_BOOT_EL)"
-fi
-
-# Evidence collection: each source prints what it found.
+# Detection first, every source printed; the verdict below compares them.
 hvmode_detect "$DEV_ROOT"
 BOOTED="$HVMODE"
 has_kvm_node=0
 has_gh_node=0
 [ -c "$DEV_ROOT/kvm" ] && has_kvm_node=1
 [ -c "$DEV_ROOT/gunyah" ] && has_gh_node=1
-log_info "device nodes: $DEV_ROOT/kvm char=$has_kvm_node, $DEV_ROOT/gunyah char=$has_gh_node"
-
-el2_lines=$(printf '%s\n' "$LOG_TEXT" | grep -iE 'started at EL2|kvm.*Hyp mode initialized|kvm.*(nVHE|VHE|hVHE) mode' | head -5)
-gh_lines=$(printf '%s\n' "$LOG_TEXT" | grep -iE 'gunyah.*(hypervisor|registered|detected)' | head -5)
-log_info "kernel log EL2/KVM lines: ${el2_lines:-<none>}"
+log_info "device nodes: $DEV_ROOT/kvm char=$has_kvm_node, $DEV_ROOT/gunyah char=$has_gh_node (node mode=$BOOTED)"
+hvmode_boot_el "$KLOG"
+log_info "boot exception level: $HV_BOOT_EL (${HV_BOOT_LOG_LINES:-0} line(s) from $HV_LOG_SOURCE): ${HV_BOOT_EL_LINE:-<no hyp_mode_check line>}"
+log_info "kvm init: $HV_KVM_INIT ${HV_KVM_LINE:-<no kvm [N]: line>}"
+gh_lines=$(grep -iE 'gunyah' "$KLOG" 2>/dev/null | head -5)
 log_info "kernel log gunyah lines: ${gh_lines:-<none>}"
-
 dt_hyp=""
 if [ -r "$DT_ROOT/hypervisor/compatible" ]; then
     dt_hyp=$(tr '\000' ' ' < "$DT_ROOT/hypervisor/compatible" 2>/dev/null)
 fi
 log_info "DT hypervisor compatible: ${dt_hyp:-<none>}"
-
-# Booted mode: the device node is the deciding evidence (hvmode_detect).
-log_info "booted hypervisor mode=$BOOTED expected=$EXPECTED_MODE"
-
-if [ "$BOOTED" != "$EXPECTED_MODE" ]; then
-    log_fail "$TESTNAME FAIL - booted mode '$BOOTED' differs from expected '$EXPECTED_MODE' (kvm node=$has_kvm_node gunyah node=$has_gh_node)"
-    test_result_finish FAIL "booted $BOOTED expected $EXPECTED_MODE"
+if hvmode_gunyah_marker; then
+    log_info "Gunyah marker: $HV_GUNYAH_MARKER"
+else
+    log_info "Gunyah marker: none (no ${HV_SYS_ROOT:-/sys}/bus/platform/devices/gunyah-wdt, no watchdog identity naming Gunyah)"
 fi
 
-# Cross-check the decisive node with an independent source.
-case "$EXPECTED_MODE" in
-    kvm)
-        # /dev/kvm is registered by kvm_init() only after Hyp mode came up, so
-        # the node is the verdict; the boot log line only corroborates it.
-        if [ -n "$el2_lines" ]; then
-            log_info "EL2 corroboration: $(printf '%s\n' "$el2_lines" | head -n 1)"
-        elif [ -z "$LOG_TEXT" ]; then
-            log_warn "kernel log unreadable or empty (DMESG_ACCESS_STATUS=${DMESG_ACCESS_STATUS:-unknown}); EL2 line not checked, verdict from $DEV_ROOT/kvm"
-        elif printf '%s\n' "$LOG_TEXT" | grep -q 'Linux version'; then
-            log_fail "$TESTNAME FAIL - $DEV_ROOT/kvm present and the kernel log is complete (has 'Linux version') but holds no EL2/Hyp-mode line"
-            test_result_finish FAIL "no EL2 evidence in complete kernel log"
-        else
-            log_warn "kernel log has no 'Linux version' line (ring buffer wrapped); EL2 line not checked, verdict from $DEV_ROOT/kvm"
+# Consistency between independent sources, whatever the expectation.
+if [ "$BOOTED" = "both" ]; then
+    log_fail "$TESTNAME FAIL - both $DEV_ROOT/kvm and $DEV_ROOT/gunyah are char devices: the booted mode is ambiguous"
+    test_result_finish FAIL "both hypervisor nodes present"
+fi
+case "$HV_BOOT_EL" in
+    mismatch)
+        log_fail "$TESTNAME FAIL - CPUs started in inconsistent exception levels ('$HV_BOOT_EL_LINE')"
+        test_result_finish FAIL "CPUs in inconsistent boot modes"
+        ;;
+    EL1)
+        if [ "$has_kvm_node" -eq 1 ]; then
+            log_fail "$TESTNAME FAIL - kernel started at EL1 ('$HV_BOOT_EL_LINE') but $DEV_ROOT/kvm is a char device: KVM claims EL2 that the firmware hypervisor keeps"
+            test_result_finish FAIL "EL1 boot with /dev/kvm"
         fi
         ;;
-    gunyah)
-        case "$dt_hyp" in
-            *gunyah*) ;;
-            *)
-                if [ -z "$gh_lines" ]; then
-                    log_fail "$TESTNAME FAIL - /dev/gunyah present but neither the DT hypervisor compatible ('${dt_hyp:-<none>}') nor a gunyah driver registered/detected log line confirm it"
-                    test_result_finish FAIL "no gunyah cross-check evidence"
-                fi
-                log_info "gunyah corroboration (log): $(printf '%s\n' "$gh_lines" | head -n 1)"
-                ;;
-        esac
+    EL2)
+        if [ "$has_kvm_node" -eq 0 ]; then
+            log_fail "$TESTNAME FAIL - kernel started at EL2 ('$HV_BOOT_EL_LINE') but $DEV_ROOT/kvm is not a char device: KVM did not register (kvm init: '${HV_KVM_LINE:-no kvm [N]: line}')"
+            test_result_finish FAIL "EL2 boot without /dev/kvm"
+        fi
+        if [ "$HV_KVM_INIT" != "ok" ]; then
+            log_fail "$TESTNAME FAIL - kernel started at EL2 and $DEV_ROOT/kvm exists, but the log has no 'kvm [N]: ... mode initialized successfully' line (kvm init: $HV_KVM_INIT '${HV_KVM_LINE:-none}')"
+            test_result_finish FAIL "no KVM init line on EL2 boot"
+        fi
         ;;
 esac
 
-log_pass "$TESTNAME PASS - booted hypervisor mode '$BOOTED' matches expected '$EXPECTED_MODE'"
-test_result_finish PASS "mode $BOOTED"
+# The detected mode: kvm from EL2 + node + init line, gunyah from /dev/gunyah
+# or from EL1 with a Gunyah marker, el1 for EL1 with an unidentified owner.
+case "$HV_BOOT_EL:$BOOTED" in
+    EL2:kvm|unknown:kvm) DETECTED=kvm ;;
+    *:gunyah) DETECTED=gunyah ;;
+    EL1:none) if [ -n "$HV_GUNYAH_MARKER" ]; then DETECTED=gunyah; else DETECTED=el1; fi ;;
+    *) DETECTED=unknown ;;
+esac
+log_info "detected mode=$DETECTED expected=$EXPECTED_MODE"
+
+if [ "$EXPECTED_MODE" = "auto" ]; then
+    case "$DETECTED" in
+        kvm|gunyah)
+            EXPECTED_MODE="$DETECTED"
+            log_info "auto mode: expected mode $EXPECTED_MODE from the detected sources"
+            ;;
+        el1)
+            log_skip "$TESTNAME SKIP - kernel started at EL1 ('$HV_BOOT_EL_LINE', kvm: '${HV_KVM_LINE:-no kvm [N]: line}'): EL2 is kept by $(hvmode_el1_owner), so KVM cannot register $DEV_ROOT/kvm, and kernel $(uname -r 2>/dev/null) provides no Gunyah VM interface ($DEV_ROOT/gunyah); no hypervisor mode Linux can verify"
+            test_result_finish SKIP "EL1 boot, EL2 kept by the firmware hypervisor"
+            ;;
+        *)
+            log_skip "$TESTNAME SKIP - the kernel log (${HV_BOOT_LOG_LINES:-0} line(s) from $HV_LOG_SOURCE) has no 'CPU: All CPU(s) started at EL' line and no mode node exists; pass --expected-mode kvm|gunyah"
+            test_result_finish SKIP "boot exception level unknown"
+            ;;
+    esac
+fi
+
+if [ "$DETECTED" != "$EXPECTED_MODE" ]; then
+    log_fail "$TESTNAME FAIL - detected mode '$DETECTED' differs from expected '$EXPECTED_MODE' (boot: ${HV_BOOT_EL_LINE:-<no EL line>}; kvm node=$has_kvm_node gunyah node=$has_gh_node; Gunyah marker: ${HV_GUNYAH_MARKER:-none})"
+    test_result_finish FAIL "detected $DETECTED expected $EXPECTED_MODE"
+fi
+
+case "$EXPECTED_MODE" in
+    kvm)
+        log_info "run: hvmode_open_close $DEV_ROOT/kvm"
+        if ! hvmode_open_close "$DEV_ROOT/kvm"; then
+            log_fail "$TESTNAME FAIL - $DEV_ROOT/kvm is a char device but cannot be opened"
+            test_result_finish FAIL "open of /dev/kvm failed"
+        fi
+        log_pass "$TESTNAME PASS - booted hypervisor mode kvm: ${HV_BOOT_EL_LINE:-<no EL line, log wrapped>}; $HV_KVM_LINE; $DEV_ROOT/kvm opens"
+        ;;
+    gunyah)
+        if [ "$has_gh_node" -eq 1 ]; then
+            log_info "run: hvmode_open_close $DEV_ROOT/gunyah"
+            if ! hvmode_open_close "$DEV_ROOT/gunyah"; then
+                log_fail "$TESTNAME FAIL - $DEV_ROOT/gunyah is a char device but cannot be opened"
+                test_result_finish FAIL "open of /dev/gunyah failed"
+            fi
+        fi
+        log_pass "$TESTNAME PASS - booted hypervisor mode gunyah: ${HV_BOOT_EL_LINE:-<no EL line>}; ${HV_GUNYAH_MARKER:-$DEV_ROOT/gunyah char device}"
+        ;;
+esac
+test_result_finish PASS "mode $EXPECTED_MODE"

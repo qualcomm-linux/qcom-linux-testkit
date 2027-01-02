@@ -1,23 +1,30 @@
 # Hypervisor_Mode_Validation
 
-Verifies the hypervisor mode the board booted after a job-level flash of
-`xbl_config_kvm` or `xbl_config_gunyah` (with RPMB erased) against
-`EXPECTED_MODE`. Base build. Without `EXPECTED_MODE` (auto) the expected mode
-comes from the boot exception level the kernel reports in
-`CPU: All CPU(s) started at EL2|EL1` (`hyp_mode_check()`,
-arch/arm64/kernel/smp.c): EL2 expects kvm, EL1 expects gunyah. The flash itself belongs to the LAVA job deploy
-step; a multi-switch job repeats flash, boot and this suite per cycle.
+Detects the hypervisor mode the board booted and checks that the independent
+sources agree. Base build. Which mode a board boots is chosen by its boot
+firmware (the xbl config its machine ships); this suite does not switch it.
 
-| Expected | Decisive evidence | Cross-check |
-|---|---|---|
-| kvm | `/dev/kvm` char node, no `/dev/gunyah` | `/dev/kvm` itself (registered after Hyp init); kernel log EL2 line corroborates (FAIL only when the log is complete and lacks it) |
-| gunyah | `/dev/gunyah` char node, no `/dev/kvm` | DT `hypervisor` compatible containing gunyah, or a gunyah driver registered/detected log line |
+| Source | Kernel origin |
+|---|---|
+| `CPU: All CPU(s) started at EL2` or `EL1` | `hyp_mode_check()`, arch/arm64/kernel/smp.c |
+| `kvm [N]: ... mode initialized successfully` or `HYP mode not available` | `kvm_arm_init()`, arch/arm64/kvm/arm.c |
+| `/dev/kvm` char node | registered by KVM only after Hyp mode came up |
+| `/dev/gunyah` char node | no kernel that meta-qcom builds provides it |
+| `/sys/bus/platform/devices/gunyah-wdt`, watchdog identity `Gunyah Watchdog` | registered by qcom_scm only under the Gunyah SMCCC UUID, on boards without a DT watchdog |
 
-Verdicts: FAIL when the booted mode differs or the cross-check is absent or
-EXPECTED_MODE is invalid. In auto mode an EL1 boot with `/dev/kvm` FAILs, and
-an EL1 boot without `/dev/gunyah` SKIPs naming the boot line, because the
-kernel then exposes no Gunyah node to verify. A log without the boot line
-SKIPs and asks for `--expected-mode`.
+Verdicts:
+
+- FAIL when the sources disagree: EL2 without `/dev/kvm` or without the kvm
+  init line, EL1 with `/dev/kvm`, both nodes, CPUs in inconsistent modes.
+- kvm: PASS when EL2, the init line and `/dev/kvm` agree and `/dev/kvm` opens.
+- gunyah: PASS with `/dev/gunyah`, or with an EL1 boot plus a Gunyah marker.
+- `EXPECTED_MODE` (kvm or gunyah) is optional; when set, the detected mode must
+  match it. Unset means auto: the detected mode is verified, and an EL1 boot
+  whose EL2 owner Linux cannot identify (Gunyah without the watchdog device,
+  or QHEE) SKIPs quoting the EL1 and kvm lines.
+
+The kernel log is read with dmesg, falling back to `journalctl -k -b` when
+dmesg no longer holds the boot line; the source is printed.
 
 ## Standalone usage
 
@@ -29,11 +36,3 @@ EXPECTED_MODE=gunyah ./run.sh
 
 Options: `--expected-mode`, `--dev-root`, `--dt-root`, `--dmesg-file`
 (the last three are for fixtures). Result: `Hypervisor_Mode_Validation.res`.
-
-## Gunyah detection note
-
-`/dev/gunyah` is the deciding node for a Gunyah boot, as for the mode-switch
-job definition. An image without the gunyah driver exposes no node, so
-`EXPECTED_MODE=gunyah` FAILs there with the booted mode `none` and both node
-states printed. The DT `hypervisor` compatible and the log lines are
-cross-checks only, never a substitute for the node.

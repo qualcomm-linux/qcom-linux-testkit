@@ -84,7 +84,7 @@ if [ "$HVMODE" = "both" ]; then
 fi
 if [ -z "$HVNODE" ]; then
     HV_KLOG="$RESDIR/kernel.log"
-    get_kernel_log >"$HV_KLOG" 2>/dev/null || true
+    hvmode_kernel_log "$HV_KLOG" || true
     hvmode_no_node_verdict "$HV_KLOG" "$DEV_ROOT"
     if [ "$HV_VERDICT" = "FAIL" ]; then
         log_fail "$TESTNAME FAIL - $HV_REASON"
@@ -145,5 +145,10 @@ if [ -n "$MAX_OPEN_US" ] && [ "$median" -gt "$MAX_OPEN_US" ]; then
     log_fail "$TESTNAME FAIL - median open latency ${median} us exceeds goal ${MAX_OPEN_US} us"
     test_result_finish FAIL "median ${median}us over goal ${MAX_OPEN_US}us"
 fi
-log_pass "$TESTNAME PASS - workload shell fd open+close of $HVNODE on kernel $(uname -r 2>/dev/null): measured $SAMPLES samples, median ${median} us, min ${min} us, max ${max} us"
+if [ -n "$MAX_OPEN_US" ]; then
+    goal_txt="within goal ${MAX_OPEN_US} us"
+else
+    goal_txt="measured, no goal (pass --max-open-us to enforce one)"
+fi
+log_pass "$TESTNAME PASS - workload shell fd open+close of $HVNODE on kernel $(uname -r 2>/dev/null): $SAMPLES samples, median ${median} us, min ${min} us, max ${max} us, $goal_txt"
 test_result_finish PASS "median ${median}us mode=$HVMODE"

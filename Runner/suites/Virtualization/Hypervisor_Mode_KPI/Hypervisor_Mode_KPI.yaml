@@ -1,7 +1,7 @@
 metadata:
   name: Hypervisor_Mode_KPI
   format: "Lava-Test Test Definition 1.0"
-  description: "Measure open+close latency (microseconds, median/min/max over SAMPLES after warm-up) of the hypervisor mode node (/dev/kvm or /dev/gunyah) with the workload of OPENS shell fd opens per sample. The optional MAX_OPEN_US goal FAILs when the median exceeds it. SKIP when no hypervisor node exists. Base build."
+  description: "Measure open+close latency (microseconds, median/min/max over SAMPLES after warm-up) of the hypervisor mode node (/dev/kvm or /dev/gunyah) with the workload of OPENS shell fd opens per sample. Without MAX_OPEN_US the value is measured with no goal; with it a slower median FAILs. With no node the boot exception level decides: EL2 without /dev/kvm FAILs, EL1 SKIPs quoting the boot and kvm lines. Base build."
   os:
     - linux
   scope:

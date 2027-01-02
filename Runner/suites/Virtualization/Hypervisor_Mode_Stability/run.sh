@@ -72,7 +72,7 @@ if [ -z "$HVNODE" ]; then
     fi
     OUT_DIR="$SCRIPT_DIR/results/$TESTNAME"
     mkdir -p "$OUT_DIR" 2>/dev/null || true
-    get_kernel_log >"$OUT_DIR/kernel.log" 2>/dev/null || true
+    hvmode_kernel_log "$OUT_DIR/kernel.log" || true
     if [ -n "$EXPECTED_MODE" ]; then
         log_fail "$TESTNAME FAIL - expected mode '$EXPECTED_MODE' but neither $DEV_ROOT/kvm nor $DEV_ROOT/gunyah is a char device"
         test_result_finish FAIL "mode none expected $EXPECTED_MODE"
@@ -95,7 +95,7 @@ boot_id0=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
 OUT_DIR="$SCRIPT_DIR/results/$TESTNAME"
 mkdir -p "$OUT_DIR" 2>/dev/null || true
 LOG_MARK=$(kernel_log_mark 2>/dev/null || printf '0\n')
-log_info "baseline boot_id=${boot_id0:-<unreadable>} kernel log mark=$LOG_MARK (fault gate: kernel_fault_report, module filter 'kvm|gunyah', dmesg access=${DMESG_ACCESS_STATUS:-unknown})"
+log_info "baseline boot_id=${boot_id0:-<unreadable>} kernel log mark=$LOG_MARK"
 
 first_mode="$HVMODE"
 fd0=$(count_fds)
@@ -126,14 +126,22 @@ if [ "$boot_id1" != "$boot_id0" ]; then
     log_fail "$TESTNAME FAIL - boot_id changed from '$boot_id0' to '$boot_id1': the board rebooted during the run"
     test_result_finish FAIL "reboot during run"
 fi
-if kernel_log_since "$LOG_MARK" "$OUT_DIR/kernel-during-test.log"; then
-    log_info "kernel log window collected: $(wc -l <"$OUT_DIR/kernel-during-test.log" 2>/dev/null) line(s)"
-    if kernel_fault_report "$OUT_DIR/kernel-during-test.log" 'kvm|gunyah' "$OUT_DIR" "the hypervisor paths"; then
-        log_fail "$TESTNAME FAIL - kernel fault block attributed to kvm/gunyah during the run, first: $(grep -m 1 -E "$KERNEL_FAULT_HEADER_ERE" "$OUT_DIR/kernel-faults.log" 2>/dev/null | cut -c1-200)"
+WIN="$OUT_DIR/kernel-during-test.log"
+if kernel_log_since "$LOG_MARK" "$WIN"; then
+    win_n=$(wc -l <"$WIN" 2>/dev/null | tr -d ' ')
+    log_info "[HV-SCAN] parameters: source=kernel_log_since window=mark '$LOG_MARK' to now lines=${win_n:-0} file=$WIN fault headers='$KERNEL_FAULT_HEADER_ERE' counted when attributed to 'kvm|gunyah' (kernel_fault_report)"
+    kernel_fault_report "$WIN" 'kvm|gunyah' "$OUT_DIR" "the hypervisor paths"
+    kfr_rc=$?
+    hv_counted=$(grep -c -E "$KERNEL_FAULT_HEADER_ERE" "$OUT_DIR/kernel-faults.log" 2>/dev/null) || hv_counted=0
+    hv_other=$(grep -c -E "$KERNEL_FAULT_HEADER_ERE" "$OUT_DIR/kernel-other-faults.log" 2>/dev/null) || hv_other=0
+    hv_first=$(grep -m 1 -E "$KERNEL_FAULT_HEADER_ERE" "$OUT_DIR/kernel-faults.log" 2>/dev/null | cut -c1-200 | sed 's/<LAVA_/< LAVA_/g')
+    log_info "[HV-SCAN] summary: collected=$((hv_counted + hv_other)) fault header(s), not counted (other paths, printed as KERNEL-OTHER-FAULT)=$hv_other, counted (kvm|gunyah, printed as KERNEL-FAULT)=$hv_counted, first counted: ${hv_first:-none}"
+    if [ "$kfr_rc" -eq 0 ]; then
+        log_fail "$TESTNAME FAIL - kernel fault block attributed to kvm/gunyah during the run, first: $hv_first"
         test_result_finish FAIL "hypervisor kernel fault"
     fi
 else
-    log_warn "kernel log window unavailable (DMESG_ACCESS_STATUS=${DMESG_ACCESS_STATUS:-unknown}); hypervisor faults not checked"
+    log_warn "[HV-SCAN] window unavailable: kernel_log_since found no readable kernel log after mark '$LOG_MARK'; hypervisor faults not checked"
 fi
 
 log_pass "$TESTNAME PASS - $ITERATIONS iterations: mode '$first_mode' stable, $HVNODE opens, fds steady at $fd0"

@@ -1,7 +1,7 @@
 metadata:
   name: Hypervisor_Mode_Stability
   format: "Lava-Test Test Definition 1.0"
-  description: "Repeat the hypervisor mode detection and open/close of the mode node (/dev/kvm or /dev/gunyah) ITERATIONS times after a mode-switching boot; the mode must never flip and the process fd count must stay flat. SKIP when no hypervisor node exists. Base build."
+  description: "Repeat the hypervisor mode detection and open/close of the mode node (/dev/kvm or /dev/gunyah) ITERATIONS times; the mode must never flip, the process fd count must stay flat and no kvm/gunyah kernel fault may appear. With no node the boot exception level decides: EL2 without /dev/kvm FAILs, EL1 SKIPs quoting the boot and kvm lines. Base build."
   os:
     - linux
   scope:
