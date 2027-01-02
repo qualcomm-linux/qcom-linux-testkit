@@ -13968,6 +13968,9 @@ scan_dmesg_errors() {
 
     # Error patterns (edit as needed for your test coverage)
     err_patterns='Unknown symbol|probe failed|fail(ed)?|error|timed out|not found|invalid|corrupt|abort|panic|oops|unhandled|can.t (start|init|open|allocate|find|register)'
+    # Exposed for callers that report a baseline delta (kernel_log_scan_report).
+    DMESG_ERROR_PATTERNS="$err_patterns"
+    DMESG_EXCLUDE_REGEX="$exclude_regex"
 
     DMESG_ACCESS_STATUS="unknown"
     DMESG_ACCESS_RC="unknown"
@@ -23966,6 +23969,78 @@ kernel_log_new_errors() {
     return 1
 }
 
+# kernel_log_scan_report <before-dir> <after-dir> <module-regex> <output> <label> <line-regex> <fault-regex> <errors>
+# Print the parameters, the benign and counted lines and the summary of a
+# kernel_log_new_errors check, so that its verdict can be judged from the
+# console. <output> holds the counted lines: its first <errors> lines are new
+# module errors or attributed fault lines, the rest matched <line-regex>.
+# Benign are the lines the baseline capture in <before-dir> already held and
+# the new lines the exclusion regex dropped (dmesg_benign.log of
+# scan_dmesg_errors). Prints at most 20 lines of each kind, with the number
+# not shown. Always returns 0.
+# shellcheck disable=SC2317
+kernel_log_scan_report() {
+    klsr_before="$1"
+    klsr_after="$2"
+    klsr_max=20
+    klsr_snap=$(wc -l <"$klsr_after/dmesg_snapshot.log" 2>/dev/null | tr -d '[:space:]')
+    log_info "Kernel log scan ($5): source=${DMESG_ACCESS_PROVIDER:-unknown}, snapshot lines=${klsr_snap:-0}, window=lines not in the baseline capture $klsr_before, module regex='$3', error patterns='${DMESG_ERROR_PATTERNS:-unknown}', benign: baseline lines and exclusion regex='${DMESG_EXCLUDE_REGEX:-unknown}', fault regex='$7', line regex='${6:-none}'"
+    : >"$4.benign-baseline"
+    if [ -s "$klsr_before/dmesg_errors.log" ] && [ -r "$klsr_after/dmesg_errors.log" ]; then
+        grep -xFf "$klsr_before/dmesg_errors.log" "$klsr_after/dmesg_errors.log" >>"$4.benign-baseline" 2>/dev/null || true
+    fi
+    if [ -n "$6" ] && [ -s "$klsr_before/dmesg_snapshot.log" ]; then
+        kernel_log_select_lines "$klsr_before/dmesg_snapshot.log" "$6" >>"$4.benign-baseline" 2>/dev/null || true
+    fi
+    : >"$4.benign-excluded"
+    if [ -s "$klsr_after/dmesg_benign.log" ]; then
+        if [ -s "$klsr_before/dmesg_benign.log" ]; then
+            grep -vxFf "$klsr_before/dmesg_benign.log" "$klsr_after/dmesg_benign.log" >"$4.benign-excluded" 2>/dev/null || true
+        else
+            cat "$klsr_after/dmesg_benign.log" >"$4.benign-excluded"
+        fi
+    fi
+    klsr_b1=$(wc -l <"$4.benign-baseline" | tr -d '[:space:]')
+    klsr_b2=$(wc -l <"$4.benign-excluded" | tr -d '[:space:]')
+    klsr_c=$(wc -l <"$4" 2>/dev/null | tr -d '[:space:]')
+    klsr_n=0
+    while IFS= read -r klsr_line; do
+        klsr_n=$((klsr_n + 1))
+        if [ "$klsr_n" -le "$klsr_max" ]; then
+            log_info "KERNEL-BENIGN rule=in the baseline capture (logged before the test): $klsr_line"
+        fi
+    done <"$4.benign-baseline"
+    if [ "$klsr_n" -gt "$klsr_max" ]; then
+        log_info "KERNEL-BENIGN baseline: $((klsr_n - klsr_max)) more in $4.benign-baseline"
+    fi
+    klsr_n=0
+    while IFS= read -r klsr_line; do
+        klsr_n=$((klsr_n + 1))
+        if [ "$klsr_n" -le "$klsr_max" ]; then
+            log_info "KERNEL-BENIGN rule=exclusion regex: $klsr_line"
+        fi
+    done <"$4.benign-excluded"
+    if [ "$klsr_n" -gt "$klsr_max" ]; then
+        log_info "KERNEL-BENIGN exclusion: $((klsr_n - klsr_max)) more in $4.benign-excluded"
+    fi
+    klsr_n=0
+    while IFS= read -r klsr_line; do
+        klsr_n=$((klsr_n + 1))
+        klsr_rule="module error or attributed fault"
+        if [ "$klsr_n" -gt "$8" ]; then
+            klsr_rule="line regex"
+        fi
+        if [ "$klsr_n" -le "$klsr_max" ]; then
+            log_info "KERNEL-COUNTED rule=$klsr_rule: $klsr_line"
+        fi
+    done <"$4"
+    if [ "$klsr_n" -gt "$klsr_max" ]; then
+        log_info "KERNEL-COUNTED: $((klsr_n - klsr_max)) more in $4"
+    fi
+    log_info "Kernel log scan summary ($5): collected=$((klsr_b1 + klsr_b2 + klsr_c)) benign=$((klsr_b1 + klsr_b2)) (baseline=$klsr_b1 excluded=$klsr_b2) counted=${klsr_c:-0}"
+    return 0
+}
+
 # kernel_log_record_new_errors <before-dir> <after-dir> <module-regex> <output> <label> [line-regex] [fault-regex]
 # Record the kernel log verdict of a test step with test_result_record,
 # using kernel_log_new_errors against the scan_dmesg_errors baseline in
@@ -23982,9 +24057,15 @@ kernel_log_new_errors() {
 kernel_log_record_new_errors() {
     kernel_log_new_errors "$1" "$2" "$3" "$4" "${7:-$3}"
     klrne_rc=$?
-    if [ "$klrne_rc" -ne 2 ] && [ -n "${6:-}" ] &&
-       kernel_log_select_lines "$2/dmesg_snapshot.log" "$6" "$1/dmesg_snapshot.log" >>"$4"; then
-        klrne_rc=0
+    if [ "$klrne_rc" -ne 2 ]; then
+        klrne_errors=$(wc -l <"$4" 2>/dev/null | tr -d '[:space:]')
+        : >"$4.line-regex"
+        if [ -n "${6:-}" ] &&
+           kernel_log_select_lines "$2/dmesg_snapshot.log" "$6" "$1/dmesg_snapshot.log" >"$4.line-regex"; then
+            cat "$4.line-regex" >>"$4"
+            klrne_rc=0
+        fi
+        kernel_log_scan_report "$1" "$2" "$3" "$4" "$5" "${6:-}" "${7:-$3}" "${klrne_errors:-0}"
     fi
     case "$klrne_rc" in
         0)
