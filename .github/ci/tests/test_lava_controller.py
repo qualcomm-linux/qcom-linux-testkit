@@ -921,6 +921,76 @@ class PreparationTests(OfflineTest):
                     else:
                         self.assertNotIn(tool, manifest["media_assets"])
 
+    def test_guest_kernel_is_pinned_from_the_flashed_run_or_marks_the_board_unavailable(self):
+        url = f"https://github.com/{controller.REPOSITORY}/archive/{self.merge}.tar.gz"
+        build = dict(id=456, prefix="https://example.invalid/images/", url="https://example.invalid/run",
+                     images={"fixture-board": "https://example.invalid/image.tar.gz"})
+        image = arm64_image()
+
+        def render(plans, target, context, config, **kwargs):
+            context.update(expected_device_type=target, excluded_definitions=[])
+            return {"pre-merge-basic": {"device_type": target, "actions": [{"test": {"definitions": [
+                {"name": "Example", "path": DEFINITION, "from": "url", "repository": url,
+                 "strip-components": 1}]}}], "timeouts": {"job": {"minutes": 10}}}}, []
+
+        def stage(job, documents, resolve, token_name):
+            # Stand in for a selected kvmtool suite, resolving this board's kernel.
+            resolve()
+
+        for name, error in (("published", None),
+                            ("missing", preparation.ArtifactUnavailable("Required artifact unavailable: /Image, HTTP 404"))):
+            with self.subTest(name=name):
+                output = self.folder / f"guest-kernel-{name}"
+                output.mkdir()
+                controller.save_json(output / "context.json", self.pins)
+                controller.save_json(output / "target-matrix.json", {"selected": ["fixture-board"],
+                                                                     "plans_revision": PLAN})
+                requested = []
+
+                def download(artifact, access=None, download_path=None):
+                    requested.append(artifact)
+                    if download_path is None:
+                        return None
+                    if error:
+                        raise error
+                    Path(download_path).write_bytes(image)
+                    return dict(sha256sum=hashlib.sha256(image).hexdigest(), bytes=len(image))
+
+                gh = Mock()
+                gh.get.return_value = self.pr | {"base": {"sha": self.merge, "ref": "main"}}
+                stdout = io.StringIO()
+                with patch.dict(os.environ, {"PR_REVISION": self.head, "LAVA_PLANS_PATH": "/fixture-plans"}), \
+                        patch.object(preparation, "github", return_value=gh), \
+                        patch.object(preparation, "previous_request", return_value=None), \
+                        patch.object(preparation, "artifact_token_name", return_value="fixture-token-name"), \
+                        patch.object(preparation, "validate_target_templates"), \
+                        patch.object(preparation, "select_build", return_value=build), \
+                        patch.object(preparation, "check_download", side_effect=download), \
+                        patch.object(preparation, "resolve_flash_variants", return_value={}), \
+                        patch.object(preparation, "render_baseline", side_effect=render), \
+                        patch.object(preparation, "stage_media"), \
+                        patch.object(preparation, "stage_guest_kernels", side_effect=stage), \
+                        redirect_stdout(stdout):
+                    if error:
+                        # The only board lost its job: the board is unavailable, not a broken request.
+                        with self.assertRaisesRegex(ValueError, r"No LAVA jobs prepared, .*fixture-board "
+                                                    r"\(base/pre-merge-basic\): Required artifact unavailable: "
+                                                    r"/Image, HTTP 404, not published by producer run 456"):
+                            preparation.prepare(output)
+                    else:
+                        preparation.prepare(output)
+                if error:
+                    self.assertIn("SKIP fixture-board (base/pre-merge-basic): Required artifact unavailable",
+                                  stdout.getvalue())
+                    self.assertTrue(any(url.endswith("/fixture-board/Image") for url in requested))
+                else:
+                    manifest = json.loads((output / "manifest.json").read_text())
+                    kernel = f"https://example.invalid/images/{manifest['distro']}/fixture-board/Image"
+                    self.assertIn(kernel, requested)
+                    self.assertEqual(manifest["media_assets"]["guest_kernel:fixture-board"], dict(
+                        url=kernel, sha256sum=hashlib.sha256(image).hexdigest(), bytes=len(image)))
+                    self.assertEqual(manifest["unavailable_targets"], [])
+
     def test_board_without_a_template_is_skipped_and_the_others_run(self):
         manifest, stdout = self.prepare_two_boards(["new-board"])
         self.assertEqual([row["target"] for row in manifest["jobs"]], ["fixture-board"])
@@ -3970,10 +4040,11 @@ def kvmtool_documents(suites, steps=None):
     for suite in suites:
         documents[f"{suite}/{PurePosixPath(suite).name}.yaml"] = {
             "metadata": {"name": PurePosixPath(suite).name, "format": "Lava-Test Test Definition 1.0"},
-            "params": {"LKVM": None, "APP_FALLBACK_DIR": None},
+            "params": {"GUEST_KERNEL": None, "LKVM": None, "APP_FALLBACK_DIR": None},
             "run": {"steps": steps or [
                 f"cd {suite}",
-                'APP_FALLBACK_DIR="${APP_FALLBACK_DIR:-}" ./run.sh ${LKVM:+--lkvm "${LKVM}"} || true']}}
+                'APP_FALLBACK_DIR="${APP_FALLBACK_DIR:-}" ./run.sh ${GUEST_KERNEL:+--kernel "${GUEST_KERNEL}"} '
+                '${LKVM:+--lkvm "${LKVM}"} || true']}}
     return documents
 
 
@@ -4043,11 +4114,167 @@ class KvmtoolStagingTests(unittest.TestCase):
             self.stage(kvmtool_documents(KVMTOOL_SUITES[:2]), resolve=Mock(side_effect=ValueError(reason)))
         consumers = ", ".join(sorted(f"{suite}/{PurePosixPath(suite).name}.yaml" for suite in KVMTOOL_SUITES[:2]))
         self.assertEqual(str(raised.exception), f"{reason}, required by {consumers}")
-        # A request without a kvmtool suite never looks lkvm up and prepares.
-        unhosted = Mock(side_effect=ValueError(reason))
-        job, params, resolve, output = self.stage({}, resolve=unhosted)
-        unhosted.assert_not_called()
+        # A request with another staged tool but no kvmtool suite never looks lkvm up and prepares.
+        vkcube = dict(url=QLI_MEDIA + "Graphics/vkcube", sha256sum="5" * 64, bytes=4096,
+                      tools={"vkcube": STANDALONE_DIR})
+
+        def resolve(name):
+            if name == "lkvm":
+                raise ValueError(reason)
+            return vkcube
+
+        unhosted = Mock(side_effect=resolve)
+        job, params, _, output = self.stage(operator_tool_documents(VKCUBE_SUITES[:1]), resolve=unhosted,
+                                            standalone=("lkvm", "vkcube"))
+        unhosted.assert_called_once_with("vkcube")
+        overlays = job["actions"][0]["deploy"]["qcomflash"]["overlays"]
+        self.assertEqual(sorted(overlays), ["testkit-vkcube"])
+        self.assertEqual(params["Vulkan_Vkcube_Validation"], {"APP_FALLBACK_DIR": STANDALONE_DIR})
+
+
+GUEST_KERNEL_PRODUCER = "https://qli-prod-artifacts.qualcomm.com/qcom-prd-gh-artifacts/qualcomm-linux/meta-qcom/50703221506-1/"
+GUEST_KERNEL_URL = GUEST_KERNEL_PRODUCER + "qcom-distro/fixture-board/Image"
+
+
+def arm64_image(magic=b"ARM\x64", size=4096):
+    """A minimal arm64 kernel Image: the 64-byte header with its magic at offset 56."""
+    return bytes(56) + magic + bytes(size - 60)
+
+
+class GuestKernelStagingTests(unittest.TestCase):
+    """The kvmtool suites boot the flashed build's own kernel Image as their guest."""
+
+    KERNEL = dict(url=GUEST_KERNEL_URL, sha256sum="7" * 64, bytes=4096)
+
+    def stage(self, documents, params=None, resolve=None, tools=True):
+        job = template_jobs()["pre-merge-basic"]
+        job["actions"][0]["deploy"]["rootfs_image"] = "image/rootfs.img"
+        definitions = job["actions"][-1]["test"]["definitions"]
+        for path in documents:
+            definitions.append({"name": PurePosixPath(path).stem, "path": path, "repository": SOURCE_URL,
+                                "from": "url", "params": dict(params or {})})
+        documents = documents | {DEFINITION: {"metadata": {"name": "Example"}, "run": {"steps": ["./run.sh"]}}}
+        resolve = resolve or Mock(return_value=self.KERNEL)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            if tools:
+                lkvm = dict(url=LKVM_URL, sha256sum="9" * 64, bytes=4096, tools={"lkvm": STANDALONE_DIR})
+                preparation.stage_media(job, documents, Mock(return_value=lkvm), "fixture-token-name", ("lkvm",))
+            preparation.stage_guest_kernels(job, documents, resolve, "fixture-token-name")
+        return job, {item["name"]: item.get("params", {}) for item in definitions}, resolve, output.getvalue()
+
+    def test_consumers_are_the_lkvm_suites(self):
+        self.assertEqual(preparation.GUEST_KERNEL_SUITES, tuple(sorted(KVMTOOL_SUITES)))
+
+    def test_url_follows_the_flashed_images_run_distro_and_machine(self):
+        self.assertEqual(preparation.guest_kernel_url(dict(prefix=GUEST_KERNEL_PRODUCER), "qcom-distro",
+                                                      "fixture-board"), GUEST_KERNEL_URL)
+        older = GUEST_KERNEL_PRODUCER.replace("50703221506-1", "50600000000-2")
+        build = dict(prefix=GUEST_KERNEL_PRODUCER, prefixes={"fixture-board": older})
+        self.assertEqual(preparation.guest_kernel_url(build, "qcom-distro", "fixture-board"),
+                         older + "qcom-distro/fixture-board/Image")
+        # Same folder as the board's OSTree commit bundle, only the file differs.
+        self.assertEqual(preparation.ostree_commit_url(build, "qcom-distro", "fixture-board", "base").rsplit("/", 1)[0],
+                         preparation.guest_kernel_url(build, "qcom-distro", "fixture-board").rsplit("/", 1)[0])
+
+    def test_kernel_and_lkvm_are_staged_together(self):
+        job, params, resolve, output = self.stage(kvmtool_documents(KVMTOOL_SUITES))
+        resolve.assert_called_once_with()
+        overlays = job["actions"][0]["deploy"]["qcomflash"]["overlays"]
+        self.assertEqual(overlays["testkit-guest-kernel"], dict(
+            url=GUEST_KERNEL_URL, sha256sum="7" * 64, format="file", path="/home/testkit-media/kvm-guest/Image",
+            headers={"QLIAuthorization": "fixture-token-name"}))
+        self.assertEqual(overlays["testkit-lkvm"]["path"], f"{STANDALONE_DIR}/lkvm")
+        for suite in KVMTOOL_SUITES:
+            name = PurePosixPath(suite).name
+            self.assertEqual(params[name], {"APP_FALLBACK_DIR": STANDALONE_DIR,
+                                            "GUEST_KERNEL": "/home/testkit-media/kvm-guest/Image"})
+            self.assertIn(f"Guest kernel staged: {name} uses GUEST_KERNEL=/home/testkit-media/kvm-guest/Image "
+                          f"(flashed build kernel, SHA256 {'7' * 64})", output)
+        self.assertEqual(params["Baseline"], {})
+
+    def test_the_jobs_own_kernel_or_payload_is_kept(self):
+        for override, reason in (({"GUEST_KERNEL": "/opt/guest/Image"}, "names its own guest kernel through GUEST_KERNEL"),
+                                 ({"APP_FALLBACK_DIR": "/opt/kvmtool"},
+                                  "names its own payload directory through APP_FALLBACK_DIR")):
+            with self.subTest(override=override):
+                job, params, resolve, output = self.stage(kvmtool_documents(KVMTOOL_SUITES[:1]), override)
+                resolve.assert_not_called()
+                self.assertNotIn("testkit-guest-kernel", job["actions"][0]["deploy"]["qcomflash"].get("overlays", {}))
+                self.assertEqual(params["KVM_Kvmtool_Guest_Validation"].get("GUEST_KERNEL"),
+                                 override.get("GUEST_KERNEL"))
+                self.assertIn(f"Media not staged: KVM_Kvmtool_Guest_Validation {reason}", output)
+
+    def test_definition_that_does_not_pass_the_kernel_is_not_staged(self):
+        documents = kvmtool_documents(KVMTOOL_SUITES[:1], steps=[
+            'APP_FALLBACK_DIR="${APP_FALLBACK_DIR:-}" ./run.sh ${LKVM:+--lkvm "${LKVM}"}'])
+        job, params, resolve, output = self.stage(documents)
+        resolve.assert_not_called()
+        self.assertIn("Media not staged: KVM_Kvmtool_Guest_Validation does not pass GUEST_KERNEL, "
+                      "it needs a guest kernel from the image", output)
+
+    def test_other_suites_never_look_the_kernel_up(self):
+        resolve = Mock(side_effect=AssertionError("resolved"))
+        job, params, _, output = self.stage(operator_tool_documents(CPU_TOOL_SUITES[:1]), resolve=resolve, tools=False)
+        resolve.assert_not_called()
         self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+
+    def test_fastboot_job_is_left_to_the_suites_own_check(self):
+        documents = kvmtool_documents(KVMTOOL_SUITES[:1])
+        job = template_jobs()["pre-merge-basic"]
+        job["actions"][0]["deploy"] = {"to": "fastboot", "images": {"rootfs": {
+            "url": "https://example.invalid/rootfs.img", "format": "ext4", "sparse": False}}}
+        job["actions"][-1]["test"]["definitions"].append(
+            {"name": "KVM_Kvmtool_Guest_Validation", "path": next(iter(documents)), "repository": SOURCE_URL,
+             "from": "url"})
+        before = deepcopy(job)
+        resolve = Mock(side_effect=AssertionError("resolved"))
+        output = io.StringIO()
+        with redirect_stdout(output):
+            preparation.stage_guest_kernels(job, documents, resolve, "fixture-token-name")
+        resolve.assert_not_called()
+        self.assertEqual(job, before)
+        self.assertIn("Media not staged: KVM_Kvmtool_Guest_Validation guest kernel staging needs one QDL rootfs "
+                      "deployment", output.getvalue())
+
+    def test_missing_kernel_stays_an_unavailable_artifact(self):
+        missing = preparation.ArtifactUnavailable("Required artifact unavailable: /Image, HTTP 404")
+        with self.assertRaises(preparation.ArtifactUnavailable):
+            self.stage(kvmtool_documents(KVMTOOL_SUITES[:1]), resolve=Mock(side_effect=missing))
+
+
+class GuestKernelAssetTests(unittest.TestCase):
+    def pin(self, payload, pinned=None):
+        def download(url, access=None, download_path=None):
+            self.assertEqual(url, GUEST_KERNEL_URL)
+            if download_path is None:
+                return None
+            Path(download_path).write_bytes(payload)
+            return dict(sha256sum=hashlib.sha256(payload).hexdigest(), bytes=len(payload))
+
+        with patch.object(preparation, "check_download", side_effect=download), redirect_stdout(io.StringIO()):
+            access = {"qli_token": "a"}
+            return preparation.guest_kernel_asset("guest_kernel:fixture-board", GUEST_KERNEL_URL, pinned, access, access)
+
+    def test_arm64_image_is_pinned(self):
+        image = arm64_image()
+        self.assertEqual(self.pin(image), dict(sha256sum=hashlib.sha256(image).hexdigest(), bytes=len(image),
+                                               url=GUEST_KERNEL_URL))
+
+    def test_other_files_are_refused(self):
+        for payload in (arm64_image(magic=b"\x7fELF"), b"short", elf_header() + bytes(64)):
+            with self.subTest(payload=payload[:8]), self.assertRaisesRegex(ValueError, "not an arm64 kernel Image"):
+                self.pin(payload)
+        with self.assertRaisesRegex(ValueError, "changed since the original attempt"):
+            self.pin(arm64_image(), pinned={"sha256sum": "0" * 64})
+
+    def test_media_asset_routes_and_caches_kernels(self):
+        cache = {}
+        with patch.object(preparation, "guest_kernel_asset", return_value={"url": GUEST_KERNEL_URL}) as pin:
+            for _ in range(2):
+                preparation.media_asset("guest_kernel:fixture-board", {"guest_kernel:fixture-board": GUEST_KERNEL_URL},
+                                        None, cache, {}, {})
+        pin.assert_called_once()
 
 
 class PayloadArchiveTests(unittest.TestCase):

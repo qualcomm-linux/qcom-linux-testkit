@@ -474,6 +474,16 @@ UPGRADE_DIR = "/home/testkit-media/upgrade"
 UPGRADE_CAPSULE_ARTIFACT = "{distro}/{target}/firmware-qcom-capsule.cap"
 UPGRADE_NO_TO = ("no producer run newer than the flashed run {from_ref}. Flash an older run with "
                  "nightly_run FROM, or pin both with FROM..TO")
+# The kvmtool guest suites boot a guest kernel, and no image installs one at
+# the paths they search. For them the controller pins the arm64 kernel Image
+# that the flashed image's producer run published for the same distro and
+# machine (meta-qcom deploys KERNEL_IMAGETYPE Image and publishes its link),
+# stages it as a file below GUEST_KERNEL_DIR and sets GUEST_KERNEL to it,
+# unless the job names its own kernel or payload directory.
+GUEST_KERNEL_ARTIFACT = "{distro}/{target}/Image"
+GUEST_KERNEL_DIR = "/home/testkit-media/kvm-guest"
+# arm64 Image header: the magic "ARM\x64" at offset 56 (Documentation/arch/arm64/booting.rst).
+ARM64_IMAGE_MAGIC = b"ARM\x64"
 # EFI_FIRMWARE_MANAGEMENT_CAPSULE_ID_GUID 6dcbd5ed-e82d-4c44-bda1-7194199ad92a, as stored.
 EFI_FMP_CAPSULE_GUID = bytes.fromhex("edd5cb6d2de8444cbda17194199ad92a")
 # Only this image profile boots OSTree (qcom-base + selinux + sota).
@@ -551,6 +561,8 @@ STAGED_TOOL_SUITES = {
                      "Runner/suites/Virtualization/KVM/KVM_Kvmtool_Guest_KPI")},
 }
 STAGED_TOOLS = tuple(sorted({use["tool"] for use in (*STAGED_TOOL_SUITES.values(), VIDEO_TOOL_USE)}))
+# The lkvm consumers also receive the flashed build's kernel as their guest, see GUEST_KERNEL_DIR.
+GUEST_KERNEL_SUITES = tuple(sorted(suite for suite, use in STAGED_TOOL_SUITES.items() if use["tool"] == "lkvm"))
 # A media_urls entry named after a staged tool is one standalone ARM64 ELF.
 # It replaces the test_binaries lookup for that tool and is staged as a single
 # file in this directory. Requests saved without such an entry keep using the
@@ -868,6 +880,9 @@ def media_asset(name, urls, saved, cache, access, dispatcher_access):
             if name.startswith("upgrade_capsule:"):
                 cache[name] = capsule_asset(name, url, pinned, access, dispatcher_access)
                 return cache[name]
+            if name.startswith("guest_kernel:"):
+                cache[name] = guest_kernel_asset(name, url, pinned, access, dispatcher_access)
+                return cache[name]
             if dispatcher_access is not access and dispatcher_access.get("qli_token") != access.get("qli_token"):
                 check_download(url, dispatcher_access)
             with tempfile.TemporaryDirectory(prefix="testkit-media-") as temporary:
@@ -1003,6 +1018,12 @@ def ostree_commit_url(build, distro, target, variant):
     return prefix + f"{distro}/{target}/{OSTREE_COMMIT_IMAGES[variant]}-{target}.rootfs.ostreecommit.tar.zst"
 
 
+def guest_kernel_url(build, distro, target):
+    """The kernel Image the flashed image's producer published for this distro and machine."""
+    prefix = build.get("prefixes", {}).get(target, build.get("prefix", ""))
+    return prefix + GUEST_KERNEL_ARTIFACT.format(distro=distro, target=target)
+
+
 def producer_job_reference(build, target):
     """Name the producer run and board job whose published files a target uses."""
     run = build.get("fallbacks", {}).get(target) or build
@@ -1026,6 +1047,24 @@ def ostree_commit_asset(name, url, pinned, access, dispatcher_access):
         raise ValueError(f"{name} bundle changed since the original attempt, start a new workflow run")
     print(f"Media verified: {name}, {metadata['bytes']} bytes, SHA256 {metadata['sha256sum']}, "
           f"ref {metadata['ref']} -> {metadata['checksum']}")
+    return metadata
+
+
+def guest_kernel_asset(name, url, pinned, access, dispatcher_access):
+    """Pin one guest kernel: download it once, check the arm64 Image header, retain only metadata."""
+    if dispatcher_access is not access and dispatcher_access.get("qli_token") != access.get("qli_token"):
+        check_download(url, dispatcher_access)
+    with tempfile.TemporaryDirectory(prefix="testkit-kernel-") as temporary:
+        path = Path(temporary) / "Image"
+        metadata = check_download(url, access, download_path=path)
+        with path.open("rb") as image:
+            header = image.read(64)
+    if len(header) < 64 or header[56:60] != ARM64_IMAGE_MAGIC:
+        raise ValueError(f"{name} at {url} is not an arm64 kernel Image (no ARM\\x64 magic at offset 56)")
+    metadata.update(url=url)
+    if pinned and any(metadata.get(key) != value for key, value in pinned.items()):
+        raise ValueError(f"{name} kernel changed since the original attempt, start a new workflow run")
+    print(f"Media verified: {name}, {metadata['bytes']} bytes, SHA256 {metadata['sha256sum']}")
     return metadata
 
 
@@ -1353,6 +1392,47 @@ def stage_ostree_commits(job, documents, resolve, token_name):
         definition.setdefault("params", {})[parameter] = paths[variant]
         print(f"OSTree commit staged: {definition['name']} uses {parameter}={paths[variant]} "
               f"(ref {bundles[variant]['ref']}, commit {bundles[variant]['checksum']})")
+
+
+def stage_guest_kernels(job, documents, resolve, token_name):
+    """Stage the flashed build's kernel Image as GUEST_KERNEL for the kvmtool guest suites.
+
+    resolve() returns the pinned kernel metadata of this job's board. A job
+    that names GUEST_KERNEL or its own APP_FALLBACK_DIR keeps its kernel.
+    """
+    required = []
+    for definition in entries(job):
+        if PurePosixPath(definition["path"]).parent.as_posix() not in GUEST_KERNEL_SUITES:
+            continue
+        params = effective_params(definition, documents)
+        if params.get("GUEST_KERNEL"):
+            print(f"Media not staged: {definition['name']} names its own guest kernel through GUEST_KERNEL")
+            continue
+        # stage_media sets APP_FALLBACK_DIR to the staged tool folder, any other value is the job's payload.
+        if params.get("APP_FALLBACK_DIR", "").rstrip("/") not in {"", STANDALONE_TOOLS_DIR}:
+            print(f"Media not staged: {definition['name']} names its own payload directory through APP_FALLBACK_DIR")
+            continue
+        if not yaml_parameter_use(documents[definition["path"]], "GUEST_KERNEL")[1]:
+            print(f"Media not staged: {definition['name']} does not pass GUEST_KERNEL, "
+                  f"it needs a guest kernel from the image")
+            continue
+        required.append(definition)
+    if not required:
+        return
+    qdl = [action for action in job["actions"] if action.get("deploy", {}).get("to") == "qdl" and
+           action["deploy"].get("rootfs_image") and "qcomflash" in action["deploy"]]
+    if len(qdl) != 1:
+        # File overlays need a QDL rootfs deployment, the suites then SKIP at their guest kernel check.
+        for definition in required:
+            print(f"Media not staged: {definition['name']} guest kernel staging needs one QDL rootfs deployment")
+        return
+    kernel = resolve()
+    path = add_file_overlays(job, {"testkit-guest-kernel": (kernel, GUEST_KERNEL_DIR)},
+                             token_name)["testkit-guest-kernel"]
+    for definition in required:
+        definition.setdefault("params", {})["GUEST_KERNEL"] = path
+        print(f"Guest kernel staged: {definition['name']} uses GUEST_KERNEL={path} "
+              f"(flashed build kernel, SHA256 {kernel['sha256sum']})")
 
 
 def qdl_rootfs_image(job, purpose):
@@ -3618,6 +3698,12 @@ def prepare(folder):
                            saved=previous.get("media_assets") if previous else None,
                            cache=media_cache, access=access, dispatcher_access=dispatcher_access)
 
+    def resolve_guest_kernel(target):
+        name = f"guest_kernel:{target}"
+        return media_asset(name, {name: guest_kernel_url(build, distro, target)},
+                           saved=previous.get("media_assets") if previous else None,
+                           cache=media_cache, access=access, dispatcher_access=dispatcher_access)
+
     upgrade_cache = {}
     upgrade_image = image_name
 
@@ -3813,6 +3899,19 @@ def prepare(folder):
                     continue
                 except ValueError as error:
                     preparation_error = f"OSTree commit setup for {target}/{variant}/{group}: {error}"
+                    print(preparation_error)
+            if not native and not preparation_error:
+                try:
+                    stage_guest_kernels(job, documents, partial(resolve_guest_kernel, target), token_name)
+                except ArtifactUnavailable as error:
+                    # The producer job of this board published no kernel Image.
+                    reason = (f"{target} ({variant}/{group}): {error}, not published by "
+                              f"{producer_job_reference(build, target)}")
+                    print(f"SKIP {reason}", flush=True)
+                    manifest["unavailable_targets"].append(reason)
+                    continue
+                except ValueError as error:
+                    preparation_error = f"Guest kernel setup for {target}/{variant}/{group}: {error}"
                     print(preparation_error)
             if not native and not preparation_error:
                 try:
