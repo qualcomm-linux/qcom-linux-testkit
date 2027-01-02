@@ -2233,6 +2233,49 @@ monotonic_ms_now() {
     return 0
 }
 
+# monotonic_time_runs <min-window-ms> <max-runs> <out-file> <cmd> [arg...]
+# Time <cmd> on the monotonic clock, which has 10 ms resolution: run it back
+# to back, stdout and stderr of the last run to <out-file>, until the window
+# reaches <min-window-ms> or <max-runs> runs are done, and print
+# "<ms-per-run> <runs> <window-ms> <failed-runs> <first-failed-rc>" with
+# ms-per-run to 0.001 ms (first-failed-rc is 0 without a failed run). The
+# output of the first failed run is kept in <out-file>.failed.
+# The clock is read with monotonic_ms_now, so no extra process runs inside
+# the window. The error per run is at most 10 ms divided by <runs>, so a
+# window of 200 ms keeps it within 5 %. An NTP step of the wall clock cannot
+# land in the window. Returns 0 when every run exited 0, 1 otherwise.
+monotonic_time_runs() {
+    mtr_min=$1
+    mtr_max=$2
+    mtr_out=$3
+    shift 3
+    mtr_runs=0
+    mtr_bad=0
+    mtr_rc1=0
+    mtr_win=0
+    rm -f "$mtr_out.failed"
+    monotonic_ms_now
+    mtr_t0=$MONOTONIC_MS
+    while [ "$mtr_runs" -lt "$mtr_max" ]; do
+        "$@" >"$mtr_out" 2>&1
+        mtr_rc=$?
+        if [ "$mtr_rc" -ne 0 ]; then
+            mtr_bad=$((mtr_bad + 1))
+            if [ "$mtr_bad" -eq 1 ]; then
+                mtr_rc1=$mtr_rc
+                cp "$mtr_out" "$mtr_out.failed" 2>/dev/null || true
+            fi
+        fi
+        mtr_runs=$((mtr_runs + 1))
+        monotonic_ms_now
+        mtr_win=$((MONOTONIC_MS - mtr_t0))
+        [ "$mtr_win" -lt "$mtr_min" ] || break
+    done
+    awk -v w="$mtr_win" -v r="$mtr_runs" -v b="$mtr_bad" -v c="$mtr_rc1" \
+        'BEGIN { printf "%.3f %d %d %d %d\n", (r > 0 ? w / r : 0), r, w, b, c }'
+    [ "$mtr_bad" -eq 0 ]
+}
+
 # get_clock_ns
 # Print the current time in nanoseconds for short throughput measurements.
 # Uses date +%s%N when it gives nanoseconds, otherwise /proc/uptime with
@@ -4707,6 +4750,24 @@ log_file_with_label_escaped() {
     fi
 
     return 0
+}
+
+# shell_quote_argv <arg>...
+# Print the arguments as one command line that a POSIX shell reads back as the
+# same argv: an argument made only of safe characters is printed as is, any
+# other one (empty, whitespace, quotes, glob, #, ~ or $) in single quotes with
+# each embedded quote written as '\''. Use it to print a launch before it runs.
+shell_quote_argv() {
+    sqa_line=""
+    for sqa_arg in "$@"; do
+        case "$sqa_arg" in
+            ''|*[!A-Za-z0-9_./:=,+@%-]*)
+                sqa_arg="'$(printf '%s' "$sqa_arg" | sed "s/'/'\\\\''/g")'"
+                ;;
+        esac
+        sqa_line="$sqa_line${sqa_line:+ }$sqa_arg"
+    done
+    printf '%s\n' "$sqa_line"
 }
 
 # Only apply a timeout if TIMEOUT is set; prefer `timeout`; avoid functestlib here
@@ -18860,6 +18921,25 @@ numeric_min_median_max_censored() {
         }'
 }
 
+# proc_fd_count <pid>
+# Print the number of open file descriptors of process <pid>. Returns 1 with
+# no output when /proc/<pid>/fd cannot be listed (no such process, not
+# permitted, hardened /proc), so a failed read is never counted as 0.
+proc_fd_count() {
+    pfc_list=$(ls -1 "/proc/$1/fd" 2>/dev/null) || return 1
+    printf '%s\n' "$pfc_list" | awk 'NF { n++ } END { print n + 0 }'
+}
+
+# proc_fd_top_targets <pid> <n>
+# Print the <n> most frequent targets of the open descriptors of process
+# <pid> as "<count> <target>;" entries on one line, for a descriptor leak
+# report. Prints nothing when /proc/<pid>/fd cannot be listed.
+proc_fd_top_targets() {
+    for pftt_f in /proc/"$1"/fd/*; do
+        readlink "$pftt_f" 2>/dev/null
+    done | sort | uniq -c | sort -rn | head -n "$2" | sed 's/^ *//' | tr '\n' ';'
+}
+
 # tsv_group_summary <tsv-file> <value-column> <key-column>...
 # For a tab-separated file with a header row, print one line per distinct
 # combination of the key columns: "<keys> rows=N <value-name> min=X avg=Y
@@ -21400,6 +21480,81 @@ kernel_log_window_faults() {
         grep -E -- "$4" "$2" >>"$2.faults" 2>/dev/null || true
     fi
     [ -s "$2.faults" ]
+}
+
+# kernel_log_window_report <window-log> <module-regex> <out-dir> <label> [task-regex] [exclude-regex]
+# Annotated fault scan of a kernel log window saved by kernel_log_since.
+# kernel_log_split_faults sorts the fault blocks (oops, BUG, WARNING, panic,
+# abort, lockup, RCU stall, hung task, refcount, SMMU fault) into those
+# attributed to <module-regex> or raised by a [task-regex] task, which are
+# counted, and the other owners' blocks, which are not. Every window line is
+# printed once with its class, in this precedence: [<label>-FAULT] counted,
+# [<label>-OTHER] another owner's fault block, not counted, and
+# [<label>-BENIGN] outside any fault block. Each class prints at most
+# KERNEL_SCAN_PRINT_MAX lines (default 50) and says how many more are in the
+# retained file. The [<label>-SCAN] lines print the parameters first and the
+# collected, counted, other and benign numbers last. Sets KERNEL_SCAN_COUNTED
+# and KERNEL_SCAN_FIRST (the first counted line) for the caller's verdict.
+# Returns 0 when a line was counted, 1 for a clean window and 2 when the window
+# cannot be read or the outputs cannot be written, so no clean result is claimed.
+# shellcheck disable=SC2034 # KERNEL_SCAN_COUNTED and KERNEL_SCAN_FIRST are read by callers.
+kernel_log_window_report() {
+    klwr_log=$1
+    klwr_mod=$2
+    klwr_dir=$3
+    klwr_tag=$4
+    klwr_task=${5:-}
+    klwr_excl=${6:-}
+    klwr_max=${KERNEL_SCAN_PRINT_MAX:-50}
+    case "$klwr_max" in
+        ''|*[!0-9]*) klwr_max=50 ;;
+    esac
+    KERNEL_SCAN_COUNTED=0
+    KERNEL_SCAN_FIRST=""
+    klwr_lines=$(awk 'END { print NR }' "$klwr_log" 2>/dev/null)
+    echo "[$klwr_tag-SCAN] source=$klwr_log lines=${klwr_lines:-unreadable} window=${KERNEL_LOG_SINCE_STATUS:-unknown}"
+    echo "[$klwr_tag-SCAN] counted: fault blocks attributed to module /$klwr_mod/${klwr_task:+ or raised by task /$klwr_task/}; other: remaining fault blocks, not counted; benign: lines outside any fault block; exclude=/${klwr_excl}/ print-max=$klwr_max"
+    mkdir -p "$klwr_dir" 2>/dev/null
+    kernel_log_split_faults "$klwr_log" "$klwr_mod" "$klwr_dir/kernel-faults.log" \
+        "$klwr_dir/kernel-other-faults.log" "$klwr_excl" "$klwr_task"
+    if [ "$?" -eq 2 ]; then
+        echo "[$klwr_tag-SCAN] window $klwr_log is unreadable or $klwr_dir is not writable: no clean result"
+        return 2
+    fi
+    klwr_rule="fault block attributed to /$klwr_mod/${klwr_task:+ or raised by task /$klwr_task/}"
+    # The rule text holds regexes: pass it through ENVIRON, since awk -v
+    # would process their backslashes as escapes.
+    KLWR_RULE=$klwr_rule awk -v tag="$klwr_tag" -v max="$klwr_max" \
+        -v fdir="$klwr_dir" -v counts="$klwr_dir/scan-counts" '
+        FILENAME == ARGV[1] { counted[$0] = 1; next }
+        FILENAME == ARGV[2] { other[$0] = 1; next }
+        {
+            if ($0 in counted) {
+                c = "FAULT"; rule = ENVIRON["KLWR_RULE"]
+            } else if ($0 in other) {
+                c = "OTHER"; rule = "fault block of another owner, not counted"
+            } else {
+                c = "BENIGN"; rule = "outside any fault block"
+            }
+            n[c]++
+            if (n[c] <= max) print "[" tag "-" c "] (" rule ") " $0
+        }
+        END {
+            split("FAULT OTHER BENIGN", k, " ")
+            for (i = 1; i <= 3; i++)
+                if (n[k[i]] > max)
+                    print "[" tag "-" k[i] "] " n[k[i]] - max " more line(s) not printed, see " fdir
+            printf "%d %d %d\n", n["FAULT"], n["OTHER"], n["BENIGN"] > counts
+        }' "$klwr_dir/kernel-faults.log" "$klwr_dir/kernel-other-faults.log" "$klwr_log"
+    klwr_f=0
+    klwr_o=0
+    klwr_b=0
+    read -r klwr_f klwr_o klwr_b <"$klwr_dir/scan-counts" 2>/dev/null || true
+    KERNEL_SCAN_COUNTED=${klwr_f:-0}
+    KERNEL_SCAN_FIRST=$(head -n 1 "$klwr_dir/kernel-faults.log" 2>/dev/null | cut -c1-200)
+    echo "[$klwr_tag-SCAN] summary: collected=$((klwr_f + klwr_o + klwr_b)) counted=$klwr_f other=$klwr_o benign=$klwr_b artifacts=$klwr_dir${KERNEL_SCAN_FIRST:+ first counted: $KERNEL_SCAN_FIRST}"
+    [ "$KERNEL_SCAN_COUNTED" -gt 0 ] && return 0
+    return 1
 }
 
 # kernel_log_unseen_errors <log-file> <error-regex> <baseline-log> <output-file>
