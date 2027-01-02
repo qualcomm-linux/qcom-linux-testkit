@@ -9894,16 +9894,25 @@ dt_validate_platform_capability() {
             test_result_record "FAIL" "$dtvpc_label controller lacks reg property: ${dtvpc_node_dir##*/}"
         fi
 
+        dtvpc_bus_name="platform"
         if ! dtvpc_device_dir=$(find_platform_device_for_dt_node "$dtvpc_node_dir"); then
-            test_result_record "FAIL" "$dtvpc_label controller has no runtime platform device: ${dtvpc_node_dir##*/}"
-            continue
+            # A matching node on an I2C or SPI bus (for example a USB Type-C
+            # mux) is a client device of that bus, never a platform device.
+            dtvpc_device_dir=$(find_device_for_dt_node "$dtvpc_node_dir" 2>/dev/null | sed -n 1p)
+            if [ -z "$dtvpc_device_dir" ]; then
+                test_result_record "FAIL" "$dtvpc_label controller has no runtime device on any bus (no /sys/bus/*/devices/*/of_node resolves to $dtvpc_node_dir)"
+                continue
+            fi
+            dtvpc_bus=$(readlink -f "$dtvpc_device_dir/subsystem" 2>/dev/null || true)
+            dtvpc_bus_name="${dtvpc_bus##*/}"
+            log_info "[$dtvpc_label-DT] ${dtvpc_node_dir##*/} is not a platform device, runtime device $dtvpc_device_dir on bus ${dtvpc_bus_name:-unknown}"
         fi
 
         dtvpc_device_name=$(basename "$dtvpc_device_dir")
         if dtvpc_driver_name=$(platform_device_driver_name "$dtvpc_device_dir"); then
             test_result_record "PASS" "$dtvpc_label controller is bound: device=$dtvpc_device_name driver=$dtvpc_driver_name"
         else
-            test_result_record "FAIL" "$dtvpc_label controller platform device is unbound: $dtvpc_device_name"
+            test_result_record "FAIL" "$dtvpc_label controller device $dtvpc_device_name on bus ${dtvpc_bus_name:-unknown} is unbound"
         fi
     done <"$dtvpc_node_file"
 
@@ -9998,7 +10007,8 @@ dt_validate_runtime_hardware_capabilities() {
         scan_dmesg_errors \
             "$dtrhc_result_dir" \
             'of|device.tree|devicetree|qcom.*(smmu|pcie|ufs|sdhci|dwc3|usb|ethqos|dpu|mdss)|pmic.gl|ucsi|thermal|tsens|rpmh|regulator|power.domain' \
-            '-517|EPROBE_DEFER|deferred probe|dummy regulator|supply [^ ]+ not found' || true
+            '-517|EPROBE_DEFER|deferred probe|dummy regulator|supply [^ ]+ not found' \
+            '' 3 || true
         log_info "Captured DT and controller kernel-health snapshot"
     fi
 
@@ -10109,8 +10119,19 @@ dt_validate_runtime_hardware_capabilities() {
                 test_result_record "FAIL" "Memory node lacks reg property: ${dtrhc_memory_node##*/}"
             fi
         done <"$dtrhc_memory_file"
+    elif [ -d "${DTRHC_EFI_DIR:-/sys/firmware/efi}" ]; then
+        # On a UEFI boot the kernel discards DT memory nodes and takes RAM
+        # from the UEFI memory map (drivers/firmware/efi/efi-init.c
+        # reserve_regions), so a DT without a memory node is valid there.
+        dtrhc_memtotal=$(awk '$1 == "MemTotal:" { print $2; exit }' "${DTRHC_MEMINFO_FILE:-/proc/meminfo}" 2>/dev/null || true)
+        log_info "Memory: no enabled DT memory node; UEFI boot (${DTRHC_EFI_DIR:-/sys/firmware/efi} present), MemTotal=${dtrhc_memtotal:-unreadable} kB"
+        if [ "${dtrhc_memtotal:-0}" -gt 0 ] 2>/dev/null; then
+            test_result_record "PASS" "No DT memory node; RAM comes from the UEFI memory map (MemTotal=${dtrhc_memtotal} kB)"
+        else
+            test_result_record "FAIL" "No DT memory node and no usable RAM from the UEFI memory map (MemTotal=${dtrhc_memtotal:-unreadable})"
+        fi
     else
-        test_result_record "FAIL" "Runtime device tree exposes no enabled memory node"
+        test_result_record "FAIL" "Runtime device tree exposes no enabled memory node and the kernel did not boot through UEFI (${DTRHC_EFI_DIR:-/sys/firmware/efi} absent)"
     fi
 
     : >"$dtrhc_reserved_file"
@@ -10231,7 +10252,10 @@ dt_validate_runtime_hardware_capabilities() {
         dt_summary_begin_area "$dtrhc_result_dir" "Kernel health"
     dt_validate_thermal_runtime "$dtrhc_root" "$dtrhc_result_dir"
     if [ -s "$dtrhc_result_dir/dmesg_errors.log" ]; then
-        test_result_record "FAIL" "Relevant DT or hardware-controller errors were found in the captured kernel log"
+        # Read back from the file: later scans overwrite DMESG_FIRST_ERROR.
+        dtrhc_err_count=$(awk 'END { print NR }' "$dtrhc_result_dir/dmesg_errors.log" 2>/dev/null)
+        dtrhc_err_first=$(sed -n '1{s/<LAVA_/< LAVA_/g;p;q;}' "$dtrhc_result_dir/dmesg_errors.log" 2>/dev/null | tr -d '\r' | cut -c1-300)
+        test_result_record "FAIL" "Relevant DT or hardware-controller errors were found in the captured kernel log (${dtrhc_err_count:-0} lines), first: $dtrhc_err_first"
     else
         test_result_record "PASS" "No relevant DT or hardware-controller errors were found in the captured kernel log"
     fi
@@ -13860,26 +13884,33 @@ kernel_log_scan_annotate() {
     return 0
 }
 
-# scan_dmesg_errors OUTPUT_DIR MODULE_REGEX [EXCLUDE_REGEX] [FAULT_REGEX]
+# scan_dmesg_errors OUTPUT_DIR MODULE_REGEX [EXCLUDE_REGEX] [FAULT_REGEX] [MAX_LEVEL]
 # Capture the kernel log once and report non-benign errors for selected modules.
 # Inputs: retained output directory, extended module regex, and optional exclusion
 # regex. Optional FAULT_REGEX selects fault headers and stack symbols, defaulting
-# to MODULE_REGEX. Set KERNEL_LOG_JOURNAL_FALLBACK=1 to permit journalctl fallback.
+# to MODULE_REGEX. Optional MAX_LEVEL (0-7, 3 = KERN_ERR) matches the error
+# patterns only against records logged at that level or more severe, read from
+# "dmesg -r" (util-linux and BusyBox), so dev_info lines such as an empty PCIe
+# slot's "Device not found" are not errors; fault signatures are still taken
+# from every level. Without MAX_LEVEL, or when "dmesg -r" gives no <N> record
+# prefixes, every level is matched (logged). Set KERNEL_LOG_JOURNAL_FALLBACK=1
+# to permit journalctl fallback.
 # Outputs: retained snapshot, filtered errors, access diagnostics, timestamped
 # history, dmesg_benign.log (module error lines EXCLUDE_REGEX dropped),
+# dmesg_benign_level.log (module error lines MAX_LEVEL dropped),
 # dmesg_fault_heads.log (the first line of each fault block), and
 # exported DMESG_ACCESS_STATUS, DMESG_ACCESS_RC, DMESG_ACCESS_PROVIDER,
 # DMESG_ACCESS_LOG, DMESG_FIRST_ERROR (the first counted line, else the first
 # fault line, "<LAVA_" escaped; empty when clean) and DMESG_ERROR_COUNT (counted module error
 # lines plus fault blocks).
 # Console: [DMESG-SCAN] parameters, each benign line with the exclude rule that
-# dropped it ([DMESG-BENIGN]), each counted line with the error pattern it
-# matched ([DMESG-ERROR]), each fault-block line ([DMESG-FAULT]) and a
-# [DMESG-SCAN] summary with the verdict, clean scans included. Each class is
-# bounded by DMESG_SCAN_PRINT_MAX (default 50, 0 = no bound), then "N more in
-# <file>". Fault header lines name the KERNEL_FAULT_HEADER_ERE alternative they
-# start with. All of
-# it is log_info output on stdout: never call this in a command substitution.
+# dropped it ([DMESG-BENIGN], or [DMESG-BENIGN level>N] when MAX_LEVEL dropped
+# it), each counted line with the error pattern it matched ([DMESG-ERROR]),
+# each fault-block line ([DMESG-FAULT]) and a [DMESG-SCAN] summary with the
+# verdict, clean scans included. Each class is bounded by DMESG_SCAN_PRINT_MAX
+# (default 50, 0 = no bound), then "N more in <file>". Fault header lines name
+# the KERNEL_FAULT_HEADER_ERE alternative they start with. All of it is
+# log_info output on stdout: never call this in a command substitution.
 # Returns: 0 when matching errors are found and 1 for a clean or unavailable
 # capture. Callers must inspect DMESG_ACCESS_STATUS to distinguish those cases.
 # Side effects: replaces kernel-log artifacts below OUTPUT_DIR and emits logs.
@@ -13888,6 +13919,14 @@ scan_dmesg_errors() {
     module_regex="$2"   # e.g. 'qcom_camss|camss|isp'
     exclude_regex="${3:-"dummy regulator|supply [^ ]+ not found|using dummy regulator"}"
     sde_fault_regex="${4:-$module_regex}"
+    sde_max_level="${5:-}"
+    case "$sde_max_level" in
+        ''|[0-7]) ;;
+        *)
+            log_warn "scan_dmesg_errors: MAX_LEVEL '$sde_max_level' is not a kernel log level 0-7, matching every level"
+            sde_max_level=""
+            ;;
+    esac
 
     mkdir -p "$prefix"
 
@@ -14029,17 +14068,59 @@ scan_dmesg_errors() {
     log_info "[DMESG-SCAN] benign_regex='$exclude_regex' (a module error line matching it is dropped)"
     log_info "[DMESG-SCAN] fault_regex='$sde_fault_regex' (fault blocks: kernel_log_filter_faults, the module in a header or stack symbol)"
     log_info "[DMESG-SCAN] fault_header_regex='$KERNEL_FAULT_HEADER_ERE' (a fault block starts at a line beginning with one of these, after the [...] prefixes)"
+    sde_match_source="$DMESG_SNAPSHOT"
+    DMESG_BENIGN_LEVEL="$prefix/dmesg_benign_level.log"
+    : >"$DMESG_BENIGN_LEVEL"
+    if [ -n "$sde_max_level" ]; then
+        DMESG_LEVEL_SNAPSHOT="$prefix/dmesg_level_snapshot.log"
+        : >"$DMESG_LEVEL_SNAPSHOT"
+        sde_level_records=0
+        if [ "$DMESG_ACCESS_PROVIDER" = "dmesg" ] && [ -n "$sde_dmesg_command" ]; then
+            "$sde_dmesg_command" -r 2>/dev/null | awk -v max="$sde_max_level" -v cnt="$prefix/dmesg_level_count.log" '
+                match($0, /^<[0-9]+>/) {
+                    if ((substr($0, 2, RLENGTH - 2) % 8) <= max + 0)
+                        print substr($0, RLENGTH + 1)
+                    n++
+                }
+                END { printf "%d\n", n > cnt }
+            ' >"$DMESG_LEVEL_SNAPSHOT" || true
+            sde_level_records=$(tr -d '[:space:]' <"$prefix/dmesg_level_count.log" 2>/dev/null)
+        fi
+        if [ "${sde_level_records:-0}" -gt 0 ] 2>/dev/null; then
+            sde_match_source="$DMESG_LEVEL_SNAPSHOT"
+            log_info "[DMESG-SCAN] max_level=$sde_max_level: error patterns matched on $(wc -l <"$DMESG_LEVEL_SNAPSHOT" | tr -d '[:space:]') of $sde_level_records records at level <= $sde_max_level (dmesg -r); a module error line logged less severe is benign"
+        else
+            log_info "[DMESG-SCAN] max_level=$sde_max_level unavailable (provider=$DMESG_ACCESS_PROVIDER, dmesg -r gave no <N> prefixes): error patterns matched on every level"
+        fi
+    else
+        log_info "[DMESG-SCAN] max_level=none: error patterns matched on every level"
+    fi
 
     # 1. Match lines with correct module and error pattern
     # 2. Exclude lines with harmless patterns (using dummy regulator etc)
-    grep -iE "^(\[[^]]+\][[:space:]]*)*($module_regex)([[:space:]][^:]*)?:.*($err_patterns)" "$DMESG_SNAPSHOT" \
+    sde_line_ere="^(\[[^]]+\][[:space:]]*)*($module_regex)([[:space:]][^:]*)?:.*($err_patterns)"
+    grep -iE "$sde_line_ere" "$sde_match_source" \
         | grep -vEi -- "$exclude_regex" > "$DMESG_ERRORS" || true
     # The same candidates, kept where the exclusion dropped them, so each
     # benign line is printed with its rule. Annotation only, no verdict.
-    grep -iE "^(\[[^]]+\][[:space:]]*)*($module_regex)([[:space:]][^:]*)?:.*($err_patterns)" "$DMESG_SNAPSHOT" \
+    grep -iE "$sde_line_ere" "$sde_match_source" \
         | grep -Ei -- "$exclude_regex" > "$DMESG_BENIGN" || true
+    if [ "$sde_match_source" != "$DMESG_SNAPSHOT" ]; then
+        # Candidates that MAX_LEVEL dropped (logged less severe), for the
+        # console only.
+        sde_level_matched="$prefix/dmesg_level_matched.log"
+        grep -iE "$sde_line_ere" "$sde_match_source" >"$sde_level_matched" || true
+        if [ -s "$sde_level_matched" ]; then
+            grep -iE "$sde_line_ere" "$DMESG_SNAPSHOT" \
+                | grep -vFx -f "$sde_level_matched" >"$DMESG_BENIGN_LEVEL" || true
+        else
+            grep -iE "$sde_line_ere" "$DMESG_SNAPSHOT" >"$DMESG_BENIGN_LEVEL" || true
+        fi
+    fi
     sde_counted=$(awk 'END { print NR }' "$DMESG_ERRORS" 2>/dev/null)
-    sde_benign=$(awk 'END { print NR }' "$DMESG_BENIGN" 2>/dev/null)
+    sde_benign_exclude=$(awk 'END { print NR }' "$DMESG_BENIGN" 2>/dev/null)
+    sde_benign_level=$(awk 'END { print NR }' "$DMESG_BENIGN_LEVEL" 2>/dev/null)
+    sde_benign=$(( ${sde_benign_exclude:-0} + ${sde_benign_level:-0} ))
     kernel_log_filter_faults "$DMESG_SNAPSHOT" "$sde_fault_regex" "$exclude_regex" \
         "" "" "$DMESG_FAULT_HEADS" >>"$DMESG_ERRORS"
 
@@ -14059,6 +14140,9 @@ scan_dmesg_errors() {
     export DMESG_FIRST_ERROR DMESG_ERROR_COUNT
 
     kernel_log_scan_annotate DMESG-BENIGN rule "$DMESG_BENIGN" "$sde_print_max" "$exclude_regex"
+    if [ "${sde_benign_level:-0}" -gt 0 ]; then
+        kernel_log_scan_annotate "DMESG-BENIGN level>$sde_max_level" "" "$DMESG_BENIGN_LEVEL" "$sde_print_max" ""
+    fi
     if [ "${sde_counted:-0}" -gt 0 ]; then
         kernel_log_scan_annotate DMESG-ERROR pattern "$DMESG_ERRORS" "$sde_print_max" "$err_patterns" 1 "$sde_counted"
     fi
@@ -14069,7 +14153,7 @@ scan_dmesg_errors() {
     fi
     sde_verdict=clean
     [ -s "$DMESG_ERRORS" ] && sde_verdict=errors
-    log_info "[DMESG-SCAN] summary: collected=$(( ${sde_counted:-0} + ${sde_benign:-0} )) benign=${sde_benign:-0} counted=${sde_counted:-0} faults=$sde_fault_blocks (fault_lines=$sde_fault_lines) errors=$DMESG_ERRORS benign_log=$DMESG_BENIGN fault_heads=$DMESG_FAULT_HEADS history=$DMESG_HISTORY verdict=$sde_verdict"
+    log_info "[DMESG-SCAN] summary: collected=$(( ${sde_counted:-0} + ${sde_benign:-0} )) benign=${sde_benign:-0} (exclude=${sde_benign_exclude:-0} level=${sde_benign_level:-0}) counted=${sde_counted:-0} faults=$sde_fault_blocks (fault_lines=$sde_fault_lines) errors=$DMESG_ERRORS benign_log=$DMESG_BENIGN fault_heads=$DMESG_FAULT_HEADS history=$DMESG_HISTORY verdict=$sde_verdict"
 
     if [ -s "$DMESG_ERRORS" ]; then
         if [ "$DMESG_ACCESS_PROVIDER" = "dmesg" ]; then

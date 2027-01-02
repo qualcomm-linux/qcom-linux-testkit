@@ -15,9 +15,9 @@ attached peripherals.
 
 | Area selector | Validation |
 | --- | --- |
-| `identity` | Runtime DT root, `compatible`, optional `model`, root address and size cells, and a profile identifier derived from the first compatible string |
+| `identity` | Runtime DT root, `compatible`, optional `model`, root address and size cells, and a profile identifier derived from the first compatible string; optional `--expected-compatible` / `--expected-model` expectations; socinfo `machine` source logged; root `qcom,msm-id` against socinfo `soc_id` and `revision`; root `qcom,board-id` against socinfo `hardware_platform` and `hardware_platform_subtype`; sha256 of `/sys/firmware/fdt` logged |
 | `boot` | Optional `/chosen` `stdout-path` and `bootargs`, including stdout target resolution through `/aliases` |
-| `cpu-memory` | Enabled DT CPU nodes cover kernel-exposed CPUs; memory nodes expose `reg`; reserved-memory children expose `reg` or `size`; declared NUMA node identifiers are inventoried |
+| `cpu-memory` | Enabled DT CPU nodes cover kernel-exposed CPUs; memory nodes expose `reg` (a DT without a memory node is accepted only on a UEFI boot, where the kernel takes RAM from the UEFI memory map, with `MemTotal` checked); reserved-memory children expose `reg` or `size`; declared NUMA node identifiers are inventoried |
 | `interrupts` | Readable `/proc/interrupts`, interrupt-controller providers, and GIC, PDC, and GPIO structural or runtime evidence as appropriate |
 | `fabric` | Clock, reset, regulator, power-domain, mailbox, interconnect, RPMh, LLCC, and SMMU provider structure with platform-driver evidence where applicable; optional regulator and generic power-domain debugfs summaries are retained when exposed |
 | `storage` | Enabled UFS, SDHCI, and SPI controller bindings; SPI-NOR DT inventory; optional NVMe and MTD runtime evidence |
@@ -27,7 +27,7 @@ attached peripherals.
 | `multimedia` | Display and GPU binding, audio and camera DT inventory, and optional DRM and ALSA runtime evidence |
 | `remoteproc` | Enabled Qualcomm remoteproc inventory, memory-region and firmware-name evidence, firmware provisioning status, and runtime instance correlation |
 | `security` | OP-TEE, SCM, TPM, and KVM EL2 DT inventory with optional TEE, TPM, and KVM runtime evidence, distinguishing a likely Qualcomm TEE flow from declared OP-TEE |
-| `health` | Captured relevant DT and controller probe failures plus capability-gated thermal-zone readings and cooling-device exposure. Optional or aggregate zones without a current temperature are reported separately when other readable zones establish runtime health |
+| `health` | Captured relevant DT and controller probe failures (error patterns matched on `KERN_ERR` and more severe records from `dmesg -r`, fault signatures at every level) plus capability-gated thermal-zone readings and cooling-device exposure. Optional or aggregate zones without a current temperature are reported separately when other readable zones establish runtime health |
 
 Existing focused suites remain responsible for active functional testing. For
 example, PCIe endpoint enumeration, Ethernet traffic, audio capture,
@@ -129,3 +129,45 @@ test -r results/DeviceTree_HW_Capability_Validation/power_domain_summary.log && 
 
 Use `DeviceTree_HW_Capability_Validation.yaml`. The definition invokes the
 suite and uploads its result file through the repository LAVA helper.
+
+## Identity expectations and socinfo cross-checks
+
+| Option / YAML param | Meaning |
+| --- | --- |
+| `--expected-compatible STR` / `expected_compatible` | The root `compatible` list must contain `STR`. Unset: SKIP (logged). |
+| `--expected-model STR` / `expected_model` | The root `model` must equal `STR`. Unset: SKIP (logged). |
+| `--require-dt-msm-id 0\|1` / `require_dt_msm_id` | Default `0`: a root `qcom,msm-id` that does not list the running `soc_id` (or lists it only with a higher version) is a warning. `1` makes it a FAIL, as in SoCinfo_ABI_Validation. |
+
+Independent of the parameters, when the Qualcomm socinfo soc device
+(`/sys/devices/soc*` with family `Snapdragon`) exists:
+
+- socinfo `machine` is logged with its source and is not compared with the
+  root compatible: it is the part name from the kernel socinfo id table
+  (derivative parts such as QCS9075 or QCS8275 boot the base SoC device tree,
+  `qcom,qcs9100` / `qcom,qcs8300`), or the DT `/model` when the id is not in
+  that table, so no public mapping ties it to a compatible;
+- root `qcom,msm-id` pairs `(soc_id, version)` listing socinfo `soc_id` with
+  version 0 (wildcard) or not above the socinfo revision
+  (`major << 16 | minor`) PASS. A board may boot a sibling SoC's DTB, and
+  UEFI or FIT boot does not select the DTB by msm-id, so a mismatch is a
+  warning with the compared values unless `--require-dt-msm-id 1`;
+- root `qcom,board-id` pairs `(platform, subtype)` must hold the debugfs
+  `qcom_socinfo/hardware_platform` in bits 7-0 of the first cell (bits 23-8
+  are the platform version, logged against `platform_version`; `<0x10008 0>`
+  matches platform 8) and `hardware_platform_subtype` in the second (subtype
+  0 is a wildcard); SKIP when debugfs is not mounted.
+
+Absent properties and an absent socinfo device are SKIP with the reason on
+the console. A board-id mismatch, a malformed property or a non-numeric
+socinfo value is FAIL with the compared values printed. The identity records
+get their own "Identity expectations" row, and the area summary is printed
+again after them.
+
+## Standalone usage
+
+```sh
+./run.sh --area identity --expected-compatible qcom,<soc> --expected-model "<model>"
+```
+
+Build: base image (socinfo and `/sys/firmware/fdt` are in the default kernel);
+the debugfs board-id check needs debugfs mounted and is otherwise a SKIP.

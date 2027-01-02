@@ -8,10 +8,13 @@ metadata:
     - functional
 params:
   area: all
+  expected_compatible: ""
+  expected_model: ""
+  require_dt_msm_id: null
 
 run:
   steps:
     - REPO_PATH=$PWD
     - cd Runner/suites/Kernel/Baseport/DeviceTree_HW_Capability_Validation
-    - ./run.sh --area "${area:-all}" || true
+    - ./run.sh --area "${area:-all}" --expected-compatible "${expected_compatible:-}" --expected-model "${expected_model:-}" ${require_dt_msm_id:+--require-dt-msm-id "${require_dt_msm_id}"} || true
     - $REPO_PATH/Runner/utils/send-to-lava.sh DeviceTree_HW_Capability_Validation.res
