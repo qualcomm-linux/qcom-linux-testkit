@@ -1,0 +1,36 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: KVM_Kvmtool_Guest_KPI
+    description: "KPI of kvmtool guests: time from lkvm launch to the guest reaching the kernel boot marker (not userspace init), and lkvm stop latency, with one warm-up and several samples reporting min, median and max in a table. Goals are optional. Needs lkvm (kvmtool) and /dev/kvm on a Yocto base image; SKIP when lkvm (not in packagegroup-qcom-virtualization yet), /dev/kvm or a guest kernel is absent."
+    maintainer:
+        - smuppand@qualcomm.com
+    os:
+        - openembedded
+    scope:
+        - kpi
+    level: kpi
+    area: Virtualization/KVM
+    requirements:
+        - FR94995
+        - FR94996
+        - FR99729
+
+params:
+    SAMPLES: "5"  # measured boots
+    MAX_BOOT_MS: "0"  # median boot goal ms, 0 none
+    MAX_STOP_MS: "0"  # median stop goal ms, 0 none
+    GUEST_VCPUS: null  # guest vCPUs, default 1
+    GUEST_KERNEL: null  # guest kernel, default autodetected
+    GUEST_INITRAMFS: null  # optional initramfs
+    GUEST_CMDLINE: null  # kernel command line, default console=ttyS0 loglevel=8 panic=0
+    GUEST_MEM_MB: null  # guest memory MiB, default 128
+    BOOT_TIMEOUT: null  # seconds to boot marker, default 120
+    STOP_TIMEOUT: null  # seconds for lkvm stop, default 20
+    LKVM: null  # lkvm binary, default from PATH
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Virtualization/KVM/KVM_Kvmtool_Guest_KPI
+        - ./run.sh ${SAMPLES:+--samples "${SAMPLES}"} ${MAX_BOOT_MS:+--max-boot-ms "${MAX_BOOT_MS}"} ${MAX_STOP_MS:+--max-stop-ms "${MAX_STOP_MS}"} ${GUEST_VCPUS:+--cpus "${GUEST_VCPUS}"} ${GUEST_KERNEL:+--kernel "${GUEST_KERNEL}"} ${GUEST_INITRAMFS:+--initrd "${GUEST_INITRAMFS}"} ${GUEST_CMDLINE:+--cmdline "${GUEST_CMDLINE}"} ${GUEST_MEM_MB:+--mem-mb "${GUEST_MEM_MB}"} ${BOOT_TIMEOUT:+--boot-timeout "${BOOT_TIMEOUT}"} ${STOP_TIMEOUT:+--stop-timeout "${STOP_TIMEOUT}"} ${LKVM:+--lkvm "${LKVM}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh KVM_Kvmtool_Guest_KPI.res || true
