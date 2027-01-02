@@ -51,6 +51,81 @@ kvm_check_device_node() {
     return 0
 }
 
+# kvm_device_state [device]
+# Print the state of the KVM device node without logging a verdict: absent
+# (no character device), present (a character device that does not open
+# read/write for this uid) or usable (it opens read/write). Default device:
+# /dev/kvm. Returns 0.
+kvm_device_state() {
+    kds_dev=${1:-/dev/kvm}
+    if [ ! -c "$kds_dev" ]; then
+        printf 'absent\n'
+        return 0
+    fi
+    # In a subshell: a failed redirection on a special builtin ends the shell.
+    if (: <>"$kds_dev") 2>/dev/null; then
+        printf 'usable\n'
+    else
+        printf 'present\n'
+    fi
+    return 0
+}
+
+# kvm_boot_init_mode <kvm-init-line>
+# Map the "... mode initialized successfully" line printed by kvm_arm_init()
+# (arch/arm64/kvm/arm.c: "%s%sVHE%s mode initialized successfully", with the
+# "Protected "/"Hyp " prefix, the "h"/"n" VHE variant and an optional "+NV2"
+# suffix) to protected, hvhe, nvhe or vhe. Returns 1 for any other line.
+kvm_boot_init_mode() {
+    case "$1" in
+        *"]: Protected "*"VHE"*) printf 'protected\n' ;;
+        *"]: Hyp hVHE"*) printf 'hvhe\n' ;;
+        *"]: Hyp nVHE"*) printf 'nvhe\n' ;;
+        *"]: VHE"*) printf 'vhe\n' ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+
+# kvm_log_error_split <kvm-log> <init-pid> <init-errors-out> <other-errors-out>
+# Split the error lines of a file of "kvm [PID]: " kernel lines by the pid
+# the message was logged from. kvm_info()/kvm_err() print task_pid_nr(current)
+# (include/linux/kvm_host.h), so kvm_arm_init() and its init_hyp_mode() errors
+# carry the pid of the init line, while errors logged later by a VMM (guest
+# runs of other suites in the same boot) carry that VMM's pid. An error line
+# carries one of the kvm_err() wordings of the init path: error, fail,
+# invalid, cannot, unable, can't, "no vgic" (kvm_vgic_hyp_init() logs "No
+# vgic maintenance irq" and KVM then comes up without an in-kernel vGIC;
+# vgic_v2_probe() logs "GICH not present in the firmware table" the same
+# way; vgic_v5_probe() logs "GICv5 LPI domain unavailable"), "giving up",
+# "requires " or "Undefined " (the feature-map sanity check). Benign init
+# lines such as "GICv3: no GICV resource entry" or "GICv4 support disabled"
+# do not match. Prints the scan parameters, every error line with the rule
+# that placed it and a summary to stdout.
+# Returns 0, or 1 when the log cannot be read.
+kvm_log_error_split() {
+    kles_log=$1
+    kles_pid=$2
+    : >"$3" || return 1
+    : >"$4" || return 1
+    [ -r "$kles_log" ] || return 1
+    kles_re='kvm \[[0-9]+\]: .*([Ee]rror|[Ff]ail|[Ii]nvalid|[Cc]annot|[Uu]nable|[Cc]an.t|[Nn]o vgic|GICH not present|[Uu]navailable|giving up|requires |[Uu]ndefined )'
+    kles_read=$(grep -c . "$kles_log")
+    log_info "KVM error scan: source=$kles_log lines=$kles_read regex='$kles_re' window=lines logged by pid $kles_pid (kvm_arm_init)"
+    grep -E "$kles_re" "$kles_log" | while IFS= read -r kles_line; do
+        kles_lpid=$(printf '%s\n' "$kles_line" | sed -n 's/.*kvm \[\([0-9][0-9]*\)\]: .*/\1/p')
+        if [ "$kles_lpid" = "$kles_pid" ]; then
+            printf '%s\n' "$kles_line" >>"$3"
+            log_info "KVM error scan: counted (init pid $kles_pid): $kles_line"
+        else
+            printf '%s\n' "$kles_line" >>"$4"
+            log_info "KVM error scan: not counted (pid $kles_lpid is not the init pid): $kles_line"
+        fi
+    done
+    log_info "KVM error scan: lines read=$kles_read error lines=$(grep -Ec "$kles_re" "$kles_log") counted (init)=$(grep -c . "$3") not init=$(grep -c . "$4")"
+    return 0
+}
+
 # Validate the KVM userspace API through /dev/kvm ioctl calls.
 #
 # Checks:
