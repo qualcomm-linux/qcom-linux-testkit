@@ -14,6 +14,23 @@ log_error() { log "ERROR" "$@"; }
 log_skip()  { log "SKIP"  "$@"; }
 log_warn()  { log "WARN"  "$@"; }
 
+# shell_quote_command <arg>...
+# Print the arguments as one shell command line, quoting each argument that
+# is empty or holds a character outside [A-Za-z0-9_./:=,+%@-] in single
+# quotes, so a logged launch line can be pasted back into a shell as is.
+shell_quote_command() {
+    sqc_out=""
+    for sqc_arg in "$@"; do
+        case "$sqc_arg" in
+            ''|*[!A-Za-z0-9_./:=,+%@-]*)
+                sqc_arg="'$(printf '%s' "$sqc_arg" | sed "s/'/'\\\\''/g")'"
+                ;;
+        esac
+        sqc_out="${sqc_out:+$sqc_out }$sqc_arg"
+    done
+    printf '%s\n' "$sqc_out"
+}
+
 # get_version_from_output <log-file> [label]
 # Print the major.minor version from the first Version: line in a tool's
 # version output. Diagnostics go to stderr so callers can capture stdout.
@@ -1566,6 +1583,20 @@ kernel_config_value() {
     fi
 
     return 1
+}
+
+# kernel_tick_hz
+# Prints the scheduler tick rate (CONFIG_HZ, ticks per second) of the running
+# kernel from its configuration (kernel_config_value). Returns 1 when the
+# configuration is unavailable or carries no positive CONFIG_HZ.
+kernel_tick_hz() {
+    kth_line=$(kernel_config_value CONFIG_HZ 2>/dev/null) || return 1
+    kth_hz=${kth_line#CONFIG_HZ=}
+    case "$kth_hz" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$kth_hz" -gt 0 ] || return 1
+    printf '%s\n' "$kth_hz"
 }
 
 # kaslr_check_runtime <evidence-directory>
@@ -18606,6 +18637,58 @@ sched_debug_cpu_util() {
     ' "$sdcu_file"
 }
 
+# sched_cfs_runnable_leak <cpu-list>
+# Check the root cfs_rq invariant h_nr_runnable <= h_nr_queued (runnable tasks
+# are the queued ones that are not delayed) on each CPU of <cpu-list> (comma
+# separated) from sched_debug_cpu_util. A root cfs_rq that counts more runnable
+# than queued tasks leaks h_nr_runnable: its runnable_avg stays high, so
+# schedutil reads an idle CPU as busy. Upstream 029fd68a2633 ("sched/fair: Fix
+# h_nr_runnable leak in dequeue_hierarchy()") fixes the leak that 486c3d06b902
+# introduced. sched/debug reads the counts without the run-queue lock, so a
+# CPU counts only when two dumps 1 s apart both break the invariant. Prints
+# "cpuN h_nr_runnable R h_nr_queued Q runnable_avg A" from the second dump for
+# each leaking CPU, then one "checked ..." line with the CPUs whose counts were
+# read and those that broke the invariant in the first dump and in both.
+# Returns 0 when a CPU leaks, 1 when none does, 2 when sched/debug is not
+# readable and 3 when it is readable but reports neither count (an older
+# kernel whose sched/debug prints no h_nr_runnable).
+sched_cfs_runnable_leak() {
+    scrl_first=$(sched_debug_cpu_util "$1") || return 2
+    sleep 1
+    scrl_second=$(sched_debug_cpu_util "$1") || return 2
+    printf '%s\n--\n%s\n' "$scrl_first" "$scrl_second" | awk '
+        $0 == "--" { second = 1; next }
+        {
+            # "key value" pairs; a key followed by another key has no value.
+            split("", v)
+            for (i = 2; i <= NF; i++) {
+                if ($i !~ /^[a-z_]+$/) continue
+                nxt = (i < NF) ? $(i + 1) : ""
+                if (i < NF && nxt !~ /^[a-z_]+$/) { v[$i] = nxt; i++ } else v[$i] = ""
+            }
+            r = v["cfs_h_nr_runnable"]
+            q = v["cfs_h_nr_queued"]
+            if (r !~ /^[0-9]+$/ || q !~ /^[0-9]+$/)
+                next
+            if (second) read2 = (read2 == "" ? $1 : read2 "," $1)
+            if (r + 0 <= q + 0)
+                next
+            if (!second) {
+                first[$1] = 1
+                bad1 = (bad1 == "" ? $1 : bad1 "," $1)
+            } else if ($1 in first) {
+                printf "%s h_nr_runnable %s h_nr_queued %s runnable_avg %s\n", $1, r, q, v["cfs_runnable_avg"]
+                both = (both == "" ? $1 : both "," $1)
+                leak = 1
+            }
+        }
+        END {
+            printf "checked %s, 2 dumps 1 s apart: h_nr_runnable > h_nr_queued in the first on %s, in both on %s\n", (read2 == "" ? "no cpu (no counts read)" : read2), (bad1 == "" ? "none" : bad1), (both == "" ? "none" : both)
+            exit leak ? 0 : (read2 != "" ? 1 : 3)
+        }
+    '
+}
+
 # cpufreq_policies_cap_min <state-file>
 # Cap scaling_max_freq of every CPUFreq policy at its cpuinfo_min_freq, so the
 # CPUs and any bandwidth vote tied to their OPPs drop to the lowest level. The
@@ -21390,12 +21473,19 @@ kernel_blocked_tasks() {
 # Save the kernel log logged since kernel_log_mark printed <mark> to
 # <output-file>, then write to <output-file>.faults the fault blocks
 # attributed to <fault-module-regex> through kernel_log_filter_faults and the
-# lines matching the optional extended <error-regex>.
+# lines matching the optional extended <error-regex>. It also writes the
+# window status of kernel_log_since (exact, lost or approximate) to
+# <output-file>.status, and the fault blocks not attributed to the modules to
+# <output-file>.other, so a caller that runs it in a command substitution can
+# still report both.
+# The split goes through kernel_log_split_faults.
 # Returns 0 when anything was found, 1 for a clean window and 2 when the
-# kernel log cannot be read, so a clean window cannot be claimed.
+# kernel log cannot be read or an output cannot be written, so a clean window
+# cannot be claimed.
 kernel_log_window_faults() {
     kernel_log_since "$1" "$2" 2>/dev/null || return 2
-    kernel_log_filter_faults "$2" "$3" >"$2.faults" 2>/dev/null || return 2
+    printf '%s\n' "${KERNEL_LOG_SINCE_STATUS:-unknown}" 2>/dev/null >"$2.status" || true
+    kernel_log_split_faults "$2" "$3" "$2.faults" "$2.other" || [ "$?" -eq 1 ] || return 2
     if [ -n "${4:-}" ]; then
         grep -E -- "$4" "$2" >>"$2.faults" 2>/dev/null || true
     fi

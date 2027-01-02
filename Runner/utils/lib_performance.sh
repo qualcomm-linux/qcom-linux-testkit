@@ -7227,24 +7227,84 @@ cpufreq_measurement_cleanup() {
     return "$cmc_rc"
 }
 
+# Patterns of cpufreq_kernel_log_errors: fault blocks (kernel_log_filter_faults)
+# attributed to these modules, and driver error lines.
+CPUFREQ_KLOG_FAULT_MODULES='cpufreq|sugov|qcom_cpufreq|scmi_cpufreq|cpufreq_'
+CPUFREQ_KLOG_ERROR_RE='(qcom-cpufreq-hw|cpufreq|scmi-cpufreq|cpufreq-dt)[^:]*: .*([Ff]ail|[Ee]rror|[Tt]imeout|[Ii]nvalid)'
+
 # cpufreq_kernel_log_errors <mark> <evidence-directory>
 # Save the kernel log since <mark> (kernel_log_mark) in
 # <dir>/kernel-during-test.log, and the cpufreq faults and driver error lines
-# in it in <dir>/kernel-cpufreq-errors.log, through kernel_log_window_faults.
-# Print the first of them. Returns 0 when there is none, 1 when there are
+# in it in <dir>/kernel-cpufreq-errors.log, through kernel_log_window_faults
+# with CPUFREQ_KLOG_FAULT_MODULES and CPUFREQ_KLOG_ERROR_RE.
+# Print the first of them, '<LAVA_' escaped as log_file_with_label_escaped
+# does. Returns 0 when there is none, 1 when there are
 # errors and 2 when the kernel log is unreadable.
 cpufreq_kernel_log_errors() {
     ckle_rc=0
     kernel_log_window_faults "$1" "$2/kernel-during-test.log" \
-        'cpufreq|sugov|qcom_cpufreq|scmi_cpufreq|cpufreq_' \
-        '(qcom-cpufreq-hw|cpufreq|scmi-cpufreq|cpufreq-dt)[^:]*: .*([Ff]ail|[Ee]rror|[Tt]imeout|[Ii]nvalid)' ||
+        "$CPUFREQ_KLOG_FAULT_MODULES" "$CPUFREQ_KLOG_ERROR_RE" ||
         ckle_rc=$?
     [ "$ckle_rc" -ne 2 ] || return 2
     mv -f "$2/kernel-during-test.log.faults" "$2/kernel-cpufreq-errors.log" 2>/dev/null || return 2
     # kernel_log_window_faults returns 1 for a clean window.
     [ "$ckle_rc" -ne 1 ] || return 0
-    head -n 1 "$2/kernel-cpufreq-errors.log"
+    head -n 1 "$2/kernel-cpufreq-errors.log" | sed 's/<LAVA_/< LAVA_/g'
     return 1
+}
+
+# cpufreq_kernel_log_scan_report <mark> <evidence-directory> <rc>
+# Log what cpufreq_kernel_log_errors <mark> <evidence-directory> scanned, with
+# its return code <rc>: the window (since <mark>, with the exact, lost or
+# approximate status of kernel_log_since), the lines read, both patterns,
+# each counted line with the rule that matched it (error-line for
+# CPUFREQ_KLOG_ERROR_RE, fault-block for a line of an attributed fault block,
+# the first 40), the fault-block lines of other modules as not counted (the
+# first 20) and the collected/benign/counted summary. There is no benign
+# rule, so benign is always 0. Lines are printed with '<LAVA_' escaped, as
+# log_file_with_label_escaped does. With <rc> 2 it names what could not be
+# read.
+cpufreq_kernel_log_scan_report() {
+    ckls_log="$2/kernel-during-test.log"
+    if [ "$3" -eq 2 ]; then
+        if [ -r "$ckls_log" ]; then
+            log_warn "cpufreq kernel-log scan: window since mark '$1' was saved to $ckls_log but the fault filter could not run, no verdict from the kernel log"
+        else
+            log_warn "cpufreq kernel-log scan: the kernel log since mark '$1' could not be read (dmesg unavailable or denied), no verdict from the kernel log"
+        fi
+        return 0
+    fi
+    ckls_lines=$(wc -l <"$ckls_log" 2>/dev/null | tr -d ' ')
+    ckls_counted=$(grep -c . "$2/kernel-cpufreq-errors.log" 2>/dev/null)
+    ckls_other=$(grep -c . "$ckls_log.other" 2>/dev/null)
+    ckls_window=$(cat "$ckls_log.status" 2>/dev/null)
+    case "${ckls_window:-unknown}" in
+        exact) ckls_window="exact" ;;
+        lost) ckls_window="lost: the mark left the ring buffer, the whole retained log was scanned" ;;
+        approximate) ckls_window="approximate: a line-count mark after the ring buffer wrapped" ;;
+        *) ckls_window="unknown" ;;
+    esac
+    log_info "cpufreq kernel-log scan: source dmesg since mark '$1' (window $ckls_window), collected ${ckls_lines:-0} lines; fault blocks of modules /$CPUFREQ_KLOG_FAULT_MODULES/, error lines /$CPUFREQ_KLOG_ERROR_RE/; no benign rule"
+    if [ "${ckls_counted:-0}" -gt 40 ]; then
+        log_info "cpufreq kernel-log scan: the first 40 of $ckls_counted counted lines follow, all in $2/kernel-cpufreq-errors.log"
+    fi
+    if [ "${ckls_counted:-0}" -gt 0 ]; then
+        grep . "$2/kernel-cpufreq-errors.log" 2>/dev/null | head -n 40 | while IFS= read -r ckls_line; do
+            ckls_rule=fault-block
+            if printf '%s\n' "$ckls_line" | grep -Eq -- "$CPUFREQ_KLOG_ERROR_RE"; then
+                ckls_rule=error-line
+            fi
+            log_info "cpufreq kernel-log scan: counted ($ckls_rule): $(printf '%s\n' "$ckls_line" | sed 's/<LAVA_/< LAVA_/g')"
+        done
+    fi
+    if [ "${ckls_other:-0}" -gt 0 ]; then
+        [ "$ckls_other" -le 20 ] ||
+            log_info "cpufreq kernel-log scan: the first 20 of $ckls_other lines of other modules' fault blocks follow, all in $ckls_log.other"
+        grep . "$ckls_log.other" 2>/dev/null | head -n 20 | while IFS= read -r ckls_line; do
+            log_info "cpufreq kernel-log scan: not counted (fault block of another module): $(printf '%s\n' "$ckls_line" | sed 's/<LAVA_/< LAVA_/g')"
+        done
+    fi
+    log_info "cpufreq kernel-log scan: collected=${ckls_lines:-0} benign=0 counted=${ckls_counted:-0} other_module_fault_lines=${ckls_other:-0}"
 }
 
 # cpufreq_policy_targets <policy-path>

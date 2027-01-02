@@ -406,6 +406,63 @@ def task_ticks(pid):
     return int(fields[11]) + int(fields[12])
 
 
+def tick_state(cpu):
+    """(idle_calls, idle_sleeps, tick_stopped) of cpu from /proc/timer_list,
+    or None when it is unreadable (it is root-only) or has no such fields.
+
+    idle_calls counts the idle entries that asked to stop the tick
+    (tick_nohz_idle_stop_tick()), idle_sleeps those that stopped it.
+    schedutil's single-CPU policy hold, sugov_hold_freq(), keeps the last
+    request while idle_calls has not moved, so on such a policy a window with
+    a delta of 0 shows the hold rather than the governor's choice.
+    """
+    try:
+        with open("/proc/timer_list") as timers:
+            lines = timers.read().splitlines()
+    except OSError:
+        return None
+    current = None
+    found = {}
+    for line in lines:
+        text = line.strip()
+        if text.startswith("cpu: "):
+            current = text[5:].strip()
+            continue
+        if text.startswith("Tick Device"):
+            current = None
+            continue
+        if current != str(cpu) or not text.startswith("."):
+            continue
+        key, _, value = text[1:].partition(":")
+        key = key.strip()
+        if key in ("idle_calls", "idle_sleeps", "tick_stopped"):
+            try:
+                found[key] = int(value.strip())
+            except ValueError:
+                return None
+    if len(found) != 3:
+        return None
+    return found["idle_calls"], found["idle_sleeps"], found["tick_stopped"]
+
+
+def task_switches(pid):
+    """Voluntary plus involuntary context switches of a task from
+    /proc/<pid>/status, or None when unreadable."""
+    if not pid:
+        return None
+    total = 0
+    seen = 0
+    try:
+        with open("/proc/%d/status" % pid) as status:
+            for line in status:
+                if line.startswith(("voluntary_ctxt_switches:", "nonvoluntary_ctxt_switches:")):
+                    total += int(line.split(":", 1)[1])
+                    seen += 1
+    except (OSError, ValueError):
+        return None
+    return total if seen == 2 else None
+
+
 def start_load(cpu, seconds, period_s=None):
     """Fork a busy loop pinned to cpu, or with period_s a heartbeat that
     sleeps period_s between wakeups.
@@ -764,6 +821,11 @@ def cmd_ramp(args):
                 if up_ms is not None:
                     hold_min = value if hold_min is None else min(hold_min, value)
             time.sleep(poll_s)
+        # The load CPU is fully busy until the loop stops, so its idle calls
+        # do not move between this read and the stop. Reading /proc/timer_list
+        # here, inside the load window whose CPU shares are read after it,
+        # keeps its cost out of the timed ramp-down.
+        tick0 = tick_state(args.load_cpu)
         req_end = read_khz(source)
         hw_khz = "none"
         if hw_source:
@@ -789,21 +851,47 @@ def cmd_ramp(args):
             task_pct = "unknown"
         else:
             task_pct = "%.1f" % (100.0 * (k1 - k0) / clk_tck / (load_ms / 1000.0))
+        # Down-window evidence: idle entries of the load CPU that asked to
+        # stop its tick (the single-CPU schedutil hold keys on them), its
+        # busy share, the heartbeat's switches and the hardware frequency at
+        # the end. The window starts before the /proc/stat and heartbeat
+        # reads, so their small cost counts against the ramp-down.
+        t_down = now_ns()
+        d0 = cpu_times(args.load_cpu)
+        hb0 = task_switches(HEART["pid"])
         down_ms, down_series, _, down_min, down_last = poll_phase(
-            source, now_ns(), args.down_timeout_ms * 1000000, poll_s,
+            source, t_down, args.down_timeout_ms * 1000000, poll_s,
             lambda v, idle_level=down_khz: v <= idle_level)
+        tick1 = tick_state(args.load_cpu)
+        d1 = cpu_times(args.load_cpu)
+        hb1 = task_switches(HEART["pid"])
+        down_hw = "none"
+        if hw_source:
+            try:
+                hw_val = read_khz(hw_source)
+                down_hw = "unknown" if hw_val is None else str(hw_val)
+            except OSError as exc:
+                down_hw = "err_" + errname(exc)
         stop_heartbeat()
+        if tick0 is None or tick1 is None:
+            tick_text = "down_idle_calls_d=unknown down_idle_sleeps_d=unknown down_tick_stopped=unknown"
+        else:
+            tick_text = "down_idle_calls_d=%d down_idle_sleeps_d=%d down_tick_stopped=%d" % (
+                tick1[0] - tick0[0], tick1[1] - tick0[1], tick1[2])
+        dd_total = d1[0] - d0[0]
+        down_busy = "%.1f" % (100.0 * (dd_total - (d1[1] - d0[1])) / dd_total) if dd_total > 0 else "unknown"
+        hb_text = "unknown" if hb0 is None or hb1 is None else str(hb1 - hb0)
         emit(line + (" at_top=0 up_reached=%d up_ms=%s up_max=%s hold_min=%s load_ms=%.1f "
                       "busy_pct=%.1f stat_ticks=%d load_cpu=%d task_pct=%s "
                       "task_ticks=%s req_end=%s hw_khz=%s cap_end=%s down_reached=%d down_ms=%s "
-                      "down_min=%s down_last=%s")
+                      "down_min=%s down_last=%s %s down_busy=%s hb_switches=%s down_hw_khz=%s")
               % (0 if up_ms is None else 1,
                  "none" if up_ms is None else "%.1f" % up_ms,
                  up_max, hold_min, load_ms, busy, d_total, args.load_cpu,
                  task_pct, "unknown" if k0 is None or k1 is None else k1 - k0, req_end, hw_khz,
                  cap_end, 0 if down_ms is None else 1,
                  "none" if down_ms is None else "%.1f" % down_ms,
-                 down_min, down_last))
+                 down_min, down_last, tick_text, down_busy, hb_text, down_hw))
         emit("RAMP-SERIES i=%d phase=up %s" % (it, series_text(up_series)))
         emit("RAMP-SERIES i=%d phase=down %s" % (it, series_text(down_series)))
         done += 1
