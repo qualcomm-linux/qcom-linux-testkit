@@ -1,0 +1,34 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: sched-pelt-multiplier-kpi
+    description: "KPI of the cpufreq ramp-up time and the up-migration latency of a CPU-bound task at each sched_pelt_multiplier value, median/min/max of several samples after a warm-up, results table. Optional goals. SKIP when neither the sysctl nor the kernel.sched_pelt_multiplier boot parameter exists; with the read-only boot parameter only the booted value is measured. Default (base) build."
+    os:
+        - linux
+    scope:
+        - kpi
+    level: kpi
+    area: Kernel/Scheduler
+    requirements:
+        - PR54687
+
+params:
+    VALUES: "1 2 4"
+    SAMPLES: "5"
+    TIMEOUT_MS: "3000"
+    CPU: "auto"
+    MAX_RAMP_MS: ""
+    MIN_SPEEDUP: ""
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Scheduler/Sched_PELT_Multiplier_KPI
+        - OPTS=""
+        - OPTS="$OPTS --values \"${VALUES}\""
+        - OPTS="$OPTS --samples \"${SAMPLES}\""
+        - OPTS="$OPTS --timeout-ms \"${TIMEOUT_MS}\""
+        - OPTS="$OPTS --cpu \"${CPU}\""
+        - if [ -n "${MAX_RAMP_MS}" ]; then OPTS="$OPTS --max-ramp-ms ${MAX_RAMP_MS}"; fi
+        - if [ -n "${MIN_SPEEDUP}" ]; then OPTS="$OPTS --min-speedup ${MIN_SPEEDUP}"; fi
+        - eval "./run.sh $OPTS" || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Sched_PELT_Multiplier_KPI.res || true

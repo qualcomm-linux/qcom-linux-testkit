@@ -1,0 +1,36 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: sched-pelt-multiplier-stability
+    description: "Stability of repeated sched_pelt_multiplier switching (1 and 4) with a ramp-up and an up-migration measurement per value per iteration, resource growth and kernel fault checks, and the median ordering across iterations. SKIP when neither the sysctl nor the kernel.sched_pelt_multiplier boot parameter exists, or when the multiplier is a read-only boot parameter. Default (base) build."
+    os:
+        - linux
+    scope:
+        - stability
+    level: stability
+    area: Kernel/Scheduler
+    requirements:
+        - PR54687
+
+params:
+    ITERATIONS: "6"
+    DURATION: "0"
+    LOW: "1"
+    HIGH: "4"
+    TIMEOUT_MS: "3000"
+    MEM_GROWTH_KB: "20480"
+    CPU: "auto"
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Kernel/Scheduler/Sched_PELT_Multiplier_Stability
+        - OPTS=""
+        - OPTS="$OPTS --iterations \"${ITERATIONS}\""
+        - OPTS="$OPTS --duration \"${DURATION}\""
+        - OPTS="$OPTS --low \"${LOW}\""
+        - OPTS="$OPTS --high \"${HIGH}\""
+        - OPTS="$OPTS --timeout-ms \"${TIMEOUT_MS}\""
+        - OPTS="$OPTS --mem-growth-kb \"${MEM_GROWTH_KB}\""
+        - OPTS="$OPTS --cpu \"${CPU}\""
+        - eval "./run.sh $OPTS" || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh Sched_PELT_Multiplier_Stability.res || true
