@@ -1,0 +1,52 @@
+metadata:
+  name: Video_V4L2_Max_Sessions_Functional_Validation
+  format: Lava-Test Test Definition 1.0
+  description: Discover the combined video encode and decode session limit by opening and starting mixed sessions until the driver refuses, then require a clean refusal beyond it, unchanged held sessions, a reproducible limit and capacity returned after release. Base and overlay builds.
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/Video
+  requirements:
+    - PR03151
+params:
+  # Optional iris_v4l2_test path, an installed one is used when unset.
+  APP: null
+  # Job-staged iris_v4l2_test directory, used only when none is installed.
+  APP_FALLBACK_DIR: "/home/testkit-media/tools/Lava_binaries"
+  # Per-session deadline in seconds.
+  TIMEOUT: "180"
+  # Session search cap: null (auto) finds the driver's own limit (an
+  # open-only probe, then the mixed workload, under a generic open-file
+  # safety bound); a number caps the search (operator override).
+  MAX_SESSIONS: null
+  # Frames of each 720p encoder session.
+  FRAMES: "30"
+  # Frames of each 1080p decoder session.
+  HD_FRAMES: "20"
+  # Decoder frame size of the workload, a chosen test value (not target-dependent),
+  # checked against the ENUM_FRAMESIZES range of the codec nodes: a size
+  # they do not offer is a SKIP that names the offered range.
+  DEC_SIZE: "1920x1080"
+  # Encoder frame size of the workload, a chosen test value (not target-dependent),
+  # with the same check.
+  ENC_SIZE: "1280x720"
+  # Encoder client: null (auto) uses iris_v4l2_test, and v4l2-ctl with the
+  # same controls when iris_v4l2_test hits its client limitation (QUERYBUF
+  # refused on its encoder buffers); iris_v4l2_test or v4l2-ctl.
+  ENC_CLIENT: null
+  # Encoder AVC profile: null (auto) takes the first of high, main and
+  # baseline the encoder's profile menu offers; high, main or baseline.
+  ENC_PROFILE: null
+  # Encoder frame rate: null (auto) uses 30 or the nearest rate the encoder
+  # offers (ENUM_FRAMEINTERVALS); N selects that rate.
+  FPS: null
+  # Limit discovery rounds, every round must find the same limit
+  ROUNDS: "2"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_V4L2_Max_Sessions_Functional_Validation
+    - ./run.sh ${APP:+--app "${APP}"} ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${MAX_SESSIONS:+--max-sessions "${MAX_SESSIONS}"} ${FRAMES:+--frames "${FRAMES}"} ${HD_FRAMES:+--hd-frames "${HD_FRAMES}"} ${DEC_SIZE:+--dec-size "${DEC_SIZE}"} ${ENC_SIZE:+--enc-size "${ENC_SIZE}"} ${ENC_CLIENT:+--enc-client "${ENC_CLIENT}"} ${ENC_PROFILE:+--enc-profile "${ENC_PROFILE}"} ${FPS:+--fps "${FPS}"} ${ROUNDS:+--rounds "${ROUNDS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_V4L2_Max_Sessions_Functional_Validation.res

@@ -1,0 +1,57 @@
+# Video_V4L2_Max_Sessions_KPI
+
+Measure throughput of the mixed workload at the session limit.
+
+Level: kpi. Applies to base and overlay builds with the iris or venus V4L2 codec driver.
+Covers the combined encode and decode session limit of the video codec (PRD PR03151).
+
+## Parameters
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `--app` | installed | `iris_v4l2_test` binary |
+| `--app-dir` | unset | Directory with a staged `iris_v4l2_test`, used when none is installed |
+| `--timeout` | `180` | Per-session deadline in seconds |
+| `--max-sessions` | `auto` | `auto` finds the driver's own limit: the codec nodes are opened alone until an open is refused (the instance cap, for example `EBUSY` from iris), then the mixed workload is opened up to that cap until a session is refused (the resource limit, `ENOMEM` at `REQBUFS` or a `STREAMON` refusal). Without an open refusal the search stops at a generic safety bound of 256 sessions (lower when the open-file limit is lower), which is logged as such. `N` caps the search at `N` sessions instead (operator override). The detected limit, the refusal stage and errno, and the source of the cap (`detected`, safety bound or `cli`) are printed |
+| `--frames` | `30` | Frames of each 720p AVC encoder session |
+| `--hd-frames` | `20` | Frames of each 1080p decoder session |
+| `--dec-size` | `1920x1080` | Decoder frame size, must be inside the `ENUM_FRAMESIZES` range the decoder and encoder nodes report for AVC (HEVC decoders are left out when HEVC does not fit); otherwise the suite SKIPs and prints the offered range |
+| `--enc-size` | `1280x720` | Encoder frame size, must be inside the encoder's AVC `ENUM_FRAMESIZES` range, otherwise SKIP with the offered range |
+| `--enc-client` | `auto` | Encoder client. `auto` uses `iris_v4l2_test`. When it fails with its known client limitation (`VIDIOC_QUERYBUF failed while allocating mmap buf`, the upstream iris driver) and `v4l2-ctl` encodes the same input on the same node with the same controls (profile, level, rate control mode, frame-level rate control, bitrate, header mode, printed as set and as read back), every encoder session of the run uses `v4l2-ctl`, and the console says which client ran. Any other `iris_v4l2_test` failure, or both failing, is a FAIL. `iris_v4l2_test` or `v4l2-ctl` forces one |
+| `--enc-profile` | `auto` | AVC encoder profile. `auto` takes the first of high, main and baseline in the encoder's profile menu (`QUERYMENU`), with no profile control set when the menu is not registered. `high`, `main` or `baseline` selects one, SKIP when the menu does not offer it. HEVC encodes use main, and HEVC decoders are left out when the HEVC menu has no main |
+| `--fps` | `auto` | Encoder frame rate. `auto` uses 30 when the encoder offers it at both sizes (`ENUM_FRAMEINTERVALS`, NV12), otherwise the nearest offered rate, and 30 when the encoder enumerates no intervals. `N` selects that rate, SKIP when it is outside the offered range. The v4l2-ctl encoder client cannot set a rate (single-plane `VIDIOC_S_PARM`), so its sessions run at the rate a fresh handle reports (`VIDIOC_G_PARM`): a detected rate is replaced by it and printed, and an `N` that differs from it SKIPs. The selected profile, level and rate are printed with their source (`detected`, `cli` or `default`) |
+| `--samples` | `2` | Measured runs |
+| `--warmup` | `1` | Runs discarded first |
+| `--min-agg-mbps` | unset | Optional goal for the median aggregate macroblocks per second |
+| `--min-fps` | unset | Optional goal for the median fps of the slowest session |
+
+The LAVA YAML maps each parameter to the option of the same name (upper case). An installed
+`iris_v4l2_test` takes precedence over the staged copy in `/home/testkit-media/tools/Lava_binaries`.
+No clip bundle is needed, the inputs are generated. About 1 GiB free space under the working
+directory is needed with the defaults, otherwise the suite SKIPs and names the amount.
+
+## What it checks
+
+The limit of the real streams is found once before the samples as the concurrency suite does (a refusal at open is the instance cap, a resource refusal raises a real set while client sessions opened next to it are accepted). Each run starts that many sessions together and verifies all output (a sample with an unverified or failed session is invalid and FAILs). Per-session fps is frames divided by the session wall time. Aggregate throughput is the macroblocks (16x16) decoded or encoded by all sessions divided by the wall time of the set, in macroblocks per second, which is `MB/s` in the log (not megabytes). The table is `kpi.tsv` in the run directory and is repeated on the console with the per-instance lines, median, minimum and maximum. Goals are optional and never defaulted. Workload: mixed 1080p decode and 720p AVC encode, build as dispatched.
+
+## Standalone usage
+
+Copy the repository (or `Runner/utils` and this directory) to the target and run as root:
+
+```sh
+cd Runner/suites/Multimedia/Video/Video_V4L2_Max_Sessions_KPI
+./run.sh --help
+./run.sh                    # detect the session limit
+./run.sh --max-sessions 8   # search at most 8 sessions (override)
+```
+
+The verdict is the same as in LAVA: the result is `Video_V4L2_Max_Sessions_KPI.res` in the working directory and the
+logs are under `results/Video_V4L2_Max_Sessions_KPI/run-*`. No network or LAVA helper is used. The session client is
+`Runner/utils/video_session_client.py` (needs `python3`).
+
+## Known limits
+
+The session client starts a decoder session without feeding a bitstream, as the decoder capture
+queue only starts once the stream header is parsed. The limit it finds is the driver admission
+limit on formats and sizes; the load a session adds also depends on its frame rate, so a session
+that the real run adds on top of the discovered limit can still be refused and then FAILs.

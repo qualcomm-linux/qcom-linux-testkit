@@ -2156,13 +2156,78 @@ video_verify_iris_output() {
     return 0
 }
 
+# video_log_launch <tag> <cfg> <loglevel> <timeout>
+# Print to stdout, before a launch, what video_run_once runs: the resolved app
+# path, the rerunnable command line, the config path with its first 80 lines,
+# the log level and the timeout.
+video_log_launch() {
+    vll_app=$(command -v "$VIDEO_APP" 2>/dev/null) || vll_app="$VIDEO_APP (not found in PATH)"
+    log_info "[run] [$1] app=$vll_app"
+    log_info "[run] [$1] cmd: $(shell_quote_args "$VIDEO_APP" --config "$2" --loglevel "$3")"
+    vll_tmo=none
+    [ -z "$4" ] || vll_tmo="${4}s"
+    log_info "[run] [$1] loglevel=$3 timeout=$vll_tmo cwd=$PWD"
+    if [ -r "$2" ]; then
+        log_info "[run] [$1] config $2 ($(wc -l <"$2" | tr -d ' ') lines):"
+        log_file_with_label "cfg:$1" "$2" 80
+    else
+        log_warn "[run] [$1] config $2 is not readable"
+    fi
+}
+
+# video_log_app_errors <tag> <app log> [max lines]
+# Print to stdout the decisive error lines of an iris_v4l2_test log: every
+# [E], ERROR, FAIL or failed line, except the node scan of the app ("this
+# device is not for video(...)" for every /dev/video node that is not the
+# codec), which can fill the first lines of the log and hide the error that
+# stopped the session, and the harness lines of video_run_once. At most
+# [max lines] (default 40) are printed, and the count of node-scan lines and
+# of omitted error lines is printed too.
+video_log_app_errors() {
+    vlae_tag=$1 vlae_log=$2 vlae_max=${3:-40}
+    [ -r "$vlae_log" ] || return 0
+    vlae_out="$vlae_log.errors"
+    vlae_scan=$(grep -c 'this device is not for video' "$vlae_log" 2>/dev/null) || vlae_scan=0
+    # The harness lines video_run_once writes into the same log (BEGIN-RUN,
+    # APP=, CFG=, LOGLEVEL=, CMD=, END-RUN, VALIDATION=FAIL reason=...) are
+    # not app errors.
+    grep -Ei '\[E\]|error|fail' "$vlae_log" 2>/dev/null |
+        grep -Ev '^(BEGIN-RUN|APP=|CFG=|LOGLEVEL=|CMD=|END-RUN|VALIDATION=)' |
+        grep -v 'this device is not for video' >"$vlae_out" 2>/dev/null || true
+    vlae_total=$(wc -l <"$vlae_out" 2>/dev/null | tr -d ' ')
+    log_info "[app-errors] [$vlae_tag] ${vlae_total:-0} error lines, ${vlae_scan} node-scan lines (\"this device is not for video\") left out, log=$vlae_log"
+    [ "${vlae_total:-0}" -gt 0 ] || return 0
+    head -n "$vlae_max" "$vlae_out" | while IFS= read -r vlae_line; do
+        log_info "[app-errors] [$vlae_tag] $vlae_line"
+    done
+    if [ "$vlae_total" -gt "$vlae_max" ]; then
+        log_info "[app-errors] [$vlae_tag] omitted=$((vlae_total - vlae_max)) more error lines, see $vlae_out"
+    fi
+    return 0
+}
+
+# video_run_once <cfg> <log> <timeout> <success-regex> <loglevel> [backtrace 1|0]
+# Run VIDEO_APP once on <cfg> and judge its log. The launch and its end (rc,
+# signal, duration, PID) are printed to stdout. When the app died from a
+# core-dumping signal its stack is printed too, unless [backtrace] is 0: a
+# caller that must record the exit at once (a background session) then calls
+# coredump_log_exit itself later with the outputs below.
+# Outputs: VIDEO_RUN_RC, VIDEO_RUN_PID (empty when unknown), VIDEO_RUN_START_MS
+# (get_monotonic_ms just before the launch) and VIDEO_RUN_MS (launch duration).
+# The app PID is also left in <log>.pid. A failed run also prints the
+# decisive error lines of the app log (video_log_app_errors).
 video_run_once() {
     cfg="$1"
     logf="$2"
     tmo="$3"
     suc="$4"
     lvl="$5"
+    vro_bt="${6:-1}"
     rc=0
+    vro_tag=$(basename "${logf%.log}")
+    vro_pidf="$logf.pid"
+    vro_pid=""
+    vro_sig=""
 
     video_prepare_app || true
 
@@ -2193,12 +2258,21 @@ video_run_once() {
         printf 'CMD=%s %s %s %s\n' "$VIDEO_APP" "--config" "$cfg" "--loglevel $lvl"
     } >>"$logf" 2>&1
 
+    video_log_launch "$vro_tag" "$cfg" "$lvl" "$tmo"
+    rm -f "$vro_pidf"
+    vro_t0=$(get_monotonic_ms)
     if video_have_run_with_timeout; then
+        # The app runs behind the run_with_timeout subshell, so its PID comes
+        # back through a file, for the coredump lookup of a crash.
+        # shellcheck disable=SC2034  # Read by run_with_managed_timeout.
+        MANAGED_TIMEOUT_PID_FILE="$vro_pidf"
         if run_with_timeout "$tmo" "$VIDEO_APP" --config "$cfg" --loglevel "$lvl" >>"$logf" 2>&1; then
             :
         else
             rc=$?
         fi
+        unset MANAGED_TIMEOUT_PID_FILE
+        read -r vro_pid 2>/dev/null <"$vro_pidf" || vro_pid=""
     else
         if "$VIDEO_APP" --config "$cfg" --loglevel "$lvl" >>"$logf" 2>&1; then
             :
@@ -2206,8 +2280,16 @@ video_run_once() {
             rc=$?
         fi
     fi
+    vro_ms=$(( $(get_monotonic_ms) - vro_t0 ))
+    # shellcheck disable=SC2034  # Documented outputs for the caller.
+    VIDEO_RUN_RC=$rc VIDEO_RUN_PID=$vro_pid VIDEO_RUN_START_MS=$vro_t0 VIDEO_RUN_MS=$vro_ms
 
     printf 'END-RUN rc=%s\n' "$rc" >>"$logf"
+    vro_sig=$(exit_status_signal_name "$rc") || vro_sig=""
+    log_info "[run] [$vro_tag] end: rc=$rc signal=${vro_sig:-none} duration=${vro_ms}ms pid=${vro_pid:-unknown} log=$logf"
+    if [ "$vro_bt" != 0 ]; then
+        coredump_log_exit "$rc" "$vro_pid" "$vro_tag" "$(dirname "$logf")" "$logf" || true
+    fi
 
     if [ "$rc" -ne 0 ]; then
         if [ "$rc" -eq 124 ] 2>/dev/null; then
@@ -2218,18 +2300,21 @@ video_run_once() {
             log_fail "[run] $VIDEO_APP exited rc=$rc (no timeout enforced)"
         fi
         printf 'VALIDATION=FAIL reason=nonzero-exit\n' >>"$logf"
+        video_log_app_errors "$vro_tag" "$logf"
         return "$rc"
     fi
 
     if video_iris_output_has_failure "$logf"; then
         log_fail "[run] $VIDEO_APP reported an explicit ERROR or FAIL marker"
         printf 'VALIDATION=FAIL reason=explicit-failure-marker\n' >>"$logf"
+        video_log_app_errors "$vro_tag" "$logf"
         return 1
     fi
 
     if ! grep -Eq "$suc" "$logf"; then
         log_fail "[run] $VIDEO_APP did not report the required success marker"
         printf 'VALIDATION=FAIL reason=success-marker-missing\n' >>"$logf"
+        video_log_app_errors "$vro_tag" "$logf"
         return 1
     fi
 
