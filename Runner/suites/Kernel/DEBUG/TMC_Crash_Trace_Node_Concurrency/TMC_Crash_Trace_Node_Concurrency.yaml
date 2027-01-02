@@ -1,0 +1,23 @@
+metadata:
+  name: TMC_Crash_Trace_Node_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of concurrent readers of the /dev/crash_tmc_* nodes: every reader gets the same bytes as a reference read and no TMC or CoreSight kernel fault is logged. READERS defaults to the online CPU count on the DUT. SKIPs when the crash_tmc driver or its regions are absent. Does not crash the target."
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: Kernel/DEBUG
+  requirements:
+    - PR40252
+
+params:
+  READERS: null
+  READ_BYTES: "65536"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TMC_Crash_Trace_Node_Concurrency
+    - ./run.sh --readers "${READERS}" --read-bytes "${READ_BYTES}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TMC_Crash_Trace_Node_Concurrency.res || true
