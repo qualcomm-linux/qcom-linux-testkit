@@ -2787,6 +2787,37 @@ video_codec_device() (
     printf '%s\n' "$found"
 )
 
+# video_codec_fatal_lines <kernel-log-file>
+# Print the lines of a saved kernel log that report a fatal video codec
+# firmware or core state, which kernel_log_filter_faults does not open as fault
+# blocks: iris system errors, CPU watchdogs and failed firmware boots
+# ("received system error of type", "cpu watchdog error received",
+# "error booting up iris firmware", "core init failed"), venus system errors
+# ("system error has occurred"), msm_vidc system errors and watchdogs, and
+# arm-smmu context faults whose stream ID is in the iommus of the codec
+# device's DT node (video_codec_device, iommu_dt_stream_ids,
+# smmu_context_fault_lines). Returns 0 when a line is printed, 1 when none
+# is, 3 for an unreadable log.
+video_codec_fatal_lines() {
+    [ -r "${1:-}" ] || return 3
+    vcfl_found=1
+    if grep -E '(iris|venus)[^ ]* [^ ]+: (received system error of type|cpu watchdog error received|received watchdog interrupt|error booting up iris firmware|core init failed|system error has occurred)|msm_vidc.*([Ss]ys[ _][Ee]rror|SYS_ERROR|[Ww]atchdog)' "$1" 2>/dev/null; then
+        vcfl_found=0
+    fi
+    vcfl_dev=$(video_codec_device 2>/dev/null) || return "$vcfl_found"
+    vcfl_node=$(readlink -f "$vcfl_dev/of_node" 2>/dev/null) || return "$vcfl_found"
+    vcfl_ids=$(iommu_dt_stream_ids "$vcfl_node" 2>/dev/null) || return "$vcfl_found"
+    while read -r vcfl_sid vcfl_mask; do
+        [ -n "$vcfl_sid" ] || continue
+        if smmu_context_fault_lines "$1" "$vcfl_sid" "$vcfl_mask"; then
+            vcfl_found=0
+        fi
+    done <<VCFL_EOF
+$vcfl_ids
+VCFL_EOF
+    return "$vcfl_found"
+}
+
 # video_prepare_stream_dir <directory-or-archive> <extract-directory>
 # Resolve reference clips for a decode verifier. A directory is used in place.
 # A tar archive, such as the video_clips_iris.tar.gz that LAVA jobs inject
