@@ -1,0 +1,61 @@
+metadata:
+  name: reboot-back-to-back-kpi
+  format: "Lava-Test Test Definition 1.0"
+  description: |
+    Base image. DESTRUCTIVE: reboots the target CYCLES times. KPI variant of
+    Reboot_Back_To_Back_Functional_Validation: per-cycle uptime at which systemd
+    finished the boot (FinishTimestampMonotonic), summarised as min/median/max
+    after the last cycle, with an optional goal MAX_RUNNING_UPTIME (0 = report
+    only). Phased warm reset suite (testkit.reboot: mode warm, cycles from
+    CYCLES). The arm phase records is-system-running, failed units, running
+    remoteprocs, network interfaces with carrier, block devices,
+    input/sound/video device nodes and the bound drivers, publishes
+    Reboot_Back_To_Back_KPI_Arm and its last step schedules a background reboot.
+    The job then holds CYCLES pairs of a login boot (no reset, the target
+    reboots itself) and a verify phase of this definition. Each verify checks a
+    new boot_id never seen in the run, that the system reaches running within
+    BOOT_TO, no new failed unit, the baseline restored within RESTORE_TO, the
+    warm reboot requested by this run's trigger (and an orderly shutdown when
+    the journal keeps the previous boot), no new pstore crash record and no
+    panic or oops in the boot log, and prints the cycle line. Verify phases 1 to
+    CYCLES-1 publish Reboot_Back_To_Back_KPI_Cycle<n> and reboot again, also
+    after a failed cycle. The last verify publishes Reboot_Back_To_Back_KPI, the
+    verdict: PASS only when CYCLES distinct new boot_ids were verified in
+    sequence. Workflows without the Testkit controller build the same layout:
+    arm, then CYCLES x (login boot, verify), with PHASE=arm/verify and a shared
+    STATE_DIR (see README).
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Kernel/Baseport
+  requirements:
+    - PR69536
+    - PR69538
+
+params:
+  PHASE: auto # arm or verify (set per phase by the job), trigger, or auto
+  CYCLES: 5 # back-to-back reboot cycles to verify (1 to 20 under the Testkit controller)
+  STATE_DIR: /var/lib/Reboot_Back_To_Back_KPI # persistent across reboots
+  BOOT_TO: 180 # s for is-system-running to reach running
+  RESTORE_TO: 60 # s for baseline devices, interfaces and remoteprocs after running
+  STATE_MAX_AGE: 3600 # freshness bound of a pending state, in s of uptime (see README)
+  MAX_RUNNING_UPTIME: 0 # KPI goal, uptime at boot finish (s), 0 = report only
+  REBOOT_DELAY: 20 # s between the trigger step returning and the reboot (0 to 3600)
+
+testkit:
+  reboot:
+    mode: warm
+    cycles: CYCLES
+    minutes: 10
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Reboot_Back_To_Back_Functional_Validation
+    - ./run.sh --result-name Reboot_Back_To_Back_KPI --max-running-uptime "${MAX_RUNNING_UPTIME}" --phase "${PHASE}" --cycles "${CYCLES}" --state-dir "${STATE_DIR}" --boot-timeout "${BOOT_TO}" --restore-timeout "${RESTORE_TO}" --state-max-age "${STATE_MAX_AGE}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Reboot_Back_To_Back_KPI.res || true
+    # Last step, after the result is published: background reboot when this phase left one pending
+    # (a passed arm or a verify before the last); the next login boot of the job waits for it
+    - ./run.sh --phase trigger --state-dir "${STATE_DIR}" --reboot-delay "${REBOOT_DELAY}" || true
