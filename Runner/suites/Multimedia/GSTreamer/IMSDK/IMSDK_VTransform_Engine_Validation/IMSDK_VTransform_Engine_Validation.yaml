@@ -1,0 +1,34 @@
+metadata:
+  name: imsdk-vtransform-engine-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Use-case test of the qtivtransform engine property. Every converter engine the build offers (GLES, C2D, FastCV, OpenCV, as built) is selected in turn, the element debug log must show that engine was created, and rotation, NV12 to RGBA scaling and vertical mirroring must each match a software reference with a negative control. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - PR77261
+    - FR73712
+    - PR77259
+    - FR62317
+    - FR62496
+
+params:
+  IMSDK_VT_ENGINES: null # engines to test, null = every engine the element offers except none
+  IMSDK_VT_OPERATIONS: "rotate scale-convert flip" # operations per engine
+  IMSDK_VT_WIDTH: "320" # input width, multiple of 8
+  IMSDK_VT_HEIGHT: "256" # input height, multiple of 8
+  IMSDK_VT_FRAMES: "10" # frames per pipeline
+  IMSDK_VT_PATTERN: "smpte-rp-219" # static, asymmetric videotestsrc pattern
+  IMSDK_VT_MAX_MAD: "8" # largest mean absolute byte difference to the reference
+  IMSDK_VT_TIMEOUT: "60" # seconds per pipeline
+  IMSDK_VT_REQUIRE: "0" # 1 = FAIL instead of SKIP when qtivtransform is not installed
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_VTransform_Engine_Validation
+    - ./run.sh --operations "${IMSDK_VT_OPERATIONS:-rotate scale-convert flip}" --width "${IMSDK_VT_WIDTH:-320}" --height "${IMSDK_VT_HEIGHT:-256}" --frames "${IMSDK_VT_FRAMES:-10}" --pattern "${IMSDK_VT_PATTERN:-smpte-rp-219}" --max-mad "${IMSDK_VT_MAX_MAD:-8}" --timeout "${IMSDK_VT_TIMEOUT:-60}" --require "${IMSDK_VT_REQUIRE:-0}" ${IMSDK_VT_ENGINES:+--engines "$IMSDK_VT_ENGINES"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_VTransform_Engine_Validation.res || true
