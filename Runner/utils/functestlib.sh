@@ -1050,24 +1050,28 @@ run_pinned_cpu_workload() (
     kill -0 "$rpcw_busy" 2>/dev/null || exit 1
 )
 
+# The busy loop of pinned_busy_loop_start, for "sh -c": it spins until
+# /proc/uptime reaches its $1 (whole seconds). A caller without taskset can
+# run it unpinned the same way.
+# shellcheck disable=SC2016 # The loop variables belong to the child shell.
+BUSY_LOOP_UNTIL_UPTIME='while read -r up _ </proc/uptime && [ "${up%.*}" -lt "$1" ]; do i=0; while [ "$i" -lt 2000 ]; do i=$((i + 1)); done; done'
+
 # pinned_busy_loop_start <cpu> <seconds>
 # Start a background shell loop pinned to <cpu> that keeps it busy for at most
 # <seconds> of /proc/uptime time and set PINNED_BUSY_LOOP_PID to its pid, for
 # the caller to kill and wait for. The loop checks its own deadline with the
 # read builtin, so it ends even when the caller is killed before its cleanup
-# can stop it. Returns 2 when taskset is missing, 1 for bad arguments.
+# can stop it. The command is printed through log_info before it starts.
+# Returns 2 when taskset is missing, 1 for bad arguments.
 # shellcheck disable=SC2317
 pinned_busy_loop_start() {
     PINNED_BUSY_LOOP_PID=""
     command -v taskset >/dev/null 2>&1 || return 2
     is_unsigned_number "$1" && is_unsigned_number "$2" || return 1
     read -r pbls_up _ </proc/uptime || return 1
-    # shellcheck disable=SC2016 # The loop variables belong to the child shell.
-    taskset -c "$1" sh -c '
-        while read -r up _ </proc/uptime && [ "${up%.*}" -lt "$1" ]; do
-            i=0
-            while [ "$i" -lt 2000 ]; do i=$((i + 1)); done
-        done' sh "$((${pbls_up%.*} + $2))" >/dev/null 2>&1 &
+    pbls_end=$((${pbls_up%.*} + $2))
+    log_info "Command: taskset -c $1 sh -c '$BUSY_LOOP_UNTIL_UPTIME' sh $pbls_end"
+    taskset -c "$1" sh -c "$BUSY_LOOP_UNTIL_UPTIME" sh "$pbls_end" >/dev/null 2>&1 &
     PINNED_BUSY_LOOP_PID=$!
 }
 
@@ -18836,6 +18840,32 @@ sched_debug_cpu_util() {
     ' "$sdcu_file"
 }
 
+# sched_debug_runnable_leak <sched_debug_cpu_util-lines-file>
+# Print, on one line, every CPU of the file (the output of
+# sched_debug_cpu_util) whose root cfs_rq h_nr_runnable exceeds h_nr_queued
+# while nr_running is 0, as "cpuN(h_nr_runnable H, h_nr_queued Q,
+# runnable_avg A, util_avg U)". A task cannot be runnable without being
+# queued, so such a CPU carries a runnable accounting leak; schedutil reads
+# the root runnable_avg it inflates and requests a high OPP on an idle CPU.
+# Prints nothing when no CPU shows it.
+sched_debug_runnable_leak() {
+    awk '
+        function num(k,   i) {
+            for (i = 2; i < NF; i++) if ($i == k && $(i + 1) ~ /^[0-9]+$/) return $(i + 1)
+            return ""
+        }
+        {
+            nr = num("nr_running"); hr = num("cfs_h_nr_runnable"); hq = num("cfs_h_nr_queued")
+            if (nr == "" || hr == "" || hq == "") next
+            if (nr + 0 == 0 && hr + 0 > hq + 0) {
+                printf "%s%s(h_nr_runnable %s, h_nr_queued %s, runnable_avg %s, util_avg %s)", sep, $1, hr, hq, num("cfs_runnable_avg"), num("cfs_util_avg")
+                sep = " "
+            }
+        }
+        END { if (sep != "") printf "\n" }
+    ' "$1"
+}
+
 # cpufreq_policies_cap_min <state-file>
 # Cap scaling_max_freq of every CPUFreq policy at its cpuinfo_min_freq, so the
 # CPUs and any bandwidth vote tied to their OPPs drop to the lowest level. The
@@ -21800,6 +21830,72 @@ kernel_log_window_report() {
     echo "[$klwr_tag-SCAN] summary: collected=$((klwr_f + klwr_o + klwr_b)) counted=$klwr_f other=$klwr_o benign=$klwr_b artifacts=$klwr_dir${KERNEL_SCAN_FIRST:+ first counted: $KERNEL_SCAN_FIRST}"
     [ "$KERNEL_SCAN_COUNTED" -gt 0 ] && return 0
     return 1
+}
+
+# kernel_log_unreadable_reason <output-file>
+# Print why kernel_log_window_faults returned 2 for <output-file>: dmesg is
+# missing, dmesg fails (its first error line), or the saved log cannot be
+# written or read back.
+kernel_log_unreadable_reason() {
+    if ! command -v dmesg >/dev/null 2>&1; then
+        printf 'dmesg is not installed\n'
+    elif ! klur_err=$(dmesg 2>&1 >/dev/null); then
+        printf 'dmesg fails: %s\n' "$(printf '%s\n' "$klur_err" | head -n 1)"
+    elif ! : >>"$1" 2>/dev/null; then
+        printf '%s cannot be written\n' "$1"
+    else
+        printf 'the saved log %s could not be filtered or its fault file written\n' "$1"
+    fi
+}
+
+# kernel_log_scan_report <label> <window-log> <mark> <module-regex> <error-regex> <counted-file>
+# Print how a kernel_log_window_faults scan reached its verdict: the window
+# (<mark> and how exactly it was found, KERNEL_LOG_SINCE_STATUS), the lines
+# read from <window-log>, both patterns, then every line the scan looked at
+# with its class and the rule that decided it: COUNTED for the lines of
+# <counted-file> (the .faults file: error pattern lines and the fault blocks
+# of the module), BENIGN for the other <module-regex> lines, and NOT COUNTED
+# for the lines of fault blocks raised by another owner, which
+# kernel_log_filter_faults writes to <window-log>.other-faults (a module line
+# there, such as a "Modules linked in:" list, is NOT COUNTED only). Prints at most
+# 40 lines per class, then how many more the file holds, and a "collected N
+# benign B counted C not-counted O" summary where N = B + C + O. "<LAVA_" in a
+# printed line is escaped as in log_file_with_label_escaped.
+kernel_log_scan_report() {
+    klsr_read=$(wc -l <"$2" 2>/dev/null | tr -d ' ')
+    printf '[%s] kernel log since mark %s (window start %s): %s line(s) read; module pattern: %s; error pattern: %s; fault blocks: kernel_log_filter_faults\n' \
+        "$1" "$3" "${KERNEL_LOG_SINCE_STATUS:-unknown}" "${klsr_read:-0}" "$4" "$5"
+    [ -r "$2" ] || return 0
+    : >"$2.other-faults"
+    kernel_log_filter_faults "$2" "$4" "" "$2.other-faults" >/dev/null 2>&1 || true
+    [ -r "$6" ] || : >"$6.none"
+    awk -v lbl="$1" -v mod="$4" -v err="$5" -v cf="$6" -v of="$2.other-faults" -v wl="$2" '
+        function show(kind, n, rule, line) {
+            gsub(/<LAVA_/, "< LAVA_", line)
+            if (n <= 40) printf "[%s] %s (%s): %s\n", lbl, kind, rule, line
+        }
+        FILENAME == ARGV[1] { cnt[$0] = 1; ord[++nc] = $0; next }
+        FILENAME == ARGV[2] { if ($0 != "") { oth[++no] = $0; oset[$0] = 1 }; next }
+        $0 ~ mod {
+            if ($0 in cnt) {
+                done[$0] = 1
+                show("COUNTED", ++c, ($0 ~ err ? "error pattern" : "fault block of the module"), $0)
+            } else if (!($0 in oset)) {
+                show("BENIGN", ++b, "module line, no fault block or error keyword", $0)
+            }
+        }
+        END {
+            for (i = 1; i <= nc; i++) if (!(ord[i] in done)) {
+                show("COUNTED", ++c, (ord[i] ~ err ? "error pattern" : "fault block of the module"), ord[i])
+            }
+            for (i = 1; i <= no; i++) show("NOT COUNTED", i, "fault block of another owner", oth[i])
+            if (b > 40) printf "[%s] %d more BENIGN line(s) in %s\n", lbl, b - 40, wl
+            if (c > 40) printf "[%s] %d more COUNTED line(s) in %s\n", lbl, c - 40, cf
+            if (no > 40) printf "[%s] %d more NOT COUNTED line(s) in %s\n", lbl, no - 40, of
+            printf "[%s] collected %d benign %d counted %d not-counted %d\n", lbl, b + c + no, b, c, no
+        }
+    ' "$([ -r "$6" ] && printf '%s' "$6" || printf '%s' "$6.none")" "$2.other-faults" "$2"
+    rm -f "$6.none"
 }
 
 # kernel_log_unseen_errors <log-file> <error-regex> <baseline-log> <output-file>

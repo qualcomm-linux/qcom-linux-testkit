@@ -7227,20 +7227,34 @@ cpufreq_measurement_cleanup() {
     return "$cmc_rc"
 }
 
+# The patterns of cpufreq_kernel_log_errors, for kernel_log_scan_report.
+CPUFREQ_KLOG_MODULE_RE='cpufreq|sugov|qcom_cpufreq|scmi_cpufreq|cpufreq_'
+CPUFREQ_KLOG_ERROR_RE='(qcom-cpufreq-hw|cpufreq|scmi-cpufreq|cpufreq-dt)[^:]*: .*([Ff]ail|[Ee]rror|[Tt]imeout|[Ii]nvalid)'
+
 # cpufreq_kernel_log_errors <mark> <evidence-directory>
 # Save the kernel log since <mark> (kernel_log_mark) in
 # <dir>/kernel-during-test.log, and the cpufreq faults and driver error lines
 # in it in <dir>/kernel-cpufreq-errors.log, through kernel_log_window_faults.
 # Print the first of them. Returns 0 when there is none, 1 when there are
-# errors and 2 when the kernel log is unreadable.
+# errors and 2 when the kernel log is unreadable. How the scan decided is
+# printed to stderr by kernel_log_scan_report (label cpufreq-klog), as is the
+# reason of a return 2; CPUFREQ_KLOG_REPORT=0 keeps it silent.
 cpufreq_kernel_log_errors() {
     ckle_rc=0
     kernel_log_window_faults "$1" "$2/kernel-during-test.log" \
-        'cpufreq|sugov|qcom_cpufreq|scmi_cpufreq|cpufreq_' \
-        '(qcom-cpufreq-hw|cpufreq|scmi-cpufreq|cpufreq-dt)[^:]*: .*([Ff]ail|[Ee]rror|[Tt]imeout|[Ii]nvalid)' ||
+        "$CPUFREQ_KLOG_MODULE_RE" "$CPUFREQ_KLOG_ERROR_RE" ||
         ckle_rc=$?
-    [ "$ckle_rc" -ne 2 ] || return 2
-    mv -f "$2/kernel-during-test.log.faults" "$2/kernel-cpufreq-errors.log" 2>/dev/null || return 2
+    if [ "$ckle_rc" -ne 2 ]; then
+        mv -f "$2/kernel-during-test.log.faults" "$2/kernel-cpufreq-errors.log" 2>/dev/null || ckle_rc=2
+    fi
+    if [ "$ckle_rc" -eq 2 ]; then
+        [ "${CPUFREQ_KLOG_REPORT:-1}" = 0 ] ||
+            printf '[cpufreq-klog] kernel log since mark %s not scanned: %s\n' "$1" "$(kernel_log_unreadable_reason "$2/kernel-during-test.log")" >&2
+        return 2
+    fi
+    [ "${CPUFREQ_KLOG_REPORT:-1}" = 0 ] ||
+        kernel_log_scan_report cpufreq-klog "$2/kernel-during-test.log" "$1" \
+            "$CPUFREQ_KLOG_MODULE_RE" "$CPUFREQ_KLOG_ERROR_RE" "$2/kernel-cpufreq-errors.log" >&2
     # kernel_log_window_faults returns 1 for a clean window.
     [ "$ckle_rc" -ne 1 ] || return 0
     head -n 1 "$2/kernel-cpufreq-errors.log"
