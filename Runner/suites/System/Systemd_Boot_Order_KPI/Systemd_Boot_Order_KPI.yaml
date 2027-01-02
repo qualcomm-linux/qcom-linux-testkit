@@ -1,0 +1,26 @@
+metadata:
+  name: Systemd_Boot_Order_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Measure boot milestones since userspace start (sysinit, basic, multi-user, default target), the tightest After= slack and median/min/max latency of systemd-analyze time, blame and critical-chain; goals are optional. Base build, systemd image, root."
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: System
+  requirements:
+    - PR69536
+
+params:
+  BOOT_TO: "180"
+  SAMPLES: "7"
+  WARMUP: "1"
+  GOAL_TARGET_MS: "0"
+  GOAL_QUERY_MS: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Systemd_Boot_Order_KPI
+    - ./run.sh --boot-timeout "${BOOT_TO}" --samples "${SAMPLES}" --warmup "${WARMUP}" --goal-target-ms "${GOAL_TARGET_MS}" --goal-query-ms "${GOAL_QUERY_MS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Systemd_Boot_Order_KPI.res || true
