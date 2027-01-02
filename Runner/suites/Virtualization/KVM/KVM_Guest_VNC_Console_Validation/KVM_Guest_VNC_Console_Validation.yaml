@@ -1,0 +1,27 @@
+metadata:
+  name: KVM_Guest_VNC_Console_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base and overlay builds. VNC console of a QEMU/KVM guest: the bundled RFB client does the RFB 003.008 handshake with security None, checks ServerInit (non-zero size) and a first FramebufferUpdate, then the guest prints a marker line on its console and the framebuffer must show it (non-background pixels grow by at least 8 per printed character); the test then stops the guest and QEMU must exit with status 0."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Virtualization/KVM
+  requirements:
+    - PR78571
+
+params:
+  UPDATE_TIMEOUT: "30"  # seconds to wait for the framebuffer to show the guest output
+  GUEST_KERNEL: ""  # boot this guest kernel instead of the built-in console guest
+  GUEST_ROOTFS: ""  # guest initrd (cpio) or raw disk image for GUEST_KERNEL
+  GUEST_CMDLINE: ""  # guest kernel command line for GUEST_KERNEL (the marker is appended)
+  GUEST_BOOT_TIMEOUT: "90"  # seconds to wait for the guest console marker on serial
+  SHUTDOWN_TIMEOUT: "8"  # GUEST_KERNEL guests: seconds after system_powerdown (virt GPIO power key) before QMP quit
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Virtualization/KVM/KVM_Guest_VNC_Console_Validation
+    - ./run.sh ${UPDATE_TIMEOUT:+--update-timeout "${UPDATE_TIMEOUT}"} ${GUEST_KERNEL:+--kernel "${GUEST_KERNEL}"} ${GUEST_ROOTFS:+--rootfs "${GUEST_ROOTFS}"} ${GUEST_CMDLINE:+--cmdline "${GUEST_CMDLINE}"} ${GUEST_BOOT_TIMEOUT:+--boot-timeout "${GUEST_BOOT_TIMEOUT}"} ${SHUTDOWN_TIMEOUT:+--shutdown-timeout "${SHUTDOWN_TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KVM_Guest_VNC_Console_Validation.res || true
