@@ -1,0 +1,26 @@
+metadata:
+  name: FastRPC_Memory_Map_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay FastRPC suite (dispatch with image_type=overlay). Map rpcmem DMA buffers of several sizes into the DSP user process with fastrpc_mmap(), read each back on the DSP, unmap and remap, and check the fastrpc_mmap()/fastrpc_munmap() error paths, per runnable DSP domain and signed/unsigned PD, with a clean kernel log and running remoteprocs."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia
+  requirements:
+    - PR54672
+    - PR54674
+
+params:
+  DOMAIN_NAMES: null
+  PD_MODE: "both"
+  SIZES_KB: "4 68 1024 8192"
+  TIMEOUT: "180"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_Memory_Map_Validation
+    - ./run.sh ${DOMAIN_NAMES:+--domain-names "${DOMAIN_NAMES}"} --pd "${PD_MODE}" --sizes-kb "${SIZES_KB}" --timeout "${TIMEOUT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_Memory_Map_Validation.res || true
