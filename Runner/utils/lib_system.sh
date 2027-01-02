@@ -616,6 +616,276 @@ efi_write_text_variable() {
 }
 
 # ---------------------------------------------------------------------------
+# Boot identity, systemd-boot loader interface and one-shot boot entries
+# ---------------------------------------------------------------------------
+# systemd-boot publishes the Boot Loader Interface variables under this vendor
+# GUID as UTF-16LE strings (LoaderInfo, LoaderEntrySelected,
+# LoaderDevicePartUUID) and consumes LoaderEntryOneShot on the next boot.
+
+: "${SDBOOT_LOADER_GUID:=4a67b082-0a4c-41cf-b6c7-440b29bb8c4f}"
+: "${ESP_PARTTYPE_GUID:=c12a7328-f81f-11d2-ba4b-00a0c93ec93b}"
+
+# system_boot_id
+# Print the kernel boot_id of the current boot. Returns 1 when unavailable.
+system_boot_id() {
+    [ -r /proc/sys/kernel/random/boot_id ] || return 1
+    sbi_value="$(tr -d '\n' </proc/sys/kernel/random/boot_id 2>/dev/null)" || return 1
+    [ -n "$sbi_value" ] || return 1
+    printf '%s\n' "$sbi_value"
+}
+
+# system_schedule_reboot <delay-seconds> <log-file>
+# Request an orderly reboot from a background subshell after the delay and
+# return at once, so the caller's step (and a LAVA test action) can finish
+# before the target goes down. The reboot outcome is appended to the log.
+system_schedule_reboot() {
+    ssr_delay="$1"
+    ssr_log="$2"
+    case "$ssr_delay" in
+        ''|*[!0-9]*)
+            log_warn "system_schedule_reboot needs a decimal delay, got '$ssr_delay'"
+            return 1
+            ;;
+    esac
+    : >"$ssr_log" || return 1
+    (
+        sleep "$ssr_delay"
+        sync
+        printf '%s\n' "reboot requested after ${ssr_delay}s"
+        if command -v systemctl >/dev/null 2>&1 && systemctl reboot; then
+            printf '%s\n' "systemctl reboot returned 0"
+        elif reboot; then
+            printf '%s\n' "reboot returned 0"
+        else
+            printf '%s\n' "reboot request FAILED rc=$?"
+        fi
+    ) </dev/null >>"$ssr_log" 2>&1 &
+    log_info "Reboot scheduled in ${ssr_delay}s (background pid $!), log $ssr_log"
+    return 0
+}
+
+# efi_read_utf16_variable <GUID-Name>
+# Print a UTF-16LE string variable (Boot Loader Interface style) as text,
+# stopping at the NUL terminator. Only printable ASCII code units are
+# accepted. Returns 1 when the variable is absent, 2 when it is unreadable,
+# oversized or not such a string. Stdout is the payload only.
+efi_read_utf16_variable() {
+    eruv_file="$(efi_variable_file_path "$1")" || return 2
+    [ -e "$eruv_file" ] || return 1
+    [ -r "$eruv_file" ] || return 2
+    eruv_size="$(wc -c <"$eruv_file" | tr -d ' ')" || return 2
+    case "$eruv_size" in
+        ''|*[!0-9]*)
+            return 2
+            ;;
+    esac
+    [ "$eruv_size" -gt 5 ] && [ "$eruv_size" -le 4096 ] || return 2
+    dd if="$eruv_file" bs=4096 count=1 2>/dev/null | od -An -tu1 -v | awk '
+        { for (i = 1; i <= NF; i++) byte[n++] = $i }
+        END {
+            if (n < 6 || n % 2) exit 2
+            out = ""
+            for (i = 4; i + 1 < n; i += 2) {
+                if (byte[i] == 0 && byte[i + 1] == 0) break
+                if (byte[i + 1] != 0 || byte[i] < 32 || byte[i] > 126) exit 2
+                out = out sprintf("%c", byte[i] + 0)
+            }
+            if (out == "") exit 2
+            print out
+        }
+    '
+}
+
+# efi_write_utf16_variable <GUID-Name> <value> <scratch-file>
+# Write a non-volatile, boot and runtime accessible UTF-16LE string variable
+# through efivarfs (attributes 0x07, NUL terminated) and read it back. The
+# value is limited to [A-Za-z0-9._-]. The payload is staged in <scratch-file>
+# so efivarfs receives it in one write. Returns 0 only when the readback
+# matches. The caller arranges efi_restore_efivarfs_ro when it remounted.
+efi_write_utf16_variable() {
+    ewuv_file="$(efi_variable_file_path "$1")" || return 1
+    ewuv_value="$2"
+    ewuv_scratch="$3"
+    case "$ewuv_value" in
+        ''|*[!A-Za-z0-9._-]*)
+            log_warn "efi_write_utf16_variable accepts only [A-Za-z0-9._-], got '$ewuv_value'"
+            return 1
+            ;;
+    esac
+    [ -n "$ewuv_scratch" ] || return 1
+    if ! efi_mount_is_rw && ! efi_try_remount_rw; then
+        log_warn "efivarfs is not writable"
+        return 1
+    fi
+    {
+        printf '\007\000\000\000'
+        ewuv_rest="$ewuv_value"
+        while [ -n "$ewuv_rest" ]; do
+            ewuv_char="${ewuv_rest%"${ewuv_rest#?}"}"
+            ewuv_rest="${ewuv_rest#?}"
+            printf '%s\000' "$ewuv_char"
+        done
+        printf '\000\000'
+    } >"$ewuv_scratch" || return 1
+    # efivarfs nodes are created immutable; an existing one must be unlocked.
+    if [ -e "$ewuv_file" ] && command -v chattr >/dev/null 2>&1; then
+        chattr -i "$ewuv_file" 2>/dev/null || true
+    fi
+    if ! cat "$ewuv_scratch" >"$ewuv_file"; then
+        log_warn "efivarfs write failed for $1"
+        rm -f "$ewuv_scratch"
+        return 1
+    fi
+    rm -f "$ewuv_scratch"
+    [ "$(efi_read_utf16_variable "$1")" = "$ewuv_value" ]
+}
+
+# efi_secure_boot_state
+# Print "enabled" or "disabled" from the SecureBoot global variable.
+# Returns 2 when the variable is absent or not a one-byte boolean.
+efi_secure_boot_state() {
+    esbs_file="$(efi_variable_file_path "${EFI_GLOBAL_GUID}-SecureBoot")" || return 2
+    [ -r "$esbs_file" ] || return 2
+    esbs_byte="$(dd if="$esbs_file" bs=8 count=1 2>/dev/null | od -An -tu1 -v |
+        awk '{ for (i = 1; i <= NF; i++) b[n++] = $i } END { if (n == 5) print b[4] }')"
+    case "$esbs_byte" in
+        0) printf '%s\n' disabled ;;
+        1) printf '%s\n' enabled ;;
+        *) return 2 ;;
+    esac
+}
+
+# sdboot_esp_resolve <mount-directory>
+# Find the EFI system partition systemd-boot was started from and set
+# SDBOOT_ESP_PATH to a mounted path. LoaderDevicePartUUID names the partition;
+# when it is not mounted it is mounted on <mount-directory> and
+# SDBOOT_ESP_MOUNTED=1 records that sdboot_esp_release must unmount it.
+# Falls back to bootctl --print-esp-path. Returns 1 when no ESP is found.
+sdboot_esp_resolve() {
+    ser_dir="$1"
+    SDBOOT_ESP_PATH=""
+    SDBOOT_ESP_MOUNTED=0
+    SDBOOT_ESP_DEVICE=""
+    ser_uuid="$(efi_read_utf16_variable "${SDBOOT_LOADER_GUID}-LoaderDevicePartUUID" 2>/dev/null |
+        tr 'A-F' 'a-f')" || ser_uuid=""
+    if [ -n "$ser_uuid" ] && [ -e "/dev/disk/by-partuuid/$ser_uuid" ]; then
+        SDBOOT_ESP_DEVICE="$(readlink -f "/dev/disk/by-partuuid/$ser_uuid" 2>/dev/null)" ||
+            SDBOOT_ESP_DEVICE=""
+    fi
+    if [ -n "$SDBOOT_ESP_DEVICE" ]; then
+        SDBOOT_ESP_PATH="$(awk -v dev="$SDBOOT_ESP_DEVICE" '$1 == dev { print $2; exit }' /proc/mounts 2>/dev/null)"
+        if [ -z "$SDBOOT_ESP_PATH" ] && [ -n "$ser_dir" ] && mkdir -p "$ser_dir" &&
+            mount -t vfat "$SDBOOT_ESP_DEVICE" "$ser_dir"; then
+            SDBOOT_ESP_PATH="$ser_dir"
+            SDBOOT_ESP_MOUNTED=1
+        fi
+    fi
+    if [ -z "$SDBOOT_ESP_PATH" ] && command -v bootctl >/dev/null 2>&1; then
+        SDBOOT_ESP_PATH="$(bootctl --print-esp-path 2>/dev/null)" || SDBOOT_ESP_PATH=""
+    fi
+    log_info "ESP: partuuid=${ser_uuid:-unknown} device=${SDBOOT_ESP_DEVICE:-unknown} path=${SDBOOT_ESP_PATH:-none} mounted_here=$SDBOOT_ESP_MOUNTED"
+    [ -n "$SDBOOT_ESP_PATH" ] && [ -d "$SDBOOT_ESP_PATH" ]
+}
+
+# sdboot_esp_release
+# Unmount the ESP when sdboot_esp_resolve mounted it. The path is cleared, so
+# the next lookup resolves (and mounts) the ESP again instead of using the
+# empty mount point.
+sdboot_esp_release() {
+    [ "${SDBOOT_ESP_MOUNTED:-0}" = 1 ] || return 0
+    sync
+    if umount "$SDBOOT_ESP_PATH"; then
+        SDBOOT_ESP_MOUNTED=0
+        SDBOOT_ESP_PATH=""
+        SDBOOT_ESP_DEVICE=""
+        return 0
+    fi
+    log_warn "Could not unmount the ESP from $SDBOOT_ESP_PATH"
+    return 1
+}
+
+# sdboot_write_options_entry <esp> <new-entry-id> <booted-entry-id> <options>
+# Write the Type #1 entry loader/entries/<new-entry-id> that boots the same
+# image as <booted-entry-id> with <options> as its whole command line. A
+# booted Type #1 entry keeps its linux, initrd, efi and devicetree lines; a
+# booted Type #2 UKI (EFI/Linux/<id>) becomes an efi line. Returns 2 when the
+# booted entry is not found on the ESP, 1 on a write error.
+sdboot_write_options_entry() {
+    swoe_esp="$1"
+    swoe_id="$2"
+    swoe_from="$3"
+    swoe_options="$4"
+    case "$swoe_id/$swoe_from" in
+        */*/*|*..*|/*|*/)
+            log_warn "Boot entry ids must be plain file names: '$swoe_id' '$swoe_from'"
+            return 1
+            ;;
+    esac
+    swoe_dir="$swoe_esp/loader/entries"
+    swoe_file="$swoe_dir/$swoe_id"
+    if [ -f "$swoe_dir/$swoe_from" ]; then
+        swoe_source="type1:$swoe_dir/$swoe_from"
+    elif [ -f "$swoe_esp/EFI/Linux/$swoe_from" ]; then
+        swoe_source="type2:/EFI/Linux/$swoe_from"
+    else
+        log_warn "Booted entry '$swoe_from' is neither loader/entries/$swoe_from nor EFI/Linux/$swoe_from on $swoe_esp"
+        return 2
+    fi
+    mkdir -p "$swoe_dir" || return 1
+    {
+        printf 'title %s\n' "${swoe_id%.conf}"
+        case "$swoe_source" in
+            type1:*)
+                grep -Ev '^[[:space:]]*(title|options|sort-key|version)([[:space:]]|$)' "${swoe_source#type1:}"
+                ;;
+            *)
+                printf 'efi %s\n' "${swoe_source#type2:}"
+                ;;
+        esac
+        printf 'options %s\n' "$swoe_options"
+    } >"$swoe_file.tmp" || {
+        rm -f "$swoe_file.tmp"
+        return 1
+    }
+    if ! mv -f "$swoe_file.tmp" "$swoe_file"; then
+        rm -f "$swoe_file.tmp"
+        return 1
+    fi
+    sync
+    log_info "Wrote boot entry $swoe_file from $swoe_source"
+    return 0
+}
+
+# sdboot_set_oneshot <entry-id> <scratch-file> <log-file>
+# Select <entry-id> for the next boot only. Uses bootctl set-oneshot when it
+# is available, otherwise writes LoaderEntryOneShot through efivarfs, and
+# requires the variable to read back as <entry-id>.
+sdboot_set_oneshot() {
+    sso_id="$1"
+    sso_var="${SDBOOT_LOADER_GUID}-LoaderEntryOneShot"
+    sso_log="$3"
+    sso_dir="${sso_log%/*}"
+    [ "$sso_dir" != "$sso_log" ] || sso_dir="$PWD"
+    : >"$sso_log" || return 1
+    if command -v bootctl >/dev/null 2>&1; then
+        if run_with_managed_timeout 30 "$sso_dir" bootctl-set-oneshot \
+                bootctl set-oneshot "$sso_id" >>"$sso_log" 2>&1 &&
+            [ "$(efi_read_utf16_variable "$sso_var")" = "$sso_id" ]; then
+            log_info "LoaderEntryOneShot=$sso_id set with bootctl"
+            return 0
+        fi
+        log_warn "bootctl set-oneshot did not select $sso_id, writing efivarfs directly"
+        system_log_file_excerpt "bootctl-set-oneshot" "$sso_log" 20
+    fi
+    if efi_write_utf16_variable "$sso_var" "$sso_id" "$2" >>"$sso_log" 2>&1; then
+        log_info "LoaderEntryOneShot=$sso_id written through efivarfs"
+        return 0
+    fi
+    system_log_file_excerpt "efivarfs-oneshot" "$sso_log" 20
+    return 1
+}
+
+# ---------------------------------------------------------------------------
 # Compatibility wrappers for existing EFI_Variable_Validation/run.sh names
 # ---------------------------------------------------------------------------
 # These wrappers let existing tests move helpers to lib_system.sh with minimal
