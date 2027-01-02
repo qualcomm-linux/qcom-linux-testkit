@@ -1,0 +1,26 @@
+metadata:
+  name: Docker_Compose_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base image validation with docker-compose (qcom-multimedia-image, virtualization feature): Repeated Docker Compose project cycles on one project name: up, fetch, restart, fetch, down -v on every iteration, with resource health (containers, networks, volumes, veth, dockerd descriptors and threads, MemAvailable) per iteration."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: System
+  requirements:
+    - PR77291
+
+params:
+  IMAGE: ""  # image whose busybox has wget plus httpd or nc -l; empty builds a local image from the DUT busybox (plus the DUT python3 responder when that busybox has neither)
+  REQUIRE_COMPOSE: "false"  # true turns a missing docker CLI or compose into FAIL
+  PULL_TIMEOUT: "60"
+  UP_TIMEOUT: "120"
+  ITERATIONS: "5"  # project cycles (1..200)
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Docker_Compose_Stability
+    - ./run.sh ${IMAGE:+--image "${IMAGE}"} --require-compose "${REQUIRE_COMPOSE}" --pull-timeout "${PULL_TIMEOUT}" --up-timeout "${UP_TIMEOUT}" --iterations "${ITERATIONS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Docker_Compose_Stability.res || true
