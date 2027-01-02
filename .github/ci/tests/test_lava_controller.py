@@ -4220,6 +4220,18 @@ class OstreeCommitUrlTests(unittest.TestCase):
                          "producer run 50600000000-2, job https://example.invalid/older/job/5")
 
 
+class RepositoryUpgradeSuiteTests(unittest.TestCase):
+    def test_repository_upgrade_suites_declare_valid_contracts(self):
+        expected = {"OSTree_Upgrade_Validation": (("base", "proprietary"), False)}
+        for name, (variants, capsule) in expected.items():
+            with self.subTest(suite=name):
+                path = f"Runner/suites/System/{name}/{name}.yaml"
+                document = yaml.safe_load((ROOT / path).read_text(encoding="utf-8"))
+                self.assertEqual(preparation.upgrade_declaration(document, path),
+                                 dict(ostree=variants, capsule=capsule))
+                self.assertEqual(preparation.reboot_declaration(document, path)["mode"], "warm")
+
+
 class OstreeCommitBundleTests(unittest.TestCase):
     NAME = "ostree_commit:fixture-board:proprietary"
     URL = PRODUCER + "qcom-distro-catchall/fixture-board/qcom-multimedia-proprietary-image-fixture-board.rootfs.ostreecommit.tar.zst"

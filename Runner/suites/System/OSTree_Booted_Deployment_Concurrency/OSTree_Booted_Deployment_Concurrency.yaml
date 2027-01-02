@@ -1,0 +1,24 @@
+metadata:
+  name: OSTree_Booted_Deployment_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Several clients (monitoring agent, OTA client, operator) read ostree admin status at the same time; every client must succeed and report the same booted deployment. OSTree/sota distro image required (qcom-distro-sota, qcom-distro-sota-cfs); other images SKIP because /run/ostree-booted or ostree is absent."
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: System
+  requirements:
+    - PR78569
+
+params:
+  WORKERS: "auto"  # overlapping clients: auto = one per online CPU (nproc), 2 to 8; a number overrides
+  ROUNDS: "3"
+  TIMEOUT_S: "60"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/OSTree_Booted_Deployment_Concurrency
+    - ./run.sh ${WORKERS:+--workers "${WORKERS}"} ${ROUNDS:+--rounds "${ROUNDS}"} ${TIMEOUT_S:+--timeout "${TIMEOUT_S}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh OSTree_Booted_Deployment_Concurrency.res || true
