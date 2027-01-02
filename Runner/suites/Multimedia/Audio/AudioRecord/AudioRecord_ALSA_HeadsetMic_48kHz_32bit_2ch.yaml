@@ -1,0 +1,26 @@
+metadata:
+  name: audio-record-alsa-headsetmic-48khz-32bit-2ch
+  format: "Lava-Test Test Definition 1.0"
+  description: "ALSA headset microphone capture at 48KHz, 2ch, S32_LE, 10s. Requirements: PR36225, PR36254, PR36696, PR36730, PR44993, PR49094"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  AUDIO_BACKEND: "alsa"  # Selects backend: pipewire, pulseaudio, or alsa, default: alsa
+  SOURCE_CHOICE: "headset-mic"  # Recording source: mic, headset-mic or null, default: headset-mic
+  CONFIG_NAMES: "record_config20"  # Record configuration (48KHz, 2ch, S32_LE), default: record_config20
+  RECORD_SECONDS: "10s"  # Recording duration with unit suffix, default: 10s
+  TIMEOUT: "0"  # Explicit timeout override per loop (e.g., 15s, 0=automatic), default: 0
+  LOOPS: "1"  # Number of recording loops, default: 1
+  EXPECTED_DT_COMPATIBLE: ""  # Optional DT compatible string the board must expose, default: unset
+  RES_SUFFIX: "ALSA_HeadsetMic_48kHz_32bit_2ch"  # Suffix for unique result file and log directory (generates AudioRecord_ALSA_HeadsetMic_48kHz_32bit_2ch.res and results/AudioRecord_ALSA_HeadsetMic_48kHz_32bit_2ch/)
+  LAVA_TESTCASE_ID: "AudioRecord_ALSA_HeadsetMic_48kHz_32bit_2ch"  # Testcase ID written into the .res file, default: AudioRecord_ALSA_HeadsetMic_48kHz_32bit_2ch
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Audio/AudioRecord/
+    - ./run.sh --backend "${AUDIO_BACKEND}" --source "${SOURCE_CHOICE}" --config-name "${CONFIG_NAMES}" --record-seconds "${RECORD_SECONDS}" --timeout "${TIMEOUT}" --loops "${LOOPS}" ${EXPECTED_DT_COMPATIBLE:+--expected-dt-compatible "${EXPECTED_DT_COMPATIBLE}"} --res-suffix "${RES_SUFFIX}" --lava-testcase-id "${LAVA_TESTCASE_ID}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh AudioRecord${RES_SUFFIX:+_${RES_SUFFIX}}.res

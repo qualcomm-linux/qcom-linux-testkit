@@ -22,4 +22,4 @@ run:
     - REPO_PATH=$PWD
     - cd Runner/suites/Multimedia/Audio/AudioRecord/
     - ./run.sh --backend "${BACKEND}" --source "${SOURCE}" --loops "${LOOPS}" --timeout "${TIMEOUT}" --start-grace "${AUDIO_RECORD_START_GRACE}" --record-seconds "${RECORD_SECONDS}" --audio-bootstrap false || true
-    - ./send-to-lava.sh AudioRecord.res
+    - $REPO_PATH/Runner/utils/send-to-lava.sh AudioRecord.res

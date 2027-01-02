@@ -1,7 +1,7 @@
 metadata:
   name: audio-playback-config05
   format: "Lava-Test Test Definition 1.0"
-  description: "Audio playback validation for Config05: 24KHz, 24-bit, 6ch"
+  description: "Audio playback validation for Config05: 24KHz, 32-bit, 1ch"
   os:
     - linux
   scope:
@@ -10,7 +10,7 @@ metadata:
 params:
   AUDIO_BACKEND: ""  # Selects backend: pipewire, pulseaudio, or alsa, default: auto-detect
   SINK_CHOICE: "speakers"  # Playback sink: speakers or null, default: speakers
-  CLIP_NAMES: "playback_config5"  # Test specific clips (Config05: 24KHz, 24-bit, 6ch)
+  CLIP_NAMES: "playback_config5"  # Test specific clips (Config05: 24KHz, 32-bit, 1ch)
   CLIP_FILTER: ""  # Filter clips by pattern (e.g., "48KHz" or "16b" or "2ch"), default: unset
   FORMATS: "wav"  # Audio formats: e.g. wav, default: wav
   DURATIONS: ""  # Playback durations: short, medium, long (legacy mode only, not used in config discovery mode), default: unset
