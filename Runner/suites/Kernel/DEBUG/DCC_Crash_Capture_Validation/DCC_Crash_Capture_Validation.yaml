@@ -1,0 +1,52 @@
+metadata:
+  name: DCC_Crash_Capture_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: |
+    Debug build validation of DCC crash capture. Debug image (DEBUG_BUILD=1,
+    CONFIG_QCOM_DCC and CONFIG_QCOM_DCC_DEV) required. DESTRUCTIVE: resets the
+    target (sysrq warm reset by default; TRIGGER=panic needs a boot action that
+    ignores kernel messages). Phased reset suite: the arm phase
+    programs two DCC link lists that read known GCC registers, proves them with
+    a software trigger, re-arms them so the capture words hold the fill pattern
+    again and records their SRAM placement. The trigger step at the end of the
+    definition schedules the reset so the hardware trigger fires. After the boot
+    the same definition verifies that the SRAM still holds both lists and that
+    the hardware trigger stored both capture words. SoCs whose qcom-dcc-dev
+    default configuration enables lists at boot SKIP in the arm phase, before
+    any capture, because every probe refills the SRAM; after a non-PASS arm the
+    trigger step does a plain warm reset and verify reports the arm result.
+    Dispatch with fresh_boot,
+    a login boot action after the trigger step, hard_reset as fallback, and the
+    definition repeated twice (arm, verify).
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/DEBUG
+  requirements:
+    - PR40248
+
+testkit:
+  reboot:
+    mode: warm
+    minutes: 10
+
+params:
+  PHASE: auto # arm, verify, trigger or auto
+  STATE_DIR: /var/tmp/DCC_Crash_Capture_Validation # persistent across the reset
+  TRIGGER: auto # auto (warm), warm or panic
+  ADDRESS_A: null # register of list A, default GCC GPLL0 mode
+  ADDRESS_B: null # register of list B, default ADDRESS_A + 0x10
+  REBOOT_DELAY: 20 # s between the trigger step returning and the crash
+  PANIC_TIMEOUT: 5 # kernel.panic reboot timeout (s)
+  REBOOT_WAIT: 180 # extra s a verify waits for a scheduled crash
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/DCC_Crash_Capture_Validation
+    - ./run.sh --phase "${PHASE}" --state-dir "${STATE_DIR}" --trigger "${TRIGGER}" ${ADDRESS_A:+--address-a "${ADDRESS_A}"} ${ADDRESS_B:+--address-b "${ADDRESS_B}"} --reboot-delay "${REBOOT_DELAY}" --panic-timeout "${PANIC_TIMEOUT}" --reboot-wait "${REBOOT_WAIT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh DCC_Crash_Capture_Validation.res || true
+    # Last step: crash the target when this run left a capture armed
+    - ./run.sh --phase trigger --state-dir "${STATE_DIR}" --trigger "${TRIGGER}" --reboot-delay "${REBOOT_DELAY}" --panic-timeout "${PANIC_TIMEOUT}" || true
