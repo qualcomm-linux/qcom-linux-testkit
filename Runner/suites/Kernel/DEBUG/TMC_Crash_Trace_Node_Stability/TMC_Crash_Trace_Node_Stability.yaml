@@ -1,0 +1,23 @@
+metadata:
+  name: TMC_Crash_Trace_Node_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of repeated reads of the /dev/crash_tmc_* nodes: each iteration matches the first read, no descriptor or memory growth, no TMC or CoreSight kernel fault. SKIPs when the crash_tmc driver or its regions are absent. Does not crash the target."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Kernel/DEBUG
+  requirements:
+    - PR40252
+
+params:
+  ITERATIONS: "50"
+  READ_BYTES: "65536"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TMC_Crash_Trace_Node_Stability
+    - ./run.sh --iterations "${ITERATIONS}" --read-bytes "${READ_BYTES}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TMC_Crash_Trace_Node_Stability.res || true
