@@ -448,16 +448,20 @@ efi_read_text_variable() {
     [ "$ertv_count" -eq 1 ] && [ -r "$ertv_file" ] || return 2
     # Bound reads and reject oversized, truncated or binary payloads rather
     # than interpreting them as boot selectors. No UTF-16 guessing.
-    ertv_size="$(wc -c <"$ertv_file")" || return 2
-    [ "$ertv_size" -gt 4 ] && [ "$ertv_size" -le 4096 ] || return 2
-    ertv_bytes="$(dd if="$ertv_file" bs=1 skip=4 count=4092 2>/dev/null | od -An -tu1 -v)" || return 2
+    # efivarfs files cannot seek (lseek gives ESPIPE), and a dd that does not
+    # fall back to reading on skip= (uutils coreutils) returns nothing, so the
+    # file is read as one stream and awk drops the four attribute bytes.
+    ertv_bytes="$( { cat "$ertv_file"; } 2>/dev/null | head -c 4097 | od -An -tu1 -v)" || return 2
     printf '%s\n' "$ertv_bytes" | awk '
         { for (i = 1; i <= NF; i++) {
+            n++
+            if (n <= 4) continue
             if ($i == 0) { ended = 1; continue }
-            if (ended || $i < 32 || $i > 126) exit 1
+            if (ended || $i < 32 || $i > 126) { bad = 1; exit 1 }
+            out = out sprintf("%c", $i)
         } }
+        END { if (bad || n <= 4 || n > 4096) exit 1; printf "%s", out }
     ' || return 2
-    dd if="$ertv_file" bs=1 skip=4 count=4092 2>/dev/null | tr -d '\000'
 }
 
 # Find one EFI variable by its name suffix and print its GUID-qualified name.
@@ -612,6 +616,62 @@ efi_write_text_variable() {
 
     sync
     log_info "EFI variable updated and verified: $ewtv_var_name"
+    return 0
+}
+
+# efi_write_raw_variable <GUID-Name> <attributes> <text> <error-file>
+# Create or replace an EFI variable through efivarfs without the efivar tool:
+# the four little-endian attribute bytes of the kernel ABI, from the decimal
+# mask <attributes> (1 to 255, such as 7 for NON_VOLATILE, BOOTSERVICE_ACCESS
+# and RUNTIME_ACCESS), then <text>. The record is staged in
+# <error-file>.data and written in one write(), as efivarfs requires. The
+# caller makes efivarfs writable (efi_try_remount_rw) and restores it. Returns
+# 0 when the variable reads back as <text> (efi_read_text_variable), 1 when
+# the write failed (<error-file> holds the errno text), 2 when it reads back
+# differently (<error-file> holds what was read and its size) and 3 for
+# invalid input.
+efi_write_raw_variable() {
+    case "$2" in
+        ''|*[!0-9]*) return 3 ;;
+    esac
+    [ "$2" -ge 1 ] && [ "$2" -le 255 ] && [ -n "$3" ] || return 3
+    ewrv_file="$(efi_variable_file_path "$1")" || return 3
+    # shellcheck disable=SC2059 # The format is the octal escape of the mask.
+    printf "\\$(printf '%03o' "$2")\\000\\000\\000%s" "$3" >"$4.data" 2>/dev/null || return 1
+    efi_remove_variable "$1" "$4" || return 1
+    if ! ewrv_err=$( { cat "$4.data" >"$ewrv_file"; } 2>&1); then
+        printf '%s\n' "$ewrv_err" | sed '$!d; s/.*: //' >"$4"
+        return 1
+    fi
+    : >"$4"
+    ewrv_name=${ewrv_file##*/}
+    ewrv_value=$(efi_read_text_variable "${ewrv_name%-*-*-*-*-*}" "${EFIVARFS_PATH%/}" 2>/dev/null) || ewrv_value=""
+    [ "$ewrv_value" = "$3" ] && return 0
+    ewrv_size=$( { cat "$ewrv_file"; } 2>/dev/null | wc -c | tr -d ' ')
+    printf "%s read back as '%s' (%s bytes with the attributes)\n" "$ewrv_file" "$ewrv_value" "${ewrv_size:-unknown}" >"$4"
+    return 2
+}
+
+# efi_remove_variable <GUID-Name> <error-file>
+# Delete an EFI variable through efivarfs. efivarfs makes every variable
+# outside its short list of known removable ones immutable, including one
+# created through it, so the flag is cleared with chattr -i first. Returns 0
+# when it is gone or was never there, 1 otherwise with the reason in
+# <error-file>, and 3 for an invalid name.
+efi_remove_variable() {
+    erv_file="$(efi_variable_file_path "$1")" || return 3
+    : >"$2"
+    [ -e "$erv_file" ] || return 0
+    if command -v chattr >/dev/null 2>&1; then
+        chattr -i "$erv_file" 2>/dev/null || true
+    fi
+    if ! erv_err=$(rm -f "${erv_file:?}" 2>&1); then
+        printf '%s\n' "$erv_err" | sed '$!d; s/.*: //' >"$2"
+    fi
+    if [ -e "$erv_file" ]; then
+        [ -s "$2" ] || printf '%s\n' "the variable is still present (chattr is unavailable or did not clear the immutable flag)" >"$2"
+        return 1
+    fi
     return 0
 }
 
