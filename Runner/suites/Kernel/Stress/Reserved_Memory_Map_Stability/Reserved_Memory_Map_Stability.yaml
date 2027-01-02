@@ -1,0 +1,28 @@
+metadata:
+  name: Reserved_Memory_Map_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Stability validation of the reserved-memory map: repeated rounds of concurrent memory pressure, CMA heap allocations and /proc/iomem reads keep the map, the CMA areas and every client's data intact, with no resource growth, no kmemleak report where the kernel enables kmemleak, and no new kernel errors"
+  os:
+    - linux
+  scope:
+    - functional
+  level: stability
+  area: Kernel/Stress
+  requirements:
+    - PR40227
+
+params:
+  ITERATIONS: "1000"  # Load rounds
+  DURATION: "300"  # Stop after this many seconds, 0 for no limit
+  PRESSURE_PCT: "40"  # Share of MemAvailable the memory clients fill per round
+  MAX_MB: "2048"  # Upper bound of that memory in MiB
+  CMA_CLIENTS: null  # CMA heap allocators per round, 0 disables them, default detected from the online CPUs and CmaFree
+  HOLD_SECONDS: "6"  # Load hold time per round
+  WARMUP_SECONDS: "60"  # Rounds ending within this time are not counted in the resource growth check
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Stress/Reserved_Memory_Map_Stability
+    - ./run.sh --iterations "${ITERATIONS}" --duration "${DURATION}" --pressure-pct "${PRESSURE_PCT}" --max-mb "${MAX_MB}" ${CMA_CLIENTS:+--cma-clients "$CMA_CLIENTS"} --hold-seconds "${HOLD_SECONDS}" --warmup-seconds "${WARMUP_SECONDS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Reserved_Memory_Map_Stability.res || true
