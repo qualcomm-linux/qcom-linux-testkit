@@ -1,0 +1,36 @@
+metadata:
+  name: Video_V4L2_Decode_Random_Seek
+  format: "Lava-Test Test Definition 1.0"
+  description: "Random seeks (RandomSeek DynamicCommand, target chosen by iris_v4l2_test and read from its log) during decode of AVC, HEVC, VP9 and AV1 streams with periodic key frames: decoding must resume after every seek, restart only at a key frame or the seek target, and show no stale or repeated pre-seek frames. Needs an iris_v4l2_test with the RandomSeek and IDRSeek DynamicCommands, otherwise SKIP. Base and overlay builds (iris decoder)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/Video
+  requirements:
+    - PR03154
+    - PR03182
+    - PR30018
+    - PR41683
+    - PR50192
+
+params:
+  # Job-injected video_clips_iris.tar.gz, extracted under the results directory. No download.
+  STREAMS: "/home/testkit-media/video_clips_iris.tar.gz"
+  # Optional iris_v4l2_test path, an installed one is used when unset.
+  APP: null
+  # Job-staged iris_v4l2_test directory, used only when none is installed.
+  APP_FALLBACK_DIR: "/home/testkit-media/tools/Lava_binaries"
+  CODECS: "h264 hevc vp9 av1"  # AV1 needs AV1_CLIP, else it is skipped
+  AV1_CLIP: null
+  SEEK_COUNT: "20"  # seeks per stream
+  SEED: null  # seed of the seek positions, random and logged when unset
+  TIMEOUT: "120"  # bound of one iris_v4l2_test run in seconds
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_V4L2_Decode_Random_Seek
+    - ./run.sh ${STREAMS:+--streams "${STREAMS}"} ${APP:+--app "${APP}"} ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} ${CODECS:+--codecs "${CODECS}"} ${AV1_CLIP:+--av1-clip "${AV1_CLIP}"} ${SEEK_COUNT:+--seek-count "${SEEK_COUNT}"} ${SEED:+--seed "${SEED}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_V4L2_Decode_Random_Seek.res
