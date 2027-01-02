@@ -4591,6 +4591,43 @@ run_with_timeout_log() {
     run_with_timeout "$rwtl_timeout" "$@" > "$rwtl_log_file" 2>&1
 }
 
+# run_with_timeout_stream <timeout-seconds> <log-file> <label> <command...>
+# Run a command through run_with_timeout() and print each stdout or stderr line
+# live through log_info() as "[<label>] <line>" while appending it to
+# <log-file>, so the console keeps the evidence even when the command is killed
+# or the target resets. The file is replaced first; the command status goes
+# through <log-file>.rc. When setsid exists the command runs in its own session
+# that is terminated at timeout or exit, so a forked child left holding the
+# output pipe cannot keep the reader (and the caller) waiting. Returns the
+# command status (124 on timeout, 125 when the status could not be read).
+run_with_timeout_stream() {
+    rwts_timeout="$1"
+    rwts_log_file="$2"
+    rwts_label="$3"
+    shift 3
+    rwts_rc_file="$rwts_log_file.rc"
+    rwts_session=0
+    command -v setsid >/dev/null 2>&1 && rwts_session=1
+    : >"$rwts_log_file" || return 125
+    rm -f "$rwts_rc_file"
+    {
+        MANAGED_TIMEOUT_USE_SESSION=$rwts_session
+        export MANAGED_TIMEOUT_USE_SESSION
+        run_with_timeout "$rwts_timeout" "$@" 2>&1
+        printf '%s\n' "$?" >"$rwts_rc_file"
+    } | while IFS= read -r rwts_line || [ -n "$rwts_line" ]; do
+        printf '%s\n' "$rwts_line" >>"$rwts_log_file"
+        log_info "[$rwts_label] $rwts_line"
+    done
+    rwts_rc=$(cat "$rwts_rc_file" 2>/dev/null)
+    case "$rwts_rc" in
+        ''|*[!0-9]*)
+            rwts_rc=125
+            ;;
+    esac
+    return "$rwts_rc"
+}
+
 # Purpose: Replay a bounded number of lines from a file through the common
 # information logger.
 # Arguments:
@@ -17344,6 +17381,19 @@ is_decimal_in_range() {
         ''|*[!0-9]*|0?*) return 1 ;;
     esac
     [ "${#1}" -le 9 ] && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
+}
+
+# decimal_range_check <label> <value> <min> <max>
+# Validate a numeric option with is_decimal_in_range. Prints nothing and
+# returns 0 when <value> is in range; otherwise prints a one-line reason naming
+# <label>, the accepted range and the rejected value on stdout and returns 1.
+decimal_range_check() {
+    if is_decimal_in_range "$2" "$3" "$4"; then
+        return 0
+    fi
+    printf '%s must be a decimal integer without leading zeros within %s..%s, got "%s"\n' \
+        "$1" "$3" "$4" "$2"
+    return 1
 }
 
 # sysfs_attr_read <file>

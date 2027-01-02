@@ -1,0 +1,24 @@
+metadata:
+  name: DMA_BUF_Heap_ABI_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validation of DMA-BUF heap negative and boundary ABI cases: invalid allocation requests (zero and wrapping lengths, fd field, fd_flags, heap_flags, oversize on CMA heaps) fail with the documented errno, allocation sizes round up to whole pages, and invalid sync flags, mmap beyond the buffer, a writable map of a read-only buffer and an over-long name are rejected. Data integrity and buffer lifecycle are covered by DMA_BUF_Heap_Validation, DMA_BUF_Heap_Stability_Validation and the concurrency suites. Applies to every image (base, overlay, debug and RT)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+  requirements:
+    - PR77290
+
+params:
+  DMABUF_HEAPS: "auto"
+  DMABUF_ALLOCATION_BYTES: "65536"
+  DMABUF_TIMEOUT: "120"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/DMA_BUF_Heap_ABI_Validation
+    - ./run.sh --heaps "${DMABUF_HEAPS}" --size "${DMABUF_ALLOCATION_BYTES}" --timeout "${DMABUF_TIMEOUT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh DMA_BUF_Heap_ABI_Validation.res
