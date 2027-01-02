@@ -1,0 +1,36 @@
+metadata:
+  name: camera-qmmf-multistream-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional test of qtiqmmfsrc multi-stream capture. One qtiqmmfsrc element delivers several video streams of different sizes and frame rates from one camera at the same time, after a single-stream baseline. Every stream must negotiate its requested caps, deliver at least half of its expected frames at the requested rate within the tolerance, without long gaps and with full-size buffers. Config 2/overlay image only (camera-service, gst-plugins-imsdk-prop)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/GSTreamer/Camera
+  requirements:
+    - PR77237
+    - FR80160
+    - PR77236
+    - PR77226
+    - FR58213
+    - PR80497
+    - FR45293
+
+params:
+  CAM_QMMF_CAMERA: "0" # camera id
+  CAM_QMMF_FORMAT: "NV12" # NV12 or NV12_Q08C (UBWC)
+  CAM_QMMF_STREAMS: "auto" # auto = the nominal list of run.sh fitted to the sizes and rate the camera offers, or 2 to 4 streams WIDTHxHEIGHT@FPS
+  CAM_QMMF_DURATION: "10" # seconds per pipeline, at least 5
+  CAM_QMMF_FPS_TOLERANCE: "10" # allowed rate deviation in percent
+  CAM_QMMF_MAX_GAP_MS: "1000" # longest allowed gap between frames
+  CAM_QMMF_SERVER_SOCKET: "/run/cam_server/le_cam_socket" # camera service socket that must be listening
+  CAM_QMMF_SERVER_WAIT: "10" # seconds allowed for that socket to listen
+  CAM_QMMF_REQUIRE: "0" # 1 = FAIL instead of SKIP when qtiqmmfsrc or camera-service is missing
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/Camera/Camera_QMMF_MultiStream_Validation
+    - ./run.sh --camera "${CAM_QMMF_CAMERA:-0}" --format "${CAM_QMMF_FORMAT:-NV12}" --streams "${CAM_QMMF_STREAMS:-auto}" --duration "${CAM_QMMF_DURATION:-10}" --fps-tolerance "${CAM_QMMF_FPS_TOLERANCE:-10}" --max-gap-ms "${CAM_QMMF_MAX_GAP_MS:-1000}" --server-socket "${CAM_QMMF_SERVER_SOCKET:-/run/cam_server/le_cam_socket}" --server-wait "${CAM_QMMF_SERVER_WAIT:-10}" --require "${CAM_QMMF_REQUIRE:-0}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Camera_QMMF_MultiStream_Validation.res || true
