@@ -1,0 +1,30 @@
+metadata:
+  name: Debug_Vidc_Burst_Reset
+  format: Lava-Test Test Definition 1.0
+  description: >
+    Temporary debug experiment, not a product test (PASS means the arm matched the hypothesis).
+    A burst of V4L2 encoder session setups after a closed decode, with printk 7 and a heartbeat,
+    one arm per fresh boot: A the rotate/flip concurrency suite as built, B 200 ms gap 4 sessions,
+    C 3000 ms gap after a power collapse, D 200 ms gap 32 sessions, E as C with the power collapse
+    delayed past the gap, F as B after the open-only instance probe. Overlay builds.
+  os:
+    - linux
+  scope:
+    - functional
+params:
+  # A, B, C, D, E or F (see README)
+  ARM: "B"
+  # Optional iris_v4l2_test path, an installed one takes precedence.
+  APP: null
+  # Job-staged iris_v4l2_test directory, used only when none is installed.
+  APP_FALLBACK_DIR: "/home/testkit-media/tools/Lava_binaries"
+  # overrides of the arm values, null keeps the arm's
+  TRIALS: null
+  GAP_MS: null
+  SESSIONS: null
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Debug_Vidc_Burst_Reset
+    - ./run.sh --arm "${ARM}" ${APP:+--app "${APP}"} ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} ${TRIALS:+--trials "${TRIALS}"} ${GAP_MS:+--gap-ms "${GAP_MS}"} ${SESSIONS:+--sessions "${SESSIONS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Debug_Vidc_Burst_Reset.res
