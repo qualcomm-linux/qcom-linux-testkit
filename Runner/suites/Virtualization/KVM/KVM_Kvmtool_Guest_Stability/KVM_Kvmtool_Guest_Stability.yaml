@@ -1,0 +1,37 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: KVM_Kvmtool_Guest_Stability
+    description: "Stability of repeated kvmtool guest boot and lkvm stop cycles: every iteration must boot with the right vCPU count and end cleanly, with lkvm fds, leftover processes, MemAvailable, /dev/kvm and the kernel log checked across the run. Needs lkvm (kvmtool) and /dev/kvm on a Yocto base image; SKIP when lkvm (not in packagegroup-qcom-virtualization yet), /dev/kvm or a guest kernel is absent."
+    maintainer:
+        - smuppand@qualcomm.com
+    os:
+        - openembedded
+    scope:
+        - stability
+    level: stability
+    area: Virtualization/KVM
+    requirements:
+        - FR94995
+        - FR94996
+        - FR99729
+
+params:
+    ITERATIONS: "5"  # boot/stop cycles
+    DURATION: "0"  # seconds, 0 = use iterations
+    FD_SLACK: "16"  # allowed lkvm fd growth
+    MEM_LEAK_KB: "0"  # MemAvailable drop gate, 0 report only
+    GUEST_VCPUS: null  # guest vCPUs, default 1
+    GUEST_KERNEL: null  # guest kernel, default autodetected
+    GUEST_INITRAMFS: null  # optional initramfs
+    GUEST_CMDLINE: null  # kernel command line, default console=ttyS0 loglevel=8 panic=0
+    GUEST_MEM_MB: null  # guest memory MiB, default 128
+    BOOT_TIMEOUT: null  # seconds to boot marker, default 120
+    STOP_TIMEOUT: null  # seconds for lkvm stop, default 20
+    LKVM: null  # lkvm binary, default from PATH
+
+run:
+    steps:
+        - REPO_PATH=$PWD
+        - cd Runner/suites/Virtualization/KVM/KVM_Kvmtool_Guest_Stability
+        - ./run.sh ${ITERATIONS:+--iterations "${ITERATIONS}"} ${DURATION:+--duration "${DURATION}"} ${FD_SLACK:+--fd-slack "${FD_SLACK}"} ${MEM_LEAK_KB:+--mem-leak-kb "${MEM_LEAK_KB}"} ${GUEST_VCPUS:+--cpus "${GUEST_VCPUS}"} ${GUEST_KERNEL:+--kernel "${GUEST_KERNEL}"} ${GUEST_INITRAMFS:+--initrd "${GUEST_INITRAMFS}"} ${GUEST_CMDLINE:+--cmdline "${GUEST_CMDLINE}"} ${GUEST_MEM_MB:+--mem-mb "${GUEST_MEM_MB}"} ${BOOT_TIMEOUT:+--boot-timeout "${BOOT_TIMEOUT}"} ${STOP_TIMEOUT:+--stop-timeout "${STOP_TIMEOUT}"} ${LKVM:+--lkvm "${LKVM}"} || true
+        - $REPO_PATH/Runner/utils/send-to-lava.sh KVM_Kvmtool_Guest_Stability.res || true
