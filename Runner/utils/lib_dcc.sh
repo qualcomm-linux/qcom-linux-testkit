@@ -496,3 +496,74 @@ dcc_sram_diff_words() {
         END { d = na - nb; if (d < 0) d = -d; print n + d }' "$2.diff-a" "$2.diff-b"
     rm -f "$2.diff-a" "$2.diff-b"
 }
+
+# dcc_sram_words <sram-file> <words-file>
+# Write the SRAM as one lower-case 32-bit hex word per line, in SRAM order.
+dcc_sram_words() {
+    od -An -v -tx4 "$1" 2>/dev/null | tr -s ' ' '\n' | sed '/^$/d' >"$2"
+}
+
+# dcc_read_descriptor <address>
+# Print, as 8 hex digits, the AHB read address word dcc_emit_read stores in
+# the SRAM for <address>: (base >> 4) & GENMASK(27, 0) with the read and AHB
+# bits clear (drivers/misc/qcom-dcc.c).
+dcc_read_descriptor() {
+    printf '%08x\n' $(((($1) >> 4) & 268435455))
+}
+
+# dcc_word_index <words-file> <hex-word>
+# Print the index of the first word equal to <hex-word>, nothing when absent.
+dcc_word_index() {
+    awk -v w="$2" 'BEGIN { w = tolower(w) } tolower($1) == w { print NR - 1; exit }' "$1"
+}
+
+# dcc_word_at <words-file> <index>
+# Print the word at <index>, nothing past the end.
+dcc_word_at() {
+    awk -v i="$2" 'NR == i + 1 { print $1; exit }' "$1"
+}
+
+# dcc_sram_filled_words <before-words> <after-words>
+# Print "index:value" for every word that holds the 0xdededede fill pattern
+# in <before-words> and something else in <after-words>: the words a
+# trigger stored.
+dcc_sram_filled_words() {
+    awk 'NR == FNR { a[FNR] = "w" $1; next }
+        a[FNR] == "wdededede" && $1 != "dededede" { print FNR - 1 ":" $1 }' "$1" "$2"
+}
+
+# dcc_enabled_lists
+# Print the enabled link lists on one line, nothing when none is enabled.
+dcc_enabled_lists() {
+    dels_out=""
+    for dels_l in $(dcc_lists); do
+        dcc_list_enabled "$dels_l" && dels_out="$dels_out $dels_l"
+    done
+    printf '%s\n' "${dels_out# }"
+}
+
+# dcc_log_sram_words <label> <words-file> [max]
+# Log the word count, the number of words that are not the 0xdededede fill
+# and the first [max] (default 24) of them as "[label] word <line>:<value>".
+dcc_log_sram_words() {
+    log_info "[$1] SRAM words: $(wc -l <"$2" | tr -d ' '), live (not 0xdededede): $(grep -vc '^dededede$' "$2")"
+    grep -vn '^dededede$' "$2" | head -n "${3:-24}" | sed "s/^/    [$1] word /"
+}
+
+# dcc_sram_bit_distance <sram-a> <sram-b>
+# Print "<differing bits> <compared bits> <percent>" over the common length
+# of two SRAM dumps. SRAM cells power up to a device-specific pattern, so a
+# dump taken after the SRAM lost power is well under 50% apart from another
+# power-up dump of the same board, while retained content is not.
+dcc_sram_bit_distance() {
+    od -An -v -tx1 "$1" 2>/dev/null | tr -s ' ' '\n' | sed '/^$/d' >"$2.bits-a"
+    od -An -v -tx1 "$2" 2>/dev/null | tr -s ' ' '\n' | sed '/^$/d' >"$2.bits-b"
+    awk 'function val(h) { return (index("0123456789abcdef", substr(h, 1, 1)) - 1) * 16 + index("0123456789abcdef", substr(h, 2, 1)) - 1 }
+        NR == FNR { a[FNR] = $1; next }
+        FNR in a {
+            x = val(a[FNR]); y = val($1); n += 8
+            for (k = 0; k < 8; k++) { if ((x % 2) != (y % 2)) d++; x = int(x / 2); y = int(y / 2) }
+        }
+        END { printf "%d %d %d\n", d, n, (n ? int(d * 100 / n) : 0) }' "$2.bits-a" "$2.bits-b"
+    rm -f "$2.bits-a" "$2.bits-b"
+}

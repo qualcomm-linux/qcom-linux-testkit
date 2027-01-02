@@ -23965,3 +23965,161 @@ path_block_device() {
     [ -n "$pbd_sys" ] && [ -e "$pbd_sys" ] || return 1
     printf '%s\n' "${pbd_sys##*/}"
 }
+
+# --- Phased reset suite helpers ------------------------------------------------
+# A suite that resets the target keeps its state in a key=value file on
+# persistent storage and tells boots apart by the kernel boot_id, never by
+# wall-clock age (the target clock steps at time sync).
+
+# boot_identity
+# Print the kernel boot_id of the running boot, or "unknown" without one.
+# shellcheck disable=SC2317
+boot_identity() {
+    if [ -r /proc/sys/kernel/random/boot_id ]; then
+        tr -d '\n' </proc/sys/kernel/random/boot_id
+    else
+        printf 'unknown'
+    fi
+}
+
+# state_file_get <file> <key>
+# Print the last value of <key> in the key=value <file>, nothing when the
+# file or the key is missing.
+# shellcheck disable=SC2317
+state_file_get() {
+    [ -r "$1" ] || return 0
+    sed -n "s/^$2=//p" "$1" | tail -n 1
+}
+
+# state_file_set <file> <key> <value>
+# Replace or append <key>=<value> in <file> through a temporary file and a
+# rename, so a reset mid-write leaves the old or the new file. Returns 1
+# when the file cannot be written.
+# shellcheck disable=SC2317
+state_file_set() {
+    sfs_tmp="$1.tmp"
+    {
+        [ ! -r "$1" ] || grep -v "^$2=" "$1"
+        printf '%s=%s\n' "$2" "$3"
+    } >"$sfs_tmp" || return 1
+    mv -f "$sfs_tmp" "$1"
+}
+
+# qcom_scm_download_mode_state
+# Print the qcom_scm download_mode parameter, "off" when it is absent, empty
+# or disabled. A panic with a download mode on may stop the board in a dump
+# mode that needs a host to recover it.
+# shellcheck disable=SC2317
+qcom_scm_download_mode_state() {
+    qsdms_v=$(tr -d '\n' 2>/dev/null <"${QCOM_SCM_PARAM_DIR:-/sys/module/qcom_scm/parameters}/download_mode")
+    case "$qsdms_v" in
+        ''|0|N|n|off|none) printf 'off\n' ;;
+        *) printf '%s\n' "$qsdms_v" ;;
+    esac
+}
+
+# schedule_target_reset <warm|cold|panic> <delay-s> <panic-timeout-s> <log-file>
+# Print the exact commands, then reset the target <delay-s> seconds later
+# from a background subshell that survives the caller's exit, so a LAVA test
+# action can end first. The subshell writes to <log-file> and closes the
+# inherited descriptors 3-9, so it holds no pipe of the caller.
+#   warm   write "warm" to /sys/kernel/reboot/mode, then an orderly reboot
+#          (systemctl reboot, else reboot): the kernel asks the firmware for a
+#          warm reset (PSCI SYSTEM_RESET2 where supported) and the qcom_scm
+#          shutdown path clears the download mode.
+#   cold   sysrq-b emergency restart with the default (cold) reboot mode.
+#   panic  sysrq-c with kernel.panic set to <panic-timeout-s>.
+# Sets TARGET_RESET_REBOOT_MODE to the reboot mode read back before the
+# reset ("unavailable" without /sys/kernel/reboot/mode). Returns 1 for an
+# unknown mode or an unwritable log.
+# shellcheck disable=SC2317
+schedule_target_reset() {
+    str_mode_file=/sys/kernel/reboot/mode
+    TARGET_RESET_REBOOT_MODE=unavailable
+    [ ! -r "$str_mode_file" ] || TARGET_RESET_REBOOT_MODE=$(tr -d '\n' 2>/dev/null <"$str_mode_file")
+    case "$1" in
+        warm)
+            if [ -w "$str_mode_file" ]; then
+                str_before=$TARGET_RESET_REBOOT_MODE
+                log_info "Run: echo warm > $str_mode_file (was $str_before)"
+                printf 'warm\n' 2>/dev/null >"$str_mode_file" || log_warn "The kernel rejected reboot mode warm"
+                TARGET_RESET_REBOOT_MODE=$(tr -d '\n' 2>/dev/null <"$str_mode_file")
+            else
+                log_warn "$str_mode_file is not writable, the reboot keeps the default reboot mode"
+            fi
+            if command -v systemctl >/dev/null 2>&1; then
+                str_cmd="systemctl reboot"
+            else
+                str_cmd="reboot"
+            fi
+            ;;
+        cold) str_cmd="echo 1 > /proc/sys/kernel/sysrq; sync; echo b > /proc/sysrq-trigger" ;;
+        panic) str_cmd="echo 1 > /proc/sys/kernel/sysrq; echo $3 > /proc/sys/kernel/panic; echo c > /proc/sysrq-trigger" ;;
+        *) return 1 ;;
+    esac
+    printf '' 2>/dev/null >"$4" || return 1
+    log_info "Reset scheduled in ${2}s (background, log $4), reboot mode $TARGET_RESET_REBOOT_MODE: $str_cmd"
+    (
+        trap '' HUP
+        sleep "$2"
+        printf 'reset requested, mode=%s\n' "$1"
+        case "$1" in
+            warm)
+                sync
+                if command -v systemctl >/dev/null 2>&1; then
+                    systemctl reboot || reboot
+                else
+                    reboot
+                fi
+                ;;
+            cold)
+                printf '1\n' >/proc/sys/kernel/sysrq 2>&1
+                sync
+                printf 'b\n' >/proc/sysrq-trigger 2>&1
+                ;;
+            panic)
+                printf '1\n' >/proc/sys/kernel/sysrq 2>&1
+                printf '%s\n' "$3" >/proc/sys/kernel/panic 2>&1
+                printf 'c\n' >/proc/sysrq-trigger 2>&1
+                ;;
+        esac
+        printf 'reset command returned rc=%s\n' "$?"
+    ) </dev/null >>"$4" 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- &
+    return 0
+}
+
+# pstore_reset_evidence <out-file>
+# Search the pstore records of the previous boot for the lines that show how
+# it ended (sysrq crash or reset, kernel panic, reboot or restart reason) and
+# write them, prefixed with the record path, to <out-file>. Records are read
+# from /sys/fs/pstore and from the newest systemd-pstore archive under
+# /var/lib/systemd/pstore (systemd-pstore.service moves the records there
+# early in the boot), and the sources read are logged.
+# Returns 0 when a line was found, 1 when the records hold none, 2 when no
+# record exists.
+# shellcheck disable=SC2317
+pstore_reset_evidence() {
+    printf '' 2>/dev/null >"$1" || return 2
+    pre_any=0
+    pre_dirs="/sys/fs/pstore"
+    # systemd-pstore names each archive by its CLOCK_REALTIME microseconds,
+    # so the last match of the sorted glob is the newest.
+    pre_arch=""
+    for pre_d in /var/lib/systemd/pstore/*/; do
+        [ -d "$pre_d" ] && pre_arch=${pre_d%/}
+    done
+    [ -z "$pre_arch" ] || pre_dirs="$pre_dirs $pre_arch"
+    for pre_d in $pre_dirs; do
+        pre_n=0
+        for pre_f in "$pre_d"/*; do
+            [ -f "$pre_f" ] || continue
+            pre_any=1
+            pre_n=$((pre_n + 1))
+            grep -E 'sysrq: (Trigger a crash|Resetting)|Kernel panic|Rebooting in|reboot reason|restart reason|Restarting system' "$pre_f" 2>/dev/null |
+                sed "s|^|$pre_f: |" >>"$1"
+        done
+        log_info "pstore source $pre_d: $pre_n record file(s)"
+    done
+    [ "$pre_any" -eq 1 ] || return 2
+    [ -s "$1" ]
+}
