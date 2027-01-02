@@ -1,0 +1,49 @@
+metadata:
+  name: Video_V4L2_Encode_Param_Matrix_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: >
+    Encode frame rate KPI of a generated clip on the V4L2 m2m encoder: one warm-up, SAMPLES measured encodes, median/min/max fps reported. MIN_FPS is an optional goal.
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Multimedia/Video
+  requirements:
+    - PR03151
+    - PR03290
+    - PR03301
+    - PR05288
+    - PR13445
+    - PR13446
+    - PR29732
+    - PR30345
+    - PR41684
+    - PR43075
+params:
+  # Workload codec and size, chosen test values (not target-dependent): a codec
+  # no encoder node lists, or a size outside its ENUM_FRAMESIZES, is a SKIP.
+  CODEC: "h264"
+  # null (auto): the first of high, main, baseline the profile menu offers
+  PROFILE: null
+  RES: "640x480"
+  RC: "cbr"
+  FRAMES: "60"
+  # null (auto): the rate the encoder reports (VIDIOC_G_PARM); a rate
+  # checked against VIDIOC_ENUM_FRAMEINTERVALS at RES
+  FPS: null
+  BPP_MILLI: "100"
+  CBR_TOL: "10"
+  VBR_OVER: "20"
+  MIN_PSNR: "25"
+  DEVICE: ""
+  TIMEOUT: "120"
+  SAMPLES: "5"
+  # Optional goal on the median rate (not target-dependent), 0 = report only.
+  MIN_FPS: "0"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_V4L2_Encode_Param_Matrix_KPI
+    - ./run.sh --codec "${CODEC}" ${PROFILE:+--profile "${PROFILE}"} --res "${RES}" --rc "${RC}" --frames "${FRAMES}" ${FPS:+--fps "${FPS}"} --bpp-milli "${BPP_MILLI}" --cbr-tol "${CBR_TOL}" --vbr-over "${VBR_OVER}" --min-psnr "${MIN_PSNR}" ${DEVICE:+--device "${DEVICE}"} --timeout "${TIMEOUT}" --samples "${SAMPLES}" --min-fps "${MIN_FPS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_V4L2_Encode_Param_Matrix_KPI.res || true

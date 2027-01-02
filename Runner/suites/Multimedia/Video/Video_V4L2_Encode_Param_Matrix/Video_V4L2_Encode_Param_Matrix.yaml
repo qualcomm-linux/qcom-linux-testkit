@@ -1,0 +1,52 @@
+metadata:
+  name: Video_V4L2_Encode_Param_Matrix
+  format: "Lava-Test Test Definition 1.0"
+  description: >
+    Encoder parameter conformance on the V4L2 m2m encoder (iris/venus) through
+    v4l2-ctl with generated NV12 or P010 input: AVC Baseline/Main/High and HEVC
+    Main/Main10 across resolutions and CBR/VBR, checking frame count, SPS
+    profile and bit depth, bitrate and decode-back PSNR. Base and overlay
+    images. Rows the encoder does not enumerate SKIP.
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/Video
+  requirements:
+    - PR03151
+    - PR03290
+    - PR03301
+    - PR05288
+    - PR13445
+    - PR13446
+    - PR29732
+    - PR30345
+    - PR41684
+    - PR43075
+params:
+  # null (auto): the codecs the encoder node lists (ENUM_FMT); or "h264 hevc"
+  CODECS: null
+  # null (auto): the h264_profile menu entries among baseline main high
+  H264_PROFILES: null
+  # null (auto): the hevc_profile menu entries among main main10
+  HEVC_PROFILES: null
+  # null (auto): 320x240 640x480 1280x720 1920x1080, each kept when ENUM_FRAMESIZES offers it
+  RESOLUTIONS: null
+  RATE_CONTROLS: "cbr vbr"
+  FRAMES: "60"
+  # null (auto): the rate the encoder reports (VIDIOC_G_PARM); a list of
+  # rates adds a row per rate, each checked against VIDIOC_ENUM_FRAMEINTERVALS
+  FPS: null
+  BPP_MILLI: "100"
+  CBR_TOL: "10"
+  VBR_OVER: "20"
+  MIN_PSNR: "25"
+  DEVICE: ""
+  TIMEOUT: "120"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_V4L2_Encode_Param_Matrix
+    - ./run.sh ${CODECS:+--codecs "${CODECS}"} ${H264_PROFILES:+--h264-profiles "${H264_PROFILES}"} ${HEVC_PROFILES:+--hevc-profiles "${HEVC_PROFILES}"} ${RESOLUTIONS:+--resolutions "${RESOLUTIONS}"} --rc "${RATE_CONTROLS}" --frames "${FRAMES}" ${FPS:+--fps "${FPS}"} --bpp-milli "${BPP_MILLI}" --cbr-tol "${CBR_TOL}" --vbr-over "${VBR_OVER}" --min-psnr "${MIN_PSNR}" ${DEVICE:+--device "${DEVICE}"} --timeout "${TIMEOUT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_V4L2_Encode_Param_Matrix.res || true
