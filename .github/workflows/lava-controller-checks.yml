@@ -10,6 +10,8 @@ on:
       - '.github/ci/lava*'
       - '.github/ci/lava-distros/**'
       - '.github/ci/tests/**'
+      - '.github/ci/systemready*'
+      - '.github/workflows/systemready-acs.yml'
       - 'scripts/generate_test_inventory_html.py'
   push:
     branches: [main]
@@ -18,6 +20,8 @@ on:
       - '.github/ci/lava*'
       - '.github/ci/lava-distros/**'
       - '.github/ci/tests/**'
+      - '.github/ci/systemready*'
+      - '.github/workflows/systemready-acs.yml'
       - 'scripts/generate_test_inventory_html.py'
   workflow_dispatch:
 

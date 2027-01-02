@@ -1,0 +1,48 @@
+{
+  "description": "SystemReady DT ACS LAVA job layout per board, read by .github/ci/systemready_acs_job.py. The ACS bundle of a board is the media_urls key acs_<board> (acs_smoke_<board> for the trimmed SCT sequence) of .github/ci/lava-pr-validation.json: a qcomflash tarball named <stem>.qcomflash.tar.gz whose top directory is <stem>, holding the board's boot firmware, the Arm SystemReady DT ACS live image and its rootfs.img. Board QDL layouts and banner stages are those of the open-boot-stack ACS jobs on lava.infra.foundries.io named in reference_job. restore is the lab health-check bundle of the board and its login, copied from the health-check job named in health_check_job: the job flashes and boots it last, also after a fingerprint monitor, the suite run or the poweroff timed out, so the shared board is left on the lab baseline unless the job ends first on another error or on a timed-out login at the ACS prompt.",
+  "plan": "Runner/plans/systemready-acs.yaml",
+  "acs": {
+    "cold_end": "UEFI Interactive Shell",
+    "results_synced": "Please wait acs results are syncing on storage medium",
+    "completed_prompt": "ACS automated test suites run is completed",
+    "username": "root",
+    "shell_prompt": "root@genericarm64:~#",
+    "poweroff_prompt": "reboot: Power down"
+  },
+  "runs": {
+    "full": {"acs_minutes": 720, "tests_minutes": 30},
+    "smoke": {"acs_minutes": 180, "tests_minutes": 30}
+  },
+  "boards": {
+    "rb3gen2-core-kit": {
+      "storage": "ufs",
+      "firehose_program": "prog_firehose_ddr.elf",
+      "luns": 6,
+      "boot_marker": "SBL1, End",
+      "fingerprint_stages": ["BL2", "BL31", "OP-TEE version", "U-Boot"],
+      "reference_job": 471091,
+      "restore": {
+        "url": "https://qli-prod-artifacts.qualcomm.com/qli-prd-foundri-lava-gh-artifacts/health-check/mini/qcs6490-rb3gen2/qcs6490-rb3gen2.qcomflash.tar.gz",
+        "path": "flash_qcs6490-rb3gen2",
+        "login_prompt": "qcs6490-rb3gen2 login:",
+        "shell_prompt": "root@qcs6490\\-rb3gen2:[^\\r\\n#]*# ",
+        "health_check_job": 775748
+      }
+    },
+    "eliza-evk-emmc": {
+      "storage": "emmc",
+      "firehose_program": "xbl_s_devprg_ns.melf",
+      "luns": 2,
+      "boot_marker": "SBL1, End",
+      "fingerprint_stages": ["BL2", "BL31", "OP-TEE version", "U-Boot"],
+      "reference_job": 554879,
+      "restore": {
+        "url": "https://qli-prod-artifacts.qualcomm.com/qli-prd-foundri-lava-gh-artifacts/health-check/mini/eliza-evk-emmc/eliza-evk-emmc.qcomflash.tar.gz",
+        "path": "flash_eliza-evk-emmc",
+        "login_prompt": "eliza-evk-emmc login:",
+        "shell_prompt": "root@eliza\\-evk\\-emmc:[^\\r\\n#]*# ",
+        "health_check_job": 775559
+      }
+    }
+  }
+}
