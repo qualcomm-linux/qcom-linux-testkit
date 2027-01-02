@@ -1,0 +1,25 @@
+metadata:
+  name: Hypervisor_Mode_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Measure open+close latency (microseconds, median/min/max over SAMPLES after warm-up) of the hypervisor mode node (/dev/kvm or /dev/gunyah) with the workload of OPENS shell fd opens per sample. Without MAX_OPEN_US the value is measured with no goal; with it a slower median FAILs. With no node the boot exception level decides: EL2 without /dev/kvm FAILs, EL1 SKIPs quoting the boot and kvm lines. Base build."
+  os:
+    - linux
+  scope:
+    - performance
+  level: kpi
+  area: Virtualization
+  requirements:
+    - PR63162
+    - FR94995
+
+params:
+  SAMPLES: "10"
+  OPENS: "1000"
+  MAX_OPEN_US: null  # optional goal, no default
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Virtualization/Hypervisor_Mode_KPI
+    - ./run.sh ${SAMPLES:+--samples "${SAMPLES}"} ${OPENS:+--opens "${OPENS}"} ${MAX_OPEN_US:+--max-open-us "${MAX_OPEN_US}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Hypervisor_Mode_KPI.res || true

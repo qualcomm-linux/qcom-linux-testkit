@@ -1,0 +1,23 @@
+metadata:
+  name: Hypervisor_Mode_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Detect the booted hypervisor mode from independent sources (boot exception level line, kvm init line, /dev/kvm, /dev/gunyah, Gunyah watchdog marker) and FAIL when they disagree: EL2 without /dev/kvm or its init line, EL1 with /dev/kvm, both nodes. kvm PASSes when /dev/kvm opens; gunyah needs /dev/gunyah or EL1 with a Gunyah marker. EXPECTED_MODE (kvm or gunyah) is an optional override that must match; unset (auto) SKIPs an EL1 boot whose EL2 owner Linux cannot identify. Base build."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Virtualization
+  requirements:
+    - PR63162
+    - FR94995
+
+params:
+  EXPECTED_MODE: null  # kvm, gunyah or auto; unset means auto (mode from the boot exception level)
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Virtualization/Hypervisor_Mode_Validation
+    - ./run.sh ${EXPECTED_MODE:+--expected-mode "${EXPECTED_MODE}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Hypervisor_Mode_Validation.res || true
