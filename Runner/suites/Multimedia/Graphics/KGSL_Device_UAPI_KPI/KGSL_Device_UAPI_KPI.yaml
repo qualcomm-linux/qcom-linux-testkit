@@ -1,0 +1,25 @@
+metadata:
+  name: KGSL_Device_UAPI_KPI
+  format: Lava-Test Test Definition 1.0
+  description: "getproperty latency on /dev/kgsl-3d0: KGSL_PROP_VERSION getproperty ioctl latency (p50/p99 in microseconds), warm-up and several runs. Config 2/overlay build required (kgsl module); SKIPs on the base image."
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Multimedia/Graphics
+  requirements:
+    - PR26260
+params:
+  DEVICE: "/dev/kgsl-3d0"
+  CASE_TIMEOUT: "300"
+  RUNS: "5"
+  CALLS: "2000"
+  MAX_P50_US: "0"
+  MAX_P99_US: "0"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/KGSL_Device_UAPI_KPI
+    - ./run.sh ${DEVICE:+--device "${DEVICE}"} ${CASE_TIMEOUT:+--case-timeout "${CASE_TIMEOUT}"} ${RUNS:+--runs "${RUNS}"} ${CALLS:+--iterations "${CALLS}"} ${MAX_P50_US:+--max-p50-us "${MAX_P50_US}"} ${MAX_P99_US:+--max-p99-us "${MAX_P99_US}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KGSL_Device_UAPI_KPI.res
