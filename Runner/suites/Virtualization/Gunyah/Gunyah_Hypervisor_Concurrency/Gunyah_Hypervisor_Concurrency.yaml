@@ -1,0 +1,27 @@
+metadata:
+  name: Gunyah_Hypervisor_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Linux as a Gunyah guest on the default image: runs the watchdog-path check from concurrent readers. SKIP on KVM hosts (EL2) or without hypervisor-guest evidence."
+  maintainer:
+    - Srikanth kumar
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: Virtualization/Gunyah
+  requirements:
+    - FR94995
+    - FR94996
+    - FR99729
+
+params:
+  THREADS: "auto"
+  ROUNDS: "10"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Virtualization/Gunyah/Gunyah_Hypervisor_Concurrency
+    - ./run.sh --threads "${THREADS}" --rounds "${ROUNDS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Gunyah_Hypervisor_Concurrency.res || true
