@@ -1,0 +1,26 @@
+metadata:
+  name: ETR-STM-Packet-Sequence-Integrity
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of STM packet sequence integrity through an ETR in system memory mode: COUNTS numbered messages (1000 and 100 by default) are written to the STM class device, the ETR buffer is read back, the STM trace ID de-formatted and the STPv2 stream decoded with the bundled decoder; every number must arrive exactly once and in order, a buffer wrap is reported and the capture repeated with a larger buffer"
+  os:
+    - linux
+  scope:
+    - functional
+  build_requirement: debug
+  level: functional
+  area: Kernel/DEBUG
+  requirements:
+    - PR45506
+
+params:
+  COUNTS: "1000 100"
+  SINK: null
+  BUFFER_SIZE: "0x400000"  # first ETR buffer, not target-dependent: sized so 1000 messages never wrap; a wrap is retried with a larger buffer
+  MAX_BUFFER_SIZE: "0x4000000"  # retry bound, not target-dependent: a generic cap on the ETR buffer growth
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/ETR-STM-Packet-Sequence-Integrity
+    - ./run.sh --counts "${COUNTS}" ${SINK:+--sink "${SINK}"} --buffer-size "${BUFFER_SIZE}" --max-buffer-size "${MAX_BUFFER_SIZE}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ETR-STM-Packet-Sequence-Integrity.res || true
