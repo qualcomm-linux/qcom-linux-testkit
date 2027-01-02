@@ -32,7 +32,7 @@ Packaging evidence: meta-qcom-distro `recipes-products/images/qcom-multimedia-im
 | IMAGE_TAR | `--image-tar` | unset | docker save archive providing the source image (loaded when absent, removed at the end) |
 | WORK_DIR | `--work-dir` | unset | directory for the archives and command output, default a new `dil-work.*` directory under the current directory |
 | CMD_TIMEOUT | `--cmd-timeout` | 120 | deadline of every docker command in seconds |
-| CLIENTS | `--clients` | 4 | overlapping clients per phase, 2-8, limited to nproc |
+| CLIENTS | `--clients` | detected: min(nproc, 4), floor 2 | overlapping clients per phase, 2-8; an explicit value is limited to nproc |
 | BG_LOAD | `--bg-load` | 1 | background file writer in the mixed phase |
 
 ## SKIP conditions

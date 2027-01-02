@@ -16,7 +16,7 @@ params:
     IMAGE_TAR: ""  # docker save archive providing the source image (loaded when absent, removed at the end)
     WORK_DIR: ""  # directory for the archives and command output, default a new dil-work.* directory under the suite directory
     CMD_TIMEOUT: "120"  # deadline of every docker command in seconds
-    CLIENTS: "4"  # overlapping clients per phase, 2-8, limited to nproc
+    CLIENTS: ""  # overlapping clients per phase, 2-8; empty detects min(nproc, 4) with a floor of 2
     BG_LOAD: "1"  # background file writer in the mixed phase
 
 run:

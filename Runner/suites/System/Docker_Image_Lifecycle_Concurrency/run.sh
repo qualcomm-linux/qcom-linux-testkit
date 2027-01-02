@@ -112,12 +112,12 @@ parse_args() {
 
 SUITE_DESC="overlapping docker save, rmi, load and run clients on separate images and on one shared archive"
 
-CLIENTS=4
+CLIENTS=""
 BG_LOAD=1
 
 suite_usage() {
     printf '%s\n' \
-        "  --clients N          overlapping docker clients per phase, 2-8 (default: $CLIENTS, at most nproc)" \
+        "  --clients N          overlapping docker clients per phase, 2-8 (default: detected, min(nproc, 4) with a floor of 2; an explicit value is limited to nproc)" \
         "  --bg-load 0|1        run a background file writer during the mixed phases (default: $BG_LOAD)"
 }
 
@@ -257,10 +257,19 @@ check_overlap() {
 suite_main() {
     cpus=$(nproc 2>/dev/null || echo 1)
     case "$cpus" in ''|*[!0-9]*) cpus=1 ;; esac
-    if [ "$CLIENTS" -gt "$cpus" ] && [ "$cpus" -ge 2 ]; then
+    if [ -z "$CLIENTS" ]; then
         CLIENTS=$cpus
+        [ "$CLIENTS" -gt 4 ] && CLIENTS=4
+        [ "$CLIENTS" -lt 2 ] && CLIENTS=2
+        clients_src="detected: min(nproc, 4), floor 2"
+    else
+        if [ "$CLIENTS" -gt "$cpus" ]; then
+            CLIENTS=$cpus
+        fi
+        [ "$CLIENTS" -lt 2 ] && CLIENTS=2
+        clients_src="--clients, limited to nproc, floor 2"
     fi
-    log_info "Overlapping clients per phase: $CLIENTS (nproc=$cpus), background load: $BG_LOAD"
+    log_info "Overlapping clients per phase: $CLIENTS ($clients_src; nproc=$cpus), background load: $BG_LOAD"
 
     t=""
     want=""
