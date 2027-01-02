@@ -1005,6 +1005,50 @@ pkg_installed_package_version() {
     esac
 }
 
+# pkg_file_owner_packages <file-name>
+# Prints the installed packages that own a file named <file-name> in any
+# directory, one per line, so a caller can tell a file the installed
+# packages never shipped from one an installed package lost.
+# Returns 0 when an owner was found, 1 when no installed package owns such a
+# file, 2 when the active provider cannot answer (no dpkg/rpm database).
+pkg_file_owner_packages() {
+    owner_name="$1"
+    owner_provider="$(pkg_active_provider)"
+
+    case "$owner_name" in
+        ''|*/*) return 2 ;;
+    esac
+
+    case "$owner_provider" in
+        apt)
+            command -v dpkg-query >/dev/null 2>&1 || return 2
+            # "pkg[:arch][, pkg[:arch]]: /path"; diversion lines carry no owner.
+            owner_list=$(dpkg-query -S "*/$owner_name" 2>/dev/null | awk '
+                /^diversion by / { next }
+                {
+                    i = index($0, ": /")
+                    if (i == 0) next
+                    n = split(substr($0, 1, i - 1), owners, ", ")
+                    for (k = 1; k <= n; k++) {
+                        sub(/:.*/, "", owners[k])
+                        if (owners[k] != "") print owners[k]
+                    }
+                }' | sort -u)
+            ;;
+        rpm)
+            command -v rpm >/dev/null 2>&1 || return 2
+            owner_list=$(rpm -qa --qf '[%{NAME} %{FILENAMES}\n]' 2>/dev/null |
+                awk -v name="$owner_name" '{ n = split($2, p, "/"); if (p[n] == name) print $1 }' | sort -u)
+            ;;
+        *)
+            return 2
+            ;;
+    esac
+    [ -n "$owner_list" ] || return 1
+    printf '%s\n' "$owner_list"
+    return 0
+}
+
 # Log package presence and include installed version when available.
 pkg_log_package_present() {
     present_pkg="$1"

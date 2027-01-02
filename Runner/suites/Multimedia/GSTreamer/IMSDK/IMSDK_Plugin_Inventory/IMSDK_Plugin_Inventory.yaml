@@ -1,0 +1,27 @@
+metadata:
+  name: imsdk-plugin-inventory
+  format: "Lava-Test Test Definition 1.0"
+  description: "Smoke check of the Qualcomm IM SDK GStreamer plugin set. Every element the image is built to ship must be registered, load without being blacklisted, expose pad templates with capabilities and offer the properties the IMSDK feature tests use. Config 1/base checks gst-plugins-imsdk-oss, Config 2/overlay (image_type=overlay) also checks gst-plugins-imsdk-prop (qtiqmmfsrc, qtimlqnn, qtimlsnpe, qtimlqairt, qtijpegenc, qtismartvencbin). Base and overlay build."
+  os:
+    - linux
+  scope:
+    - functional
+  level: smoke
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - PR80114
+    - PR77257
+
+params:
+  IMSDK_CONFIG: "auto" # auto | config1 | config2
+  IMSDK_PACKAGING: "auto" # auto | yocto | deb
+  IMSDK_ELEMENTS: null # optional element list replacing the built-in sets
+  IMSDK_PROBE_TIMEOUT: "60" # seconds per gst-inspect-1.0 call
+  IMSDK_REQUIRE: "0" # 1 = FAIL instead of SKIP when no IMSDK plugin is installed
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_Plugin_Inventory
+    - ./run.sh --config "${IMSDK_CONFIG:-auto}" --packaging "${IMSDK_PACKAGING:-auto}" --probe-timeout "${IMSDK_PROBE_TIMEOUT:-60}" --require "${IMSDK_REQUIRE:-0}" ${IMSDK_ELEMENTS:+--elements "$IMSDK_ELEMENTS"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_Plugin_Inventory.res || true

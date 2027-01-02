@@ -1,0 +1,32 @@
+metadata:
+  name: camera-qmmf-fps-kpi
+  format: "Lava-Test Test Definition 1.0"
+  description: "KPI test of the qtiqmmfsrc frame rate. Each format and size case runs several timed samples, and the frame rate in fps is measured from the buffer timestamps. The median, minimum and maximum rate and the longest gap in ms are reported, and the median is compared with a share of the requested rate. Config 2/overlay image only (camera-service, gst-plugins-imsdk-prop)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: kpi
+  area: Multimedia/GSTreamer/Camera
+  requirements:
+    - PR77226
+    - FR58213
+    - PR80497
+    - FR45293
+
+params:
+  CAM_QMMF_CAMERA: "0" # camera id
+  CAM_QMMF_CASES: "auto" # auto = the nominal list of run.sh fitted to the sizes and rate the camera offers, or FORMAT:WIDTHxHEIGHT@FPS cases
+  CAM_QMMF_DURATION: "10" # seconds per sample, at least 5
+  CAM_QMMF_SAMPLES: "3" # timed runs per case
+  CAM_QMMF_MIN_PERCENT: "95" # goal for the median as a percentage of the requested rate, 0 = report only
+  CAM_QMMF_SERVER_SOCKET: "/run/cam_server/le_cam_socket" # camera service socket that must be listening
+  CAM_QMMF_SERVER_WAIT: "10" # seconds allowed for that socket to listen
+  CAM_QMMF_REQUIRE: "0" # 1 = FAIL instead of SKIP when qtiqmmfsrc or camera-service is missing
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/Camera/Camera_QMMF_FPS_KPI
+    - ./run.sh --camera "${CAM_QMMF_CAMERA:-0}" --cases "${CAM_QMMF_CASES:-auto}" --duration "${CAM_QMMF_DURATION:-10}" --samples "${CAM_QMMF_SAMPLES:-3}" --min-percent "${CAM_QMMF_MIN_PERCENT:-95}" --server-socket "${CAM_QMMF_SERVER_SOCKET:-/run/cam_server/le_cam_socket}" --server-wait "${CAM_QMMF_SERVER_WAIT:-10}" --require "${CAM_QMMF_REQUIRE:-0}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Camera_QMMF_FPS_KPI.res || true

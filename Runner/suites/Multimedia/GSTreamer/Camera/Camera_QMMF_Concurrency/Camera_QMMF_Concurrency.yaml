@@ -1,0 +1,30 @@
+metadata:
+  name: camera-qmmf-concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Concurrency test of the camera service. Several gst-launch-1.0 clients, each with its own qtiqmmfsrc element and stream, run at the same time on one camera or on several cameras. Every client must overlap the others for at least half of the run and deliver its requested caps and frame rate, and the camera service must still be listening afterwards. Config 2/overlay image only (camera-service, gst-plugins-imsdk-prop)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: concurrency
+  area: Multimedia/GSTreamer/Camera
+  requirements:
+    - PR77223
+    - FR59446
+
+params:
+  CAM_QMMF_CLIENTS: "auto" # auto = the nominal list of run.sh fitted to the sizes and rate the camera offers, or 2 to 4 clients CAMERA:WIDTHxHEIGHT@FPS
+  CAM_QMMF_FORMAT: "NV12" # NV12 or NV12_Q08C (UBWC)
+  CAM_QMMF_DURATION: "10" # seconds the clients run, at least 5
+  CAM_QMMF_FPS_TOLERANCE: "10" # allowed rate deviation in percent
+  CAM_QMMF_MAX_GAP_MS: "1000" # longest allowed gap between frames
+  CAM_QMMF_SERVER_SOCKET: "/run/cam_server/le_cam_socket" # camera service socket that must be listening
+  CAM_QMMF_SERVER_WAIT: "10" # seconds allowed for that socket to listen
+  CAM_QMMF_REQUIRE: "0" # 1 = FAIL instead of SKIP when qtiqmmfsrc or camera-service is missing
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/Camera/Camera_QMMF_Concurrency
+    - ./run.sh --clients "${CAM_QMMF_CLIENTS:-auto}" --format "${CAM_QMMF_FORMAT:-NV12}" --duration "${CAM_QMMF_DURATION:-10}" --fps-tolerance "${CAM_QMMF_FPS_TOLERANCE:-10}" --max-gap-ms "${CAM_QMMF_MAX_GAP_MS:-1000}" --server-socket "${CAM_QMMF_SERVER_SOCKET:-/run/cam_server/le_cam_socket}" --server-wait "${CAM_QMMF_SERVER_WAIT:-10}" --require "${CAM_QMMF_REQUIRE:-0}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Camera_QMMF_Concurrency.res || true

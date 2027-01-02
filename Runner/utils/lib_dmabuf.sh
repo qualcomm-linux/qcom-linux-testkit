@@ -187,3 +187,15 @@ dmabuf_heap_find_python() {
 
     return 1
 }
+
+# dmabuf_total_objects
+# Prints the number of dma-buf objects alive system-wide, from the "Total N
+# objects" line of debugfs dma_buf/bufinfo. Returns 1 when debugfs is not
+# mounted or not readable (root is needed), so no count is available.
+dmabuf_total_objects() {
+    dto_file=/sys/kernel/debug/dma_buf/bufinfo
+    [ -r "$dto_file" ] || return 1
+    dto_count=$(sed -n 's/^Total \([0-9][0-9]*\) objects.*/\1/p' "$dto_file" 2>/dev/null | tail -n 1)
+    [ -n "$dto_count" ] || return 1
+    printf '%s\n' "$dto_count"
+}
