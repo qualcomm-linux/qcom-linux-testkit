@@ -13293,7 +13293,7 @@ kernel_log_is_module_list() (
     [ "$klml_seen" -eq 1 ] && { [ "$klml_state" = module ] || [ "$klml_state" = last_done ]; }
 )
 
-# kernel_log_filter_faults SNAPSHOT MODULE_REGEX [EXCLUDE_REGEX] [OTHER_OUT] [TASK_REGEX] [HEADS_OUT]
+# kernel_log_filter_faults SNAPSHOT MODULE_REGEX [EXCLUDE_REGEX] [OTHER_OUT] [TASK_REGEX] [HEADS_OUT] [OUTCOMES_OUT]
 # Print retained kernel fault blocks attributed to the selected module through
 # their header, stack symbols or Workqueue work function. Ignore unrelated
 # module lists and later logs. A block starts at an oops, BUG, WARNING, panic,
@@ -13316,6 +13316,11 @@ kernel_log_is_module_list() (
 # When HEADS_OUT is given, the first line of every printed block is appended to
 # it, one line per block, so a caller can count blocks: a joined outcome line
 # or a header word inside a block never opens one.
+# When OUTCOMES_OUT is given, every fault header the parser sees is appended to
+# it with its outcome, one line each: "excluded<TAB><header>" when
+# EXCLUDE_REGEX drops it, and "counted<TAB><header>" or "other<TAB><header>"
+# when its block closes, so callers can report every collected fault and how it
+# was judged from the same parse that counts them.
 # Accept optional timestamp/thread prefixes, preserving the original evidence.
 # Use image-provided shell and grep, without reading the kernel or changing state.
 kernel_log_filter_faults() (
@@ -13325,6 +13330,7 @@ kernel_log_filter_faults() (
     kff_other="${4:-}"
     kff_task="${5:-}"
     kff_heads="${6:-}"
+    kff_outcomes="${7:-}"
     [ -r "$kff_snapshot" ] || exit 1
     kff_block=""
     kff_matched=0
@@ -13494,8 +13500,12 @@ kernel_log_filter_faults() (
                 printf '%s\n' "$kff_block"
                 [ -z "$kff_heads" ] || printf '%s\n' "${kff_block%%
 *}" >>"$kff_heads"
-            elif [ -n "$kff_other" ]; then
-                printf '%s\n' "$kff_block" >>"$kff_other"
+                [ -z "$kff_outcomes" ] || printf 'counted\t%s\n' "${kff_block%%
+*}" >>"$kff_outcomes"
+            else
+                [ -z "$kff_other" ] || printf '%s\n' "$kff_block" >>"$kff_other"
+                [ -z "$kff_outcomes" ] || printf 'other\t%s\n' "${kff_block%%
+*}" >>"$kff_outcomes"
             fi
             kff_block=""
             kff_matched=0
@@ -13510,6 +13520,7 @@ kernel_log_filter_faults() (
         if [ "$kff_header" -eq 1 ]; then
             if [ -n "$kff_exclude" ] &&
                printf '%s\n' "$kff_raw" | grep -qiE -- "$kff_exclude"; then
+                [ -z "$kff_outcomes" ] || printf 'excluded\t%s\n' "$kff_raw" >>"$kff_outcomes"
                 continue
             fi
             kff_block="$kff_raw"
@@ -13586,8 +13597,12 @@ $kff_raw"
         printf '%s\n' "$kff_block"
         [ -z "$kff_heads" ] || printf '%s\n' "${kff_block%%
 *}" >>"$kff_heads"
-    elif [ -n "$kff_block" ] && [ -n "$kff_other" ]; then
-        printf '%s\n' "$kff_block" >>"$kff_other"
+        [ -z "$kff_outcomes" ] || printf 'counted\t%s\n' "${kff_block%%
+*}" >>"$kff_outcomes"
+    elif [ -n "$kff_block" ]; then
+        [ -z "$kff_other" ] || printf '%s\n' "$kff_block" >>"$kff_other"
+        [ -z "$kff_outcomes" ] || printf 'other\t%s\n' "${kff_block%%
+*}" >>"$kff_outcomes"
     fi
     exit 0
 )
