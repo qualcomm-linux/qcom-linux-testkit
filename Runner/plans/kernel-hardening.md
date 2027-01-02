@@ -10,6 +10,7 @@
 | `Kernel_CFI_Validation` | kCFI built in and enforcing for the kernel and modules |
 | `Kernel_PAuth_Validation` | Kernel return address signing (`CONFIG_ARM64_PTR_AUTH_KERNEL`) |
 | `BTI_Validation` | `CONFIG_ARM64_BTI_KERNEL` and BTI-guarded user mappings |
+| `Module_Signature_Enforcement_Validation` | module signature enforcement, unsigned-module taint and rejection of unsigned or damaged module copies (may taint the kernel when enforcement is off) |
 | `LSE_Atomics_Validation` | LSE atomics on every CPU and a verified atomic workload |
 
 The plan does not pass `--exercise 1`, so no LKDTM oops is provoked and the
@@ -26,4 +27,10 @@ the configuration option and the fragment that sets it:
 authentication, BTI, SW_TTBR0_PAN). kCFI and kernel BTI also depend on the
 compiler: kCFI needs `-fsanitize=kcfi` (such as Clang), and kernel BTI is
 excluded for GCC and Clang 21 or later. When Kconfig hides them for that
-reason, those checks SKIP and name the compiler.
+reason, those checks SKIP and name the compiler. Module signature enforcement
+has no upstream hardening fragment: its FAIL names `CONFIG_MODULE_SIG`, which
+the image kernel configuration has to set, and `CONFIG_MODULE_SIG_FORCE=y` in
+that configuration or `module.sig_enforce=1` on the kernel command line. On a
+kernel that verifies signatures without enforcing them, the plan's default
+`--allow-taint 1` loads one unsigned module and leaves the E taint set until
+reboot.
