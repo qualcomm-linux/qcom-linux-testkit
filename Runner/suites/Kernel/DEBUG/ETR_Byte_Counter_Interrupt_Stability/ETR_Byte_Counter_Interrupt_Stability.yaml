@@ -1,0 +1,28 @@
+metadata:
+  name: ETR_Byte_Counter_Interrupt_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build stability of the CTCU byte counter of a TMC-ETR: bounded repetition of trace sessions with the byte-cntr reader streaming; every iteration must stream data, raise CTCU interrupts matching the bytes read and leave the CTCU interrupt line present, with file descriptor, MemAvailable and slab figures reported and no CoreSight kernel fault. Needs the posted byte-cntr series (FROMLIST). Debug build only."
+  os:
+    - linux
+  scope:
+    - functional
+  level: stability
+  area: Kernel/DEBUG
+  requirements:
+    - PR45507
+
+params:
+  ITERATIONS: "5"  # trace sessions
+  DURATION: "5"  # traced seconds per iteration
+  BUFFER_SIZE: "0x1000000"  # ETR buffer size in bytes, a chosen test value (>= 1 MiB byte-cntr minimum), not target-dependent
+  MAX_SLAB_KB: "0"  # optional SUnreclaim growth goal in kB, 0 only reports
+  TOLERANCE_PCT: "30"  # accepted interrupt-count deviation, percent
+  ABS_TOLERANCE: "2"  # accepted interrupt-count deviation
+  ETR: null  # ETR device name
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/ETR_Byte_Counter_Interrupt_Stability
+    - ./run.sh ${ITERATIONS:+--iterations "${ITERATIONS}"} ${DURATION:+--duration "${DURATION}"} ${BUFFER_SIZE:+--buffer-size "${BUFFER_SIZE}"} ${MAX_SLAB_KB:+--max-slab-growth-kb "${MAX_SLAB_KB}"} ${TOLERANCE_PCT:+--tolerance-pct "${TOLERANCE_PCT}"} ${ABS_TOLERANCE:+--abs-tolerance "${ABS_TOLERANCE}"} ${ETR:+--etr "${ETR}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ETR_Byte_Counter_Interrupt_Stability.res || true

@@ -1,0 +1,27 @@
+metadata:
+  name: ETR_Byte_Counter_Stream_Integrity
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of the byte-cntr read of a TMC-ETR across buffer switches: a 1 MiB ETR buffer is switched while the CPU trace streams through /dev/tmc_etrN; the streamed bytes plus the last buffer must be whole 16-byte formatter frames, decode to the source trace ID with an alignment synchronization packet, raise no data overwrite warning and cover the bytes the CTCU interrupts counted. Needs the posted byte-cntr series (FROMLIST). Debug build only."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/DEBUG
+  requirements:
+    - PR45507
+
+params:
+  BUFFER_SIZE: "0x100000"  # ETR buffer size in bytes, at least 1 MiB; the smallest byte-cntr buffer, chosen to force many buffer switches, not target-dependent
+  DURATION: "10"  # traced seconds
+  WINDOW: "524288"  # bytes decoded at each end of the stream
+  TOLERANCE_PCT: "30"  # accepted deviation of the interrupt count, percent
+  ABS_TOLERANCE: "2"  # accepted deviation in interrupts
+  ETR: null  # ETR device name
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/ETR_Byte_Counter_Stream_Integrity
+    - ./run.sh ${BUFFER_SIZE:+--buffer-size "${BUFFER_SIZE}"} ${DURATION:+--duration "${DURATION}"} ${WINDOW:+--window "${WINDOW}"} ${TOLERANCE_PCT:+--tolerance-pct "${TOLERANCE_PCT}"} ${ABS_TOLERANCE:+--abs-tolerance "${ABS_TOLERANCE}"} ${ETR:+--etr "${ETR}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ETR_Byte_Counter_Stream_Integrity.res || true
