@@ -1,0 +1,34 @@
+metadata:
+  name: Kubernetes_Control_Plane_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Several kubectl clients at once against one control plane: concurrent pod creation overlapping API readers, all pods Running with their own logs and distinct IPs, concurrent deletion, API server not restarted. Container orchestration image required (qcom-container-orchestration-image)."
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: System
+  requirements:
+    - PR78566
+
+params:
+  K8S_POD_CIDR: "10.244.0.0/16"
+  K8S_CRI_SOCKET: null
+  KUBE_IMAGE_REPOSITORY: null
+  K8S_IMAGE_TAR: null
+  K8S_TEST_IMAGE: "busybox:latest"
+  K8S_TEST_IMAGE_TAR: null
+  K8S_WAIT_TIMEOUT: "300"
+  K8S_INIT_TIMEOUT: "900"
+  K8S_IGNORE_PREFLIGHT: null
+  K8S_KUBERNETES_VERSION: null  # default: the upstream release of kubeadm version, distro suffix stripped
+  K8S_PULL_TIMEOUT: "900"
+  CC_PODS: null
+  CC_READERS: "4"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Kubernetes_Control_Plane_Concurrency
+    - ./run.sh ${K8S_POD_CIDR:+--pod-cidr "${K8S_POD_CIDR}"} ${K8S_CRI_SOCKET:+--cri-socket "${K8S_CRI_SOCKET}"} ${KUBE_IMAGE_REPOSITORY:+--image-repository "${KUBE_IMAGE_REPOSITORY}"} ${K8S_IMAGE_TAR:+--image-tar "${K8S_IMAGE_TAR}"} ${K8S_TEST_IMAGE:+--test-image "${K8S_TEST_IMAGE}"} ${K8S_TEST_IMAGE_TAR:+--test-image-tar "${K8S_TEST_IMAGE_TAR}"} ${K8S_WAIT_TIMEOUT:+--wait-timeout "${K8S_WAIT_TIMEOUT}"} ${K8S_INIT_TIMEOUT:+--init-timeout "${K8S_INIT_TIMEOUT}"} ${K8S_IGNORE_PREFLIGHT:+--ignore-preflight "${K8S_IGNORE_PREFLIGHT}"} ${K8S_KUBERNETES_VERSION:+--kubernetes-version "${K8S_KUBERNETES_VERSION}"} ${K8S_PULL_TIMEOUT:+--pull-timeout "${K8S_PULL_TIMEOUT}"} ${CC_PODS:+--pods "${CC_PODS}"} ${CC_READERS:+--readers "${CC_READERS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Kubernetes_Control_Plane_Concurrency.res || true
