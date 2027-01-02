@@ -6046,22 +6046,42 @@ cpufreq_policy_cpu() (
 )
 
 # cpufreq_dt_expected_cpu
-# Print the first devicetree CPU node declaring DVFS and the property found:
-# an OPP table, a Qualcomm frequency domain, a performance domain or a "perf"
-# power domain (e.g. SCMI performance domains). Such a CPU should have a
-# CPUFreq policy. CPU nodes are matched by device_type, whatever their node
-# name (cpu@0, cpu0@0...). Like the kernel's of_get_next_cpu_node(), only CPU
-# nodes with a "fail" or "fail-*" status are excluded; "disabled" CPUs may be
-# brought up later and still count. The devicetree root is CPUFREQ_DT_ROOT when
-# set, else the runtime one. Read-only. Return 0 when found, 1 otherwise,
-# including on non-devicetree systems.
+# Usage: cpufreq_dt_expected_cpu [<cpu-sysfs-dir>]
+# Print "<cpu-node> <property>" for a devicetree CPU node that declares DVFS: an
+# OPP table, a Qualcomm frequency domain, a performance domain, a "perf" power
+# domain (e.g. SCMI performance domains) or a clocks phandle that leads to an
+# SCMI clock provider. Such a CPU should have a CPUFreq policy. CPU nodes are
+# matched by device_type, whatever their node name (cpu@0, cpu0@0...). Like the
+# kernel's of_get_next_cpu_node(), only CPU nodes with a "fail" or "fail-*"
+# status are excluded; "disabled" CPUs may be brought up later and still count.
+# Without an argument every CPU node under the devicetree root (CPUFREQ_DT_ROOT
+# when set, else the runtime one) is scanned and the first match is printed.
+# With a CPU sysfs directory such as /sys/devices/system/cpu/cpu3 only the node
+# behind its of_node link is judged.
+# A domain whose provider node is found and is disabled, itself or through an
+# ancestor, means the platform switched cpufreq off for that CPU. A provider
+# that cannot be found is no proof of that, so the declaration stands.
+# Read-only. Returns: 0 declared, the provider is available or unresolved;
+# 1 nothing declared, or no devicetree; 2 per-CPU mode only: the CPU has no
+# devicetree node, so it cannot be judged; 3 declared only through a disabled
+# provider (the line is printed as for 0, so the caller can log it).
 cpufreq_dt_expected_cpu() {
+    if [ -n "${1:-}" ]; then
+        cdec_node=""
+        [ -e "$1/of_node" ] && cdec_node=$(readlink -f "$1/of_node" 2>/dev/null)
+        [ -n "$cdec_node" ] && [ -d "$cdec_node" ] || return 2
+        cdec_prop=$(cpufreq_dt_node_domain "$cdec_node")
+        cdec_rc=$?
+        [ "$cdec_rc" -eq 1 ] || printf '%s %s\n' "${cdec_node##*/}" "$cdec_prop"
+        return "$cdec_rc"
+    fi
     if [ -n "${CPUFREQ_DT_ROOT:-}" ]; then
         cdec_root="$CPUFREQ_DT_ROOT"
     else
         cdec_root=$(dt_runtime_root) || return 1
     fi
     [ -d "$cdec_root/cpus" ] || return 1
+    cdec_disabled=""
     for cdec_type_file in "$cdec_root"/cpus/*/device_type; do
         [ -r "$cdec_type_file" ] || continue
         cdec_node=${cdec_type_file%/*}
@@ -6071,19 +6091,126 @@ cpufreq_dt_expected_cpu() {
                 continue
                 ;;
         esac
-        for cdec_prop in operating-points-v2 operating-points qcom,freq-domain performance-domains; do
-            if dt_node_has_property "$cdec_node" "$cdec_prop"; then
+        cdec_prop=$(cpufreq_dt_node_domain "$cdec_node")
+        case $? in
+            0)
                 printf '%s %s\n' "${cdec_node##*/}" "$cdec_prop"
                 return 0
-            fi
+                ;;
+            3)
+                [ -n "$cdec_disabled" ] || cdec_disabled="${cdec_node##*/} $cdec_prop"
+                ;;
+        esac
+    done
+    if [ -n "$cdec_disabled" ]; then
+        printf '%s\n' "$cdec_disabled"
+        return 3
+    fi
+    return 1
+}
+
+# cpufreq_dt_node_domain <cpu-node-dir>
+# Judge one devicetree CPU node for cpufreq_dt_expected_cpu and print the
+# property that declares DVFS, in this order: operating-points-v2 or
+# operating-points (an OPP table, no provider to check), qcom,freq-domain or
+# performance-domains (the first phandle is the provider), "power-domain-names
+# perf" (the provider is the power-domains entry named perf), and clocks. The
+# SCMI cpufreq driver takes its performance domain from the first clocks
+# phandle, so clocks counts only when that phandle leads to a node below an
+# arm,scmi provider; a plain CPU clock is no sign of DVFS. Read-only.
+# Returns: 0 declared, provider enabled or not found; 1 nothing declared;
+# 3 declared, but the provider node is disabled.
+cpufreq_dt_node_domain() {
+    cdnd_node=$1
+    cdnd_root=${cdnd_node%/cpus/*}
+    for cdnd_prop in operating-points-v2 operating-points; do
+        if dt_node_has_property "$cdnd_node" "$cdnd_prop"; then
+            printf '%s\n' "$cdnd_prop"
+            return 0
+        fi
+    done
+    for cdnd_prop in qcom,freq-domain performance-domains; do
+        if dt_node_has_property "$cdnd_node" "$cdnd_prop"; then
+            printf '%s\n' "$cdnd_prop"
+            cdnd_hex=$(dt_property_hex "$cdnd_node" "$cdnd_prop" 2>/dev/null) || cdnd_hex=""
+            cpufreq_dt_provider_state "$(cpufreq_dt_hex_cell "$cdnd_hex" 0)" "$cdnd_root"
+            return $?
+        fi
+    done
+    cdnd_names=$(dt_property_text "$cdnd_node" power-domain-names 2>/dev/null) || cdnd_names=""
+    cdnd_idx=$(printf '%s\n' "$cdnd_names" | awk '{ for (i = 1; i <= NF; i++) if ($i == "perf") { print i - 1; exit } }')
+    if [ -n "$cdnd_idx" ]; then
+        printf '%s\n' "power-domain-names perf"
+        # power-domains is a list of <phandle cell...> entries, and the number of
+        # cells of an entry comes from its provider's #power-domain-cells, so the
+        # entries before the perf one have to be stepped over to reach it.
+        cdnd_hex=$(dt_property_hex "$cdnd_node" power-domains 2>/dev/null) || cdnd_hex=""
+        cdnd_pos=0
+        cdnd_entry=0
+        cdnd_ph=$(cpufreq_dt_hex_cell "$cdnd_hex" 0)
+        while [ "$cdnd_entry" -lt "$cdnd_idx" ]; do
+            [ "${#cdnd_ph}" -eq 8 ] || break
+            cdnd_prov=$(dt_phandle_node "$cdnd_ph" "$cdnd_root/firmware" "$cdnd_root") || { cdnd_ph=""; break; }
+            cdnd_cells=$(dt_property_number "$cdnd_prov" '#power-domain-cells') || { cdnd_ph=""; break; }
+            cdnd_pos=$((cdnd_pos + 1 + cdnd_cells))
+            cdnd_entry=$((cdnd_entry + 1))
+            cdnd_ph=$(cpufreq_dt_hex_cell "$cdnd_hex" "$cdnd_pos")
         done
-        cdec_pd_names=$(dt_property_text "$cdec_node" power-domain-names 2>/dev/null) || continue
-        case " $cdec_pd_names " in
-            *" perf "*)
-                printf '%s %s\n' "${cdec_node##*/}" "power-domain-names perf"
+        cpufreq_dt_provider_state "$cdnd_ph" "$cdnd_root"
+        return $?
+    fi
+    if dt_node_has_property "$cdnd_node" clocks; then
+        cdnd_hex=$(dt_property_hex "$cdnd_node" clocks 2>/dev/null) || cdnd_hex=""
+        cdnd_ph=$(cpufreq_dt_hex_cell "$cdnd_hex" 0)
+        if [ "${#cdnd_ph}" -eq 8 ] &&
+           cdnd_prov=$(dt_phandle_node "$cdnd_ph" "$cdnd_root/firmware" "$cdnd_root") &&
+           cpufreq_dt_under_scmi "$cdnd_prov"; then
+            printf '%s\n' clocks
+            cpufreq_dt_provider_state "$cdnd_ph" "$cdnd_root"
+            return $?
+        fi
+    fi
+    return 1
+}
+
+# cpufreq_dt_hex_cell <hex-string> <index>
+# Print cell <index>, counted from 0, of a dt_property_hex string as eight hex
+# digits. Prints less than eight digits, or nothing, when the string is too short.
+cpufreq_dt_hex_cell() {
+    printf '%s\n' "$1" | awk -v idx="$2" '{ print substr($0, idx * 8 + 1, 8) }'
+}
+
+# cpufreq_dt_provider_state <phandle-hex> <dt-root>
+# Look up the provider node of a devicetree phandle and tell whether it is
+# disabled. The firmware node is searched first, because SCMI providers sit
+# below it, deeper than the first pass of dt_phandle_node reaches, and the full
+# walk of a real tree takes several seconds. Returns 3 when the node is found and it, or an ancestor, is not
+# available, 0 otherwise: enabled, or a phandle that cannot be resolved, which
+# proves nothing about the provider. Read-only.
+cpufreq_dt_provider_state() {
+    [ "${#1}" -eq 8 ] || return 0
+    cdps_node=$(dt_phandle_node "$1" "$2/firmware" "$2") || return 0
+    dt_node_enabled "$cdps_node"
+    case $? in
+        1)
+            return 3
+            ;;
+    esac
+    return 0
+}
+
+# cpufreq_dt_under_scmi <node-dir>
+# Return 0 when the node or one of its ancestors has an arm,scmi compatible
+# (arm,scmi, arm,scmi-smc ...), 1 otherwise. Read-only.
+cpufreq_dt_under_scmi() {
+    cdus_dir=$1
+    while [ -n "$cdus_dir" ] && [ "$cdus_dir" != / ]; do
+        case " $(dt_property_text "$cdus_dir" compatible 2>/dev/null) " in
+            *" arm,scmi"*)
                 return 0
                 ;;
         esac
+        cdus_dir=${cdus_dir%/*}
     done
     return 1
 }
@@ -7475,3 +7602,81 @@ cpufreq_stats_transition_check() {
         }
     '
 }
+
+# cpufreq_read_current_freq <cpu-index> <cpufreq-dir>
+# Read-only check of the scaling_cur_freq that one online CPU reports through its
+# cpufreq link. Prints one report line: "cpu<N> <policy> <khz>" for a valid value,
+# or "cpu<N> <policy> MISSING_ATTRIBUTE|READ_ERROR|INVALID_VALUE(<value>)|
+# INVALID_LIMITS(min=<v> max=<v>)|OUT_OF_RANGE(<value> not in <min>..<max>)".
+# The value must be one positive integer exactly as read; only the trailing
+# newline is dropped. The policy name comes from the link target and is "unknown"
+# when it cannot be resolved. scaling_cur_freq, cpuinfo_min_freq and
+# cpuinfo_max_freq belong to the core cpufreq attribute group, so a cpufreq
+# directory without a usable one of them is a broken policy, not an optional
+# feature. Writes nothing and runs in a subshell, so it changes no shell state.
+# Returns: 0 the value is valid, 1 the CPU is invalid (including a missing file).
+cpufreq_read_current_freq() (
+    crc_cpu="$1"
+    crc_dir="$2"
+    crc_file="$crc_dir/scaling_cur_freq"
+    # Frequencies are in kHz. Twelve digits is far above any real value and keeps
+    # the numeric comparisons below inside the shell's integer range.
+    crc_max_digits=12
+
+    crc_link=$(readlink "$crc_dir" 2>/dev/null) || crc_link=""
+    crc_policy="${crc_link##*/}"
+    [ -n "$crc_policy" ] || crc_policy="unknown"
+    crc_prefix="cpu$crc_cpu $crc_policy"
+
+    if [ ! -e "$crc_file" ]; then
+        printf '%s MISSING_ATTRIBUTE\n' "$crc_prefix"
+        exit 1
+    fi
+
+    if ! crc_cur=$(cat "$crc_file" 2>/dev/null); then
+        printf '%s READ_ERROR\n' "$crc_prefix"
+        exit 1
+    fi
+
+    if ! is_unsigned_number "$crc_cur" ||
+       [ "${#crc_cur}" -gt "$crc_max_digits" ] ||
+       [ "$crc_cur" -le 0 ]; then
+        crc_shown=$(printf '%s' "$crc_cur" | tr -c '[:print:]' '?')
+        printf '%s INVALID_VALUE(%s)\n' "$crc_prefix" "$crc_shown"
+        exit 1
+    fi
+
+    # The limits are mandatory: skipping the range check without them would let an
+    # out-of-range value pass. The report shows what was read.
+    crc_min_shown="READ_ERROR"
+    crc_max_shown="READ_ERROR"
+    crc_limits_ok=1
+    if crc_min=$(cat "$crc_dir/cpuinfo_min_freq" 2>/dev/null); then
+        crc_min_shown=$(printf '%s' "$crc_min" | tr -c '[:print:]' '?')
+    else
+        crc_limits_ok=0
+    fi
+    if crc_max=$(cat "$crc_dir/cpuinfo_max_freq" 2>/dev/null); then
+        crc_max_shown=$(printf '%s' "$crc_max" | tr -c '[:print:]' '?')
+    else
+        crc_limits_ok=0
+    fi
+    if [ "$crc_limits_ok" -eq 1 ] &&
+       { ! is_unsigned_number "$crc_min" || ! is_unsigned_number "$crc_max" ||
+         [ "${#crc_min}" -gt "$crc_max_digits" ] || [ "${#crc_max}" -gt "$crc_max_digits" ] ||
+         [ "$crc_min" -le 0 ] || [ "$crc_max" -le 0 ] || [ "$crc_min" -gt "$crc_max" ]; }; then
+        crc_limits_ok=0
+    fi
+    if [ "$crc_limits_ok" -eq 0 ]; then
+        printf '%s INVALID_LIMITS(min=%s max=%s)\n' "$crc_prefix" "$crc_min_shown" "$crc_max_shown"
+        exit 1
+    fi
+
+    if [ "$crc_cur" -lt "$crc_min" ] || [ "$crc_cur" -gt "$crc_max" ]; then
+        printf '%s OUT_OF_RANGE(%s not in %s..%s)\n' "$crc_prefix" "$crc_cur" "$crc_min" "$crc_max"
+        exit 1
+    fi
+
+    printf '%s %s\n' "$crc_prefix" "$crc_cur"
+    exit 0
+)

@@ -1,0 +1,19 @@
+metadata:
+  name: soc-infra-cpu-current-freq-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Smoke test: every online CPU reports a readable current frequency (kHz) within its hardware limits, once by default or repeatedly with SAMPLES"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  SAMPLES: "1"
+  SAMPLE_INTERVAL: "1"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/SoC_Infra_CPU_Current_Freq_Validation
+    - ./run.sh --samples "${SAMPLES}" --interval "${SAMPLE_INTERVAL}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh SoC_Infra_CPU_Current_Freq_Validation.res --strict --expected-testcase-id SoC_Infra_CPU_Current_Freq_Validation
