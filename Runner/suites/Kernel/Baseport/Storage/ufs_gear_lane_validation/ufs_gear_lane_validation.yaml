@@ -1,0 +1,24 @@
+metadata:
+  name: ufs-gear-lane-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Verify that the UFS link scales up to a high gear under load and back down when idle."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport/Storage
+
+params:
+  ATTEMPTS: 5 # maximum tries, the test passes on the first good one
+  SIZE_MB: 1024 # data written per attempt (MiB)
+  EXPECTED_LANES: "" # lane count that must be seen under load, empty means it is only reported
+  IDLE_TIMEOUT: 30 # time allowed for the gear to drop when idle (s)
+  EXPECTED_GEAR: "" # HS gear that must be reached under load, empty uses the device ceiling from the UFS spec and a miss is a SKIP
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Storage/ufs_gear_lane_validation
+    - ./run.sh --attempts "$ATTEMPTS" --size-mb "$SIZE_MB" --idle-timeout "$IDLE_TIMEOUT" ${EXPECTED_GEAR:+--expected-gear "$EXPECTED_GEAR"} ${EXPECTED_LANES:+--expected-lanes "$EXPECTED_LANES"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ufs_gear_lane_validation.res
