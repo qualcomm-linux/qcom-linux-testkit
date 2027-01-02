@@ -216,10 +216,10 @@ for device in $devices; do
     if [ "$client_status" -ne 0 ]; then
         log_info "MemFree/MemAvailable: $(grep -E '^Mem(Free|Available):' /proc/meminfo 2>/dev/null | tr -s ' \n' ' ')"
         log_info "buddyinfo: $(tr -s ' \n' ' ' </proc/buddyinfo 2>/dev/null)"
-        test_result_record FAIL "$device: allocation client exited status=$client_status, see the TEE-client-$name lines above"
+        test_result_record FAIL "$device: allocation client exited status=$client_status, last line: $(tail -n 1 "$OUT_DIR/client-$name.log" | cut -c1-200)"
         continue
     fi
-    if ! awk -v pages="$PAGES" -v churn="$CHURN" '
+    if ! result_problem=$(awk -v pages="$PAGES" -v churn="$CHURN" '
         BEGIN {
             expected["tee-shm-alloc-open"]=1
             if (churn > 0) expected["tee-shm-alloc-churn"]=1
@@ -227,14 +227,16 @@ for device in $devices; do
             for (i=1; i<=count; i++) if (sizes[i] != "") expected["tee-shm-alloc-" sizes[i] "p"]=1
         }
         /^tee-shm-alloc-/ {
-            if (NF != 2 || !($1 in expected) || $2 != "pass" || seen[$1]++) bad=1
+            if (NF != 2 || !($1 in expected) || $2 != "pass" || seen[$1]++) {
+                if (problem == "") problem = "line \"" $0 "\""
+            }
         }
         END {
-            for (name in expected) if (seen[name] != 1) bad=1
-            exit bad
+            for (name in expected) if (seen[name] != 1 && problem == "") problem = "no result for " name
+            if (problem != "") { print problem; exit 1 }
         }
-    ' "$OUT_DIR/client-$name.log"; then
-        test_result_record FAIL "$device: client results are failed, missing, duplicated or unexpected, see the TEE-client-$name lines above"
+    ' "$OUT_DIR/client-$name.log"); then
+        test_result_record FAIL "$device: client results are failed, missing, duplicated or unexpected: ${result_problem:-unparsed client log}"
         continue
     fi
     test_result_record PASS "$device: sizes ($PAGES pages) allocated, mapped, zero-checked, pattern-checked and released $ROUNDS times each, closed-while-mapped buffer kept alive, churn=$CHURN"
@@ -246,13 +248,17 @@ log_info "Resources after: $(cat "$OUT_DIR/resources-after.log" 2>/dev/null)"
 if ! kernel_log_since "$log_mark" "$OUT_DIR/kernel-window.log"; then
     test_result_finish FAIL "Kernel log became unavailable after the allocations, the release path is unverified"
 fi
-grep -Ei "$tee_error_pattern" "$OUT_DIR/kernel-window.log" >"$OUT_DIR/tee-errors.log" || true
-kernel_log_filter_faults "$OUT_DIR/kernel-window.log" "$tee_fault_modules" >>"$OUT_DIR/tee-errors.log" || true
-log_file_with_label TEE-kernel "$OUT_DIR/tee-errors.log"
-if [ -s "$OUT_DIR/tee-errors.log" ]; then
-    test_result_record FAIL "TEE shared-memory allocation or release logged kernel errors (window $KERNEL_LOG_SINCE_STATUS), see the TEE-kernel lines above"
-else
-    log_info "Kernel log window ($KERNEL_LOG_SINCE_STATUS) has no qcom_tzmem, SHM bridge, qcomtee or TEE fault lines"
-fi
+kernel_log_window_scan TEE-KERNEL "$OUT_DIR/kernel-window.log" "$tee_error_pattern" "$tee_fault_modules"
+case $? in
+    0)
+        test_result_record FAIL "TEE shared-memory allocation or release logged $KERNEL_LOG_WINDOW_COUNT kernel error line(s) (window $KERNEL_LOG_SINCE_STATUS), first: $KERNEL_LOG_WINDOW_FIRST"
+        ;;
+    1)
+        log_info "Kernel log window ($KERNEL_LOG_SINCE_STATUS) has no qcom_tzmem, SHM bridge, qcomtee or TEE fault lines"
+        ;;
+    *)
+        test_result_record FAIL "Kernel log window $OUT_DIR/kernel-window.log could not be scanned, the release path is unverified"
+        ;;
+esac
 
 test_result_finish

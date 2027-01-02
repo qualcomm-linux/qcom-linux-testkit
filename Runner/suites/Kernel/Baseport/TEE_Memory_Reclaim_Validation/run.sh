@@ -315,46 +315,53 @@ done
 # shellcheck disable=SC2034 # Shared finish invokes the owned-child cleanup.
 TEST_RESULT_CLEANUP=bounded_timeout_cancel
 trap 'test_result_finish FAIL "TEE memory reclaim validation interrupted"' HUP INT TERM
+log_info "Running: $* (timeout ${TIMEOUT}s)"
 run_with_bounded_timeout "$TIMEOUT" "$@" >"$OUT_DIR/helper.log" 2>&1
 helper_status=$?
 log_file_with_label TEE-helper "$OUT_DIR/helper.log"
+log_info "Helper exit status=$helper_status"
 system_resource_snapshot >"$OUT_DIR/resources-after.log" 2>/dev/null || true
 log_info "Resources before: $(cat "$OUT_DIR/resources-before.log" 2>/dev/null)"
 log_info "Resources after: $(cat "$OUT_DIR/resources-after.log" 2>/dev/null)"
 if ! kernel_log_since "$log_mark" "$OUT_DIR/kernel-window.log"; then
     test_result_finish FAIL "Kernel log became unavailable after memory registration, the release path is unverified"
 fi
-grep -Ei "$tee_error_pattern" "$OUT_DIR/kernel-window.log" >"$OUT_DIR/tee-errors.log" || true
-kernel_log_filter_faults "$OUT_DIR/kernel-window.log" "$tee_fault_modules" >>"$OUT_DIR/tee-errors.log" || true
-log_file_with_label TEE-kernel "$OUT_DIR/tee-errors.log"
-if [ -s "$OUT_DIR/tee-errors.log" ]; then
-    test_result_finish FAIL "TEE memory registration or release logged kernel errors, inspect $OUT_DIR/tee-errors.log"
-fi
+kernel_log_window_scan TEE-KERNEL "$OUT_DIR/kernel-window.log" "$tee_error_pattern" "$tee_fault_modules"
+case $? in
+    0)
+        test_result_finish FAIL "TEE memory registration or release logged $KERNEL_LOG_WINDOW_COUNT kernel error line(s), first: $KERNEL_LOG_WINDOW_FIRST"
+        ;;
+    2)
+        test_result_finish FAIL "Kernel log window $OUT_DIR/kernel-window.log could not be scanned, the release path is unverified"
+        ;;
+esac
 if [ "$helper_status" -eq 77 ]; then
     if grep -q '^tee-shm-reclaim-.* ' "$OUT_DIR/helper.log" ||
        ! grep -Fq 'no TEE_GEN_CAP_REG_MEM' "$OUT_DIR/helper.log"; then
-        test_result_finish FAIL "Helper returned SKIP after partial execution or without a dynamic-memory capability reason"
+        test_result_finish FAIL "Helper returned SKIP (status 77) after partial execution or without a dynamic-memory capability reason, last line: $(tail -n 1 "$OUT_DIR/helper.log" | cut -c1-200)"
     fi
     test_result_finish SKIP "The tested $TEE_DEVICE lacks TEE_GEN_CAP_REG_MEM, use a dynamic-shared-memory-enabled image"
 fi
 if [ "$helper_status" -ne 0 ]; then
-    test_result_finish FAIL "Memory registration helper exited status=$helper_status, inspect $OUT_DIR/helper.log"
+    test_result_finish FAIL "Memory registration helper exited status=$helper_status, last line: $(tail -n 1 "$OUT_DIR/helper.log" | cut -c1-200)"
 fi
-if ! awk -v pages="$PAGES" '
+if ! result_problem=$(awk -v pages="$PAGES" '
     BEGIN {
         expected["tee-shm-reclaim-open"]=1
         count=split(pages, sizes, /[[:space:]]+/)
         for (i=1; i<=count; i++) if (sizes[i] != "") expected["tee-shm-reclaim-" sizes[i] "p"]=1
     }
     /^tee-shm-reclaim-/ {
-        if (NF != 2 || !($1 in expected) || $2 != "pass" || seen[$1]++) bad=1
+        if (NF != 2 || !($1 in expected) || $2 != "pass" || seen[$1]++) {
+            if (problem == "") problem = "line \"" $0 "\""
+        }
     }
     END {
-        for (name in expected) if (seen[name] != 1) bad=1
-        exit bad
+        for (name in expected) if (seen[name] != 1 && problem == "") problem = "no result for " name
+        if (problem != "") { print problem; exit 1 }
     }
-' "$OUT_DIR/helper.log"; then
-    test_result_finish FAIL "Helper results are failed, missing, duplicated or unexpected, inspect $OUT_DIR/helper.log"
+' "$OUT_DIR/helper.log"); then
+    test_result_finish FAIL "Helper results are failed, missing, duplicated or unexpected: ${result_problem:-unparsed helper log}"
 fi
 test_result_record PASS "Every buffer size ($PAGES pages) was registered and released $ROUNDS times on $TEE_DEVICE with engine=$engine and no TEE kernel errors"
 
