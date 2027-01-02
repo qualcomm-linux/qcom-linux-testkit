@@ -1,7 +1,7 @@
 metadata:
   name: RT_Latency_Load_Stability
   format: "Lava-Test Test Definition 1.0"
-  description: "PREEMPT_RT kernel only (meta-qcom linux-qcom-rt or linux-qcom-next-rt build), SKIPs on other kernels: soak SCHED_FIFO latency measurement under a mixed CPU, memory, storage and network load for DURATION seconds in back-to-back intervals, with per-interval maximum latency, starvation, load, kernel fault and resource health checks and the first bad interval reported"
+  description: "PREEMPT_RT kernel only (meta-qcom linux-qcom-rt or linux-qcom-next-rt build), SKIPs on other kernels: soak SCHED_FIFO latency measurement under a mixed CPU, memory, storage and network load for DURATION seconds in back-to-back intervals, with per-interval maximum latency, starvation, load, kernel fault and resource health checks, a kernel-held memory check after the load stops against the value before it, and the first bad interval reported"
   os:
     - linux
   scope:

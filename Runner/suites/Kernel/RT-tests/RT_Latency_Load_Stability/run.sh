@@ -172,6 +172,11 @@ fi
 OUT_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") ||
     test_result_finish FAIL "Cannot create evidence under CWD=$PWD"
 log_info "Evidence: $OUT_DIR"
+# Settle the wall clock once before the first measurement (RTC, then the
+# kernel build time, then a running time sync); durations stay on the
+# monotonic clock, since the wall clock can still step at NTP sync.
+ensure_reasonable_clock || log_warn "The system clock could not be set past 2020, wall-clock timestamps in this log are not reliable"
+wait_for_time_sync || true
 
 if ! rt_preempt_rt_gate "$OUT_DIR/rt-identity.txt"; then
     [ "$REQUIRED" -eq 1 ] && test_result_finish FAIL "$RT_GATE_REASON"
@@ -199,6 +204,13 @@ LOAD_DIR="$OUT_DIR/load"
 TEST_RESULT_CLEANUP=rt_stability_cleanup
 trap 'test_result_finish FAIL "Interrupted by a signal, measurement and background load stopped"' HUP INT TERM
 RUN_MARK=$(kernel_log_mark) || RUN_MARK=""
+
+# Kernel-held memory is judged once, after the load has stopped, against this
+# snapshot taken before it starts. Under load kernel_kb swings by tens of MB
+# both ways (per-CPU page lists, loopback TCP socket pages, pages in flight),
+# so a snapshot taken while the load runs cannot tell a leak from that churn.
+pre=$(rt_stability_snapshot)
+log_info "Before the load: kernel=$(system_resource_field "$pre" kernel_kb) kB pcp=$(system_resource_field "$pre" pcp_kb) kB slab=$(system_resource_field "$pre" slab_kb) kB MemAvailable=$(system_resource_field "$pre" mem_available_kb) kB"
 
 load_end=$(( $(get_monotonic_seconds) + INTERVALS * (INTERVAL_S + 15) + 180 ))
 if ! rt_mixed_load_start "$LOAD_DIR" "$ONLINE" "$load_end" "$MEM_MB" "$IO_MB" >"$OUT_DIR/load.txt"; then
@@ -274,7 +286,8 @@ while [ "$i" -le "$INTERVALS" ]; do
     kmem=$(system_resource_field "$sample" kernel_kb)
     tasks=$(system_resource_field "$sample" tasks)
     files=$(system_resource_field "$sample" file_handles)
-    if growth=$(system_resource_growth "$base" "$sample" "$MAX_FILE_HANDLE_GROWTH" "$MAX_TASK_GROWTH" "$MAX_SLAB_GROWTH_KB" "$MAX_KERNEL_MEM_GROWTH_KB"); then
+    # kernel_kb is logged per interval but judged after the load (see pre).
+    if growth=$(system_resource_growth "$base" "$sample" "$MAX_FILE_HANDLE_GROWTH" "$MAX_TASK_GROWTH" "$MAX_SLAB_GROWTH_KB" -); then
         :
     else
         bad="$bad $(printf '%s' "$growth" | tr '\n' ',' | sed 's/,/, /g'),"
@@ -298,8 +311,32 @@ while [ "$i" -le "$INTERVALS" ]; do
     i=$((i + 1))
 done
 
+load_stopped=1
 if ! rt_workload_stop "$LOAD_DIR"; then
+    load_stopped=0
     test_result_record FAIL "The background load could not be stopped, see $LOAD_DIR"
+fi
+if [ "$load_stopped" -eq 1 ]; then
+    # Let the freed socket, page-list and in-flight pages of the load settle.
+    sleep 2
+    post=$(rt_stability_snapshot)
+    log_info "After the load: kernel=$(system_resource_field "$post" kernel_kb) kB pcp=$(system_resource_field "$post" pcp_kb) kB slab=$(system_resource_field "$post" slab_kb) kB MemAvailable=$(system_resource_field "$post" mem_available_kb) kB"
+    if kgrowth=$(system_resource_growth "$pre" "$post" - - - "$MAX_KERNEL_MEM_GROWTH_KB"); then
+        log_pass "Kernel-held memory after the load: $(system_resource_field "$pre" kernel_kb) -> $(system_resource_field "$post" kernel_kb) kB, within +$MAX_KERNEL_MEM_GROWTH_KB kB of the value before the load"
+    else
+        test_result_record FAIL "$kgrowth after the load stopped, against the value before the load (pcp $(system_resource_field "$pre" pcp_kb) -> $(system_resource_field "$post" pcp_kb) kB)"
+    fi
+else
+    log_info "Kernel-held memory after the load: not judged, the load is still running"
+fi
+if rt_mixed_load_verify "$LOAD_DIR" >"$OUT_DIR/load-verify.txt"; then
+    load_verify_ok=1
+else
+    load_verify_ok=0
+fi
+log_file_with_label load-report "$OUT_DIR/load-verify.txt"
+if [ "$load_verify_ok" -eq 0 ]; then
+    test_result_record FAIL "The background load reported a failure: $RT_LOAD_VERIFY_REASON"
 fi
 
 log_info "Per-interval results: interval min avg p99 max fewest_wakeups mem_avail_kb slab_kb kernel_kb tasks files verdict"

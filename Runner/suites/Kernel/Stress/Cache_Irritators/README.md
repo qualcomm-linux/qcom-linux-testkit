@@ -53,6 +53,12 @@ package-version gates:
 
 An outer managed watchdog always bounds each stressor.
 
+After a zero exit, each stressor log is also checked with
+`stress_ng_verify_result`. A `fail:` line, a failed or untrustworthy instance,
+or 0 bogo-ops for `cache` or `tlb-shootdown` FAILs that subcheck. When
+`--metrics-brief` is advertised, a log without a completed run summary or
+metrics table FAILs too; without it, only a warning is printed.
+
 ## Usage
 
 ```text
@@ -122,3 +128,27 @@ image. The YAML does not enable package recovery.
 Artifacts are retained in `logs_Cache_Irritators_<UTC timestamp>/` and include
 the stress-ng version and capability output, per-stressor logs, and the shared
 kernel-log scan files.
+
+## Image applicability
+
+Traced at meta-qcom 57fe715f and meta-qcom-distro 6e214da. Every image runs
+the linux-qcom 6.18 kernel (`recipes-kernel/linux/linux-qcom_6.18.bb`, SRCREV
+76cf458b). It is configured from `defconfig`, `kernel/configs/hardening.config`,
+`arch/arm64/configs/prune.config` and `arch/arm64/configs/qcom.config`. Two
+builds add fragments:
+
+- debug (`ci/debug.yml`, `DEBUG_BUILD = "1"`): `kernel/configs/debug.config`
+  and `arch/arm64/configs/qcom_debug.config`;
+- RT (`linux-qcom-rt_6.18.bb`): `arch/arm64/configs/rt.config`.
+
+The base image is `qcom-multimedia-image`. The overlay image is
+`qcom-multimedia-proprietary-image`, which does `require
+qcom-multimedia-image.bb`, so userspace is the same on both. The distro sets
+`INIT_MANAGER = "systemd"` in `conf/distro/include/qcom-base.inc`.
+
+| Image | Verdict | Packaging |
+|---|---|---|
+| base | runs | `stress-ng` from `packagegroup-qcom-utilities-profile-utils` (`qcom-console-image.bb`) |
+| overlay | runs | as base |
+| debug | runs | as base |
+| RT | runs | as base |

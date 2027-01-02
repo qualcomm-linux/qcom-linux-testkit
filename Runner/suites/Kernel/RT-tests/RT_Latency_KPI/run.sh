@@ -158,6 +158,11 @@ fi
 OUT_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") ||
     test_result_finish FAIL "Cannot create evidence under CWD=$PWD"
 log_info "Evidence: $OUT_DIR"
+# Settle the wall clock once before the first measurement (RTC, then the
+# kernel build time, then a running time sync); durations stay on the
+# monotonic clock, since the wall clock can still step at NTP sync.
+ensure_reasonable_clock || log_warn "The system clock could not be set past 2020, wall-clock timestamps in this log are not reliable"
+wait_for_time_sync || true
 
 if ! rt_preempt_rt_gate "$OUT_DIR/rt-identity.txt"; then
     [ "$REQUIRED" -eq 1 ] && test_result_finish FAIL "$RT_GATE_REASON"
@@ -267,6 +272,15 @@ for scenario in $SCENARIOS; do
         log_info "load progress: $(rt_mixed_load_progress "$LOAD_DIR")"
         if ! rt_workload_stop "$LOAD_DIR"; then
             test_result_record FAIL "The background load could not be stopped, see $LOAD_DIR"
+        fi
+        if rt_mixed_load_verify "$LOAD_DIR" >"$sdir/load-verify.txt"; then
+            load_verify_ok=1
+        else
+            load_verify_ok=0
+        fi
+        log_file_with_label load-report "$sdir/load-verify.txt"
+        if [ "$load_verify_ok" -eq 0 ]; then
+            test_result_record FAIL "The background load reported a failure: $RT_LOAD_VERIFY_REASON"
         fi
     fi
     for metric in max avg p99; do

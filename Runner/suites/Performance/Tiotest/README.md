@@ -33,7 +33,7 @@ Dependencies (checked by script):
 
 ## Quick Start (filesystem mode)
 
-Run on a disk-backed path (recommended, avoids tmpfs variance):
+Run on a disk-backed path (recommended, avoids tmpfs variance; `/var/tmp` is tmpfs on Yocto images, where the suite SKIPs on it with `--require-non-tmpfs 1`):
 
 ```sh
 cd Runner/suites/Performance/Tiotest
@@ -61,6 +61,31 @@ Result:
 - `Tiotest.res` contains **one line**: `Tiotest PASS|FAIL|SKIP`
 - Summary at `./tiotest_out/tiotest_summary.txt`
 
+### Test directory
+
+When `--tiotest-dir` is not given or empty (the YAML default is `""`), file
+system mode picks the directory: `/var/tmp/tiotest_fileio` (or
+`/tmp/tiotest_fileio` when `/var/tmp` is not writable) when that is on
+storage with room, else `tiotest_fileio` under the working directory (the
+suite directory under LAVA) when that is, and logs the choice. The suite
+removes that directory at exit, with any data files a failed tiotest run
+left in it (tiotest removes them itself when it ends normally). "On
+storage" excludes tmpfs, ramfs, overlay, squashfs and types that cannot be
+read. On Yocto images
+`/var/tmp` links to the tmpfs `/var/volatile/tmp`, so there the runs use the
+root file system. Earlier versions did not follow that link: under LAVA the
+YAML passed `/var/tmp/tiotest_fileio`, the tmpfs check did not see tmpfs,
+and the KPIs measured RAM.
+
+"Room" is the largest thread count times the largest file size
+(`--seq-file-mb`, `--rnd-file-mb`, `--integrity-file-mb`) plus 32 MiB, as
+`df` reports it. When no directory qualifies, the usual one is used; with
+`--require-non-tmpfs 1` and that directory not on storage the suite SKIPs
+and names the options to change. A directory that is given is used as
+given; with `--require-non-tmpfs 1` and not on storage it SKIPs, as before
+for tmpfs. In file system mode the suite also SKIPs, with the sizes, when the
+directory has less free space than that.
+
 ---
 
 ## Raw Device Mode (USE_RAW=1)
@@ -85,6 +110,69 @@ Options:
 - `--offset-first 1` corresponds to `-O` (apply offset to first thread as well)
 
 > Caution: Raw mode can stress the device. Ensure you are using the correct target block device.
+
+In raw mode, thread i of a run writes at i x (offset + file size) on the
+device. The integrity pass (see below) uses at most `--seq-file-mb` per
+thread there, so it stays inside the region the sequential KPI runs use.
+
+---
+
+## Random runs
+
+`tiotest -k N` skips test N (0 Write, 1 Random Write, 2 Read, 3 Random
+Read). The random runs use `-k 2`: the sequential Write fills each thread's
+`--rnd-file-mb` file first, so the random tests work on written data, then
+Random Write and Random Read run `--rnd-ops` operations of `--rnd-block`
+bytes per thread. `rndwr` and `rndrd` come from the Random Write and Random
+Read rows; the Write row of that run is not reported.
+
+Earlier versions ran the random pair with `-k 1 -k 3`, which skips both
+random tests, so `rndwr` and `rndrd` were the sequential Write and Read
+rates of a 1 MB file. The `rndwr_*` and `rndrd_*` KPIs now measure random
+I/O and are expected to be lower; compare them with earlier results and
+any baseline file with this in mind.
+
+---
+
+## Tool failures and data integrity
+
+Each tiotest log is checked after its run. A `consistency check failed`
+line, an I/O error line (`Error pread()ing to file`, `Tried to read|write N
+bytes ... but only ...`), a data file open failure (`<error>: <file>`),
+`Unable to start N threads` or `Specified file size too large` makes the
+suite FAIL, with the run, the first such line and the log path in the
+console. The sequential runs must print the Write and Read rows, and the
+random runs the Random Write and Random Read rows, with a nonzero rate.
+
+After the KPI runs, one sequential write+read pass runs with `-c`. tiotest
+fills each thread's block with random bytes once and keeps its CRC, then
+compares the CRC of every block it reads back. The pass FAILs if tiotest
+reports a mismatch or an error, exits nonzero, or does not print both the
+Write and Read rows with a nonzero rate. The KPI runs do not use `-c`, so their numbers are
+unchanged. When `--consistency 1` is set the KPI runs already check, and the
+pass is not run.
+
+As root, when `/proc/sys/vm/drop_caches` is writable and `tiotest -h` lists
+it, the pass adds `-F`, so tiotest drops the page cache before each test and
+the read-back check reads from the device. tiotest stops a test before any
+I/O when that flush fails, so `-F` is left out with a read-only
+`/proc/sys`. tiobench 0.3.3, which meta-oe ships, has no `-F`. Without `-F`
+the reads may come from the page cache, and the log says why.
+
+With `--terse 1`, tiotest prints `write:`, `rwrite:`, `read:` and `rread:`
+lines (MB, seconds, CPU, latency) instead of the result table. The rates and
+the row checks then come from those lines: MB / seconds must be nonzero.
+
+Each run also fails on a nonzero tiotest exit status. tiobench 0.3.3 exits 10
+or 11 after a `-c` mismatch (`io error: crc read error`); its
+`Error writing to file` and `Error read from file` lines are I/O errors.
+
+- `--integrity-check 0|1` (default `1`) - run the integrity pass
+- `--integrity-file-mb MB` (default `64`) - file size per thread; the pass
+  uses the last entry of `--threads-list` and `--seq-block`
+
+Its log is `$OUT_DIR/tiotest_integrity.log` (`./tiotest_out` by default,
+`./logs_Tiotest` under the YAML).
 
 ---
 
@@ -135,12 +223,27 @@ The runner also supports an optional strict check:
 
 ---
 
+## Verdict and KPI rows
+
+Without a baseline the verdict is that tiotest ran: every run exited 0 with
+no consistency or I/O error, every expected row has a nonzero rate, the
+report parsed into rates (a run whose rates do not parse is a FAIL with the
+log tail), and the integrity pass matched every block. The rates are not
+judged. The log prints, per thread count and mode, a `KPI tiotest` row with
+the average MB/s and IOPS, the iteration count, the storage
+(`STORAGE <dir> fstype= device= disk= model= rotational=`) and, for the
+reads, where they came from: tiotest reads each file right after writing
+it, so a dataset (threads x file size) within MemAvailable is read from
+the page cache (`source=page-cache (...)`), a larger one from the device.
+
 ## Optional Baseline Gating
 
-If you provide a baseline file, the runner can evaluate average KPIs vs baseline with allowed deviation.
+Gating is opt-in: pass a baseline file and the runner FAILs a KPI average
+outside its goal. `tiotest_baseline.conf` is an example; its values were
+met only on tmpfs and on UFS 4 class storage, so derive goals for the
+storage under test before using it.
 
-- Baseline auto-detect: `./tiotest_baseline.conf` (same folder as `run.sh`)
-- Or pass: `--baseline /path/to/tiotest_baseline.conf`
+- Pass: `--baseline /path/to/tiotest_baseline.conf` (YAML `BASELINE_FILE`)
 - Control deviation: `--delta 0.10` (10%)
 
 Example:
@@ -182,7 +285,7 @@ rndrd	4	3127.443	800625	0.003	0.133	0.00000	0.00000
 
 ## Baseline and gating
 
-The runner can gate measured averages against a baseline file (default: `tiotest_baseline.conf`).
+With `--baseline FILE` the runner gates measured averages against it (see `tiotest_baseline.conf` for the format).
 
 ### Baseline file format
 
@@ -267,6 +370,30 @@ Typical steps:
 
 ## Tips for Stable KPI Numbers
 
-- Use a disk-backed directory (e.g., `/var/tmp/...` or your storage mount), not tmpfs.
+- Use a disk-backed directory (your storage mount, or leave `--tiotest-dir` empty), not tmpfs; on Yocto `/var/tmp` is tmpfs.
 - Keep device idle; run 2–3 iterations and compare variance.
 - Consider performance governor (`--set-perf-gov 1`) if supported on your platform.
+
+## Image applicability
+
+Traced at meta-qcom 57fe715f and meta-qcom-distro 6e214da. Every image runs
+the linux-qcom 6.18 kernel (`recipes-kernel/linux/linux-qcom_6.18.bb`, SRCREV
+76cf458b). It is configured from `defconfig`, `kernel/configs/hardening.config`,
+`arch/arm64/configs/prune.config` and `arch/arm64/configs/qcom.config`. Two
+builds add fragments:
+
+- debug (`ci/debug.yml`, `DEBUG_BUILD = "1"`): `kernel/configs/debug.config`
+  and `arch/arm64/configs/qcom_debug.config`;
+- RT (`linux-qcom-rt_6.18.bb`): `arch/arm64/configs/rt.config`.
+
+The base image is `qcom-multimedia-image`. The overlay image is
+`qcom-multimedia-proprietary-image`, which does `require
+qcom-multimedia-image.bb`, so userspace is the same on both. The distro sets
+`INIT_MANAGER = "systemd"` in `conf/distro/include/qcom-base.inc`.
+
+| Image | Verdict | Packaging |
+|---|---|---|
+| base | runs | `tiotest` from `tiobench` (`packagegroup-qcom-utilities-profile-utils`, `qcom-console-image.bb`) |
+| overlay | runs | as base |
+| debug | runs | as base |
+| RT | runs | as base |

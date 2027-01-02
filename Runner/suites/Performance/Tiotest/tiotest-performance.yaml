@@ -22,8 +22,10 @@ params:
   # tiotest binary
   TIOTEST_BIN: "tiotest"
 
-  # Storage target
-  TIOTEST_DIR: "/var/tmp/tiotest_fileio"
+  # Storage target. Empty: run.sh picks /var/tmp/tiotest_fileio when it is
+  # on storage with room, else tiotest_fileio under the suite directory (on
+  # Yocto /var/tmp is tmpfs). A directory set here is used as given.
+  TIOTEST_DIR: ""
   USE_RAW: "0"          # 0 => filesystem, 1 => raw block device
   OFFSET_MB: ""         # optional (--offset-mb)
   OFFSET_FIRST: "0"     # (--offset-first)

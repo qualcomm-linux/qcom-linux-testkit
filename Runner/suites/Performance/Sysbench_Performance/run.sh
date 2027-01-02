@@ -49,6 +49,11 @@ FILEIO_IO_MODE="${FILEIO_IO_MODE:-sync}"
 FILEIO_FSYNC_FREQ="${FILEIO_FSYNC_FREQ:-0}"
 FILEIO_EXTRA_FLAGS="${FILEIO_EXTRA_FLAGS:-none}"
 
+# FileIO data validation run (CLI only)
+FILEIO_VALIDATE=1
+FILEIO_VALIDATE_TIME=10
+FILEIO_VALIDATE_SIZE=64M
+
 # Optional: run without init_env (minimal)
 STANDALONE="${STANDALONE:-0}"
 
@@ -109,13 +114,16 @@ CLI options:
   --mutex-loops N
   --baseline FILE
   --delta FLOAT
-  --fileio-dir DIR
+  --fileio-dir DIR             dataset directory; empty or unset: picked, see the README
   --fileio-total-size SIZE
   --fileio-block-size SIZE
   --fileio-num N
   --fileio-io-mode MODE
   --fileio-fsync-freq N
   --fileio-extra-flags FLAGS|none
+  --fileio-validate 0|1        one sysbench fileio --validate=on pass after the KPI runs (default $FILEIO_VALIDATE)
+  --fileio-validate-time SEC   duration of its rndrw step (default $FILEIO_VALIDATE_TIME)
+  --fileio-validate-size SIZE  its dataset size (default $FILEIO_VALIDATE_SIZE)
   --standalone 0|1
   --verbose 0|1
   -h, --help
@@ -152,6 +160,9 @@ while [ $# -gt 0 ]; do
     --fileio-io-mode) FILEIO_IO_MODE=$2; shift 2 ;;
     --fileio-fsync-freq) FILEIO_FSYNC_FREQ=$2; shift 2 ;;
     --fileio-extra-flags) FILEIO_EXTRA_FLAGS=$2; shift 2 ;;
+    --fileio-validate) FILEIO_VALIDATE=$2; shift 2 ;;
+    --fileio-validate-time) FILEIO_VALIDATE_TIME=$2; shift 2 ;;
+    --fileio-validate-size) FILEIO_VALIDATE_SIZE=$2; shift 2 ;;
     --standalone) STANDALONE=$2; shift 2 ;;
     --verbose) VERBOSE=$2; shift 2 ;;
     --) shift; break ;;
@@ -212,13 +223,54 @@ if [ -z "$BASELINE_FILE" ] && [ -f "$SCRIPT_DIR/sysbench_baseline.conf" ]; then
   BASELINE_FILE="$SCRIPT_DIR/sysbench_baseline.conf"
 fi
 
-# Auto-pick FILEIO_DIR if not set: prefer non-tmpfs on real disk
-if [ -z "$FILEIO_DIR" ]; then
-  if [ -d /var/tmp ] && [ -w /var/tmp ]; then
-    FILEIO_DIR="/var/tmp/sysbench_fileio"
-  else
-    FILEIO_DIR="/tmp/sysbench_fileio"
+# The KPI dataset and the validation dataset must fit, with 32 MiB to spare.
+# An unreadable size leaves fileio_need_kb empty; the suite FAILs on it
+# after the dependency check.
+fileio_need_kb=""
+if fileio_need_b=$(perf_size_to_bytes "$FILEIO_TOTAL_SIZE"); then
+  if [ "$FILEIO_VALIDATE" != "1" ]; then
+    fileio_need_kb=$((fileio_need_b / 1024 + 32768))
+  elif fileio_vneed_b=$(perf_size_to_bytes "$FILEIO_VALIDATE_SIZE"); then
+    fileio_need_kb=$(((fileio_need_b + fileio_vneed_b) / 1024 + 32768))
   fi
+fi
+
+# Pick FILEIO_DIR when it is not set or empty (the YAML default): the usual
+# directory when it is on storage with room for the datasets, else
+# sysbench_fileio under the working directory when that is. On Yocto images
+# /var/tmp links to the tmpfs /var/volatile/tmp (and /tmp is tmpfs on most
+# images), so the fileio KPIs would otherwise measure RAM.
+FILEIO_DIR_AUTO=0
+if [ -z "$FILEIO_DIR" ]; then
+  FILEIO_DIR_AUTO=1
+  if [ -d /var/tmp ] && [ -w /var/tmp ]; then
+    fileio_default="/var/tmp/sysbench_fileio"
+  else
+    fileio_default="/tmp/sysbench_fileio"
+  fi
+  fileio_alt="$(pwd -P)/sysbench_fileio"
+  if perf_storage_dir_pick "${fileio_need_kb:-0}" "$fileio_default" "$fileio_alt"; then
+    FILEIO_DIR=$PERF_STORAGE_DIR
+    if [ "$FILEIO_DIR" != "$fileio_default" ]; then
+      log_info "FILEIO_DIR: $PERF_STORAGE_DIR_WHY, so using $FILEIO_DIR on $(perf_path_fstype "$FILEIO_DIR"): the fileio KPIs measure storage (--fileio-dir overrides)"
+    fi
+  else
+    FILEIO_DIR=$fileio_default
+    log_warn "FILEIO_DIR: no storage-backed directory with room for the datasets ($PERF_STORAGE_DIR_WHY); using $FILEIO_DIR"
+  fi
+fi
+FILEIO_FSTYPE=$(perf_path_fstype "$FILEIO_DIR")
+FILEIO_ON_TMPFS=0
+if perf_is_tmpfs_path "$FILEIO_DIR"; then
+  case "$FILEIO_FSTYPE" in
+    tmpfs|ramfs)
+      FILEIO_ON_TMPFS=1
+      log_warn "FILEIO_DIR=$FILEIO_DIR is on $FILEIO_FSTYPE: the fileio KPIs measure RAM, not storage, and the dataset uses RAM while it exists (use --fileio-dir on a storage-backed path)"
+      ;;
+    *)
+      log_warn "FILEIO_DIR=$FILEIO_DIR is on $FILEIO_FSTYPE, not a file system on a storage device: the fileio KPIs may not measure storage (use --fileio-dir on a storage-backed path)"
+      ;;
+  esac
 fi
 
 # ---------------- baseline presence check (non-fatal) ----------------
@@ -227,11 +279,54 @@ if [ -n "$BASELINE_FILE" ] && [ ! -f "$BASELINE_FILE" ]; then
   BASELINE_FILE=""
 fi
 
+tool_fail=0
+tool_fail_reason=""
+
+# sysbench_check_run <label> <log> <exit-status> [validate]
+# Check one sysbench run with perf_sysbench_verify_result and count a run
+# that sysbench aborted or reported as failed in tool_fail.
+sysbench_check_run() {
+  perf_sysbench_verify_result "$2" "$3" ${4:+"$4"} && return 0
+  log_fail "$1: sysbench reported a failure: $PERF_SYSBENCH_VERIFY_REASON (log $2)"
+  tool_fail=$((tool_fail + 1))
+  [ -n "$tool_fail_reason" ] || tool_fail_reason="$1: $PERF_SYSBENCH_VERIFY_REASON (log $2)"
+  return 1
+}
+
+# fileio_kpi_cleanup
+# Remove the KPI dataset that "sysbench fileio prepare" created in
+# FILEIO_DIR, once. Called after the KPI runs and from the exit trap.
+fileio_kpi_prepared=0
+fileio_kpi_cleanup() {
+  [ "$fileio_kpi_prepared" -eq 1 ] || return 0
+  fileio_kpi_prepared=0
+  (cd "$FILEIO_DIR" && sysbench fileio --file-total-size="$FILEIO_TOTAL_SIZE" \
+    --file-num="$FILEIO_NUM" cleanup) >/dev/null 2>&1 || true
+}
+
+# fileio_validate_cleanup
+# Remove the validation dataset in FILEIO_DIR/validate, once. Called after
+# the validation pass and from the exit trap.
+fileio_validate_prepared=0
+fileio_validate_cleanup() {
+  [ "$fileio_validate_prepared" -eq 1 ] || return 0
+  fileio_validate_prepared=0
+  (cd "$FILEIO_DIR/validate" && sysbench fileio --file-total-size="$FILEIO_VALIDATE_SIZE" \
+    --file-num=4 cleanup) >/dev/null 2>&1 || true
+  rmdir "$FILEIO_DIR/validate" 2>/dev/null || true
+}
+
 # shellcheck disable=SC2317  # cleanup is invoked via trap
 cleanup() {
+  fileio_kpi_cleanup
+  fileio_validate_cleanup
+  [ "$FILEIO_DIR_AUTO" -eq 1 ] && rmdir "$FILEIO_DIR" 2>/dev/null
   restore_governor 2>/dev/null || true
 }
 trap cleanup EXIT
+# An interrupted run exits through the EXIT trap, so the dataset is removed.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # ---------------------------------------------------------------------------
 # Clock sanity (avoid epoch time breaking logs / gating)
@@ -272,8 +367,9 @@ fi
 set_performance_governor 2>/dev/null || true
 
 # --------- FileIO prepare (safety warning + prepare) ----------
+# The working-directory fallback above was chosen because it is on storage.
 case "$FILEIO_DIR" in
-  /tmp/*|/var/tmp/*) : ;;
+  /tmp/*|/var/tmp/*|"${fileio_alt:-/nonexistent}") : ;;
   *)
     log_warn "FILEIO_DIR=$FILEIO_DIR is not under /tmp or /var/tmp. This can stress rootfs if it is on /. Use --fileio-dir to point to a dedicated mount if needed."
     ;;
@@ -291,8 +387,33 @@ if [ ! -w "$FILEIO_DIR" ]; then
   exit 0
 fi
 
+# sysbench fileio creates and opens test_file.N in its current directory, so
+# every fileio step runs from FILEIO_DIR, with absolute log paths.
+OUT_ABS=$(cd "$OUT_DIR" 2>/dev/null && pwd)
+if [ -z "$OUT_ABS" ]; then
+  log_fail "$TESTNAME FAIL - cannot resolve the log directory $OUT_DIR"
+  echo "$TESTNAME FAIL" >"$RES_FILE"
+  exit 1
+fi
+
+if [ -z "$fileio_need_kb" ]; then
+  log_fail "$TESTNAME FAIL - cannot read the dataset size --fileio-total-size $FILEIO_TOTAL_SIZE / --fileio-validate-size $FILEIO_VALIDATE_SIZE (bytes or K, M, G, T)"
+  echo "$TESTNAME FAIL" >"$RES_FILE"
+  exit 1
+fi
+if fileio_free_kb=$(dir_free_kb "$FILEIO_DIR"); then
+  log_info "FILEIO dir=$FILEIO_DIR fstype=$FILEIO_FSTYPE free=$((fileio_free_kb / 1024)) MiB need=$((fileio_need_kb / 1024)) MiB (total $FILEIO_TOTAL_SIZE, validate ${FILEIO_VALIDATE_SIZE} when on, 32 MiB spare)"
+  if [ "$fileio_free_kb" -lt "$fileio_need_kb" ]; then
+    log_skip "$TESTNAME SKIP - FILEIO_DIR $FILEIO_DIR ($FILEIO_FSTYPE) has $((fileio_free_kb / 1024)) MiB free, the fileio datasets need $((fileio_need_kb / 1024)) MiB: use --fileio-dir on a larger storage-backed file system or a smaller --fileio-total-size"
+    echo "$TESTNAME SKIP" >"$RES_FILE"
+    exit 0
+  fi
+else
+  log_warn "FILEIO dir=$FILEIO_DIR fstype=$FILEIO_FSTYPE: free space unknown (df failed), need $((fileio_need_kb / 1024)) MiB"
+fi
+
 log_info "Preparing sysbench fileio dataset in $FILEIO_DIR"
-fileio_prepare_log="$OUT_DIR/fileio_prepare.log"
+fileio_prepare_log="$OUT_ABS/fileio_prepare.log"
 set -- sysbench fileio \
   --file-total-size="$FILEIO_TOTAL_SIZE" \
   --file-num="$FILEIO_NUM" \
@@ -301,7 +422,9 @@ set -- sysbench fileio \
   --file-fsync-freq="$FILEIO_FSYNC_FREQ"
 [ "$FILEIO_EXTRA_FLAGS" != "none" ] && set -- "$@" --file-extra-flags="$FILEIO_EXTRA_FLAGS"
 set -- "$@" prepare
-run_sysbench_case "FileIO prepare" "$fileio_prepare_log" "$@" || true
+fileio_kpi_prepared=1
+(cd "$FILEIO_DIR" && run_sysbench_case "FileIO prepare" "$fileio_prepare_log" "$@")
+sysbench_check_run "FileIO prepare" "$fileio_prepare_log" "$?" || true
 
 suite_rc=0
 gate_fail=0
@@ -352,7 +475,8 @@ for sb_threads in $THREADS_LIST; do
     if [ -n "$TASKSET_CPU_LIST" ]; then
       set -- taskset -c "$TASKSET_CPU_LIST" "$@"
     fi
-    run_sysbench_case "CPU (threads=$sb_threads iteration $sb_iter/$ITERATIONS)" "$cpu_log" "$@" || true
+    run_sysbench_case "CPU (threads=$sb_threads iteration $sb_iter/$ITERATIONS)" "$cpu_log" "$@"
+    sysbench_check_run "CPU threads=$sb_threads iteration $sb_iter" "$cpu_log" "$?" || true
     cpu_time=$(perf_sysbench_parse_time_sec "$cpu_log" 2>/dev/null || true)
     if [ -n "$cpu_time" ]; then
       log_info "CPU: iteration $sb_iter time_sec=$cpu_time"
@@ -375,7 +499,8 @@ for sb_threads in $THREADS_LIST; do
     if [ -n "$TASKSET_CPU_LIST" ]; then
       set -- taskset -c "$TASKSET_CPU_LIST" "$@"
     fi
-    run_sysbench_case "Memory (threads=$sb_threads iteration $sb_iter/$ITERATIONS)" "$mem_log" "$@" || true
+    run_sysbench_case "Memory (threads=$sb_threads iteration $sb_iter/$ITERATIONS)" "$mem_log" "$@"
+    sysbench_check_run "Memory threads=$sb_threads iteration $sb_iter" "$mem_log" "$?" || true
     mem_mbps=$(perf_sysbench_parse_mem_mbps "$mem_log" 2>/dev/null || true)
     if [ -n "$mem_mbps" ]; then
       log_info "Memory: iteration $sb_iter mem_mbps=$mem_mbps"
@@ -398,7 +523,8 @@ for sb_threads in $THREADS_LIST; do
     if [ -n "$TASKSET_CPU_LIST" ]; then
       set -- taskset -c "$TASKSET_CPU_LIST" "$@"
     fi
-    run_sysbench_case "Threads (threads=$sb_threads iteration $sb_iter/$ITERATIONS)" "$thr_log" "$@" || true
+    run_sysbench_case "Threads (threads=$sb_threads iteration $sb_iter/$ITERATIONS)" "$thr_log" "$@"
+    sysbench_check_run "Threads threads=$sb_threads iteration $sb_iter" "$thr_log" "$?" || true
     thr_time=$(perf_sysbench_parse_time_sec "$thr_log" 2>/dev/null || true)
     if [ -n "$thr_time" ]; then
       log_info "Threads: iteration $sb_iter time_sec=$thr_time"
@@ -421,7 +547,8 @@ for sb_threads in $THREADS_LIST; do
     if [ -n "$TASKSET_CPU_LIST" ]; then
       set -- taskset -c "$TASKSET_CPU_LIST" "$@"
     fi
-    run_sysbench_case "Mutex (threads=$sb_threads iteration $sb_iter/$ITERATIONS)" "$mtx_log" "$@" || true
+    run_sysbench_case "Mutex (threads=$sb_threads iteration $sb_iter/$ITERATIONS)" "$mtx_log" "$@"
+    sysbench_check_run "Mutex threads=$sb_threads iteration $sb_iter" "$mtx_log" "$?" || true
     mtx_time=$(perf_sysbench_parse_time_sec "$mtx_log" 2>/dev/null || true)
     if [ -n "$mtx_time" ]; then
       log_info "Mutex: iteration $sb_iter time_sec=$mtx_time"
@@ -434,7 +561,7 @@ for sb_threads in $THREADS_LIST; do
 
     # -------- FileIO modes (MiB/s -> MB/s; store as *_mbps) --------
     for mode in seqwr seqrd rndwr rndrd; do
-      fio_log="$OUT_DIR/fileio_${mode}_t${sb_threads}_iter${sb_iter}.log"
+      fio_log="$OUT_ABS/fileio_${mode}_t${sb_threads}_iter${sb_iter}.log"
       set -- sysbench --time="$TIME" --rand-seed="$RAND_SEED"
       [ -n "$thr_opt" ] && set -- "$@" "$thr_opt"
       set -- "$@" fileio \
@@ -446,7 +573,8 @@ for sb_threads in $THREADS_LIST; do
         --file-fsync-freq="$FILEIO_FSYNC_FREQ"
       [ "$FILEIO_EXTRA_FLAGS" != "none" ] && set -- "$@" --file-extra-flags="$FILEIO_EXTRA_FLAGS"
       set -- "$@" run
-      run_sysbench_case "FileIO $mode (threads=$sb_threads iteration $sb_iter/$ITERATIONS)" "$fio_log" "$@" || true
+      (cd "$FILEIO_DIR" && run_sysbench_case "FileIO $mode (threads=$sb_threads iteration $sb_iter/$ITERATIONS)" "$fio_log" "$@")
+      sysbench_check_run "FileIO $mode threads=$sb_threads iteration $sb_iter" "$fio_log" "$?" || true
 
       case "$mode" in
         seqwr)
@@ -584,10 +712,94 @@ for sb_threads in $THREADS_LIST; do
   echo >>"$summary"
 done
 
+fileio_kpi_cleanup
+log_info "FileIO KPI dataset removed from $FILEIO_DIR"
+
+# ---------------- FileIO data validation ----------------
+# The KPI runs above measure without --validate, whose per-block random fill
+# and checksum would change the throughput. One short pass checks the data
+# path instead, all with --validate=on, where sysbench checks the checksum and
+# offset of every block it reads (sb_fileio.c file_validate_buffer()): prepare
+# the dataset, drop the page cache, read every block once (seqrd), random
+# reads and writes for FILEIO_VALIDATE_TIME seconds (rndrw), drop the cache
+# again and read every block once more, so the rewritten blocks are checked
+# too. The cache drops need root; without it the reads may come from the
+# page cache, and the log says so. On tmpfs every read comes from RAM.
+if [ "$FILEIO_VALIDATE" = "1" ]; then
+  vdir="$FILEIO_DIR/validate"
+  vprep="$OUT_ABS/fileio_validate_prepare.log"
+  vrun="$OUT_ABS/fileio_validate_rndrw.log"
+  vseq1="$OUT_ABS/fileio_validate_seqrd.log"
+  vseq2="$OUT_ABS/fileio_validate_seqrd_after_rndrw.log"
+  # One seqrd request is one block, so a full read is total / block requests.
+  vblocks=""
+  vtotal_b=$(perf_size_to_bytes "$FILEIO_VALIDATE_SIZE") || vtotal_b=0
+  vblock_b=$(perf_size_to_bytes "$FILEIO_BLOCK_SIZE") || vblock_b=0
+  [ "$vtotal_b" -gt 0 ] && [ "$vblock_b" -gt 0 ] && vblocks=$((vtotal_b / vblock_b))
+  set -- fileio --validate=on \
+    --file-total-size="$FILEIO_VALIDATE_SIZE" \
+    --file-num=4 \
+    --file-block-size="$FILEIO_BLOCK_SIZE" \
+    --file-io-mode="$FILEIO_IO_MODE"
+  [ "$FILEIO_EXTRA_FLAGS" != "none" ] && set -- "$@" --file-extra-flags="$FILEIO_EXTRA_FLAGS"
+  log_info "FileIO validation: $FILEIO_VALIDATE_SIZE in 4 files under $vdir with --validate=on: seqrd, rndrw for ${FILEIO_VALIDATE_TIME}s, seqrd"
+  if ! mkdir -p "$vdir" 2>/dev/null || [ -z "$vblocks" ] || [ "$vblocks" -lt 1 ]; then
+    log_fail "FileIO validation: cannot create $vdir or size $FILEIO_VALIDATE_SIZE in $FILEIO_BLOCK_SIZE blocks"
+    tool_fail=$((tool_fail + 1))
+    [ -n "$tool_fail_reason" ] || tool_fail_reason="FileIO validation: cannot create $vdir or size the dataset"
+  else
+    # sysbench fileio works on test_file.N in its current directory.
+    # prepare reuses files that already have the full size and then writes
+    # nothing, so files left by an earlier run are removed first, and the
+    # prepare log must report the bytes it wrote ("N bytes written in").
+    (cd "$vdir" && sysbench "$@" cleanup) >/dev/null 2>&1 || true
+    fileio_validate_prepared=1
+    (cd "$vdir" && run_sysbench_case "FileIO validate prepare" "$vprep" sysbench "$@" prepare)
+    vprep_ok=0
+    if sysbench_check_run "FileIO validate prepare" "$vprep" "$?"; then
+      if grep -q 'bytes written in' "$vprep" 2>/dev/null; then
+        vprep_ok=1
+      else
+        log_fail "FileIO validate prepare: sysbench wrote no data (no \"bytes written in\" line, log $vprep)"
+        tool_fail=$((tool_fail + 1))
+        [ -n "$tool_fail_reason" ] || tool_fail_reason="FileIO validate prepare: no data written (log $vprep)"
+      fi
+    fi
+    if [ "$vprep_ok" -eq 1 ]; then
+      vok=1
+      if tiotest_drop_caches_best_effort; then vdrop=dropped; else vdrop="not dropped (needs root)"; fi
+      [ "$FILEIO_ON_TMPFS" -eq 1 ] && vdrop="$vdrop; $FILEIO_FSTYPE, so the reads come from RAM"
+      log_info "FileIO validation: page cache $vdrop before seqrd, $vblocks blocks"
+      (cd "$vdir" && run_sysbench_case "FileIO validate seqrd" "$vseq1" \
+        sysbench --time=0 --events="$vblocks" "$@" --file-test-mode=seqrd run)
+      sysbench_check_run "FileIO validate seqrd" "$vseq1" "$?" validate || vok=0
+      (cd "$vdir" && run_sysbench_case "FileIO validate rndrw" "$vrun" \
+        sysbench --time="$FILEIO_VALIDATE_TIME" --rand-seed="$RAND_SEED" "$@" --file-test-mode=rndrw run)
+      sysbench_check_run "FileIO validate rndrw" "$vrun" "$?" validate || vok=0
+      if tiotest_drop_caches_best_effort; then vdrop=dropped; else vdrop="not dropped (needs root)"; fi
+      [ "$FILEIO_ON_TMPFS" -eq 1 ] && vdrop="$vdrop; $FILEIO_FSTYPE, so the reads come from RAM"
+      log_info "FileIO validation: page cache $vdrop before the second seqrd"
+      (cd "$vdir" && run_sysbench_case "FileIO validate seqrd after rndrw" "$vseq2" \
+        sysbench --time=0 --events="$vblocks" "$@" --file-test-mode=seqrd run)
+      sysbench_check_run "FileIO validate seqrd after rndrw" "$vseq2" "$?" validate || vok=0
+      if [ "$vok" -eq 1 ]; then
+        log_info "FileIO validation: every block read back matched its checksum and offset"
+      fi
+    fi
+    fileio_validate_cleanup
+  fi
+fi
+
 log_info "Final summary written → $summary"
 log_info "----- SYSBENCH SUMMARY (stdout) -----"
 cat "$summary" || true
 log_info "----- END SUMMARY -----"
+
+if [ "$tool_fail" -ne 0 ]; then
+  log_fail "$TESTNAME FAIL - sysbench aborted or reported a failure in $tool_fail run(s), first: $tool_fail_reason"
+  echo "$TESTNAME FAIL" >"$RES_FILE"
+  exit 1
+fi
 
 if [ -n "$BASELINE_FILE" ] && [ "$gate_fail" -ne 0 ]; then
   log_fail "$TESTNAME FAIL - one or more KPIs did not meet baseline thresholds"
