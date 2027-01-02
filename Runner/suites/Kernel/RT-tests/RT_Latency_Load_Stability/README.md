@@ -36,7 +36,8 @@ The CI default (`DURATION: "180"`) is three minutes; use a longer
 
 After the load is stopped and 2 s have passed, `kernel_kb` may be at most
 64 MiB above the value taken before the load started; this finds memory the
-kernel keeps after the load, not the churn while it runs.
+kernel keeps after the load, not the churn while it runs. When the load cannot be
+stopped, the suite FAILs for that and does not judge `kernel_kb`.
 
 After the load is stopped, its tools' own reports are checked
 (`rt_mixed_load_verify`). `stress-ng --vm` runs with `--verify --metrics-brief`,

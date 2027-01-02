@@ -311,17 +311,23 @@ while [ "$i" -le "$INTERVALS" ]; do
     i=$((i + 1))
 done
 
+load_stopped=1
 if ! rt_workload_stop "$LOAD_DIR"; then
+    load_stopped=0
     test_result_record FAIL "The background load could not be stopped, see $LOAD_DIR"
 fi
-# Let the freed socket, page-list and in-flight pages of the load settle.
-sleep 2
-post=$(rt_stability_snapshot)
-log_info "After the load: kernel=$(system_resource_field "$post" kernel_kb) kB pcp=$(system_resource_field "$post" pcp_kb) kB slab=$(system_resource_field "$post" slab_kb) kB MemAvailable=$(system_resource_field "$post" mem_available_kb) kB"
-if kgrowth=$(system_resource_growth "$pre" "$post" - - - "$MAX_KERNEL_MEM_GROWTH_KB"); then
-    log_pass "Kernel-held memory after the load: $(system_resource_field "$pre" kernel_kb) -> $(system_resource_field "$post" kernel_kb) kB, within +$MAX_KERNEL_MEM_GROWTH_KB kB of the value before the load"
+if [ "$load_stopped" -eq 1 ]; then
+    # Let the freed socket, page-list and in-flight pages of the load settle.
+    sleep 2
+    post=$(rt_stability_snapshot)
+    log_info "After the load: kernel=$(system_resource_field "$post" kernel_kb) kB pcp=$(system_resource_field "$post" pcp_kb) kB slab=$(system_resource_field "$post" slab_kb) kB MemAvailable=$(system_resource_field "$post" mem_available_kb) kB"
+    if kgrowth=$(system_resource_growth "$pre" "$post" - - - "$MAX_KERNEL_MEM_GROWTH_KB"); then
+        log_pass "Kernel-held memory after the load: $(system_resource_field "$pre" kernel_kb) -> $(system_resource_field "$post" kernel_kb) kB, within +$MAX_KERNEL_MEM_GROWTH_KB kB of the value before the load"
+    else
+        test_result_record FAIL "$kgrowth after the load stopped, against the value before the load (pcp $(system_resource_field "$pre" pcp_kb) -> $(system_resource_field "$post" pcp_kb) kB)"
+    fi
 else
-    test_result_record FAIL "$(printf '%s' "$kgrowth" | tr '\n' ' ')after the load stopped, against the value before the load (pcp $(system_resource_field "$pre" pcp_kb) -> $(system_resource_field "$post" pcp_kb) kB)"
+    log_info "Kernel-held memory after the load: not judged, the load is still running"
 fi
 if rt_mixed_load_verify "$LOAD_DIR" >"$OUT_DIR/load-verify.txt"; then
     load_verify_ok=1
