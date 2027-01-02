@@ -1,0 +1,24 @@
+metadata:
+  name: IOMMU_Debug_Map_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Overlapping map, ATOS verify and unmap on every iommu-debug context-bank client at once, one background worker per client started together, each with its own physical source at the same IOVA so domain isolation is proven, per-worker results and no new SMMU errors. Base build with a kernel that carries the downstream iommu-debug test nodes (debugfs iommu/tests); SKIP when the downstream iommu-debug test nodes are absent."
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: Kernel/Concurrency
+  requirements:
+    - PR12900
+
+params:
+  ITERATIONS: "40"  # map/verify/unmap iterations per worker
+  MAX_CLIENTS: "16"  # upper bound on concurrent clients
+  IOVA_BASE: null  # first IOVA to try, else probed per client
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Concurrency/IOMMU_Debug_Map_Concurrency
+    - ./run.sh ${ITERATIONS:+--iterations "${ITERATIONS}"} ${MAX_CLIENTS:+--max-clients "${MAX_CLIENTS}"} ${IOVA_BASE:+--iova-base "${IOVA_BASE}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IOMMU_Debug_Map_Concurrency.res || true

@@ -1,0 +1,26 @@
+metadata:
+  name: IOMMU_Debug_Map_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Sequential map without unmap through the downstream iommu-debug test nodes until the IOVA space is exhausted or the limit is reached, ATOS iova to phys round trip of every region, rejection of the map past the end, unmap of everything in reverse, remap of the same set to prove no IOVA leaked, and no new SMMU errors. Base build with a kernel that carries the downstream iommu-debug test nodes (debugfs iommu/tests); SKIP when the downstream iommu-debug test nodes are absent."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+  requirements:
+    - PR12900
+
+params:
+  CLIENT: null  # context-bank client under iommu/tests (default first non-KGSL client)
+  IOVA_BASE: null  # first IOVA to try, else probed on the client
+  MAP_LIMIT: "512"  # maximum sequential maps
+  SMALL_COUNT: "32"  # leading mixed-size (4K 64K 2M 20M) maps before 20M blocks
+  MAX_RUNTIME: "120"  # bound for the mapping loop in seconds
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/IOMMU_Debug_Map_Validation
+    - ./run.sh ${CLIENT:+--client "${CLIENT}"} ${IOVA_BASE:+--iova-base "${IOVA_BASE}"} ${MAP_LIMIT:+--map-limit "${MAP_LIMIT}"} ${SMALL_COUNT:+--small-count "${SMALL_COUNT}"} ${MAX_RUNTIME:+--max-runtime "${MAX_RUNTIME}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IOMMU_Debug_Map_Validation.res || true
