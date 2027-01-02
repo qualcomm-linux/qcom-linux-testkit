@@ -1,0 +1,22 @@
+metadata:
+  name: Kernel_Log_Health_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Count the kernel fault reports of the current boot per class (WARNING, BUG, Oops/Internal error/Unable to handle kernel, Call trace, Kernel panic); each class passes at most MAX lines, lines matching IGNORE are not counted, and the log must still reach the boot banner so a wrapped ring cannot pass. Run it after the suites that exercise the system. Base build."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+
+params:
+  KERNEL_HEALTH_MAX: "0"  # highest count per class that still passes
+  KERNEL_HEALTH_IGNORE: null  # extended regex of kernel log lines not to count, default count all
+  KERNEL_HEALTH_CONTEXT: "30"  # log excerpt length: lines printed from the first report of a failing class, not target-dependent
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Kernel_Log_Health_Validation
+    - ./run.sh ${KERNEL_HEALTH_MAX:+--max "${KERNEL_HEALTH_MAX}"} ${KERNEL_HEALTH_IGNORE:+--ignore "${KERNEL_HEALTH_IGNORE}"} ${KERNEL_HEALTH_CONTEXT:+--context "${KERNEL_HEALTH_CONTEXT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Kernel_Log_Health_Validation.res || true
