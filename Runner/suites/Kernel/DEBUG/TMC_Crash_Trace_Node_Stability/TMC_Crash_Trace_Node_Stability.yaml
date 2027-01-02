@@ -1,0 +1,31 @@
+metadata:
+  name: TMC_Crash_Trace_Node_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of repeated reads of the /dev/crash_tmc_* nodes after a retained crash: each iteration matches the first read, no memory growth, no TMC or CoreSight kernel fault. DESTRUCTIVE: panics the target. Phased reset suite: the node exists only on the boot after a retained crash, so the arm phase selects resrv on a TMC ETR whose DT node names the tracedata and metadata regions, enables it and a trace source and schedules a sysrq panic (it reboots without a crash and records why when the target cannot retain trace); after the login boot the verify phase runs the checks. SKIPs when the target has no TMC, the kernel no crash-data code or the DT no tracedata/metadata regions (qualcomm-linux/kernel#1779). Run on a fresh_boot unit."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Kernel/DEBUG
+  requirements:
+    - PR40252
+
+testkit:
+  reboot:
+    mode: warm
+
+params:
+  PHASE: "auto"
+  STATE_DIR: "/var/tmp/TMC_Crash_Trace_Node_Stability"
+  PANIC_DELAY: "15"
+  ITERATIONS: "50"
+  READ_BYTES: "65536"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TMC_Crash_Trace_Node_Stability
+    - ./run.sh --phase "${PHASE}" --state-dir "${STATE_DIR}" --panic-delay "${PANIC_DELAY}" --iterations "${ITERATIONS}" --read-bytes "${READ_BYTES}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TMC_Crash_Trace_Node_Stability.res || true
+    - if [ -f TMC_Crash_Trace_Node_Stability_Arm.res ]; then $REPO_PATH/Runner/utils/send-to-lava.sh TMC_Crash_Trace_Node_Stability_Arm.res || true; fi

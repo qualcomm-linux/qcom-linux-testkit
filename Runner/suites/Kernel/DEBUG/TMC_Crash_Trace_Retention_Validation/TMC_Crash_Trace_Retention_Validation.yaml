@@ -1,0 +1,30 @@
+metadata:
+  name: TMC_Crash_Trace_Retention_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of trace retention across a crash. DESTRUCTIVE: panics the target. Phased reset suite: arm selects resrv on a TMC ETR whose DT node names the tracedata and metadata regions, enables it and a trace source, sets download_mode off and reboot mode warm and schedules a sysrq panic; after the login boot the verify phase checks the new boot id and that /dev/crash_<sink> holds retained, stable trace data. When the regions are missing the arm records a FAIL naming qualcomm-linux/kernel#1779 and reboots without a crash, and verify publishes it. Run on a fresh_boot unit."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/DEBUG
+  requirements:
+    - PR40252
+
+testkit:
+  reboot:
+    mode: warm
+
+params:
+  PHASE: "auto"
+  STATE_DIR: "/var/tmp/TMC_Crash_Trace_Retention_Validation"
+  PANIC_DELAY: "15"
+  MIN_BYTES: "64"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TMC_Crash_Trace_Retention_Validation
+    - ./run.sh --phase "${PHASE}" --state-dir "${STATE_DIR}" --panic-delay "${PANIC_DELAY}" --min-bytes "${MIN_BYTES}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TMC_Crash_Trace_Retention_Validation.res || true
+    - if [ -f TMC_Crash_Trace_Retention_Validation_Arm.res ]; then $REPO_PATH/Runner/utils/send-to-lava.sh TMC_Crash_Trace_Retention_Validation_Arm.res || true; fi
