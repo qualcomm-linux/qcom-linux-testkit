@@ -1,0 +1,33 @@
+metadata:
+  name: DIAG_Mdlog_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay image validation of diag_mdlog stability: ITERATIONS bounded start/stop cycles with on-device logging in memory mode and QDSS mode, each cycle must produce a non-empty log, stop cleanly, release the diag device and leave no NoC or SError fault. SKIP when diag_mdlog, diag-router or the QDSS option is absent. Config 2/overlay image only (libdiag-bin ships only in qcom-multimedia-proprietary-image, default or debug distro; base images SKIP); QDSS mode runs only where a CoreSight TMC sink exists, else it SKIPs with the missing node."
+  os:
+    - linux
+  scope:
+    - stability
+    - diag
+  level: stability
+  area: System/Logging
+  requirements:
+    - PR45507
+
+params:
+  DIAG_ITERATIONS: "20"  # cycles per mode
+  DIAG_MAX_RUNTIME_SECS: "900"  # bound for the whole run
+  DIAG_CYCLE_MODES: "auto"  # auto, memory or qdss
+  DIAG_CYCLE_DWELL_SECS: "3"  # logging time per cycle
+  DIAG_CYCLE_START_TIMEOUT_SECS: "15"  # wait for the first non-empty log file
+  DIAG_STOP_TIMEOUT_SECS: "10"  # clean-stop bound after SIGINT
+  DIAG_CYCLE_QDSS_MASK: null  # diag_mdlog -q value, built-in 1 when unset
+  DIAG_CYCLE_ETR_SIZE: null  # diag_mdlog -y value, none when unset
+  DIAG_MASK_FILE: null  # diag mask file for -f, device masks when unset
+  DIAG_FILE_SIZE: "20"  # diag_mdlog -s
+  DIAG_FILE_COUNT: "2"  # diag_mdlog -n
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Logging/DIAG_Mdlog_Stability
+    - DIAG_ITERATIONS="${DIAG_ITERATIONS}" DIAG_MAX_RUNTIME_SECS="${DIAG_MAX_RUNTIME_SECS}" DIAG_CYCLE_MODES="${DIAG_CYCLE_MODES}" DIAG_CYCLE_DWELL_SECS="${DIAG_CYCLE_DWELL_SECS}" DIAG_CYCLE_START_TIMEOUT_SECS="${DIAG_CYCLE_START_TIMEOUT_SECS}" DIAG_STOP_TIMEOUT_SECS="${DIAG_STOP_TIMEOUT_SECS}" DIAG_CYCLE_QDSS_MASK="${DIAG_CYCLE_QDSS_MASK}" DIAG_CYCLE_ETR_SIZE="${DIAG_CYCLE_ETR_SIZE}" DIAG_MASK_FILE="${DIAG_MASK_FILE}" DIAG_FILE_SIZE="${DIAG_FILE_SIZE}" DIAG_FILE_COUNT="${DIAG_FILE_COUNT}" ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh DIAG_Mdlog_Stability.res || true
