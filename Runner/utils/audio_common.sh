@@ -12487,6 +12487,134 @@ ROUTES
     printf '%s||\n' "$selected"
 )
 
+# audio_alsa_recovery_capture_pcm <card-index> [pcm-number]
+# Print pcm|ucm-card|ucm-device for a registered capture PCM of the card.
+# Select an explicit [pcm-number] when registered, else the built-in
+# microphone HiFi device the image UCM declares for this card, else the only
+# capture PCM. The UCM fields are empty
+# unless the caller must enable that UCM device before capture. Never picks
+# the first of several PCMs. Return 1 when unavailable or ambiguous,
+# diagnostics on stderr.
+audio_alsa_recovery_capture_pcm() (
+    card_index="$1"
+    requested="${2:-}"
+    count=0
+    selected=""
+    for path in /proc/asound/card"$card_index"/pcm*c; do
+        [ -d "$path" ] || continue
+        pcm=${path##*/pcm}
+        pcm=${pcm%c}
+        case "$pcm" in
+            ''|*[!0-9]*)
+                continue
+                ;;
+        esac
+        printf '%s\n' "[AUDIO-DISCOVERY] card=$card_index capture_pcm=$pcm" >&2
+        if [ -n "$requested" ] && [ "$pcm" != "$requested" ]; then
+            continue
+        fi
+        count=$((count + 1))
+        selected="$pcm"
+    done
+    if [ "$count" -eq 0 ]; then
+        printf '%s\n' "No registered capture PCM=${requested:-auto} on card=$card_index" >&2
+        exit 1
+    fi
+    ucm=""
+    if command -v alsaucm >/dev/null 2>&1; then
+        ucm=$(audio_alsa_find_ucm_capture_route mic 2>/dev/null) || ucm=""
+    fi
+    if [ -n "$ucm" ]; then
+        IFS='|' read -r ucm_pcm ucm_card ucm_device <<UCM_ROUTE
+$ucm
+UCM_ROUTE
+        ucm_index=$(audio_alsa_card_index_by_id "$(audio_alsa_device_card "$ucm_pcm")") || ucm_index=""
+        ucm_number=${ucm_pcm##*,}
+        ucm_number=${ucm_number#DEV=}
+        printf '%s\n' "[AUDIO-DISCOVERY] UCM card=$ucm_card device='$ucm_device' CapturePCM=$ucm_pcm card_index=${ucm_index:-unregistered}" >&2
+        if [ "$ucm_index" = "$card_index" ] && [ -d "/proc/asound/card$card_index/pcm${ucm_number}c" ] &&
+            { [ -z "$requested" ] || [ "$requested" = "$ucm_number" ]; }; then
+            printf '%s|%s|%s\n' "$ucm_number" "$ucm_card" "$ucm_device"
+            exit 0
+        fi
+    fi
+    if [ "$count" -ne 1 ]; then
+        printf '%s\n' "$count capture PCMs on card=$card_index and no UCM microphone device for this card, select one with --capture-pcm" >&2
+        exit 1
+    fi
+    printf '%s||\n' "$selected"
+)
+
+# audio_mixer_settings_rows <settings>
+# Convert "<control>=<value>;..." into the name|value rows that
+# audio_alsa_apply_controls reads. Empty entries are ignored. Return 1 for an
+# entry without "=" or with an empty control name, diagnostics on stderr.
+audio_mixer_settings_rows() {
+    printf '%s\n' "$1" | tr ';' '\n' | awk '
+        /^[[:space:]]*$/ { next }
+        {
+            eq = index($0, "=")
+            name = substr($0, 1, eq - 1)
+            if (eq == 0 || name == "") {
+                printf "Malformed mixer setting %s, use <control>=<value>\n", $0 > "/dev/stderr"
+                bad = 1
+                next
+            }
+            print name "|" substr($0, eq + 1)
+        }
+        END { exit bad }
+    '
+}
+
+# audio_alsa_validate_raw_capture <log-file> <card-id> <pcm> <seconds> <rate> <channels> <timeout-seconds> <wav-file>
+# Bound an S16_LE ALSA capture of <seconds> from plughw:<card>,<pcm> into
+# <wav-file>. Pass only when arecord succeeds without an overrun or error,
+# every requested frame arrived (WAV data at least rate*channels*2*seconds
+# bytes) and the samples are not all zeros (audio_validate_recording_result).
+# Prints the arecord command before it runs. Sets AUDIO_CAPTURE_SUMMARY, whose
+# reason= names the deciding check: ok, arecord-status, short-data,
+# arecord-log (with the first matching arecord line) or signal. The
+# "Recording WAVE" banner, which carries the file path, is not scanned.
+# Uses the caller's route, changes no mixer or service. Call it directly, not
+# in a command substitution.
+audio_alsa_validate_raw_capture() {
+    aavrc_started=$(get_monotonic_seconds)
+    aavrc_status=0
+    AUDIO_VALIDATION_SUMMARY=""
+    rm -f "$8"
+    log_info "CMD: arecord -D plughw:CARD=$2,DEV=$3 -t wav -f S16_LE -r $5 -c $6 -d $4 $8 (bounded ${7}s)"
+    run_with_bounded_timeout "$7" arecord -D "plughw:CARD=$2,DEV=$3" -t wav -f S16_LE \
+        -r "$5" -c "$6" -d "$4" "$8" >"$1" 2>&1 </dev/null || aavrc_status=$?
+    aavrc_elapsed=$(($(get_monotonic_seconds) - aavrc_started))
+    aavrc_want=$(($5 * $6 * 2 * $4))
+    aavrc_got=0
+    if aavrc_meta=$(audio_wav_header_metadata "$8" 2>/dev/null); then
+        aavrc_offset=${aavrc_meta%%|*}
+        aavrc_size=$(file_size_bytes "$8" 2>/dev/null || echo 0)
+        aavrc_got=$((aavrc_size - aavrc_offset))
+    fi
+    aavrc_line=$(grep -v '^Recording WAVE ' "$1" 2>/dev/null | grep -Ei -m 1 'overrun|xrun|error|failed' | cut -c1-200)
+    aavrc_reason=ok
+    if [ "$aavrc_status" -ne 0 ]; then
+        aavrc_reason=arecord-status
+    elif [ "$aavrc_got" -lt "$aavrc_want" ]; then
+        aavrc_reason=short-data
+    elif [ -n "$aavrc_line" ]; then
+        aavrc_reason="arecord-log line='$aavrc_line'"
+    fi
+    AUDIO_CAPTURE_SUMMARY="capture=${1##*/} device=plughw:CARD=$2,DEV=$3 status=$aavrc_status seconds=$aavrc_elapsed data_bytes=$aavrc_got expected_bytes=$aavrc_want reason=$aavrc_reason"
+    if [ "$aavrc_reason" != ok ]; then
+        log_info "$AUDIO_CAPTURE_SUMMARY"
+        return 1
+    fi
+    if ! audio_validate_recording_result "$8" mic "$5" "$6" "$4" 0 "$7" "$1"; then
+        AUDIO_CAPTURE_SUMMARY="${AUDIO_CAPTURE_SUMMARY%reason=ok}reason=signal"
+        log_info "$AUDIO_CAPTURE_SUMMARY"
+        return 1
+    fi
+    log_info "$AUDIO_CAPTURE_SUMMARY"
+}
+
 # audio_alsa_recovery_selection <remoteproc-inventory> [card-id] [pcm-number] [processor]
 # Use the list_remoteproc_instances path|name|firmware|state inventory,
 # optionally narrowed to one processor by its remoteproc name or owner device
@@ -12589,11 +12717,18 @@ audio_alsa_pcm_owned_running() (
 # audio_alsa_restore_mixer_state <card-id> <card-device> <state-file> <timeout-seconds> <log-file>
 # Restore a saved alsactl state to the selected card only, after checking the
 # stable card ID still resolves to the same runtime device. Bounded through
-# run_with_bounded_timeout, call it directly. Returns 0 when restored.
+# run_with_bounded_timeout, call it directly. Returns 0 when restored. A card
+# that no longer resolves or moved to another device is written to <log-file>.
 audio_alsa_restore_mixer_state() {
-    aarms_identity=$(audio_alsa_card_identity "$1") || return 1
+    if ! aarms_identity=$(audio_alsa_card_identity "$1"); then
+        printf 'Card %s does not resolve to exactly one registered card, state not restored\n' "$1" >"$5"
+        return 1
+    fi
     aarms_device=$(printf '%s\n' "$aarms_identity" | cut -d'|' -f2)
-    [ "$aarms_device" = "$2" ] || return 1
+    if [ "$aarms_device" != "$2" ]; then
+        printf 'Card %s is now on device %s, not %s, state not restored\n' "$1" "$aarms_device" "$2" >"$5"
+        return 1
+    fi
     run_with_bounded_timeout "$4" alsactl --no-init-fallback -f "$3" restore "$1" \
         >"$5" 2>&1 </dev/null
 }
