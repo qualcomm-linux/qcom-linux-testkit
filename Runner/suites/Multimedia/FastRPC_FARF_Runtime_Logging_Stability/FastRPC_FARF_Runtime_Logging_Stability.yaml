@@ -1,0 +1,34 @@
+metadata:
+  name: FastRPC_FARF_Runtime_Logging_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay build required (FastRPC and DSP). Repeats the FARF on/off cycle ITERATIONS times; every iteration must pass and FastRPC daemon fds and threads must not grow, the daemons must not restart and no kernel fault may be attributed to FastRPC/remoteproc."
+  os:
+    - linux
+  scope:
+    - stability
+  build_requirement: overlay
+  level: stability
+  area: Multimedia
+  requirements:
+    - PR54670
+    - PR54672
+    - PR54674
+
+params:
+  ITERATIONS: "10"
+  DOMAIN_NAME: ""
+  PD_MODE: "both"
+  BIN_DIR: "/usr/bin"
+  TIMEOUT: "120"
+  SETTLE: "2"
+  FARF_NAME: "fastrpc_test.farf"
+  FARF_CONTENT: "0x1f"
+  FARF_PATTERN: ""
+  MAX_FDS_GROWTH: "8"
+  MAX_THREADS_GROWTH: "8"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_FARF_Runtime_Logging_Stability
+    - if ./run.sh --iterations "${ITERATIONS}" ${DOMAIN_NAME:+--domain-name "${DOMAIN_NAME}"} --pd-mode "${PD_MODE}" --bin-dir "${BIN_DIR}" --timeout "${TIMEOUT}" --settle "${SETTLE}" --farf-name "${FARF_NAME}" --farf-content "${FARF_CONTENT}" ${FARF_PATTERN:+--farf-pattern "${FARF_PATTERN}"} --max-fds-growth "${MAX_FDS_GROWTH}" --max-threads-growth "${MAX_THREADS_GROWTH}"; then $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_FARF_Runtime_Logging_Stability.res || true; else echo "[ERROR] FastRPC_FARF_Runtime_Logging_Stability aborted before writing a result, nothing published"; fi

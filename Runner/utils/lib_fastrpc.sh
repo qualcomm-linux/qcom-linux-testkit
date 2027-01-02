@@ -710,26 +710,80 @@ fastrpc_log_reports_success() {
     grep -F -q -e "All tests completed successfully" -e "All applicable tests PASSED" "$1"
 }
 
+# fastrpc_log_process_threads PID LABEL
+# Print every thread of PID with its state, CPU share and wait channel, then
+# its kernel stack, so a process killed at its timeout shows where it hung.
+# Inputs: process ID and a label for each line. Output: the evidence on stdout.
+# Returns: 0. Side effects: none.
+fastrpc_log_process_threads() {
+    flpt_pid="$1"
+    flpt_label="$2"
+    echo "[$flpt_label] pid=$flpt_pid threads (tid stat pcpu wchan):"
+    if ! ps -L -o tid,stat,pcpu,wchan:32 -p "$flpt_pid" 2>/dev/null; then
+        for flpt_task in /proc/"$flpt_pid"/task/*; do
+            [ -r "$flpt_task/stat" ] || continue
+            echo "  tid=${flpt_task##*/} state=$(awk '{ print $3 }' "$flpt_task/stat" 2>/dev/null) wchan=$(cat "$flpt_task/wchan" 2>/dev/null)"
+        done
+    fi
+    for flpt_task in /proc/"$flpt_pid"/task/*; do
+        [ -r "$flpt_task/stack" ] || continue
+        echo "[$flpt_label] tid=${flpt_task##*/} kernel stack:"
+        sed 's/^/    /' "$flpt_task/stack" 2>/dev/null
+    done
+    return 0
+}
+
 # fastrpc_run_transaction BIN_DIR TIMEOUT LOG_FILE ARG...
 # Run fastrpc_test once from BIN_DIR with ARG..., e.g. -d 0 -t linux -U 0 for
-# the ADSP in a signed PD, bounded by TIMEOUT seconds. Needs lib_diag.sh and
-# the runtime environment of fastrpc_setup_runtime_layout().
+# the ADSP in a signed PD, bounded by TIMEOUT seconds. The client runs
+# line-buffered when stdbuf works, so its output up to a hang is kept. At the
+# timeout the threads and kernel stacks of the client are written to LOG_FILE
+# (fastrpc_log_process_threads) before it is killed. Needs the runtime
+# environment of fastrpc_setup_runtime_layout().
 # Inputs: binary directory, positive timeout, log path and fastrpc_test
 # arguments. Output: the fastrpc_test output in LOG_FILE.
 # Returns: 0 when fastrpc_test exits 0 and reports success, 1 otherwise.
 # Side effects: sets FASTRPC_TRANSACTION_RC to the exit status of fastrpc_test,
-# 124 on timeout.
+# 124 on timeout; LOG_FILE.timeout exists only during the call.
 fastrpc_run_transaction() {
     frt_bin_dir="$1"
     frt_timeout="$2"
     frt_log="$3"
     shift 3
+    case "$frt_timeout" in
+        ''|*[!0-9]*|0) frt_timeout=5 ;;
+    esac
+    rm -f "$frt_log.timeout"
 
     (
         cd "$frt_bin_dir" || exit 127
-        diag_run_with_timeout "$frt_timeout" ./fastrpc_test "$@"
+        if command -v stdbuf >/dev/null 2>&1 && stdbuf -oL true >/dev/null 2>&1; then
+            stdbuf -oL ./fastrpc_test "$@" &
+        else
+            ./fastrpc_test "$@" &
+        fi
+        frt_pid=$!
+        (
+            sleep "$frt_timeout" 2>/dev/null || :
+            if kill -0 "$frt_pid" 2>/dev/null; then
+                : >"$frt_log.timeout"
+                echo "[FASTRPC-HANG] fastrpc_test $* still running after ${frt_timeout}s, evidence before the kill:"
+                fastrpc_log_process_threads "$frt_pid" FASTRPC-HANG
+                kill -TERM "$frt_pid" 2>/dev/null || :
+                sleep 1 2>/dev/null || :
+                kill -KILL "$frt_pid" 2>/dev/null || :
+            fi
+        ) &
+        frt_watchdog=$!
+        wait "$frt_pid"
+        frt_rc=$?
+        kill "$frt_watchdog" 2>/dev/null || :
+        wait "$frt_watchdog" 2>/dev/null || :
+        [ -f "$frt_log.timeout" ] && exit 124
+        exit "$frt_rc"
     ) >"$frt_log" 2>&1
     FASTRPC_TRANSACTION_RC=$?
+    rm -f "$frt_log.timeout"
     [ "$FASTRPC_TRANSACTION_RC" -eq 0 ] || return 1
     fastrpc_log_reports_success "$frt_log"
 }
@@ -1127,6 +1181,26 @@ fastrpc_log_healthcheck_records() {
         [ -n "$hc_name" ] || continue
         log_info "[FASTRPC-CAPABILITY] domain=$hc_name state=$hc_state signed_pd=$hc_signed unsigned_pd=$hc_unsigned support=$hc_support support_reason=$hc_reason source=fastrpc-healthcheck artifact=$FASTRPC_HEALTHCHECK_TSV"
     done <"$FASTRPC_HEALTHCHECK_TSV"
+}
+
+# fastrpc_healthcheck_keep_online TSV
+# fastrpc-healthcheck marks a DSP that is online as unsupported when it cannot
+# read metadata such as the firmware build ID, although the DSP still serves
+# FastRPC sessions. Mark every online record of the parsed table supported,
+# log its original support field and reason, and keep that reason in the
+# record. Domains without a /dev/fastrpc-* endpoint are still excluded by the
+# callers. Input: parsed healthcheck TSV. Returns: 0.
+fastrpc_healthcheck_keep_online() {
+    hko_tsv="$1"
+    [ -s "$hko_tsv" ] || return 0
+    awk -F '\t' '$2 == "online" && $5 != "yes" {
+        print "[FASTRPC-DISCOVERY] domain=" $1 " healthcheck support=" $5 " reason=" $6 ": the DSP is online, the domain is kept and its FastRPC runs decide"
+    }' "$hko_tsv" | while IFS= read -r hko_line; do
+        log_info "$hko_line"
+    done
+    awk -F '\t' -v OFS='\t' '$2 == "online" && $5 != "yes" { $5 = "yes"; $6 = "overridden-online:" $6 } { print }' \
+        "$hko_tsv" >"$hko_tsv.tmp" && mv "$hko_tsv.tmp" "$hko_tsv"
+    return 0
 }
 
 # fastrpc_healthcheck_supported_domains
