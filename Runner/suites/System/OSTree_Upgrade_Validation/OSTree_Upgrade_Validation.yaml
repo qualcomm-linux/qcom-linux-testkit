@@ -1,0 +1,45 @@
+metadata:
+  name: OSTree_Upgrade_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Reset suite, destructive: needs a catchall (OSTree) image. OTA update of the flashed FROM build to a newer TO build (any pair, N-1 to N or one release to a later one): deploy the TO build's OSTree commit bundle of the same image that was flashed (multimedia or proprietary multimedia, staged by the controller from the upgrade producer run) with ostree admin deploy --retain, reboot and require the TO checksum, version, os-release and kernel, the /etc and /var changes made on FROM, the first-boot update units, a blessed boot entry and no newly failed unit; then roll back to FROM, reboot and remove the TO deployment (phases arm, verify, verify; ROLLBACK 0 stops after the TO checks with REBOOT_CYCLES 1). Restoration runs on every exit path. Changes the boot deployment: run it on iq-9075-evk (lemans-evk) units, each from a fresh boot, in its own job (the controller isolates reset suites). Runs on qcom-distro-catchall only; the controller excludes it on other distros."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR78569
+
+testkit:
+  reboot:
+    mode: warm
+    minutes: 20
+    cycles: REBOOT_CYCLES
+  upgrade:
+    ostree: [base, proprietary]
+
+params:
+  PHASE: "arm"
+  STATE_DIR: null
+  REBOOT_CYCLES: "2"
+  ROLLBACK: "1"
+  UPGRADE_OSTREE_BASE: ""
+  UPGRADE_OSTREE_PROPRIETARY: ""
+  UPGRADE_FROM: null
+  UPGRADE_TO: null
+  REF: null
+  EXPECT_FROM_VERSION: null
+  EXPECT_TO_VERSION: null
+  ALLOW_DOWNGRADE: "0"
+  STAGE: "0"
+  DELAY: "15"
+  FALLBACK_REBOOT: "1"
+  TIMEOUT_S: "900"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/OSTree_Upgrade_Validation
+    - ./run.sh --phase "${PHASE}" ${STATE_DIR:+--state-dir "${STATE_DIR}"} --bundle "${UPGRADE_OSTREE_PROPRIETARY:-${UPGRADE_OSTREE_BASE}}" ${REF:+--ref "${REF}"} ${UPGRADE_FROM:+--from-build "${UPGRADE_FROM}"} ${UPGRADE_TO:+--to-build "${UPGRADE_TO}"} ${EXPECT_FROM_VERSION:+--expect-from-version "${EXPECT_FROM_VERSION}"} ${EXPECT_TO_VERSION:+--expect-to-version "${EXPECT_TO_VERSION}"} --allow-downgrade "${ALLOW_DOWNGRADE}" --stage "${STAGE}" --rollback "${ROLLBACK}" --cycles "${REBOOT_CYCLES}" --delay "${DELAY}" --fallback-reboot "${FALLBACK_REBOOT}" --timeout "${TIMEOUT_S}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh OSTree_Upgrade_Validation.res || true

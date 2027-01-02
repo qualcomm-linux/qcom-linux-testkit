@@ -12077,6 +12077,34 @@ log_skip_exit() {
     exit 0
 }
 
+# systemd_wait_running [timeout-s]
+# Wait, bounded, until systemd finished starting (systemctl is-system-running
+# --wait), set SYSTEMD_STATE (running, degraded, ... or empty) and log it.
+# Returns 0, also when systemctl is missing.
+systemd_wait_running() {
+    SYSTEMD_STATE=""
+    command -v systemctl >/dev/null 2>&1 || return 0
+    SYSTEMD_STATE=$(run_with_bounded_timeout "${1:-180}" systemctl is-system-running --wait 2>/dev/null)
+    log_info "systemctl is-system-running: ${SYSTEMD_STATE:-unknown} (waited up to ${1:-180}s)"
+    return 0
+}
+
+# systemd_failed_units <outfile> [timeout-s]
+# Write the names of the failed systemd units to <outfile>, sorted, one per
+# line. Returns 0, or 1 with <outfile> empty when systemctl is missing or the
+# bounded query failed.
+systemd_failed_units() {
+    : >"$1" || return 1
+    command -v systemctl >/dev/null 2>&1 || return 1
+    if ! run_with_bounded_timeout "${2:-30}" systemctl list-units --state=failed --all --no-legend --plain >"$1.raw" 2>/dev/null; then
+        rm -f "$1.raw"
+        return 1
+    fi
+    awk 'NF { print $1 }' "$1.raw" | sort -u >"$1"
+    rm -f "$1.raw"
+    return 0
+}
+
 # Robust systemd service check: returns 0 if networkd up, 0 if systemd missing, 1 if error
 check_systemd_services() {
     # If systemd not present, pass for minimal or kernel-only builds
