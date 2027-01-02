@@ -1,0 +1,35 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+metadata:
+  name: Valgrind_Memcheck_Detection_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base build validation of Valgrind memcheck stability: bounded repeated runs of a control and rotating defect workloads report the same defects and error counts every iteration, leave no process or file descriptor behind and raise no kernel fault. Workloads are python3 ctypes programs."
+  maintainer:
+    - "Qualcomm Linux Testkit"
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: System
+  requirements:
+    - PR77289
+
+params:
+  VG_TIMEOUT: "300"  # seconds allowed for one valgrind run
+  VG_ITERATIONS: "4"  # iterations; each runs the control and two rotating defect modes
+  VG_DURATION: "0"  # seconds; when set, keep iterating until the time is used up (at least --iterations)
+  VG_MAX_MEMAVAIL_DROP_KB: "0"  # optional goal for the MemAvailable drop over the run in kB, 0 = report only
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/Valgrind_Memcheck_Detection_Stability"
+    - rm -f Valgrind_Memcheck_Detection_Stability.res
+    - chmod +x ./run.sh
+    - ./run.sh ${VG_TIMEOUT:+--timeout "${VG_TIMEOUT}"} ${VG_ITERATIONS:+--iterations "${VG_ITERATIONS}"} ${VG_DURATION:+--duration "${VG_DURATION}"} ${VG_MAX_MEMAVAIL_DROP_KB:+--max-memavail-drop-kb "${VG_MAX_MEMAVAIL_DROP_KB}"} || true
+    - grep -Eq '^Valgrind_Memcheck_Detection_Stability (PASS|FAIL|SKIP)$' Valgrind_Memcheck_Detection_Stability.res
+    - cat Valgrind_Memcheck_Detection_Stability.res
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" Valgrind_Memcheck_Detection_Stability.res --strict --expected-testcase-id Valgrind_Memcheck_Detection_Stability'
+    - if grep -Eq '^Valgrind_Memcheck_Detection_Stability FAIL$' Valgrind_Memcheck_Detection_Stability.res; then lava-test-raise 'Valgrind_Memcheck_Detection_Stability failed'; fi
