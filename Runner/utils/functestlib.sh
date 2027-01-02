@@ -12969,6 +12969,66 @@ storage_target_describe() {
     return 0
 }
 
+# storage_nvme_list_controllers
+# Print the name of every NVMe controller registered in /sys/class/nvme, such
+# as nvme0, one per line in glob order. Prints nothing when there is none.
+storage_nvme_list_controllers() (
+    for snlc_ctrl in /sys/class/nvme/nvme*; do
+        [ -e "$snlc_ctrl" ] || continue
+        printf '%s\n' "${snlc_ctrl##*/}"
+    done
+)
+
+# storage_nvme_namespaces <controller>
+# Print the name of every namespace block device of the NVMe controller
+# <controller> (for example nvme0), such as nvme0n1, one per line. Without
+# native multipath the namespace sits beneath its controller in sysfs. With
+# it the namespace sits beneath the NVMe subsystem, which lists the controller
+# as a member. Partitions are not namespaces and are skipped.
+storage_nvme_namespaces() (
+    for snn_blk in /sys/class/block/nvme*; do
+        [ -e "$snn_blk" ] || continue
+        [ -e "$snn_blk/partition" ] && continue
+        snn_path=$(readlink -f "$snn_blk") || continue
+        case "$snn_path" in
+            */"$1"/*)
+                printf '%s\n' "${snn_blk##*/}"
+                ;;
+            */nvme-subsystem/nvme-subsys*/*)
+                [ -e "${snn_path%/*}/$1" ] && printf '%s\n' "${snn_blk##*/}"
+                ;;
+        esac
+    done
+)
+
+# storage_nvme_partitions <namespace>
+# Print the name of every partition of the namespace block device <namespace>
+# (for example nvme0n1), such as nvme0n1p1, one per line.
+storage_nvme_partitions() (
+    for snp_part in /sys/class/block/"$1"/"$1"p*; do
+        [ -e "$snp_part/partition" ] || continue
+        printf '%s\n' "${snp_part##*/}"
+    done
+)
+
+# storage_nvme_role <controller> <boot-disks>
+# Print boot when a namespace of the NVMe controller <controller> is one of
+# <boot-disks>, the space separated whole disks that hold the root file
+# system (STORAGE_PHYS_DISKS after storage_target_describe /). Print secondary
+# otherwise, for an NVMe device that does not hold the root file system.
+storage_nvme_role() (
+    snr_namespaces=$(storage_nvme_namespaces "$1")
+    for snr_ns in $snr_namespaces; do
+        case " $2 " in
+            *" $snr_ns "*)
+                printf 'boot\n'
+                return 0
+                ;;
+        esac
+    done
+    printf 'secondary\n'
+)
+
 # file_write_pattern <path> <seed> <bytes> <log> <timeout-s> [append]
 # Write <bytes> bytes to <path> (appending with "append"), make them durable
 # and set FILE_WRITE_SHA256 to the SHA-256 of the bytes written, computed
