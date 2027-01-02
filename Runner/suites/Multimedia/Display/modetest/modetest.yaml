@@ -1,0 +1,32 @@
+metadata:
+  name: modetest
+  format: "Lava-Test Test Definition 1.0"
+  description: "Validates KMS mode-setting with the libdrm modetest utility. Stops any active Weston compositor before running modetest -s on the detected (or supplied) connector/mode, then restores Weston afterwards."
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  MODETEST_BIN: "/usr/bin/modetest"
+  MODETEST_MODULE: "msm"
+  MODETEST_DEVICE: ""
+  # MODETEST_DEVICE is only used (passed via modetest's -D) when explicitly
+  # set; otherwise MODETEST_MODULE is used via -M, which is the option
+  # proven to work reliably across target modetest builds.
+  CONNECTOR_ID: ""
+  MODE_NAME: ""
+  MODETEST_TIMEOUT: "15"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Display/modetest
+    - export MODETEST_BIN="${MODETEST_BIN}"
+    - export MODETEST_MODULE="${MODETEST_MODULE}"
+    - export MODETEST_DEVICE="${MODETEST_DEVICE}"
+    - export CONNECTOR_ID="${CONNECTOR_ID}"
+    - export MODE_NAME="${MODE_NAME}"
+    - export MODETEST_TIMEOUT="${MODETEST_TIMEOUT}"
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh modetest.res || true
