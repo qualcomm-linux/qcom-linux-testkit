@@ -1,0 +1,32 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+metadata:
+  name: Valgrind_Memcheck_Heap_State_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base build validation of Valgrind memcheck heap state tracking: read after free (free'd block reported), uninitialised bytes passed to write(2) with and without --track-origins, and free of an interior pointer. Workloads are python3 ctypes programs."
+  maintainer:
+    - "Qualcomm Linux Testkit"
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR77289
+
+params:
+  VG_TIMEOUT: "300"  # seconds allowed for one valgrind run
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/Valgrind_Memcheck_Heap_State_Validation"
+    - rm -f Valgrind_Memcheck_Heap_State_Validation.res
+    - chmod +x ./run.sh
+    - ./run.sh ${VG_TIMEOUT:+--timeout "${VG_TIMEOUT}"} || true
+    - grep -Eq '^Valgrind_Memcheck_Heap_State_Validation (PASS|FAIL|SKIP)$' Valgrind_Memcheck_Heap_State_Validation.res
+    - cat Valgrind_Memcheck_Heap_State_Validation.res
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" Valgrind_Memcheck_Heap_State_Validation.res --strict --expected-testcase-id Valgrind_Memcheck_Heap_State_Validation'
+    - if grep -Eq '^Valgrind_Memcheck_Heap_State_Validation FAIL$' Valgrind_Memcheck_Heap_State_Validation.res; then lava-test-raise 'Valgrind_Memcheck_Heap_State_Validation failed'; fi
