@@ -1,0 +1,26 @@
+metadata:
+  name: KGSL_Context_Fence_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay image only: concurrency validation of KGSL on /dev/kgsl-3d0: WORKERS processes (default one per CPU, at most 16), each with its own fd and context, submit NOP IBs with fences simultaneously, then the same from threads of one process, then with a second client creating and destroying contexts. Every timestamp must retire, every fence signal and no GPU fault be logged."
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: Multimedia/Graphics
+  requirements:
+    - PR26260
+
+params:
+  WALL_TIMEOUT: "300"
+  TIMEOUT_MS: "5000"
+  # null: one worker per online CPU (2..16), detected on the DUT; a number overrides it.
+  WORKERS: null
+  ROUNDS: "50"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/KGSL_Context_Fence_Concurrency
+    - ./run.sh --wall-timeout "${WALL_TIMEOUT}" --timeout-ms "${TIMEOUT_MS}" ${WORKERS:+--workers "${WORKERS}"} --rounds "${ROUNDS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KGSL_Context_Fence_Concurrency.res || true

@@ -1,0 +1,23 @@
+metadata:
+  name: KGSL_Fence_Sync_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay image only: functional validation of IOCTL_KGSL_TIMESTAMP_EVENT KGSL_TIMESTAMP_EVENT_FENCE sync_file fds on /dev/kgsl-3d0: signal when the timestamp retires, already retired timestamp, future timestamp unsignaled until submitted, SYNC_IOC_MERGE of two fences, invalid context, length and event type refused, and a pending fence signaled when its context is destroyed. Needs an a6xx, a7xx or a8xx GPU, else SKIP."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/Graphics
+  requirements:
+    - PR26260
+
+params:
+  WALL_TIMEOUT: "240"
+  TIMEOUT_MS: "5000"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/KGSL_Fence_Sync_Validation
+    - ./run.sh --wall-timeout "${WALL_TIMEOUT}" --timeout-ms "${TIMEOUT_MS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KGSL_Fence_Sync_Validation.res || true
