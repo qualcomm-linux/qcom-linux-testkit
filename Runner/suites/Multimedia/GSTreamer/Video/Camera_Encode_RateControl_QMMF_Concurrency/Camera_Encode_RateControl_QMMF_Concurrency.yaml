@@ -1,0 +1,39 @@
+metadata:
+  name: camera-encode-ratecontrol-qmmf-concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: >
+    Config 2/overlay image only. Concurrent camera-sourced rate-control encodes: two outputs of one camera session, two cameras in two processes, and two outputs under CPU load; per-stream bitrate, frames, profile, delivery and a clean kernel log.
+  os:
+    - linux
+  scope:
+    - functional
+  level: concurrency
+  area: Multimedia/GSTreamer/Video
+  requirements:
+    - PR77440
+
+params:
+  SCENARIOS: "dual-output,dual-camera,dual-output-load"
+  STREAM0: "h264:cbr:1080p:30:high:8000000:nv12"
+  STREAM1: "h265:vbr:720p:30:main:3000000:nv12"
+  CAMERA2: "1"
+  LOAD_CPUS: ""
+  DURATION: "20"
+  FIT_RANGE: "auto"
+  CAMERA_ID: "0"
+  KEEP_OUTPUT: "0"
+  QRC_FPS_MIN_PCT: "95"
+  QRC_FRAME_MIN_PCT: "95"
+  QRC_GAP_FACTOR: "2"
+  QRC_WARMUP_FRAMES: "5"
+  QRC_BR_HIGH_PCT: "30"
+  QRC_CBR_LOW_PCT: "50"
+  LAVA_TESTCASE_ID: "Camera_Encode_RateControl_QMMF_Concurrency"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/Video/Camera_Encode_RateControl_QMMF_Concurrency
+    - export CAMERA_ID KEEP_OUTPUT
+    - ./run.sh --scenarios "${SCENARIOS}" --stream0 "${STREAM0}" --stream1 "${STREAM1}" --camera2 "${CAMERA2}" ${LOAD_CPUS:+--load-cpus "${LOAD_CPUS}"} --duration "${DURATION}" --camera-id "${CAMERA_ID}" --fit-range "${FIT_RANGE}" --keep-output "${KEEP_OUTPUT}" --fps-min-pct "${QRC_FPS_MIN_PCT}" --frame-min-pct "${QRC_FRAME_MIN_PCT}" --gap-factor "${QRC_GAP_FACTOR}" --warmup-frames "${QRC_WARMUP_FRAMES}" --br-high-pct "${QRC_BR_HIGH_PCT}" --cbr-low-pct "${QRC_CBR_LOW_PCT}" --lava-testcase-id "${LAVA_TESTCASE_ID}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Camera_Encode_RateControl_QMMF_Concurrency.res || true
