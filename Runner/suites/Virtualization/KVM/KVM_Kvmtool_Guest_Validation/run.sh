@@ -62,7 +62,7 @@ trap cleanup EXIT
 usage() {
     cat <<EOF
 Usage: $0 [options]
-  --lkvm PATH          lkvm binary (default: lkvm/kvmtool from PATH)
+  --lkvm PATH          lkvm binary (default: staged APP_FALLBACK_DIR/lkvm, then PATH)
   --kernel FILE        guest kernel Image (default: image paths, host /boot)
   --initrd FILE        optional guest initramfs
   --cmdline STR        guest kernel command line (default: $KT_CMDLINE)

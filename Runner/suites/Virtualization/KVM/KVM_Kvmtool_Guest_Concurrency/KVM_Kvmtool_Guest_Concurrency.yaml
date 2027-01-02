@@ -1,7 +1,7 @@
 metadata:
     format: Lava-Test Test Definition 1.0
     name: KVM_Kvmtool_Guest_Concurrency
-    description: "Concurrent kvmtool guests: N guests with different vCPU counts boot at the same time as separate lkvm processes, keep private consoles, and survive restart churn of one guest while the others run. Needs lkvm (kvmtool) and /dev/kvm on a Yocto base image; SKIP when lkvm (not in packagegroup-qcom-virtualization yet), /dev/kvm or a guest kernel is absent."
+    description: "Concurrent kvmtool guests: N guests with different vCPU counts boot at the same time as separate lkvm processes, keep private consoles, and survive restart churn of one guest while the others run. Needs /dev/kvm, lkvm (kvmtool) and a guest kernel Image on a Yocto base or overlay image. No image ships lkvm: it is staged by the controller when hosted (Virtualization/lkvm); else install lkvm or pass LKVM. SKIP when lkvm, /dev/kvm or a guest kernel is absent; the lkvm SKIP names --lkvm, LKVM and Virtualization/lkvm."
     maintainer:
         - smuppand@qualcomm.com
     os:
@@ -24,8 +24,8 @@ params:
     GUEST_MEM_MB: null  # guest memory MiB, default 128
     BOOT_TIMEOUT: null  # seconds to boot marker, default 120
     STOP_TIMEOUT: null  # seconds for lkvm stop, default 20
-    LKVM: null  # lkvm binary, default from PATH
-    APP_FALLBACK_DIR: null  # staged kvmtool payload directory (lkvm or bin/lkvm, Image, optional initramfs.cpio.gz), searched after the image
+    LKVM: null  # lkvm binary; default the staged APP_FALLBACK_DIR/lkvm, then lkvm or kvmtool from the image
+    APP_FALLBACK_DIR: null  # staged payload directory, set by the controller when Virtualization/lkvm is hosted: lkvm or bin/lkvm (used before the image), optional Image and initramfs.cpio.gz (used after the image paths)
 
 run:
     steps:

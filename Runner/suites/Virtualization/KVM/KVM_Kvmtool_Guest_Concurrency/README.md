@@ -4,10 +4,12 @@
 
 Concurrent kvmtool guests: N guests with different vCPU counts boot at the same time as separate lkvm processes, keep private consoles, and survive restart churn of one guest while the others run.
 
-Level: concurrency. Build requirement: Yocto base image with `lkvm` (kvmtool) and
-`/dev/kvm`. kvmtool is not in `packagegroup-qcom-virtualization` yet, so the
-suite SKIPs on images without it unless the job stages `lkvm` and a guest
-`Image` in `APP_FALLBACK_DIR`.
+Level: concurrency. Build requirement: `/dev/kvm`, `lkvm` (kvmtool) and a guest
+kernel `Image` on a Yocto base or overlay image. No image ships kvmtool
+(`packagegroup-qcom-virtualization` has no kvmtool): `lkvm` is staged by the
+LAVA controller when hosted (`Virtualization/lkvm`, passed as
+`APP_FALLBACK_DIR`); else install lkvm or pass `LKVM` (`--lkvm`). Without
+lkvm the suite SKIPs naming `--lkvm`, `LKVM` and `Virtualization/lkvm`.
 
 ## Cases
 
@@ -20,8 +22,8 @@ suite SKIPs on images without it unless the job stages `lkvm` and a guest
 
 | Option | Environment / YAML | Default |
 |---|---|---|
-| `--lkvm` | `LKVM` | `lkvm` or `kvmtool` from PATH, `/usr/bin/lkvm`, `/usr/local/bin/lkvm`, then the staged payload |
-| - | `APP_FALLBACK_DIR` | unset; a staged kvmtool payload directory: `lkvm` or `bin/lkvm`, `Image` and an optional `initramfs.cpio.gz`, used only after the image |
+| `--lkvm` | `LKVM` | the staged `APP_FALLBACK_DIR/lkvm` or `APP_FALLBACK_DIR/bin/lkvm`, then `lkvm` or `kvmtool` from PATH, `/usr/bin/lkvm`, `/usr/local/bin/lkvm` |
+| - | `APP_FALLBACK_DIR` | unset; the LAVA controller sets it to the staged `lkvm` folder when `Virtualization/lkvm` is hosted. A pushed payload directory may also carry `Image` and an optional `initramfs.cpio.gz`; its `lkvm` is used before the image's, its `Image` after the image paths |
 | `--kernel` | `GUEST_KERNEL` | `/usr/share/qcom-kvm/Image`, `/boot/Image`, host `/boot/vmlinuz*` |
 | `--initrd` | `GUEST_INITRAMFS` | none |
 | `--cmdline` | `GUEST_CMDLINE` | `console=ttyS0 loglevel=8 panic=0` |
@@ -36,8 +38,8 @@ suite SKIPs on images without it unless the job stages `lkvm` and a guest
 
 | Image | Ships lkvm | Expected |
 |---|---|---|
-| Yocto base | not yet (packagegroup-qcom-virtualization lacks kvmtool) | SKIP until added, then PASS |
-| Yocto overlay | not yet | SKIP until added, then PASS |
+| Yocto base | no kvmtool in packagegroup-qcom-virtualization; `lkvm` staged by the LAVA controller when hosted | PASS on boards with `/dev/kvm`, the staged `lkvm` and a guest `Image`; SKIP when one of them is missing |
+| Yocto overlay | as base | as base |
 | debian, ubuntu, centos | not validated: native runs paused | - |
 
 ## Standalone usage
@@ -62,7 +64,8 @@ needs SIGTERM or SIGKILL is a FAIL.
 - PASS: every case passed and no KVM fault was logged.
 - FAIL: a case failed, an option is invalid, or `/dev/kvm` exists but is unusable.
 - SKIP: `/dev/kvm` is absent, or `lkvm` or a guest kernel is in neither the
-  image nor `APP_FALLBACK_DIR`; the reason lists every path searched.
+  image nor `APP_FALLBACK_DIR`; the lkvm reason names `--lkvm`, `LKVM` and the
+  hosted `Virtualization/lkvm`, and every reason lists the paths searched.
 
 The KVM fault scan prints its window, lines read, patterns, each counted line
 with the rule it matched (`[KVM-FAULT-ERROR]`, `[KVM-FAULT-BLOCK]`) and a

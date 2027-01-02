@@ -32,20 +32,46 @@ kvmtool_min_uint() {
     [ "$1" -ge "$2" ]
 }
 
-# kvmtool_find_bin [explicit]: set KT_BIN to the explicit path, lkvm or kvmtool
-# from PATH, /usr/bin or /usr/local/bin, then the staged payload directory
-# APP_FALLBACK_DIR (lkvm or bin/lkvm). Returns 1 when absent.
+# kvmtool_find_bin [explicit]: set KT_BIN to the explicit path (--lkvm/LKVM),
+# else the staged copy APP_FALLBACK_DIR/lkvm or APP_FALLBACK_DIR/bin/lkvm,
+# else lkvm or kvmtool from PATH, /usr/bin or /usr/local/bin. A staged copy
+# without the execute bit gets u+x, the staged file may arrive without it.
+# Returns 1 with KT_SKIP_REASON naming --lkvm, LKVM and the hosted file.
 kvmtool_find_bin() {
     kt_fb="${APP_FALLBACK_DIR:-}"
-    for kt_c in "${1:-}" lkvm kvmtool /usr/bin/lkvm /usr/local/bin/lkvm \
-                ${kt_fb:+"$kt_fb/lkvm"} ${kt_fb:+"$kt_fb/bin/lkvm"}; do
-        [ -n "$kt_c" ] || continue
+    kt_fb="${kt_fb%/}"
+    kt_noexec=""
+    if [ -n "${1:-}" ]; then
+        if command -v "$1" >/dev/null 2>&1; then
+            KT_BIN=$(command -v "$1")
+            log_info "lkvm: using $KT_BIN (--lkvm/LKVM)"
+            return 0
+        fi
+        log_warn "lkvm: --lkvm/LKVM $1 is not an executable, trying the staged copy and the image"
+    fi
+    for kt_c in ${kt_fb:+"$kt_fb/lkvm"} ${kt_fb:+"$kt_fb/bin/lkvm"}; do
+        if [ ! -f "$kt_c" ] || [ ! -s "$kt_c" ]; then
+            continue
+        fi
+        if [ ! -x "$kt_c" ]; then
+            log_info "lkvm: staged $kt_c has no execute bit, setting u+x"
+            chmod u+x "$kt_c" 2>/dev/null || true
+        fi
+        if [ -x "$kt_c" ]; then
+            KT_BIN="$kt_c"
+            log_info "lkvm: using staged $KT_BIN (APP_FALLBACK_DIR)"
+            return 0
+        fi
+        kt_noexec="${kt_noexec:+$kt_noexec, }$kt_c"
+    done
+    for kt_c in lkvm kvmtool /usr/bin/lkvm /usr/local/bin/lkvm; do
         if command -v "$kt_c" >/dev/null 2>&1; then
             KT_BIN=$(command -v "$kt_c")
+            log_info "lkvm: using $KT_BIN from the image"
             return 0
         fi
     done
-    KT_SKIP_REASON="lkvm (kvmtool) is not installed on this image (not in packagegroup-qcom-virtualization) and not staged: searched ${1:+$1, }PATH for lkvm and kvmtool, /usr/bin/lkvm, /usr/local/bin/lkvm${kt_fb:+, $kt_fb/lkvm, $kt_fb/bin/lkvm}"
+    KT_SKIP_REASON="lkvm (kvmtool) not found: no image ships it (packagegroup-qcom-virtualization has no kvmtool) and no staged copy; pass --lkvm PATH (YAML parameter LKVM), install lkvm, or let the LAVA controller stage the hosted file Virtualization/lkvm as APP_FALLBACK_DIR/lkvm; searched ${1:+$1, }${kt_fb:+$kt_fb/lkvm, $kt_fb/bin/lkvm, }PATH for lkvm and kvmtool, /usr/bin/lkvm, /usr/local/bin/lkvm${kt_noexec:+ (staged but not executable: $kt_noexec)}"
     return 1
 }
 
