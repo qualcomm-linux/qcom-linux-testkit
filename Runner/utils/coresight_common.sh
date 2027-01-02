@@ -791,6 +791,53 @@ coresight_bus_absent_reason() {
     return 1
 }
 
+# coresight_component_absent_reason <compatible> <registered-glob> <component> <config-option> <log-mark> <evidence-dir>
+# For a CoreSight component a test needs but found no usable instance of,
+# print why. The registered devices are counted from <registered-glob> (for
+# example "$CS_ROOT/stm*"). Return 0 when the live device tree has no enabled
+# node with the exact <compatible> (the hardware is absent) or the kernel is
+# built with <config-option> not set or absent from a readable kernel config
+# (the image does not ship the driver): a SKIP. Return 1 when the tree has more enabled nodes than the kernel
+# registered devices: a probe, module or driver defect, a FAIL, printed with
+# the option state and the kernel's probe error (kernel_log_probe_error,
+# logs saved under <evidence-dir>). Return 2 when every declared node is
+# registered and the registered devices lack what the test needs.
+coresight_component_absent_reason() {
+    ccar_reg=0
+    for ccar_dev in $2; do
+        [ -e "$ccar_dev" ] && ccar_reg=$((ccar_reg + 1))
+    done
+    ccar_nodes=$(dt_list_compatible_nodes "(^|[[:space:]])$1([[:space:]]|\$)" regex 2>/dev/null | awk 'NF')
+    ccar_count=$(printf '%s\n' "$ccar_nodes" | awk 'NF' | wc -l | tr -d ' ')
+    if [ "${ccar_count:-0}" -eq 0 ]; then
+        printf 'The live device tree has no enabled %s node, this board has no %s\n' "$1" "$3"
+        return 0
+    fi
+    # An option whose dependency is off is absent from a readable config.
+    if ccar_cfg=$(kernel_config_state "$4" 2>/dev/null); then
+        :
+    elif kernel_config_source >/dev/null 2>&1; then
+        ccar_cfg=absent
+    else
+        ccar_cfg=unknown
+    fi
+    if [ "$ccar_cfg" = n ] || [ "$ccar_cfg" = absent ]; then
+        printf 'The kernel is built without %s (%s in its config), so the %s enabled %s node(s) have no driver\n' "$4" "$ccar_cfg" "$ccar_count" "$1"
+        return 0
+    fi
+    if [ "$ccar_reg" -lt "$ccar_count" ]; then
+        ccar_drv=${1#*,}
+        ccar_err=$(kernel_log_probe_error "$5" "$ccar_drv|coresight ${ccar_drv#coresight-}" "$6" 2>/dev/null) ||
+            ccar_err="no probe error in the kernel log"
+        printf 'The live device tree has %s enabled %s node(s) (%s) but the kernel registered %s %s device(s), %s=%s; kernel: %s\n' \
+            "$ccar_count" "$1" "$(printf '%s\n' "$ccar_nodes" | sed 's#.*/##' | tr '\n' ' ' | sed 's/ $//')" \
+            "$ccar_reg" "$3" "$4" "$ccar_cfg" "$ccar_err"
+        return 1
+    fi
+    printf 'All %s enabled %s node(s) are registered as %s devices\n' "$ccar_count" "$1" "$3"
+    return 2
+}
+
 # coresight_source_arch <source-dir>
 # Print "ete" or "etmv4" from the source's TRCDEVARCH register (ARCHITECT
 # Arm, PRESENT set, ARCHID 0x5a13 for ETE or 0x4a13 for ETMv4), followed by
@@ -1753,6 +1800,20 @@ coresight_kernel_faults() {
         ckf_first=$(grep -E -- "$CORESIGHT_KNOWN_FAULT_REGEX" "$1" 2>/dev/null | head -n 1)
         log_warn "Known kernel issue $CORESIGHT_KNOWN_FAULT_ISSUE, not counted as a test failure: $ckf_known 'timeout while waiting for TMC to be Ready' messages from an ETF, the end of a capture can be truncated; first: $ckf_first${3:+, see $3}"
     fi
+    if [ "$ckf_known" -gt 0 ]; then
+        grep -E -- "$CORESIGHT_KNOWN_FAULT_REGEX" "$1" 2>/dev/null | head -n 20 | while IFS= read -r ckf_line; do
+            log_info "not counted (rule $CORESIGHT_KNOWN_FAULT_ISSUE, ETF TMCReady timeout): $ckf_line"
+        done
+        [ "$ckf_known" -le 20 ] || log_info "not counted: $((ckf_known - 20)) more line(s) of $CORESIGHT_KNOWN_FAULT_ISSUE"
+    fi
+    ckf_read=$(wc -l <"$1" 2>/dev/null | tr -d ' ')
+    ckf_counted=$(awk 'NF' "$2" 2>/dev/null | wc -l | tr -d ' ')
+    awk 'NF' "$2" 2>/dev/null | head -n 20 | while IFS= read -r ckf_line; do
+        log_info "counted (CoreSight fault block or device error): $ckf_line"
+    done
+    ckf_sum="CoreSight kernel-log scan of ${1##*/}: ${ckf_read:-0} lines read; rules: fault blocks (WARNING/BUG/Oops) naming a CoreSight driver, and 'coresight[-<driver>] <dev>: ' messages with error/fail/timeout/unable; benign: $ckf_known line(s) of $CORESIGHT_KNOWN_FAULT_ISSUE; counted: ${ckf_counted:-0}"
+    [ "${ckf_counted:-0}" -eq 0 ] || ckf_sum="$ckf_sum, first: $(awk 'NF' "$2" | head -n 1)"
+    log_info "$ckf_sum"
     [ -s "$2" ]
 }
 
@@ -1900,11 +1961,29 @@ coresight_tpdm_enable_prepare() {
 # <etr-dir> is not an ETR (no buf_modes_available; an ETF's buffer_size is
 # read-only).
 coresight_etr_set_buffer() {
-    [ -e "$1/buf_modes_available" ] || return 1
-    if ! grep -q "^$1|" "$3" 2>/dev/null; then
-        printf '%s|%s|%s\n' "$1" "$(cat "$1/buf_mode_preferred" 2>/dev/null)" "$(cat "$1/buffer_size" 2>/dev/null)" >>"$3" || return 1
-    fi
+    coresight_etr_save_buffer "$1" "$3" || return 1
     coresight_write "$1/buffer_size" "$(printf '%#x' "$(($2))")"
+}
+
+# coresight_etr_save_buffer <etr-dir> <restore-file>
+# Append "<etr>|<mode>|<size>" with the current buf_mode_preferred and
+# buffer_size of an ETR to <restore-file> for coresight_etr_restore_buffers,
+# once per ETR: call it before the first write to either attribute, so the
+# saved values are the ones found before the test. Return 1 when <etr-dir> is
+# not an ETR (no buf_modes_available) or the file cannot be written.
+coresight_etr_save_buffer() {
+    [ -e "$1/buf_modes_available" ] || return 1
+    grep -q "^$1|" "$2" 2>/dev/null && return 0
+    printf '%s|%s|%s\n' "$1" "$(cat "$1/buf_mode_preferred" 2>/dev/null)" "$(cat "$1/buffer_size" 2>/dev/null)" >>"$2"
+}
+
+# coresight_etr_set_mode <etr-dir> <mode> <restore-file>
+# Save the ETR buffer settings with coresight_etr_save_buffer, then write
+# <mode> (flat, tmc-sg, catu, resrv or auto) to buf_mode_preferred and read it
+# back. Return 1 when the settings cannot be saved or the ETR rejects the mode.
+coresight_etr_set_mode() {
+    coresight_etr_save_buffer "$1" "$3" || return 1
+    coresight_write "$1/buf_mode_preferred" "$2"
 }
 
 # coresight_etr_restore_buffers <restore-file>
@@ -1948,6 +2027,167 @@ coresight_etr_allocated_mode() {
             print (name != "" ? name : "mode-" last)
         }
     ' "$1"
+}
+
+# coresight_etr_mode_check <kernel-log> <etr-name> <requested-mode> <dyndbg-on 0|1>
+# Judge the buffer mode the driver allocated for one capture from its kernel
+# log window (coresight_etr_allocated_mode). Sets CORESIGHT_ETR_MODE_SEEN (a
+# text for the case line), CORESIGHT_ETR_MODE_USED and CORESIGHT_ETR_MODE_LINE
+# (the driver's allocation line). Returns 0 when the requested mode was
+# allocated, 1 when another mode was, 2 when dynamic debug is off so the mode
+# cannot be seen, 3 when dynamic debug is on but the window has no allocation
+# line. The read frees the buffer (tmc_read_unprepare_etr) and the caller
+# frees one left by an unread session first (coresight_etr_drop_idle_buffer),
+# so every capture allocates and the line is expected; without it the window
+# lost lines or the driver reused a buffer it should not have.
+# shellcheck disable=SC2034 # The CORESIGHT_ETR_MODE_* results are read by the callers.
+coresight_etr_mode_check() {
+    CORESIGHT_ETR_MODE_USED=""
+    CORESIGHT_ETR_MODE_LINE=""
+    if [ "$4" -ne 1 ]; then
+        CORESIGHT_ETR_MODE_SEEN="allocated mode not verified, dynamic debug is unavailable"
+        return 2
+    fi
+    if ! CORESIGHT_ETR_MODE_USED=$(coresight_etr_allocated_mode "$1" "$2"); then
+        CORESIGHT_ETR_MODE_SEEN="no allocation message for $2 in the kernel log window ($(wc -l <"$1" 2>/dev/null | tr -d ' ') lines)"
+        return 3
+    fi
+    CORESIGHT_ETR_MODE_LINE=$(grep "coresight $2: allocated buffer of size " "$1" 2>/dev/null | tail -n 1)
+    CORESIGHT_ETR_MODE_SEEN="allocated in $CORESIGHT_ETR_MODE_USED mode"
+    [ "$CORESIGHT_ETR_MODE_USED" = "$3" ] || return 1
+    return 0
+}
+
+# coresight_etr_smmu_faults <kernel-log-window> <stream-id-file> <etr-name> <output-file>
+# Scan a capture's kernel log window for arm-smmu context faults of the
+# stream IDs listed for <etr-name> in <stream-id-file> ("<etr> <sid> <mask>"
+# lines). Per stream it logs the window size, the rule, the counted fault
+# lines and those of other streams it did not count (20 of each at most, then
+# the number left) and the totals. The
+# counted lines go to <output-file>. Return 0 when a fault was found, 1 when
+# none, 2 when <etr-name> has no stream ID to check.
+coresight_etr_smmu_faults() {
+    : >"$4"
+    cesf_rc=2
+    cesf_lines=$(wc -l <"$1" 2>/dev/null | tr -d ' ')
+    smmu_context_fault_lines "$1" >"$4.all" 2>/dev/null || : >"$4.all"
+    while read -r cesf_etr cesf_sid cesf_mask; do
+        [ "$cesf_etr" = "$3" ] || continue
+        [ "$cesf_rc" -ne 2 ] || cesf_rc=1
+        smmu_context_fault_lines "$1" "$cesf_sid" "$cesf_mask" >"$4.sid" 2>/dev/null || : >"$4.sid"
+        cesf_n=$(awk 'NF' "$4.sid" | wc -l | tr -d ' ')
+        # One pass: print at most 20 counted and 20 not-counted lines.
+        awk -v sid="$cesf_sid" -v mask="$cesf_mask" -v max=20 '
+            FILENAME == ARGV[1] { c[$0] = 1; next }
+            NF {
+                if ($0 in c) {
+                    n1++
+                    if (n1 <= max) print "counted (stream " sid " under mask " mask "): " $0
+                } else {
+                    n2++
+                    if (n2 <= max) print "not counted (stream not " sid " under mask " mask "): " $0
+                }
+            }
+            END {
+                if (n1 > max) print (n1 - max) " more counted line(s)"
+                if (n2 > max) print (n2 - max) " more not-counted line(s)"
+                print "OTHER " (n2 + 0)
+            }' "$4.sid" "$4.all" >"$4.cls"
+        cesf_other=$(sed -n 's/^OTHER //p' "$4.cls")
+        while IFS= read -r cesf_line; do
+            case $cesf_line in OTHER\ *) continue ;; esac
+            log_info "SMMU scan $3 $cesf_line"
+        done <"$4.cls"
+        log_info "SMMU scan $3 stream $cesf_sid mask $cesf_mask: ${cesf_lines:-0} kernel log lines; rule: 'Unhandled context fault|FSR *= .*SID=0x' lines whose cbfrsynra or SID equals the stream under the mask; not counted: $cesf_other; counted: $cesf_n"
+        if [ "$cesf_n" -gt 0 ]; then
+            cat "$4.sid" >>"$4"
+            cesf_rc=0
+        fi
+    done <"$2"
+    rm -f "$4.sid" "$4.all" "$4.cls"
+    return "$cesf_rc"
+}
+
+# coresight_etr_foreign_sources <sysfs-root> <etr-dir> <own-source-name>
+# Print, space separated, every CoreSight source other than <own-source-name>
+# whose enable_source reads 1 and whose output connections reach <etr-dir>
+# (coresight_find_sink). Such a source keeps the ETR in a sysfs session of
+# another owner, so a test must leave it alone without opening the sink:
+# every open of a sink in a sysfs session stops and restarts it. Return 0
+# when one was found, 1 when none.
+coresight_etr_foreign_sources() {
+    cefs_want=$(CDPATH='' cd "$2" && pwd -P) || return 1
+    cefs_found=""
+    for cefs_flag in "$1"/*/enable_source; do
+        [ -r "$cefs_flag" ] || continue
+        cefs_src=${cefs_flag%/enable_source}
+        [ "${cefs_src##*/}" != "$3" ] || continue
+        [ "$(cat "$cefs_flag" 2>/dev/null)" = 1 ] || continue
+        coresight_find_sink "$cefs_src" /dev "" "$cefs_want" >/dev/null 2>&1 || continue
+        cefs_found="$cefs_found ${cefs_src##*/}"
+    done
+    [ -n "$cefs_found" ] || return 1
+    printf '%s\n' "${cefs_found# }"
+}
+
+# coresight_etr_drop_idle_buffer <etr-dir> <evidence-dir>
+# Free the sysfs buffer a stopped ETR still holds from a session that was
+# never read (another suite, or a failed case), so the next enable allocates
+# its own buffer and logs the allocation line: tmc_etr_get_sysfs_buffer
+# reuses a held buffer of the same size without allocating, and only a read
+# of a sink that is not in a sysfs session frees it (tmc_read_unprepare_etr).
+# The stale data is read once to <evidence-dir>/stale-buffer.bin, then the
+# device is opened again, which must fail with EINVAL (no sysfs_buf,
+# tmc_read_prepare_etr). Sets CORESIGHT_ETR_DROP_REASON. Return 0 when no
+# buffer is held afterwards, 2 when another owner holds the ETR (a second
+# read still succeeds, so a source of another session keeps the sink in a
+# sysfs session although enable_sink is 0, or another reader has the device
+# open: EBUSY), 1 when enable_sink is not 0 or the read failed another way.
+# Callers first rule out enabled sources reaching the ETR
+# (coresight_etr_foreign_sources), so the second read is the fallback for a
+# source without an enable_source flag; it stops and restarts that session.
+coresight_etr_drop_idle_buffer() {
+    cedb_etr=${1##*/}
+    CORESIGHT_ETR_DROP_REASON=""
+    if [ "$(cat "$1/enable_sink" 2>/dev/null)" != 0 ]; then
+        CORESIGHT_ETR_DROP_REASON="enable_sink is not 0"
+        log_warn "$cedb_etr: $CORESIGHT_ETR_DROP_REASON, a buffer it holds is left in place"
+        return 1
+    fi
+    cedb_held=""
+    cedb_out="$2/stale-buffer.bin"
+    for cedb_try in 1 2; do
+        [ "$cedb_try" -eq 1 ] || cedb_out="$2/stale-buffer-recheck.bin"
+        if run_with_managed_timeout 60 "$2" coresight-drop env LC_ALL=C cat "/dev/$cedb_etr" \
+            >"$cedb_out" 2>"$2/stale-buffer.err"; then
+            if [ "$cedb_try" -eq 2 ]; then
+                CORESIGHT_ETR_DROP_REASON="a second read still returned $(wc -c <"$cedb_out" | tr -d ' ') bytes, so a source of another session keeps it in a sysfs session (the two reads stopped and restarted that session's sink)"
+                log_warn "$cedb_etr: $CORESIGHT_ETR_DROP_REASON"
+                return 2
+            fi
+            cedb_held=$(wc -c <"$2/stale-buffer.bin" | tr -d ' ')
+            continue
+        fi
+        if grep -q 'Invalid argument' "$2/stale-buffer.err" 2>/dev/null; then
+            rm -f "$2/stale-buffer-recheck.bin"
+            if [ -n "$cedb_held" ]; then
+                log_info "$cedb_etr held a buffer from an unread session: read $cedb_held bytes, and a second open returns EINVAL, so it is freed and this capture allocates its own"
+            else
+                rm -f "$2/stale-buffer.bin"
+                log_info "$cedb_etr holds no buffer (reading it returns EINVAL), this capture allocates a new one"
+            fi
+            return 0
+        fi
+        if grep -q 'Device or resource busy' "$2/stale-buffer.err" 2>/dev/null; then
+            CORESIGHT_ETR_DROP_REASON="another reader has /dev/$cedb_etr open (EBUSY)"
+            log_warn "$cedb_etr: $CORESIGHT_ETR_DROP_REASON"
+            return 2
+        fi
+        CORESIGHT_ETR_DROP_REASON="reading the stopped sink failed: $(tail -n 1 "$2/stale-buffer.err" 2>/dev/null)"
+        log_warn "$cedb_etr: $CORESIGHT_ETR_DROP_REASON"
+        return 1
+    done
+    return 1
 }
 
 # coresight_try_write <attribute> <value> <error-file>
@@ -2032,4 +2272,26 @@ coresight_restore_attrs() {
     rm -f "$1.rev"
     : >"$1"
     return "$cra_rc"
+}
+
+# coresight_stm_wrap_check <trace-file> <buffer-bytes> <stm-trace-id>
+# Check an ETR read taken after far more STM data than the buffer holds: the
+# buffer must have wrapped, so the read is exactly <buffer-bytes> long
+# (coresight-tmc-etr.c reports the whole ring once it is full), and the
+# decoded formatter frames must carry data for the STM trace ID. Prints one
+# line with the sizes and the trace IDs seen. Return 0 when both hold, 1 on a
+# size mismatch, 2 when the STM trace ID is missing from the frames.
+coresight_stm_wrap_check() {
+    csw_got=$(wc -c <"$1" | tr -d '[:space:]')
+    csw_ids=$(coresight_frame_id_bytes "$1" | tr '\n' ';')
+    csw_bytes=$(printf '%s\n' "$csw_ids" | tr ';' '\n' | awk -v id="$3" '$1 == id { print $2 + 0 }')
+    if [ "$csw_got" -ne "$2" ]; then
+        printf 'read %s bytes, expected exactly the %s byte buffer once wrapped (trace IDs and bytes: %s)\n' "$csw_got" "$2" "${csw_ids:-none}"
+        return 1
+    fi
+    if [ -z "$csw_bytes" ] || [ "$csw_bytes" -le 0 ]; then
+        printf 'read %s bytes but no data for the STM trace ID %s (trace IDs and bytes: %s)\n' "$csw_got" "$3" "${csw_ids:-none}"
+        return 2
+    fi
+    printf 'read %s bytes (wrapped), %s bytes for the STM trace ID %s (trace IDs and bytes: %s)\n' "$csw_got" "$csw_bytes" "$3" "$csw_ids"
 }
