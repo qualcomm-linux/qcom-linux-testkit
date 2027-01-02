@@ -1,0 +1,23 @@
+metadata:
+  name: Gunyah_Hypervisor_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Linux as a Gunyah hypervisor guest on the default image: boots at EL1 with no /dev/kvm, the Gunyah watchdog (gunyah-wdt) is bound when qcom_scm registers it, and the kernel log has no Gunyah errors. SKIP on boards where Linux owns EL2 (KVM host) or shows no hypervisor-guest evidence."
+  maintainer:
+    - Srikanth kumar
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Virtualization/Gunyah
+  requirements:
+    - FR94995
+    - FR94996
+    - FR99729
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Virtualization/Gunyah/Gunyah_Hypervisor_Validation
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Gunyah_Hypervisor_Validation.res || true
