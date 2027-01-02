@@ -46,13 +46,21 @@ SOCINFO_FAULT_REGEX='socinfo|qcom_smem|smem|soc_device_|soc_release'
 # handles and tasks are exact counts. Total slab includes the reclaimable
 # dentry and inode caches, which other kernel users move over a run, so it
 # is logged only, and unreclaimable slab (SUnreclaim) is judged instead.
+# SUnreclaim is sampled after every probe and judged on its trend
+# (system_resource_trend_growth): it fails only when both the median and the
+# trimmed mean of the per-cycle increments, scaled over the cycles, exceed
+# MAX_UNRECLAIM_TREND_KB. The first cycles after boot fill slab caches once
+# and other services still start: on glymur-crd SUnreclaim rose 4328 kB over
+# the first 25 cycles and 844 kB over the next 75, which is a step, not a
+# leak. MAX_UNRECLAIM_GROWTH_KB limits the growth from start to end.
 # These limits only catch gross growth: a soc device (a few kB) leaked per
 # cycle stays below them, and a leaked debugfs tree is reclaimable slab.
 # Such leaks are caught by the per-cycle removal and entry checks, the soc
 # device index reuse and kmemleak when it is available.
 MAX_FILE_HANDLE_GROWTH=128
 MAX_TASK_GROWTH=32
-MAX_UNRECLAIM_GROWTH_KB=4096
+MAX_UNRECLAIM_GROWTH_KB=16384
+MAX_UNRECLAIM_TREND_KB=4096
 MAX_KERNEL_MEM_GROWTH_KB=65536
 
 usage() {
@@ -85,6 +93,12 @@ parse_args() {
 }
 
 parse_args "$@"
+
+# Seed the wall clock before the first step so the console timestamps
+# are real; every duration below stays on the monotonic clock.
+ensure_reasonable_clock || log_warn "System clock is still before 2020; durations stay monotonic"
+wait_for_time_sync || log_info "System clock is not synchronized; durations stay monotonic"
+
 if ! is_unsigned_number "$CYCLES" || [ "$CYCLES" -lt 1 ] || [ "$CYCLES" -gt 1000 ]; then
     test_result_finish FAIL "--cycles must be an integer from 1 to 1000, got '$CYCLES'"
 fi
@@ -171,6 +185,7 @@ while [ "$c" -le "$CYCLES" ]; do
         rebind_fail="cycle $c: $SOCINFO_REASON"
         break
     fi
+    printf '%s %s\n' "$c" "$(system_resource_snapshot)" >>"$OUT_DIR/resources.log"
     SOC_DIR=$SOCINFO_SOC_DIR
     case "$soc_names " in
         *" ${SOC_DIR##*/} "*) ;;
@@ -202,9 +217,6 @@ while [ "$c" -le "$CYCLES" ]; do
         fi
     fi
     done_cycles=$c
-    if [ $((c % 25)) -eq 0 ]; then
-        printf '%s %s\n' "$c" "$(system_resource_snapshot)" >>"$OUT_DIR/resources.log"
-    fi
     c=$((c + 1))
 done
 elapsed=$(($(get_monotonic_seconds) - start_s))
@@ -246,6 +258,12 @@ else
     log_file_with_label "resources" "$OUT_DIR/resources.log" 20
     test_result_record FAIL "Resources grew over $done_cycles rebind cycles: $(printf '%s\n' "$growth" | tr '\n' ';' | sed 's/;$//'), see $OUT_DIR/resources.log"
 fi
+trend=$(system_resource_trend_growth sunreclaim_kb "$OUT_DIR/resources.log" "$MAX_UNRECLAIM_TREND_KB" cycle)
+case $? in
+    0) test_result_record PASS "Unreclaimable slab has no steady growth over $done_cycles rebind cycles: sunreclaim_kb $trend, not both above +$MAX_UNRECLAIM_TREND_KB kB" ;;
+    1) test_result_record FAIL "Unreclaimable slab grew steadily over $done_cycles rebind cycles: sunreclaim_kb $trend, both above +$MAX_UNRECLAIM_TREND_KB kB, cycle:kB $(system_resource_series_field "$OUT_DIR/resources.log" sunreclaim_kb): a bind or unbind may leak, see $OUT_DIR/resources.log" ;;
+    *) log_warn "Unreclaimable slab growth over $done_cycles rebind cycles is not judged on its trend: fewer than 2 increments with a readable sunreclaim_kb in $OUT_DIR/resources.log, raise --cycles" ;;
+esac
 
 if [ "$KMEMLEAK" -eq 1 ]; then
     kmemleak_report "$OUT_DIR/kmemleak-socinfo.log" 'qcom_socinfo|socinfo_|soc_device_' "$dbg_root"

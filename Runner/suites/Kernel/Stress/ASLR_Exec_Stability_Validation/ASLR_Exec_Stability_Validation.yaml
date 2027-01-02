@@ -1,0 +1,20 @@
+metadata:
+  name: ASLR_Exec_Stability_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Stability validation of userspace ASLR: batches of fresh executions keep the kernel randomization width of every region, with no excess repeats over the whole run, no resource growth and no new kernel errors"
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  ITERATIONS: "100"  # Batches of fresh executions
+  LAUNCHES: "64"  # Executions per batch
+  DURATION: "300"  # Stop after this many seconds, 0 for no limit
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Stress/ASLR_Exec_Stability_Validation
+    - ./run.sh --iterations "${ITERATIONS}" --launches "${LAUNCHES}" --duration "${DURATION}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh ASLR_Exec_Stability_Validation.res || true

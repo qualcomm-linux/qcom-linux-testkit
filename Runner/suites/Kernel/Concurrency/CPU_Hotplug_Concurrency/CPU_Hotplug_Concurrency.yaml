@@ -1,0 +1,22 @@
+metadata:
+  name: CPU_Hotplug_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Cycle two hot-pluggable CPUs offline/online at the same time under a CPU-bound load pinned to every other CPU, with bounded requests, no lost CPUs and a clean kernel log"
+  os:
+    - linux
+  scope:
+    - functional
+    - stress
+
+params:
+  ITERATIONS: "10"  # offline/online cycles per worker
+  HOTPLUG_CPUS: null  # two CPUs "A,B" to cycle, default auto-selected
+  HOTPLUG_LOAD: "1"  # 1 runs a pinned CPU-bound task on every other CPU
+  HOTPLUG_TIMEOUT: "600"  # bound for the whole run, in seconds
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Concurrency/CPU_Hotplug_Concurrency
+    - ./run.sh ${ITERATIONS:+--iterations "${ITERATIONS}"} ${HOTPLUG_CPUS:+--cpus "${HOTPLUG_CPUS}"} ${HOTPLUG_LOAD:+--load "${HOTPLUG_LOAD}"} ${HOTPLUG_TIMEOUT:+--timeout "${HOTPLUG_TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CPU_Hotplug_Concurrency.res || true

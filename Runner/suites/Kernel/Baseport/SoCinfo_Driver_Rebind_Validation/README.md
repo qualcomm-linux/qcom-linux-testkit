@@ -6,7 +6,7 @@ Rebind test for the Qualcomm socinfo driver (`drivers/soc/qcom/socinfo.c`,
 Without a rebind, the soc device attributes and the numeric debugfs
 `qcom_socinfo` entries are copies `qcom_socinfo_probe()` took at boot, so
 read tests such as
-[SoCinfo_Attribute_Stability_Validation](../SoCinfo_Attribute_Stability_Validation)
+[SoCinfo_Attribute_Stability_Validation](../../Stress/SoCinfo_Attribute_Stability_Validation)
 only check the read path. This test makes the driver read SMEM again.
 
 ## What is checked
@@ -30,11 +30,16 @@ only check the read path. This test makes the driver read SMEM again.
   unreferenced object whose record names socinfo or the soc device code may
   be reported. Objects younger than 5 s are not reported yet.
 - File handles, tasks, unreclaimable slab (SUnreclaim) and kernel-held
-  memory must not grow by more than 128, 32, 4096 kB and 65536 kB over the
-  run, sampled every 25 cycles. This only catches gross growth. A soc device
-  or debugfs tree leaked per cycle is caught by the checks above, not by
-  these limits. Total Slab, which includes the reclaimable dentry and inode
-  caches that other kernel users move over a run, is logged only.
+  memory must not grow by more than 128, 32, 16384 kB and 65536 kB from the
+  start to the end of the run. SUnreclaim is also sampled after every probe
+  and must not grow steadily by more than 4096 kB over the run: the run
+  fails when both the median and the trimmed mean of the per-cycle
+  increments, scaled over the cycles, exceed it, so a one-time step while
+  slab caches fill after boot does not fail it. This only catches gross
+  growth. A soc device or debugfs tree leaked per cycle is caught by the
+  checks above, not by these limits. Total Slab, which includes the
+  reclaimable dentry and inode caches that other kernel users move over a
+  run, is logged only.
 - The driver is bound afterwards, and no new socinfo or smem error and no
   kernel fault whose header or stack names socinfo, smem or the soc device
   code is logged.

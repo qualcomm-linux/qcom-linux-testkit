@@ -1,0 +1,24 @@
+metadata:
+  name: DDR_Freq_Residency_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Report DDR frequency residency and average frequency in an idle window and a memory bandwidth load window from qcom_stats ddr_stats, and fail when DDR does not scale above its idle level under load"
+  os:
+    - linux
+  scope:
+    - performance
+
+params:
+  IDLE_SECONDS: "10"  # Idle measurement window in seconds, 2 to 600
+  LOAD_SECONDS: "10"  # Load measurement window in seconds, 2 to 600
+  WORKERS: "auto"  # Memory bandwidth workers, auto uses the online CPU count
+  MIN_LOAD_AVG_MHZ: null  # Optional minimum load window average DDR frequency in MHz
+  MIN_AVG_MHZ_RISE: null  # Optional minimum rise of the average DDR frequency under load in MHz
+  MIN_LOAD_RISE_ANY: "1"  # 1 fails when DDR does not scale above its idle level under load or has never changed frequency since boot, SKIP when the idle median is already at the highest listed frequency
+  REQUIRED: "0"  # 1 reports FAIL instead of SKIP when the target has no DDR statistics interface
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/KPI/DDR_Freq_Residency_KPI
+    - ./run.sh --idle-seconds "${IDLE_SECONDS}" --load-seconds "${LOAD_SECONDS}" --workers "${WORKERS}" ${MIN_LOAD_AVG_MHZ:+--min-load-avg-mhz "${MIN_LOAD_AVG_MHZ}"} ${MIN_AVG_MHZ_RISE:+--min-avg-mhz-rise "${MIN_AVG_MHZ_RISE}"} --min-load-rise-any "${MIN_LOAD_RISE_ANY}" --required "${REQUIRED}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh DDR_Freq_Residency_KPI.res

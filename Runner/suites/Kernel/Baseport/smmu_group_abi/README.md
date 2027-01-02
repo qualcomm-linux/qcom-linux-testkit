@@ -4,8 +4,8 @@ Functional validation of the IOMMU group sysfs ABI (`/sys/kernel/iommu_groups`,
 `drivers/iommu/iommu.c`) against the enabled DT IOMMU providers. DT DMA
 context attachment is covered by [smmu](../smmu) and driver binding by
 [iommu](../iommu). The parallel and repeated forms of these reads are
-[smmu_group_concurrency](../smmu_group_concurrency) and
-[smmu_group_stability](../smmu_group_stability).
+[smmu_group_concurrency](../../Concurrency/smmu_group_concurrency) and
+[smmu_group_stability](../../Stress/smmu_group_stability).
 
 ## What is checked
 
