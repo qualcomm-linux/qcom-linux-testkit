@@ -3148,8 +3148,8 @@ class MediaStagingTests(unittest.TestCase):
         self.assertEqual(preparation.staged_tool_use(VIDEO_SUITES[0], {})["override"], "APP")
         self.assertEqual(preparation.staged_tool_use(
             "Runner/suites/Multimedia/Video/Video_V4L2_Runner", {})["override"], "APP_PATH")
-        self.assertEqual(preparation.STAGED_TOOLS, ("idregs-arm64", "iris_v4l2_test", "stressapptest", "sysMonApp",
-                                                    "tee-shm-reclaim", "vkcube"))
+        self.assertEqual(preparation.STAGED_TOOLS, ("idregs-arm64", "iris_v4l2_test", "lkvm", "stressapptest",
+                                                    "sysMonApp", "tee-shm-reclaim", "vkcube"))
 
     def test_declared_video_suite_stages_the_tool_bundle(self):
         job, params, resolve = self.stage(video_suite_documents())
@@ -3531,7 +3531,7 @@ STAGED_TOOLS_DIR = "/home/testkit-media/tools/Lava_binaries"
 STANDALONE_URL = QLI_MEDIA + "Kernel/stressapptest"
 STANDALONE_DIR = "/home/testkit-media/tools/Kernel"
 # Every staged tool with its own media URL in lava-pr-validation.json.
-STANDALONE_TOOLS = ("idregs-arm64", "stressapptest", "sysMonApp", "tee-shm-reclaim", "vkcube")
+STANDALONE_TOOLS = ("idregs-arm64", "lkvm", "stressapptest", "sysMonApp", "tee-shm-reclaim", "vkcube")
 
 
 def stress_documents(steps=None):
@@ -3959,6 +3959,97 @@ class PayloadArchiveStagingTests(unittest.TestCase):
                 self.assertEqual(params["SysMonApp_Stress_Smoke"], override)
 
 
+KVMTOOL_SUITES = tuple(f"Runner/suites/Virtualization/KVM/KVM_Kvmtool_Guest_{name}" for name in (
+    "Validation", "Virtio_Validation", "Negative_Validation", "Concurrency", "Stability", "KPI"))
+LKVM_URL = QLI_MEDIA + "Virtualization/lkvm"
+
+
+def kvmtool_documents(suites, steps=None):
+    """kvmtool YAMLs with LKVM and APP_FALLBACK_DIR, the runner reads APP_FALLBACK_DIR from its environment."""
+    documents = {}
+    for suite in suites:
+        documents[f"{suite}/{PurePosixPath(suite).name}.yaml"] = {
+            "metadata": {"name": PurePosixPath(suite).name, "format": "Lava-Test Test Definition 1.0"},
+            "params": {"LKVM": None, "APP_FALLBACK_DIR": None},
+            "run": {"steps": steps or [
+                f"cd {suite}",
+                'APP_FALLBACK_DIR="${APP_FALLBACK_DIR:-}" ./run.sh ${LKVM:+--lkvm "${LKVM}"} || true']}}
+    return documents
+
+
+class KvmtoolStagingTests(unittest.TestCase):
+    """The operator-hosted lkvm is one standalone file for the kvmtool guest suites."""
+
+    def stage(self, documents, params=None, resolve=None, standalone=("lkvm",)):
+        job = template_jobs()["pre-merge-basic"]
+        job["actions"][0]["deploy"]["rootfs_image"] = "image/rootfs.img"
+        definitions = job["actions"][-1]["test"]["definitions"]
+        for path in documents:
+            definitions.append({"name": PurePosixPath(path).stem, "path": path, "repository": SOURCE_URL,
+                                "from": "url", "params": dict(params or {})})
+        bundles = {"lkvm": dict(url=LKVM_URL, sha256sum="9" * 64, bytes=4096, tools={"lkvm": STANDALONE_DIR})}
+        resolve = resolve or Mock(side_effect=bundles.__getitem__)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            preparation.stage_media(job, documents | {DEFINITION: {"metadata": {"name": "Example"},
+                                                                   "run": {"steps": ["./run.sh"]}}},
+                                    resolve, "fixture-token-name", standalone)
+        return job, {item["name"]: item.get("params", {}) for item in definitions}, resolve, output.getvalue()
+
+    def test_consumers_are_listed_with_their_override(self):
+        config = json.loads((ROOT / ".github/ci/lava-pr-validation.json").read_text(encoding="utf-8"))
+        self.assertEqual(config["media_urls"]["lkvm"], LKVM_URL)
+        self.assertEqual(sorted(suite for suite, use in preparation.STAGED_TOOL_SUITES.items()
+                                if use["tool"] == "lkvm"), sorted(KVMTOOL_SUITES))
+        for suite in KVMTOOL_SUITES:
+            use = preparation.staged_tool_use(suite, {})
+            self.assertEqual((use["tool"], use["override"], use["optional"]), ("lkvm", "LKVM", True))
+        self.assertIsNone(preparation.staged_tool_use("Runner/suites/Virtualization/KVM/KVM_Runtime_Validation", {}))
+
+    def test_lkvm_is_one_file_overlay_in_the_kernel_tools_folder(self):
+        job, params, resolve, output = self.stage(kvmtool_documents(KVMTOOL_SUITES))
+        resolve.assert_called_once_with("lkvm")
+        overlays = job["actions"][0]["deploy"]["qcomflash"]["overlays"]
+        self.assertNotIn("testkit-test_binaries", overlays)
+        self.assertEqual(overlays["testkit-lkvm"], dict(
+            url=LKVM_URL, sha256sum="9" * 64, headers={"QLIAuthorization": "fixture-token-name"},
+            format="file", path=f"{STANDALONE_DIR}/lkvm"))
+        for suite in KVMTOOL_SUITES:
+            self.assertEqual(params[PurePosixPath(suite).name], {"APP_FALLBACK_DIR": STANDALONE_DIR})
+            self.assertIn(f"Media staged: {PurePosixPath(suite).name} uses APP_FALLBACK_DIR={STANDALONE_DIR}", output)
+        self.assertEqual(params["Baseline"], {})
+
+    def test_a_path_the_job_names_is_kept(self):
+        for override in ({"LKVM": "/opt/kvmtool/lkvm"}, {"APP_FALLBACK_DIR": "/opt/kvmtool"}):
+            with self.subTest(override=override):
+                job, params, resolve, output = self.stage(kvmtool_documents(KVMTOOL_SUITES[:2]), override)
+                resolve.assert_not_called()
+                self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+                for suite in KVMTOOL_SUITES[:2]:
+                    self.assertEqual(params[PurePosixPath(suite).name], override)
+
+    def test_definition_without_the_fallback_parameter_is_not_staged(self):
+        documents = kvmtool_documents(KVMTOOL_SUITES[:1], steps=['./run.sh ${LKVM:+--lkvm "${LKVM}"}'])
+        for document in documents.values():
+            del document["params"]["APP_FALLBACK_DIR"]
+        job, params, resolve, output = self.stage(documents)
+        resolve.assert_not_called()
+        self.assertIn("Media not staged: KVM_Kvmtool_Guest_Validation does not take APP_FALLBACK_DIR, "
+                      "it needs lkvm from the image", output)
+
+    def test_unhosted_lkvm_fails_only_its_consumers(self):
+        reason = f"Cannot download standalone lkvm from {LKVM_URL}: Artifact not found"
+        with self.assertRaises(ValueError) as raised:
+            self.stage(kvmtool_documents(KVMTOOL_SUITES[:2]), resolve=Mock(side_effect=ValueError(reason)))
+        consumers = ", ".join(sorted(f"{suite}/{PurePosixPath(suite).name}.yaml" for suite in KVMTOOL_SUITES[:2]))
+        self.assertEqual(str(raised.exception), f"{reason}, required by {consumers}")
+        # A request without a kvmtool suite never looks lkvm up and prepares.
+        unhosted = Mock(side_effect=ValueError(reason))
+        job, params, resolve, output = self.stage({}, resolve=unhosted)
+        unhosted.assert_not_called()
+        self.assertNotIn("overlays", job["actions"][0]["deploy"]["qcomflash"])
+
+
 class PayloadArchiveTests(unittest.TestCase):
     def inspect(self, members, name="vk-gl-cts", saved=None, urls=None):
         def download(url, access, download_path=None):
@@ -4201,14 +4292,15 @@ class StandaloneToolTests(unittest.TestCase):
             self.assertEqual(config["media_urls"][tool], QLI_MEDIA + "Kernel/" + tool)
         self.assertEqual(config["media_urls"]["vkcube"], QLI_MEDIA + "Graphics/vkcube")
         self.assertEqual(config["media_urls"]["sysMonApp"], QLI_MEDIA + "DSP/sysMonApp")
+        self.assertEqual(config["media_urls"]["lkvm"], QLI_MEDIA + "Virtualization/lkvm")
         self.assertEqual(preparation.standalone_tool_names(config["media_urls"]), STANDALONE_TOOLS)
         # tflite-run has a URL but no consumer suite yet, so it is not a staged tool.
         self.assertEqual(config["media_urls"]["tflite-run"], QLI_MEDIA + "AI_ML/tflite-run")
         self.assertNotIn("tflite-run", preparation.STAGED_TOOLS)
         # Requests saved before the standalone URL keep the test_binaries lookup.
         legacy = {key: value for key, value in config["media_urls"].items() if key != "stressapptest"}
-        self.assertEqual(preparation.standalone_tool_names(legacy), ("idregs-arm64", "sysMonApp", "tee-shm-reclaim",
-                                                                     "vkcube"))
+        self.assertEqual(preparation.standalone_tool_names(legacy), ("idregs-arm64", "lkvm", "sysMonApp",
+                                                                     "tee-shm-reclaim", "vkcube"))
         legacy = {key: value for key, value in legacy.items() if key not in STANDALONE_TOOLS}
         self.assertEqual(preparation.standalone_tool_names(legacy), ())
         self.assertEqual(preparation.standalone_tool_names({}), ())

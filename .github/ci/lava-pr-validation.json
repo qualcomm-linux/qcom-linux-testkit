@@ -40,7 +40,8 @@
     "vulkan-examples": "https://qli-prod-artifacts.qualcomm.com/qli-prd-kernel-gh-artifacts/test/Graphics/vulkan-examples.tar.gz",
     "hexagon-sdk-examples": "https://qli-prod-artifacts.qualcomm.com/qli-prd-kernel-gh-artifacts/test/DSP/hexagon-sdk-examples.tar.gz",
     "sysMonApp": "https://qli-prod-artifacts.qualcomm.com/qli-prd-kernel-gh-artifacts/test/DSP/sysMonApp",
-    "fastrpc-cpz": "https://qli-prod-artifacts.qualcomm.com/qli-prd-kernel-gh-artifacts/test/DSP/fastrpc-cpz.tar.gz"
+    "fastrpc-cpz": "https://qli-prod-artifacts.qualcomm.com/qli-prd-kernel-gh-artifacts/test/DSP/fastrpc-cpz.tar.gz",
+    "lkvm": "https://qli-prod-artifacts.qualcomm.com/qli-prd-kernel-gh-artifacts/test/Virtualization/lkvm"
   },
   "postprocess_image": "ghcr.io/mwasilew/docker-mkbootimage:master",
   "groups": ["pre-merge-basic", "pre-merge-audio", "pre-merge-bt", "pre-merge-camera", "pre-merge-display-gfx", "pre-merge-gstr-video"],

@@ -539,6 +539,16 @@ STAGED_TOOL_SUITES = {
                      "Runner/suites/Multimedia/SysMonApp_Stress_Concurrency",
                      "Runner/suites/Multimedia/SysMonApp_Stress_Stability",
                      "Runner/suites/Multimedia/SysMonApp_Stress_KPI")},
+    # No image ships kvmtool, the operator hosts a static ARM64 lkvm. The
+    # runners prefer the path the job names (LKVM), then the staged copy, then
+    # the image.
+    **{suite: dict(tool="lkvm", override="LKVM", unset={""}, fallback_unset={""}, optional=True)
+       for suite in ("Runner/suites/Virtualization/KVM/KVM_Kvmtool_Guest_Validation",
+                     "Runner/suites/Virtualization/KVM/KVM_Kvmtool_Guest_Virtio_Validation",
+                     "Runner/suites/Virtualization/KVM/KVM_Kvmtool_Guest_Negative_Validation",
+                     "Runner/suites/Virtualization/KVM/KVM_Kvmtool_Guest_Concurrency",
+                     "Runner/suites/Virtualization/KVM/KVM_Kvmtool_Guest_Stability",
+                     "Runner/suites/Virtualization/KVM/KVM_Kvmtool_Guest_KPI")},
 }
 STAGED_TOOLS = tuple(sorted({use["tool"] for use in (*STAGED_TOOL_SUITES.values(), VIDEO_TOOL_USE)}))
 # A media_urls entry named after a staged tool is one standalone ARM64 ELF.
