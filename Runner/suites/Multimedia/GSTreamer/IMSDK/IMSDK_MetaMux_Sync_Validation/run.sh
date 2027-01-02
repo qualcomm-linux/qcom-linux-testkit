@@ -117,6 +117,10 @@ fi
 rm -f "${OUT_DIR:?}/.write_test"
 
 log_info "=== $TESTNAME ==="
+# Seed the wall clock and wait for the time sync once, so console
+# timestamps can be correlated with the job.
+ensure_reasonable_clock || log_warn "System clock is still implausible: $(date 2>/dev/null)"
+wait_for_time_sync 20 || log_warn "Continuing with an unsynchronized clock: $(date -u 2>/dev/null)"
 log_info "Cases: $CASES, $FRAMES frames at 30 fps, metadata for frames 0, 3 and 6 and a stale entry 10 ms after frame 3, latency ${LATENCY_MS} ms, timeout ${TIMEOUT}s"
 log_info "Evidence: $OUT_DIR"
 
