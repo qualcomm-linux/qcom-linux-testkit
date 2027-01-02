@@ -7455,6 +7455,14 @@ display_client_test_exit() {
     exit "$dcte_status"
 }
 
+# GPU fault rules shared by gpu_kernel_log_faults and gpu_kernel_fault_scan.
+# msm-report: the msm driver's fault and hang reports and GPU/GMU device errors.
+GPU_FAULT_MSM_ERE='\*\*\* gpu fault|gpu fault ring [0-9]|hangcheck (detected gpu lockup|recover)|[^ ]+ [0-9a-f]+\.(gpu|gmu): .*(\*ERROR\*|timed out|timeout|fail)'
+# kgsl-report: the KGSL driver's page-fault, hang and timeout reports.
+GPU_FAULT_KGSL_ERE='(GPU|LPAC) PAGE FAULT|GPU hang detected|gpu timeout ctx [0-9]|Fault id:[0-9]+|Fault in global memory|fault and GX is|kgsl kgsl-3d0: .*([Tt]imed out|timeout|[Ff]ail)'
+# fault-block: oops/WARN blocks whose header or stack names these GPU modules.
+GPU_FAULT_MODULE_ERE='msm_gpu|adreno|a[2-8]xx_|msm_gem|msm_ringbuffer|freedreno|kgsl'
+
 # gpu_kernel_log_faults <window-file>
 # Print msm/Adreno GPU fault evidence from a kernel log window saved with
 # kernel_log_since: the msm driver's fault and hang reports (drivers/gpu/drm/msm
@@ -7467,9 +7475,72 @@ display_client_test_exit() {
 gpu_kernel_log_faults() {
     gklf_window=$1
     [ -r "$gklf_window" ] || return 1
-    grep -E '\*\*\* gpu fault|gpu fault ring [0-9]|hangcheck (detected gpu lockup|recover)|[^ ]+ [0-9a-f]+\.(gpu|gmu): .*(\*ERROR\*|timed out|timeout|fail)' \
-        "$gklf_window" || true
-    grep -E '(GPU|LPAC) PAGE FAULT|GPU hang detected|gpu timeout ctx [0-9]|Fault id:[0-9]+|Fault in global memory|fault and GX is|kgsl kgsl-3d0: .*([Tt]imed out|timeout|[Ff]ail)' \
-        "$gklf_window" || true
-    kernel_log_filter_faults "$gklf_window" 'msm_gpu|adreno|a[2-8]xx_|msm_gem|msm_ringbuffer|freedreno|kgsl'
+    grep -E "$GPU_FAULT_MSM_ERE" "$gklf_window" || true
+    grep -E "$GPU_FAULT_KGSL_ERE" "$gklf_window" || true
+    kernel_log_filter_faults "$gklf_window" "$GPU_FAULT_MODULE_ERE"
+}
+
+# gpu_kernel_fault_scan <window-file> <out-file>
+# Annotated gpu_kernel_log_faults for a verdict. It prints the scan parameters,
+# then the counted window lines in window order, each once, with its window
+# line number and the rule that matched it (msm-report, kgsl-report, or
+# fault-block for the lines of a GPU-attributed oops/WARN block), at most
+# DMESG_SCAN_PRINT_MAX (default 50) of them, then the read/collected/benign/
+# counted summary. The scan has no benign rule, so every collected line
+# counts. <out-file> keeps the raw gpu_kernel_log_faults output.
+# GPU_FAULT_FIRST is the earliest counted line, GPU_FAULT_COUNT the number of
+# distinct counted window lines, GPU_FAULT_ERROR the reason of a status 2.
+# Returns 0 when a line was counted, 1 when none was, 2 when the window is
+# unreadable or the output cannot be written.
+gpu_kernel_fault_scan() {
+    gkfs_window=$1
+    gkfs_out=$2
+    gkfs_max=${DMESG_SCAN_PRINT_MAX:-50}
+    case "$gkfs_max" in
+        ''|*[!0-9]*) gkfs_max=50 ;;
+    esac
+    GPU_FAULT_FIRST=""
+    GPU_FAULT_COUNT=0
+    GPU_FAULT_ERROR=""
+    log_info "GPU fault scan: source $gkfs_window, rules msm-report /$GPU_FAULT_MSM_ERE/, kgsl-report /$GPU_FAULT_KGSL_ERE/, fault-block (oops/WARN blocks attributed to /$GPU_FAULT_MODULE_ERE/), no benign rule, print limit $gkfs_max"
+    if [ ! -r "$gkfs_window" ]; then
+        GPU_FAULT_ERROR="kernel log window $gkfs_window is unreadable"
+        log_warn "GPU fault scan: $GPU_FAULT_ERROR"
+        return 2
+    fi
+    if ! { gpu_kernel_log_faults "$gkfs_window" >"$gkfs_out"; } 2>/dev/null; then
+        GPU_FAULT_ERROR="scan output $gkfs_out cannot be written"
+        log_warn "GPU fault scan: $GPU_FAULT_ERROR"
+        return 2
+    fi
+    gkfs_read=$(awk 'END { print NR }' "$gkfs_window" 2>/dev/null)
+    # One pass over the window in its own order: a line is counted once when
+    # the raw scan output holds it, whatever rule group or block repeated it.
+    gkfs_list="$gkfs_out.counted"
+    if ! GKFS_MSM="$GPU_FAULT_MSM_ERE" GKFS_KGSL="$GPU_FAULT_KGSL_ERE" awk '
+        NR == FNR { if ($0 != "") want[$0] = 1; next }
+        ($0 in want) {
+            rule = "fault-block"
+            if ($0 ~ ENVIRON["GKFS_MSM"]) rule = "msm-report"
+            else if ($0 ~ ENVIRON["GKFS_KGSL"]) rule = "kgsl-report"
+            print "[GPU-fault counted, " rule ", window line " FNR "] " $0
+        }' "$gkfs_out" "$gkfs_window" >"$gkfs_list" 2>/dev/null; then
+        GPU_FAULT_ERROR="scan output $gkfs_list cannot be written"
+        log_warn "GPU fault scan: $GPU_FAULT_ERROR"
+        return 2
+    fi
+    GPU_FAULT_COUNT=$(awk 'END { print NR }' "$gkfs_list")
+    if [ "$GPU_FAULT_COUNT" -gt 0 ]; then
+        gkfs_row=$(sed -n '1p' "$gkfs_list")
+        GPU_FAULT_FIRST=$(printf '%s' "${gkfs_row#*\] }" | cut -c1-200)
+    fi
+    sed -n "1,${gkfs_max}p" "$gkfs_list" | while IFS= read -r gkfs_row || [ -n "$gkfs_row" ]; do
+        log_info "$gkfs_row"
+    done
+    if [ "$GPU_FAULT_COUNT" -gt "$gkfs_max" ]; then
+        log_info "[GPU-fault] $((GPU_FAULT_COUNT - gkfs_max)) more counted line(s) in $gkfs_list"
+    fi
+    log_info "GPU fault scan summary: ${gkfs_read:-0} window line(s) read, $GPU_FAULT_COUNT collected, 0 treated as benign, $GPU_FAULT_COUNT counted"
+    [ "$GPU_FAULT_COUNT" -gt 0 ] && return 0
+    return 1
 }
