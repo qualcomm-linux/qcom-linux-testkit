@@ -1,0 +1,31 @@
+metadata:
+  name: imsdk-voverlay-image-input-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional test of qtivoverlay on still image input. A PNG image is decoded, run through qtivoverlay with bounding boxes, filled masks or an inverse mask, and encoded as PNG again. The decoded output must hold every shape in its colour with the rest of the image unchanged; a PNG round trip without the element is the control. Needs pngenc and pngdec from gst-plugins-good. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - PR77206
+    - FR62398
+    - FR62319
+    - FR86479
+
+params:
+  IMSDK_VO_CASES: null # optional WIDTHxHEIGHT:fill|inv:SHAPE[+SHAPE] entries, null runs the default cases
+  IMSDK_VO_COLORS: null # optional three 0xRRGGBBFF shape colours, null keeps the default
+  IMSDK_VO_BACKGROUND: "0x307050" # input image colour 0xRRGGBB
+  IMSDK_VO_BAND: "4" # pixels along a box edge that may hold the outline
+  IMSDK_VO_TOLERANCE: "24" # largest channel difference of a checked pixel
+  IMSDK_VO_TIMEOUT: "60" # seconds per pipeline
+  IMSDK_VO_REQUIRE: "0" # 1 = FAIL instead of SKIP when qtivoverlay is not installed
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_VOverlay_Image_Input_Validation
+    - ./run.sh ${IMSDK_VO_CASES:+--cases "$IMSDK_VO_CASES"} ${IMSDK_VO_COLORS:+--colors "$IMSDK_VO_COLORS"} --background "${IMSDK_VO_BACKGROUND:-0x307050}" --band "${IMSDK_VO_BAND:-4}" --tolerance "${IMSDK_VO_TOLERANCE:-24}" --timeout "${IMSDK_VO_TIMEOUT:-60}" --require "${IMSDK_VO_REQUIRE:-0}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_VOverlay_Image_Input_Validation.res || true

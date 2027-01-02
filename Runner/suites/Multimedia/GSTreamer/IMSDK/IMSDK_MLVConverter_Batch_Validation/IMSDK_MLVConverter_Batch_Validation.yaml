@@ -1,0 +1,31 @@
+metadata:
+  name: imsdk-mlvconverter-batch-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional test of the qtimlvconverter batch modes. A sequence of red, green, blue and white frames is converted to a UINT8 tensor of batch size N. In image-batch-cumulative mode every tensor must hold N consecutive frames in arrival order. In image-batch-non-cumulative mode every frame must be converted at once into slot 0 of its own tensor, with the other slots zero. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - PR77192
+    - FR73705
+    - FR79415
+    - FR101689
+
+params:
+  IMSDK_MLC_MODES: "image-batch-cumulative image-batch-non-cumulative" # qtimlvconverter mode values
+  IMSDK_MLC_BATCH: "4" # tensor batch size, 2 to 8
+  IMSDK_MLC_FRAMES: "8" # input frames, a multiple of the batch size
+  IMSDK_MLC_TOLERANCE: "6" # largest difference of a tensor value to the frame colour
+  IMSDK_MLC_TIMEOUT: "60" # seconds per pipeline
+  IMSDK_MLC_REQUIRE: "0" # 1 = FAIL instead of SKIP when qtimlvconverter is not installed
+  IMSDK_MLC_ENGINE: null # optional qtimlvconverter engine, null keeps the element default
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_MLVConverter_Batch_Validation
+    - ./run.sh --modes "${IMSDK_MLC_MODES:-image-batch-cumulative image-batch-non-cumulative}" --batch "${IMSDK_MLC_BATCH:-4}" --frames "${IMSDK_MLC_FRAMES:-8}" --tolerance "${IMSDK_MLC_TOLERANCE:-6}" --timeout "${IMSDK_MLC_TIMEOUT:-60}" --require "${IMSDK_MLC_REQUIRE:-0}" ${IMSDK_MLC_ENGINE:+--engine "$IMSDK_MLC_ENGINE"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_MLVConverter_Batch_Validation.res || true

@@ -1,0 +1,32 @@
+metadata:
+  name: imsdk-vcomposer-stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Stability test of qtivcomposer. Composing pipelines run back to back, cycling through a scaled two-input grid, a zorder overlay, an alpha blend and a background fill. Every iteration must negotiate its output size and write every frame with the content of its software reference, the live dma-buf object count sampled per cycle must not grow steadily, and the kernel log must stay free of GPU and dma-buf faults. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: stability
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - FR62320
+    - FR62399
+
+params:
+  IMSDK_VC_ITERATIONS: "100" # pipelines to run
+  IMSDK_VC_LEAK_TOLERANCE: "16" # allowed steady growth of live dma-buf objects over the run
+  IMSDK_VC_MAX_SECONDS: "900" # stop starting iterations after this many seconds, 0 = no limit
+  IMSDK_VC_WIDTH: "320" # input width, multiple of 32
+  IMSDK_VC_HEIGHT: "256" # input height, multiple of 32
+  IMSDK_VC_FRAMES: "30" # frames per pipeline
+  IMSDK_VC_MAX_MAD: "8" # largest mean absolute byte difference to the reference
+  IMSDK_VC_ENGINE: null # optional qtivcomposer engine, null keeps the element default
+  IMSDK_VC_TIMEOUT: "60" # seconds per pipeline
+  IMSDK_VC_REQUIRE: "0" # 1 = FAIL instead of SKIP when qtivcomposer is not installed
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_VComposer_Stability
+    - ./run.sh --iterations "${IMSDK_VC_ITERATIONS:-100}" --leak-tolerance "${IMSDK_VC_LEAK_TOLERANCE:-16}" --max-seconds "${IMSDK_VC_MAX_SECONDS:-900}" --width "${IMSDK_VC_WIDTH:-320}" --height "${IMSDK_VC_HEIGHT:-256}" --frames "${IMSDK_VC_FRAMES:-30}" --max-mad "${IMSDK_VC_MAX_MAD:-8}" --timeout "${IMSDK_VC_TIMEOUT:-60}" --require "${IMSDK_VC_REQUIRE:-0}" ${IMSDK_VC_ENGINE:+--engine "$IMSDK_VC_ENGINE"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_VComposer_Stability.res || true

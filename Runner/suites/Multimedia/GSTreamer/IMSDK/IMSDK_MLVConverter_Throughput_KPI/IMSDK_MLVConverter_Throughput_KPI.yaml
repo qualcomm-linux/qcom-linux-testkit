@@ -1,0 +1,32 @@
+metadata:
+  name: imsdk-mlvconverter-throughput-kpi
+  format: "Lava-Test Test Definition 1.0"
+  description: "Throughput KPI of qtimlvconverter. A free-running 1080p NV12 or RGBA source is converted to 224x224 or 640x640 UINT8 or FLOAT32 model input tensors. Each case runs a warm-up pass and several samples, reports the median, minimum and maximum rate in fps, checks that every frame left the converter as a tensor, and compares the median with the goal rate. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: kpi
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - PR77192
+    - FR73705
+    - FR79415
+    - FR101689
+
+params:
+  IMSDK_MLC_CASES: "NV12:1920x1080:224x224:u8 NV12:1920x1080:640x640:u8 NV12:1920x1080:640x640:f32 RGBA:1920x1080:640x640:u8" # FMT:WxH:TWxTH:TYPE entries
+  IMSDK_MLC_FRAMES: "300" # frames per sample
+  IMSDK_MLC_SAMPLES: "3" # measured samples per case
+  IMSDK_MLC_WARMUP: "1" # unmeasured passes before the samples
+  IMSDK_MLC_MIN_FPS: "30" # goal for the median rate in fps, 0 = report only
+  IMSDK_MLC_TIMEOUT: "120" # seconds per pipeline
+  IMSDK_MLC_REQUIRE: "0" # 1 = FAIL instead of SKIP when qtimlvconverter is not installed
+  IMSDK_MLC_ENGINE: null # optional qtimlvconverter engine, null keeps the element default
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_MLVConverter_Throughput_KPI
+    - ./run.sh --cases "${IMSDK_MLC_CASES:-NV12:1920x1080:224x224:u8 NV12:1920x1080:640x640:u8 NV12:1920x1080:640x640:f32 RGBA:1920x1080:640x640:u8}" --frames "${IMSDK_MLC_FRAMES:-300}" --samples "${IMSDK_MLC_SAMPLES:-3}" --warmup "${IMSDK_MLC_WARMUP:-1}" --min-fps "${IMSDK_MLC_MIN_FPS:-30}" --timeout "${IMSDK_MLC_TIMEOUT:-120}" --require "${IMSDK_MLC_REQUIRE:-0}" ${IMSDK_MLC_ENGINE:+--engine "$IMSDK_MLC_ENGINE"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_MLVConverter_Throughput_KPI.res || true
