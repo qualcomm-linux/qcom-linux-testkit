@@ -1,0 +1,26 @@
+metadata:
+  name: Gunyah_Hypervisor_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Linux as a Gunyah guest on the default image: repeats the watchdog-path check, fd count and Gunyah log scan. SKIP on KVM hosts (EL2) or without hypervisor-guest evidence."
+  maintainer:
+    - Srikanth kumar
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Virtualization/Gunyah
+  requirements:
+    - FR94995
+    - FR94996
+    - FR99729
+
+params:
+  ITERATIONS: "20"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Virtualization/Gunyah/Gunyah_Hypervisor_Stability
+    - ./run.sh --iterations "${ITERATIONS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Gunyah_Hypervisor_Stability.res || true
