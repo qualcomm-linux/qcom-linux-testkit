@@ -1,0 +1,22 @@
+metadata:
+  name: TMC_Crash_Trace_Node_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of the /dev/crash_tmc_* node ABI: character device, stable bounded reads, read-only, no TMC or CoreSight kernel fault. SKIPs when the driver or its reserved-memory regions are absent. Does not crash the target."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/DEBUG
+  requirements:
+    - PR40252
+
+params:
+  READ_BYTES: "65536"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TMC_Crash_Trace_Node_Validation
+    - ./run.sh --read-bytes "${READ_BYTES}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TMC_Crash_Trace_Node_Validation.res || true
