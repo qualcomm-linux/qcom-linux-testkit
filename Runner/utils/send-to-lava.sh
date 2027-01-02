@@ -18,7 +18,10 @@
 # - lowering kernel console_loglevel only for the tiny critical section where
 # the LAVA signal line is printed, when /proc/sys/kernel/printk is writable
 # - emitting each LAVA signal as one userspace printf operation
-# - restoring the exact original printk settings immediately afterwards
+# - waiting briefly after quieting (a kernel record the console is already
+#   writing finishes first) and after the printf (the signal leaves the
+#   serial transmit buffer before kernel records may reach the console again)
+# - restoring the exact original printk settings afterwards
 # - removing the temporary signal buffer explicitly after emission
 #
 # Important: this does not suppress kernel logs during test execution. The
@@ -121,6 +124,16 @@ save_and_quiet_kernel_console() {
     fi
 
     return 0
+}
+
+# console_settle
+# Give the serial console time to finish what it is writing. printf returns
+# once the line is in the tty buffer, not when it has left the UART; a kernel
+# record printed in that window splices the signal (seen with continuous DPU
+# vblank-timeout logs). Only used while printk is quieted.
+console_settle() {
+    [ "$PRINTK_CHANGED" = "1" ] || return 0
+    sleep 0.3 2>/dev/null || sleep 1
 }
 
 restore_kernel_console() {
@@ -236,8 +249,8 @@ fi
 
 # Emit signals with the smallest possible critical section.
 #
-# Kernel console quieting is applied only for the individual printf and restored
-# immediately afterwards. Test execution logs remain visible; only asynchronous
+# Kernel console quieting is applied only around the individual printf (with a
+# short settle before and after it) and restored afterwards. Test execution logs remain visible; only asynchronous
 # printk injection into the LAVA protocol line is avoided.
 if [ -s "$SIGNAL_FILE" ]; then
     while IFS= read -r signal_line || [ -n "$signal_line" ]; do
@@ -253,10 +266,12 @@ if [ -s "$SIGNAL_FILE" ]; then
             fi
         else
             save_and_quiet_kernel_console
+            console_settle
             if ! printf '\n%s\n\n' "$signal_line"; then
                 echo "[ERROR] LAVA stdout publication failed, result retained in $RESULT_FILE" >&2
                 exit 1
             fi
+            console_settle
             restore_kernel_console
         fi
     done < "$SIGNAL_FILE"
