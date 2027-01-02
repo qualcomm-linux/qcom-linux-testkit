@@ -1,0 +1,25 @@
+metadata:
+  name: CoreSight_Remote_ETM_Enable_Disable_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of the remote ETM sysfs enable path: enable without an activated sink and a non-numeric value are refused, a repeated enable can be undone, and enable/disable cycles read back correctly and release the source and sink."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/DEBUG
+  requirements:
+    - PR40252
+    - PR40253
+
+params:
+  DSP_FILTER: null
+  BUFFER_SIZE: "0x40000"
+  CYCLES: "5"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/CoreSight_Remote_ETM_Enable_Disable_Validation
+    - ./run.sh ${DSP_FILTER:+--dsp "${DSP_FILTER}"} ${BUFFER_SIZE:+--buffer-size "${BUFFER_SIZE}"} ${CYCLES:+--cycles "${CYCLES}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CoreSight_Remote_ETM_Enable_Disable_Validation.res || true

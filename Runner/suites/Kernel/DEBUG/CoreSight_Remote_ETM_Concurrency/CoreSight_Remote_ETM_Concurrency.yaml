@@ -1,0 +1,28 @@
+metadata:
+  name: CoreSight_Remote_ETM_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation of remote ETMs and CPU ETMs tracing together into one TMC sink under CPU load, requiring data for every source trace ID."
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: Kernel/DEBUG
+  requirements:
+    - PR40252
+    - PR40253
+
+params:
+  DSP_FILTER: null
+  BUFFER_SIZE: "0x40000"
+  MAX_CPU: "auto"
+  WORKLOAD: "20000"
+  BG_WORKERS: "auto"
+  ACTIVITY_CMD: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/CoreSight_Remote_ETM_Concurrency
+    - ./run.sh ${DSP_FILTER:+--dsp "${DSP_FILTER}"} ${BUFFER_SIZE:+--buffer-size "${BUFFER_SIZE}"} ${MAX_CPU:+--max-cpu-sources "${MAX_CPU}"} ${WORKLOAD:+--workload "${WORKLOAD}"} ${BG_WORKERS:+--bg-workers "${BG_WORKERS}"} ${ACTIVITY_CMD:+--activity-cmd "${ACTIVITY_CMD}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CoreSight_Remote_ETM_Concurrency.res || true
