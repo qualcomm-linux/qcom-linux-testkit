@@ -1,0 +1,29 @@
+metadata:
+  name: imsdk-voverlay-text-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional test of qtivoverlay text strings. Strings of several sizes and colours are drawn on solid RGBA streams at 640x480, 1280x720 and 1920x1080, including a string wider than the text blit. In the first and last frame each string area must hold glyph pixels of the string colour with the expected coverage, width and height, starting at the requested position, and the rest of the frame must keep the background. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - PR77206
+    - FR62398
+    - FR62319
+
+params:
+  IMSDK_VO_CASES: null # optional WIDTHxHEIGHT:X,Y,FONTSIZE,TEXT[+...] entries, null runs the default cases
+  IMSDK_VO_COLORS: null # optional two 0xRRGGBBFF text colours, null keeps the default
+  IMSDK_VO_BACKGROUND: "0x307050" # background colour 0xRRGGBB
+  IMSDK_VO_FRAMES: "4" # frames per pipeline
+  IMSDK_VO_TIMEOUT: "90" # seconds per pipeline
+  IMSDK_VO_REQUIRE: "0" # 1 = FAIL instead of SKIP when qtivoverlay is not installed
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_VOverlay_Text_Validation
+    - ./run.sh ${IMSDK_VO_CASES:+--cases "$IMSDK_VO_CASES"} ${IMSDK_VO_COLORS:+--colors "$IMSDK_VO_COLORS"} --background "${IMSDK_VO_BACKGROUND:-0x307050}" --frames "${IMSDK_VO_FRAMES:-4}" --timeout "${IMSDK_VO_TIMEOUT:-90}" --require "${IMSDK_VO_REQUIRE:-0}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_VOverlay_Text_Validation.res || true

@@ -1,0 +1,30 @@
+metadata:
+  name: imsdk-voverlay-mask-bounds-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Boundary test of the qtivoverlay masks property. Polygons of 3 and 20 points must be drawn; polygons of 2 and 21 points, a circle of radius 0 and a rectangle of width 0 must be rejected while the stream keeps every frame at the background; a valid mask listed before an invalid one must still be drawn. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - PR77206
+    - FR62398
+    - FR86479
+
+params:
+  IMSDK_VO_CASES: null # optional EXPECT:SHAPE[+SHAPE] entries, null runs the default cases
+  IMSDK_VO_COLOR: "0xE03040FF" # opaque mask colour 0xRRGGBBFF
+  IMSDK_VO_BACKGROUND: "0x307050" # background colour 0xRRGGBB
+  IMSDK_VO_FRAMES: "4" # frames per pipeline
+  IMSDK_VO_TOLERANCE: "24" # largest channel difference of a checked pixel
+  IMSDK_VO_TIMEOUT: "60" # seconds per pipeline
+  IMSDK_VO_REQUIRE: "0" # 1 = FAIL instead of SKIP when qtivoverlay is not installed
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_VOverlay_Mask_Bounds_Validation
+    - ./run.sh ${IMSDK_VO_CASES:+--cases "$IMSDK_VO_CASES"} --color "${IMSDK_VO_COLOR:-0xE03040FF}" --background "${IMSDK_VO_BACKGROUND:-0x307050}" --frames "${IMSDK_VO_FRAMES:-4}" --tolerance "${IMSDK_VO_TOLERANCE:-24}" --timeout "${IMSDK_VO_TIMEOUT:-60}" --require "${IMSDK_VO_REQUIRE:-0}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_VOverlay_Mask_Bounds_Validation.res || true

@@ -1,0 +1,31 @@
+metadata:
+  name: imsdk-mlvconverter-tensor-layout-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional test of the qtimlvconverter tensor layout. A solid colour video with a different value in every channel is converted to UINT8 tensors in NHWC (interleaved) and NCHW (one plane per channel) layout, with 3 and 4 channels and the regular (RGB) and reverse (BGR) subpixel-layout. Every tensor value must match the colour of a software conversion of the same input in the expected channel order, and one tensor must be written per frame. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - PR77192
+    - FR73705
+    - FR79415
+    - FR101689
+
+params:
+  IMSDK_MLC_CASES: "nhwc:3:regular nhwc:3:reverse nchw:3:regular nchw:3:reverse nhwc:4:regular nhwc:4:reverse" # LAYOUT:CHANNELS:SUBPIXEL entries
+  IMSDK_MLC_FORMATS: "RGBA NV12" # raw input formats
+  IMSDK_MLC_FRAMES: "4" # frames, and so tensors, per pipeline
+  IMSDK_MLC_TOLERANCE: "6" # largest difference of a tensor value to the reference colour
+  IMSDK_MLC_TIMEOUT: "60" # seconds per pipeline
+  IMSDK_MLC_REQUIRE: "0" # 1 = FAIL instead of SKIP when qtimlvconverter is not installed
+  IMSDK_MLC_ENGINE: null # optional qtimlvconverter engine, null keeps the element default
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_MLVConverter_Tensor_Layout_Validation
+    - ./run.sh --cases "${IMSDK_MLC_CASES:-nhwc:3:regular nhwc:3:reverse nchw:3:regular nchw:3:reverse nhwc:4:regular nhwc:4:reverse}" --formats "${IMSDK_MLC_FORMATS:-RGBA NV12}" --frames "${IMSDK_MLC_FRAMES:-4}" --tolerance "${IMSDK_MLC_TOLERANCE:-6}" --timeout "${IMSDK_MLC_TIMEOUT:-60}" --require "${IMSDK_MLC_REQUIRE:-0}" ${IMSDK_MLC_ENGINE:+--engine "$IMSDK_MLC_ENGINE"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_MLVConverter_Tensor_Layout_Validation.res || true

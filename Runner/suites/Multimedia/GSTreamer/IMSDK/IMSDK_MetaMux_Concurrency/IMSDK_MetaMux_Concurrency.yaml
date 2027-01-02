@@ -1,0 +1,30 @@
+metadata:
+  name: imsdk-metamux-concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Concurrency test of qtimetamux and qtimlmetaextractor. Several pipelines run at the same time in separate processes at 30 fps, each muxing its own metadata stream (a box per frame with a stream-specific label, id, colour and position). Every instance must overlap the others for at least half of the stream and give back on every frame its own box with the frame timestamp. Pipelines that did not overlap are a FAIL. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: concurrency
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - FR100376
+    - PR78224
+    - FR99456
+
+params:
+  # Concurrent pipelines, 2 to 9. qtimetamux and qtimlmetaextractor are CPU
+  # elements with no driver session limit; the default 4 runs two NV12 and two
+  # RGBA streams: a chosen test matrix, not target-dependent.
+  IMSDK_MM_INSTANCES: "4"
+  IMSDK_MM_FRAMES: "150" # frames per pipeline at 30 fps, at least 30
+  IMSDK_MM_TIMEOUT: "120" # seconds per pipeline
+  IMSDK_MM_REQUIRE: "0" # 1 = FAIL instead of SKIP when the elements are not installed
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_MetaMux_Concurrency
+    - ./run.sh --instances "${IMSDK_MM_INSTANCES:-4}" --frames "${IMSDK_MM_FRAMES:-150}" --timeout "${IMSDK_MM_TIMEOUT:-120}" --require "${IMSDK_MM_REQUIRE:-0}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_MetaMux_Concurrency.res || true

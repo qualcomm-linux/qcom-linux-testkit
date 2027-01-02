@@ -1,0 +1,33 @@
+metadata:
+  name: imsdk-voverlay-concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Concurrency test of qtivoverlay. Several pipelines run at the same time in separate processes at 30 fps, each drawing a different privacy mask (rectangle, circle, polygon, inverse polygon). Every instance must overlap the others for at least half of the stream, keep every frame and hold its own mask in the first, middle and last frame, and the kernel log must stay free of GPU and dma-buf faults. Pipelines that did not overlap are a FAIL. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: concurrency
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - PR77206
+    - FR62398
+    - FR86479
+
+params:
+  # Concurrent pipelines, 2 to 16. The default 4 draws each mask (rectangle,
+  # circle, polygon, inverse polygon) once: a chosen test matrix,
+  # not target-dependent.
+  IMSDK_VO_INSTANCES: "4"
+  IMSDK_VO_WIDTH: "640" # frame width, multiple of 8
+  IMSDK_VO_HEIGHT: "480" # frame height, multiple of 8
+  IMSDK_VO_FRAMES: "150" # frames per pipeline at 30 fps, at least 30
+  IMSDK_VO_TOLERANCE: "24" # largest channel difference of a checked pixel
+  IMSDK_VO_TIMEOUT: "120" # seconds per pipeline
+  IMSDK_VO_REQUIRE: "0" # 1 = FAIL instead of SKIP when qtivoverlay is not installed
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_VOverlay_Concurrency
+    - ./run.sh --instances "${IMSDK_VO_INSTANCES:-4}" --width "${IMSDK_VO_WIDTH:-640}" --height "${IMSDK_VO_HEIGHT:-480}" --frames "${IMSDK_VO_FRAMES:-150}" --tolerance "${IMSDK_VO_TOLERANCE:-24}" --timeout "${IMSDK_VO_TIMEOUT:-120}" --require "${IMSDK_VO_REQUIRE:-0}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_VOverlay_Concurrency.res || true

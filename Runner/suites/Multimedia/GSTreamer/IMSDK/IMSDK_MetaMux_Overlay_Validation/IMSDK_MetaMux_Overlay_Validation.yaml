@@ -1,0 +1,30 @@
+metadata:
+  name: imsdk-metamux-overlay-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Functional test of detection metadata muxed by qtimetamux and drawn by qtivoverlay at 640x480, 1280x720 and 1920x1080. On its own frame every box must be outlined in its colour at the pixel position of its relative rectangle, with its label tag of the box colour above it (below it when the box touches the top edge), the inside of the box and the rest of the frame unchanged. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - FR100376
+    - FR107029
+    - PR77198
+    - FR76291
+
+params:
+  IMSDK_MM_META: null # optional per-frame boxes with opaque colours, null runs the default frames
+  IMSDK_MM_CASES: "640x480 1280x720 1920x1080" # frame sizes
+  IMSDK_MM_BACKGROUND: "0x307050" # background colour 0xRRGGBB
+  IMSDK_MM_BAND: "4" # pixels along a box edge that may hold the outline
+  IMSDK_MM_TIMEOUT: "60" # seconds per pipeline
+  IMSDK_MM_REQUIRE: "0" # 1 = FAIL instead of SKIP when the elements are not installed
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_MetaMux_Overlay_Validation
+    - ./run.sh ${IMSDK_MM_META:+--meta "$IMSDK_MM_META"} --cases "${IMSDK_MM_CASES:-640x480 1280x720 1920x1080}" --background "${IMSDK_MM_BACKGROUND:-0x307050}" --band "${IMSDK_MM_BAND:-4}" --timeout "${IMSDK_MM_TIMEOUT:-60}" --require "${IMSDK_MM_REQUIRE:-0}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_MetaMux_Overlay_Validation.res || true

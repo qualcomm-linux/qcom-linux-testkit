@@ -1,0 +1,30 @@
+metadata:
+  name: imsdk-voverlay-throughput-kpi
+  format: "Lava-Test Test Definition 1.0"
+  description: "Throughput KPI of qtivoverlay. Rectangle, polygon and inverse polygon privacy masks are drawn into free-running 1080p RGBA and NV12 streams; each case runs a warm-up and several samples, reports the median, minimum and maximum rate, checks that every frame reached the sink and compares the median with the goal rate. When the source alone is slower than the goal, the time the overlay adds per frame is judged against the goal frame time. Base and overlay build (qcom-multimedia-image)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: kpi
+  area: Multimedia/GSTreamer/IMSDK
+  requirements:
+    - PR77206
+    - FR62398
+    - FR86479
+
+params:
+  IMSDK_VO_CASES: null # optional OPERATION:FORMAT:WxH entries, null runs the default cases
+  IMSDK_VO_FRAMES: "300" # frames per pass
+  IMSDK_VO_SAMPLES: "3" # measured passes per case
+  IMSDK_VO_WARMUP: "1" # passes run first and not counted
+  IMSDK_VO_MIN_FPS: "30" # goal median rate, 0 = report only
+  IMSDK_VO_TIMEOUT: "120" # seconds per pipeline
+  IMSDK_VO_REQUIRE: "0" # 1 = FAIL instead of SKIP when qtivoverlay is not installed
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/GSTreamer/IMSDK/IMSDK_VOverlay_Throughput_KPI
+    - ./run.sh ${IMSDK_VO_CASES:+--cases "$IMSDK_VO_CASES"} --frames "${IMSDK_VO_FRAMES:-300}" --samples "${IMSDK_VO_SAMPLES:-3}" --warmup "${IMSDK_VO_WARMUP:-1}" --min-fps "${IMSDK_VO_MIN_FPS:-30}" --timeout "${IMSDK_VO_TIMEOUT:-120}" --require "${IMSDK_VO_REQUIRE:-0}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh IMSDK_VOverlay_Throughput_KPI.res || true
