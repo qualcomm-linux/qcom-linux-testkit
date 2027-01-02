@@ -1,0 +1,25 @@
+metadata:
+  name: sdcard-boot-read-kpi
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base build. Read-only KPI of the SD card sequential read throughput (dd bs=1M, cache flushed): warm-up, SAMPLES timed reads, min/median/max MiB/s in a table; optional MIN_MBPS goal."
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Kernel/KPI
+  requirements:
+    - PR78573
+
+params:
+  SD_DEVICE: "" # SD block device name, default detected
+  READ_MIB: 64 # MiB per sample
+  SAMPLES: 5 # timed samples
+  MIN_MBPS: 0 # optional median goal in MiB/s, 0 = report only
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/KPI/SDCard_Boot_Read_KPI
+    - ./run.sh --sd-device "${SD_DEVICE}" --read-mib "${READ_MIB}" --samples "${SAMPLES}" --min-mbps "${MIN_MBPS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh SDCard_Boot_Read_KPI.res || true

@@ -1,0 +1,26 @@
+metadata:
+  name: sdcard-boot-payload-validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base build. Read-only check of the SD boot payload: ESP, boot and rootfs images present, non-empty, ESP is FAT, optional SHA256SUMS manifest verifies and the images fit the default GPT layout and the card."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport/Storage
+  requirements:
+    - PR78573
+
+params:
+  SD_IMAGE_DIR: "" # payload directory
+  SD_IMAGE_URL: "" # or a tar archive
+  ESP_MIB: 256
+  BOOT_MIB: 1024
+  SD_DEVICE: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Storage/SDCard_Boot_Payload_Validation
+    - ./run.sh --image-dir "${SD_IMAGE_DIR}" --esp-mib "${ESP_MIB}" --boot-mib "${BOOT_MIB}" --sd-device "${SD_DEVICE}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh SDCard_Boot_Payload_Validation.res || true
