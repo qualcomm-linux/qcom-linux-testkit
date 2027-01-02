@@ -3265,3 +3265,25 @@ PYEOF
     esac
     [ "$VIDEO_OPEN_CAP" -ge 1 ]
 }
+
+# video_m2m_wait_open_cap <node> <want> <timeout-s> <log>
+# Wait until the codec driver behind <node> accepts <want> open-only
+# instances again, for example after a client closed sessions it had started:
+# a driver can keep counting a closed session until its firmware session close
+# completes. Repeats video_m2m_open_cap about once a second for at most
+# <timeout-s> seconds (monotonic clock) and prints each attempt. Returns 0 when
+# the capacity is back, 1 when it is still below <want> at the deadline, with
+# VIDEO_OPEN_CAP and VIDEO_OPEN_CAP_SOURCE from the last attempt.
+video_m2m_wait_open_cap() {
+    vmwo_t0=$(get_monotonic_seconds)
+    vmwo_try=0
+    while :; do
+        vmwo_try=$((vmwo_try + 1))
+        video_m2m_open_cap "$1" "$4" >/dev/null 2>&1 || true
+        vmwo_el=$(($(get_monotonic_seconds) - vmwo_t0))
+        log_info "[config] open capacity of $1 after the probe, attempt $vmwo_try at ${vmwo_el}s: accepted=$VIDEO_OPEN_CAP want=$2 ($VIDEO_OPEN_CAP_SOURCE)"
+        [ "$VIDEO_OPEN_CAP" -ge "$2" ] && return 0
+        [ "$vmwo_el" -ge "$3" ] && return 1
+        sleep 1
+    done
+}
