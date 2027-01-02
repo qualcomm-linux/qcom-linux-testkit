@@ -1,0 +1,30 @@
+metadata:
+  name: GFXBench_Wayland_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay image only. Run the sideloaded GFXBench 5.1 Manhattan ES3.1 and Car Chase on Weston (egl), checking a numeric FPS, a non-zero frame count, a hardware Adreno renderer (or the KGSL node held) and no GPU fault. SKIP when the licensed binary or data is not sideloaded."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/Graphics
+  requirements:
+    - PR02823
+
+params:
+  TESTS: "manhattan31,carchase"
+  ITERATIONS: "1"
+  SIZE: "auto"
+  GFXBENCH_BIN: ""
+  GFXBENCH_DATA_DIR: ""
+  APP_FALLBACK_DIR: ""
+  MIN_FPS_MANHATTAN31: ""
+  MIN_FPS_CARCHASE: ""
+  RUN_TIMEOUT: "300"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Graphics/GFXBench_Wayland_Validation
+    - ./run.sh --tests "${TESTS}" --size "${SIZE}" --timeout "${RUN_TIMEOUT}" --iterations "${ITERATIONS}" ${GFXBENCH_BIN:+--bin "${GFXBENCH_BIN}"} ${GFXBENCH_DATA_DIR:+--data-dir "${GFXBENCH_DATA_DIR}"} ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} ${MIN_FPS_MANHATTAN31:+--min-fps-manhattan31 "${MIN_FPS_MANHATTAN31}"} ${MIN_FPS_CARCHASE:+--min-fps-carchase "${MIN_FPS_CARCHASE}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh GFXBench_Wayland_Validation.res || true
