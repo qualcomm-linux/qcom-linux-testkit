@@ -1,0 +1,51 @@
+metadata:
+  name: TMC_Crash_Trace_Retention_ETM
+  format: "Lava-Test Test Definition 1.0"
+  description: |
+    Debug build validation of CoreSight trace retention across a panic reset
+    for a CPU trace source (ETM/ETE) into the ETF/ETR that declares the tracedata and metadata regions (crash data retention, ETR in reserved mode).
+    DESTRUCTIVE: panics the target with sysrq-c. Phased: the first run arms
+    (finds the TMC with crash regions and a routed source), the last step of
+    that definition enables the trace and schedules the panic CRASH_DELAY
+    seconds later; after the reboot the same definition verifies that
+    /dev/crash_<sink> exists, is non-empty and stable, and carries data of the
+    armed source's trace ID. SKIP while the DT declares no tracedata/metadata
+    regions (qualcomm-linux/kernel#1779) or the driver lacks the reserved
+    buffer mode. The trigger turns the qcom_scm download mode off and asks for
+    a warm reset, so the panic reboots into Linux with DDR kept. A warm reboot
+    suite (testkit.reboot): the controller runs PHASE=arm (arm, then trigger),
+    waits for the login and runs PHASE=verify. With PHASE=arm a target that
+    was not armed reboots without a panic, so the verify phase reports why.
+    Other workflows: PHASE=auto, a login boot after this definition, then the
+    same definition again. Dispatch on lemans-evk with fresh_boot.
+  os:
+    - linux
+  scope:
+    - functional
+  build_requirement: debug
+  level: functional
+  area: Kernel/DEBUG
+  requirements:
+    - PR40252
+
+testkit:
+  reboot:
+    mode: warm
+    minutes: 20
+
+params:
+  PHASE: auto # arm, trigger, verify or auto
+  SOURCE_KIND: etm # etm or stm
+  STATE_DIR: /var/tmp/TMC_Crash_Trace_Retention-etm # persistent across the reset
+  CRASH_DELAY: 20 # s between the trigger step returning and the panic
+  WINDOW: 262144 # bytes decoded at each end of the retained buffer, 0 = all
+  SINK: "" # TMC to use, default the first with crash regions
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TMC_Crash_Trace_Retention
+    - ./run.sh --phase "${PHASE}" --source-kind "${SOURCE_KIND}" --state-dir "${STATE_DIR}" --crash-delay "${CRASH_DELAY}" --window "${WINDOW}" ${SINK:+--sink "${SINK}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TMC_Crash_Trace_Retention.res || true
+    # Last step: enable the trace and schedule the panic when the run armed
+    - case "${PHASE}" in arm) ./run.sh --phase trigger --source-kind "${SOURCE_KIND}" --state-dir "${STATE_DIR}" --crash-delay "${CRASH_DELAY}" --reboot-on-abort ;; verify) ;; *) ./run.sh --phase trigger --source-kind "${SOURCE_KIND}" --state-dir "${STATE_DIR}" --crash-delay "${CRASH_DELAY}" ;; esac || true

@@ -1,0 +1,36 @@
+metadata:
+  name: TMC_Crash_Trace_Retention_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build KPI of the retained TMC trace device: retained bytes and full-read throughput (KB/s median/min/max over SAMPLES reads after WARMUP). DESTRUCTIVE warm reboot suite (testkit.reboot): PHASE=arm runs the TMC_Crash_Trace_Retention arm and trigger phases (sysrq-c panic, qcom_scm download mode off, warm reset), the controller waits for the login and PHASE=verify measures the retained device in the next boot; FAIL when the triggered crash left no /dev/crash_tmc_*, SKIP with the arm reason when nothing was armed (no tracedata/metadata regions in the DT, qualcomm-linux/kernel#1779), and a target that was not armed reboots without a panic. Other workflows: PHASE=auto, a login boot after this definition, then the same definition again. Dispatch on lemans-evk with fresh_boot."
+  os:
+    - linux
+  scope:
+    - kpi
+  build_requirement: debug
+  level: kpi
+  area: Kernel/DEBUG
+  requirements:
+    - PR40252
+
+testkit:
+  reboot:
+    mode: warm
+    minutes: 20
+
+params:
+  PHASE: auto # arm, verify or auto
+  SOURCE_KIND: etm # etm or stm trace retained by the crash
+  STATE_DIR: /var/tmp/TMC_Crash_Trace_Retention_KPI-etm # persistent across the reset
+  CRASH_DELAY: 20 # s between the trigger step returning and the panic
+  SAMPLES: 7 # measured full reads
+  WARMUP: 2 # discarded reads
+  MIN_KBPS: 0 # optional goal for the median read rate, 0 = report only
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TMC_Crash_Trace_Retention_KPI
+    - ./run.sh --phase "${PHASE}" --source-kind "${SOURCE_KIND}" --state-dir "${STATE_DIR}" --crash-delay "${CRASH_DELAY}" --samples "${SAMPLES}" --warmup "${WARMUP}" --min-kbps "${MIN_KBPS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TMC_Crash_Trace_Retention_KPI.res || true
+    # Last step: the retention trigger enables the trace and schedules the panic when the run armed
+    - case "${PHASE}" in arm) ../TMC_Crash_Trace_Retention/run.sh --phase trigger --source-kind "${SOURCE_KIND}" --state-dir "${STATE_DIR}" --crash-delay "${CRASH_DELAY}" --reboot-on-abort ;; verify) ;; *) ../TMC_Crash_Trace_Retention/run.sh --phase trigger --source-kind "${SOURCE_KIND}" --state-dir "${STATE_DIR}" --crash-delay "${CRASH_DELAY}" ;; esac || true
