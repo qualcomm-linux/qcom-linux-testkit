@@ -485,7 +485,17 @@ for dom in $DOMAINS; do
             farf_show "$tag with-file-client-output" "$d/farf.client"
             farf_show_distinct "$tag baseline-journal-new" "$d/baseline.after.journal"
             farf_show_distinct "$tag with-file-journal-new" "$d/farf.after.journal"
-            test_result_record FAIL "$tag: $rtlib supports runtime FARF but no DSP message absent from the baseline arrived with $FARF_NAME=$FARF_CONTENT (client, daemon journal), see $d"
+            # The library found the file but could not start the DSP message
+            # relay (log_config.c "adspmsgd not supported", adspmsgd.c
+            # "adspmsgd_init failed"): name that line as the deciding evidence.
+            msgd=$(cat "$d/farf.after.journal" "$d/farf.client" 2>/dev/null |
+                grep -m 1 -E 'adspmsgd not supported|adspmsgd_init failed|adspmsgd[^ ]*: *Error' || true)
+            if [ -n "$msgd" ]; then
+                log_info "[FARF] $tag: the DSP message relay did not start: $msgd"
+                test_result_record FAIL "$tag: $rtlib found $FARF_NAME=$FARF_CONTENT but the DSP message relay did not start ('$msgd'), so no DSP message arrived, see $d"
+            else
+                test_result_record FAIL "$tag: $rtlib supports runtime FARF but no DSP message absent from the baseline arrived with $FARF_NAME=$FARF_CONTENT (client, daemon journal), see $d"
+            fi
             continue
         fi
         farf_show "$tag farf-lines" "$d/farf.dsp"
