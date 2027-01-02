@@ -188,8 +188,13 @@ session_cap() {
     sc_log="$OUT_DIR/sesscap_${1}_${2}x${3}.log"
     sc_mark=$(kernel_log_mark) || sc_mark=""
     log_info "[run] $VRF_PY $VRF_CLIENT sessions $VRF_NODE $1 $2 $3 $OPEN_CAP (log $sc_log)"
-    "$VRF_PY" "$VRF_CLIENT" sessions "$VRF_NODE" "$1" "$2" "$3" "$OPEN_CAP" >"$sc_log" 2>&1 || true
-    log_file_with_label SESSCAP "$sc_log" 5
+    # streamed line by line to the console while the probe runs
+    : >"$sc_log"
+    "$VRF_PY" -u "$VRF_CLIENT" sessions "$VRF_NODE" "$1" "$2" "$3" "$OPEN_CAP" 2>&1 |
+        while IFS= read -r sc_out || [ -n "$sc_out" ]; do
+            printf '%s\n' "$sc_out" >>"$sc_log"
+            log_info "[SESSCAP] $sc_out"
+        done
     sc_line=$(grep '^SESSCAP ' "$sc_log" | tail -n 1)
     sc_n=$(printf '%s\n' "$sc_line" | sed -n 's/.* accepted=\([0-9]*\).*/\1/p')
     sc_n=${sc_n:-0}
@@ -214,6 +219,14 @@ session_cap() {
     # (an instance capacity of 1, or one configured session of this size).
     if [ "$CELL_STATE" = run ] && [ "$CELL_WORKERS" -lt 2 ]; then
         CELL_STATE=skip
+    fi
+    # The probe closed its sessions; a driver can count a started session
+    # until its firmware close completes, so the workers start only once the
+    # node offers that many instances again (bounded).
+    if [ "$CELL_STATE" = run ] && [ "$WORKERS" = auto ] &&
+        ! video_m2m_wait_open_cap "$VRF_NODE" "$CELL_WORKERS" 15 "$OUT_DIR/reopen_${1}_${2}x${3}.log"; then
+        CELL_SOURCE="$CELL_SOURCE; 15 s after the probe closed its sessions the driver still accepted only $VIDEO_OPEN_CAP of $CELL_WORKERS opens ($VIDEO_OPEN_CAP_SOURCE): closed sessions stay counted"
+        CELL_STATE=fail
     fi
     if [ "$CELL_STATE" = fail ] && [ -n "$sc_mark" ]; then
         kernel_log_since "$sc_mark" "$OUT_DIR/sesscap_${1}_${2}x${3}.kernel.log" || true

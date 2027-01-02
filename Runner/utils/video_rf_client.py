@@ -26,7 +26,8 @@
                                    the encode's 32 buffers per queue (REQBUFS) and
                                    started (STREAMON on both queues),
                                    until the driver refuses one for load (ENOMEM/ENOSPC at
-                                   REQBUFS/STREAMON); prints "SESSCAP status=refused|all|
+                                   REQBUFS/STREAMON); prints "SESSCAP-HELD n=N" per held
+                                   session as it goes, then "SESSCAP status=refused|all|
                                    error accepted=N [stage=S errno=E]", error for any other
                                    errno or a refused open
 """
@@ -570,6 +571,9 @@ def cmd_sessions(args):
         if fd is None:
             break
         held.append(fd)
+        # one line per held session, flushed, so a console cut by a reset
+        # shows how far the probe got
+        print("SESSCAP-HELD n=%d node=%s size=%dx%d codec=%s" % (len(held), node, w, h, codec), flush=True)
     for fd in held:
         os.close(fd)
     if refusal is None:

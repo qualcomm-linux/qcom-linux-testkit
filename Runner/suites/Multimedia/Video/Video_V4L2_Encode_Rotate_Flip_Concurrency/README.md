@@ -53,6 +53,11 @@ suite. With `--workers auto` (the default; YAML `WORKERS: null`):
    load refusal of the first session is a failure below capacity: the cell FAILs with
    the probe line and the codec kernel lines.
 
+The probe prints each held session as it goes (`SESSCAP-HELD n=...`). After it closes its sessions,
+the workers start only once the node accepts N opens again (`video_m2m_wait_open_cap`, up to 15 s),
+because a driver can count a started session until its firmware close completes. Still fewer after
+15 s is a FAIL naming the accepted count.
+
 The console prints `[config] <codec>_<WxH> workers=N source=...` with the probe line.
 All N encodes then overlap and every one must succeed; their pixel checks (decode and
 PSNR) run after the last encode ended, so the overlapping workers hold only encoder
