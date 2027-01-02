@@ -1,0 +1,30 @@
+metadata:
+  name: OpenCV_FastCV_HAL_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay image only. Measure per-case median milliseconds of the OpenCV perf cases that pass the FastCV hook checks (meanStdDev, GaussianBlur, Sobel, medianBlur, blur, pyrDown, warpPerspective) with opencv_perf_core and opencv_perf_imgproc at the release log level, after a one-sample probe at OPENCV_LOG_LEVEL=INFO proves the FastCV runtime started; FAIL when a function has no eligible case, its probe never starts FastCV or the run budget leaves it unmeasured; optional MAX_MEDIAN_MS goal."
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Multimedia/FastCV
+  requirements:
+    - PR78020
+
+params:
+  BUILD_DIR: "."
+  TESTDATA_PATH: ""
+  TIMEOUT_SECS: "600"
+  SAMPLES: "10"
+  MAX_MEDIAN_MS: ""
+  DEADLINE_SECS: "600"
+  FUNCTIONS: "meanStdDev GaussianBlur Sobel medianBlur blur pyrDown warpPerspective"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastCV/OpenCV_FastCV_HAL_KPI
+    - GOAL=""
+    - if [ -n "${MAX_MEDIAN_MS}" ]; then GOAL="--max-median-ms ${MAX_MEDIAN_MS}"; fi
+    - ./run.sh --build-dir "${BUILD_DIR}" --testdata "${TESTDATA_PATH}" --timeout "${TIMEOUT_SECS}" --samples "${SAMPLES}" --deadline "${DEADLINE_SECS}" --functions "${FUNCTIONS}" ${GOAL} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh OpenCV_FastCV_HAL_KPI.res || true

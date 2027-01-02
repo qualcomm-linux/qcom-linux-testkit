@@ -21878,6 +21878,72 @@ kmemleak_report() {
     ' "$kmr_file"
 }
 
+# find_shared_library <soname>
+# Print the path of shared library <soname> in the dynamic loader's search
+# order (ld.so(8)): each LD_LIBRARY_PATH entry, then the ldconfig cache when
+# ldconfig exists (the entry whose ABI tag matches this machine, uname -m,
+# before any other), then /usr/lib, /usr/lib64, /lib, /lib64, the multiarch
+# directories of this machine and /usr/local/lib. Returns 0 when a readable
+# regular file was found, 1 otherwise.
+find_shared_library() {
+    fsl_so=$1
+    [ -n "$fsl_so" ] || return 1
+    fsl_rest=${LD_LIBRARY_PATH:-}
+    while [ -n "$fsl_rest" ]; do
+        fsl_dir=${fsl_rest%%:*}
+        case "$fsl_rest" in
+            *:*) fsl_rest=${fsl_rest#*:} ;;
+            *) fsl_rest="" ;;
+        esac
+        if [ -n "$fsl_dir" ] && [ -f "$fsl_dir/$fsl_so" ] && [ -r "$fsl_dir/$fsl_so" ]; then
+            printf '%s\n' "$fsl_dir/$fsl_so"
+            return 0
+        fi
+    done
+    case "$(uname -m 2>/dev/null)" in
+        aarch64|arm64) fsl_multi=aarch64-linux-gnu fsl_abi=AArch64 ;;
+        x86_64|amd64) fsl_multi=x86_64-linux-gnu fsl_abi=x86-64 ;;
+        *) fsl_multi="" fsl_abi="" ;;
+    esac
+    if command -v ldconfig >/dev/null 2>&1; then
+        # Lines read "<soname> (libc6,AArch64) => <path>"; without an ABI
+        # match (or a known ABI tag) the first entry is taken.
+        fsl_path=$(ldconfig -p 2>/dev/null | awk -v so="$fsl_so" -v abi="$fsl_abi" '
+            $1 == so {
+                if (first == "") first = $NF
+                if (abi != "" && index($0, "," abi ")") && hit == "") hit = $NF
+            }
+            END { print (hit != "") ? hit : first }')
+        if [ -n "$fsl_path" ] && [ -f "$fsl_path" ] && [ -r "$fsl_path" ]; then
+            printf '%s\n' "$fsl_path"
+            return 0
+        fi
+    fi
+    for fsl_dir in /usr/lib /usr/lib64 /lib /lib64 "/usr/lib/$fsl_multi" "/lib/$fsl_multi" /usr/local/lib; do
+        case "$fsl_dir" in
+            */) continue ;;
+        esac
+        if [ -f "$fsl_dir/$fsl_so" ] && [ -r "$fsl_dir/$fsl_so" ]; then
+            printf '%s\n' "$fsl_dir/$fsl_so"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# count_processes_by_comm_prefix <prefix>
+# Print how many live processes have a /proc/<pid>/comm starting with <prefix>.
+count_processes_by_comm_prefix() {
+    cpcp_n=0
+    for cpcp_comm in /proc/[0-9]*/comm; do
+        [ -r "$cpcp_comm" ] || continue
+        case "$(cat "$cpcp_comm" 2>/dev/null)" in
+            "$1"*) cpcp_n=$((cpcp_n + 1)) ;;
+        esac
+    done
+    printf '%s\n' "$cpcp_n"
+}
+
 # system_resource_snapshot
 # Print one line of system-wide resource counters for stability tests:
 # "mem_available_kb=N slab_kb=N sunreclaim_kb=N file_handles=N tasks=N

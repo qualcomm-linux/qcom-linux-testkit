@@ -1,0 +1,27 @@
+metadata:
+  name: OpenCV_FastCV_HAL_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay image only. Verify OpenCV build information lists the FastCV HAL and the FastCV runtime libfastcvopt.so.1 is installed, then run the opencv_test_core and opencv_test_imgproc accuracy gtests of the FastCV-routed functions whose tests pass the hook checks (meanStdDev, GaussianBlur, Sobel, pyrDown), each in its own process at OPENCV_LOG_LEVEL=INFO; a function FAILs when its tests fail or no call started the FastCV runtime, and the run FAILs when the run budget leaves a function unrun."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia/FastCV
+  requirements:
+    - PR78020
+
+params:
+  BUILD_DIR: "."
+  TESTDATA_PATH: ""
+  TIMEOUT_SECS: "600"
+  REPEAT: "1"
+  DEADLINE_SECS: "720"
+  FUNCTIONS: "meanStdDev GaussianBlur Sobel pyrDown"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastCV/OpenCV_FastCV_HAL_Validation
+    - ./run.sh --build-dir "${BUILD_DIR}" --testdata "${TESTDATA_PATH}" --timeout "${TIMEOUT_SECS}" --repeat "${REPEAT}" --deadline "${DEADLINE_SECS}" --functions "${FUNCTIONS}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh OpenCV_FastCV_HAL_Validation.res || true
