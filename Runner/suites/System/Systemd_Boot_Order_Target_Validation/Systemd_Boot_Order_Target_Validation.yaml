@@ -1,0 +1,22 @@
+metadata:
+  name: Systemd_Boot_Order_Target_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Check the default target is active, the standard targets activated in order and are configured After= each other, and that the critical-chain times are parent-ordered and match the unit ActiveEnter timestamps. Base build, systemd image, root."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR69536
+
+params:
+  BOOT_TO: "180"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Systemd_Boot_Order_Target_Validation
+    - ./run.sh --boot-timeout "${BOOT_TO}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Systemd_Boot_Order_Target_Validation.res || true
