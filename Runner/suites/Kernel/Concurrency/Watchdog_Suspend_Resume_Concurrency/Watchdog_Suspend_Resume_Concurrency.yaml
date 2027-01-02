@@ -1,0 +1,28 @@
+metadata:
+  name: Watchdog_Suspend_Resume_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Destructive, opt-in: run only on a board reserved for destructive tests, in a fresh_boot job; a failed governor switch or keepalive resets the board. Selects the noop pretimeout governor, arms the watchdog with a userspace feeder and suspends CYCLES times with rtcwake -m MODE for SUSPEND_SECONDS (default timeout + 10). Each cycle must suspend (CLOCK_BOOTTIME passes CLOCK_MONOTONIC_RAW, the suspend_stats success counter rises, the kernel enters the mem_sleep-selected variant, s2idle for freeze) for longer than the timeout without a reset, and after resume the state must be active, the feeder pinging within two periods, timeleft within timeout - 3 .. timeout and no pretimeout event logged. SKIP where /sys/power/state lacks MODE or no RTC has a wakealarm. Timeout, pretimeout and governor are restored and the boot_id must be unchanged. Needs root, python3 and rtcwake. Base build, iq-9075-evk (lemans-evk)."
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: Kernel/Concurrency
+  requirements:
+    - PR40250
+
+params:
+  CYCLES: "3"  # Suspend/resume cycles
+  TIMEOUT: "30"  # Watchdog timeout, capped to max_timeout
+  PRETIMEOUT: "10"  # Pretimeout, capped to timeout/2
+  SUSPEND_SECONDS: null  # rtcwake sleep length, default timeout + 10
+  MODE: "mem"  # rtcwake mode, mem or freeze
+  FEED_MS: "1000"  # Keepalive period of the userspace feeder
+  RELEASE_SYSTEMD: "1"  # 1 hands a systemd RuntimeWatchdogSec hold over to the test and restores it
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Concurrency/Watchdog_Suspend_Resume_Concurrency
+    - ./run.sh --cycles "${CYCLES}" --timeout "${TIMEOUT}" --pretimeout "${PRETIMEOUT}" ${SUSPEND_SECONDS:+--suspend-seconds "${SUSPEND_SECONDS}"} --mode "${MODE}" --feed-ms "${FEED_MS}" --release-systemd "${RELEASE_SYSTEMD}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Watchdog_Suspend_Resume_Concurrency.res || true

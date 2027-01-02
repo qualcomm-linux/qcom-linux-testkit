@@ -1,0 +1,26 @@
+metadata:
+  name: Watchdog_Soft_Stall_Bark_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Destructive, opt-in: run only on a board reserved for destructive tests, in a fresh_boot job; a failed governor switch or keepalive resets the board. Selects the noop pretimeout governor, arms the watchdog with a userspace feeder, sets sched_rt_runtime_us to -1, switches the fair deadline server off through debugfs for the stall only, and runs a SCHED_FIFO busy loop on every online CPU for timeout - pretimeout plus 2 to 4 s, ending on a boot-time deadline well before the bite. PASS needs every loop to reach its deadline, the feeder starved past timeout - pretimeout, exactly one bark about timeout - pretimeout after the last keepalive, the feeder resumed, timeleft recovered and the boot_id unchanged. sched_rt_runtime_us, the fair server runtimes, timeout, pretimeout and governor are restored. Watchdogs without WDIOF_PRETIMEOUT (Gunyah) record SKIP. Needs root, python3, chrt and taskset. Base build, iq-9075-evk (lemans-evk)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+  requirements:
+    - PR40250
+
+params:
+  TIMEOUT: "20"  # Watchdog timeout, capped to max_timeout
+  PRETIMEOUT: "10"  # Pretimeout, capped to timeout/2
+  PRIORITY: "50"  # SCHED_FIFO priority of the busy loops
+  FEED_MS: "1000"  # Keepalive period of the userspace feeder
+  RELEASE_SYSTEMD: "1"  # 1 hands a systemd RuntimeWatchdogSec hold over to the test and restores it
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Watchdog_Soft_Stall_Bark_Validation
+    - ./run.sh --timeout "${TIMEOUT}" --pretimeout "${PRETIMEOUT}" --priority "${PRIORITY}" --feed-ms "${FEED_MS}" --release-systemd "${RELEASE_SYSTEMD}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Watchdog_Soft_Stall_Bark_Validation.res || true

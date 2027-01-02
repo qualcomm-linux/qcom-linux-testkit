@@ -13968,6 +13968,9 @@ scan_dmesg_errors() {
 
     # Error patterns (edit as needed for your test coverage)
     err_patterns='Unknown symbol|probe failed|fail(ed)?|error|timed out|not found|invalid|corrupt|abort|panic|oops|unhandled|can.t (start|init|open|allocate|find|register)'
+    # Exposed for callers that report a baseline delta (kernel_log_scan_report).
+    DMESG_ERROR_PATTERNS="$err_patterns"
+    DMESG_EXCLUDE_REGEX="$exclude_regex"
 
     DMESG_ACCESS_STATUS="unknown"
     DMESG_ACCESS_RC="unknown"
@@ -23611,6 +23614,157 @@ cpu_load_stop() {
     CPU_LOAD_PIDS=""
 }
 
+# cpu_rt_stall_start <seconds> <priority>
+# Starve every task below SCHED_FIFO <priority> on all online CPUs
+# (get_online_cpus) for at most <seconds>. Saves kernel.sched_rt_runtime_us
+# in CPU_RT_STALL_SAVED and sets it to -1, so RT throttling gives no time
+# back to other tasks, raises the calling shell to SCHED_FIFO <priority> + 1
+# so the loops it starts do not starve it, then starts one SCHED_FIFO
+# <priority> busy loop pinned to each online CPU with chrt and taskset. Each
+# loop ends by itself once /proc/uptime passes the deadline; boot time is
+# never stepped by NTP, so a stall nobody stops still ends. The loop PIDs go
+# in CPU_RT_STALL_PIDS, the CPUs in CPU_RT_STALL_CPUS. Stop with
+# cpu_rt_stall_stop, which also restores the runtime limit and the shell's
+# policy. Returns 2 when chrt or taskset is missing or <seconds>/<priority>
+# are invalid (1..98), 1 when the limit cannot be set or a loop did not
+# start, after stopping what started.
+# shellcheck disable=SC2034,SC2317 # CPU_RT_STALL_* are output for the caller.
+cpu_rt_stall_start() {
+    CPU_RT_STALL_PIDS=""
+    CPU_RT_STALL_CPUS=""
+    CPU_RT_STALL_SAVED=""
+    CPU_RT_STALL_REASON=""
+    if ! is_unsigned_number "$1" || [ "$1" -eq 0 ] || ! is_unsigned_number "$2" || [ "$2" -lt 1 ] || [ "$2" -gt 98 ]; then
+        CPU_RT_STALL_REASON="invalid duration '$1' or priority '$2' (1..98)"
+        return 2
+    fi
+    for crss_tool in chrt taskset; do
+        command -v "$crss_tool" >/dev/null 2>&1 && continue
+        CPU_RT_STALL_REASON="$crss_tool is not installed"
+        return 2
+    done
+    crss_rt=/proc/sys/kernel/sched_rt_runtime_us
+    CPU_RT_STALL_SAVED=$(kernel_attribute_value "$crss_rt" 2>/dev/null) || CPU_RT_STALL_SAVED=""
+    if [ -z "$CPU_RT_STALL_SAVED" ] || ! sysfs_attr_write "$crss_rt" -1 /dev/null ||
+       [ "$(kernel_attribute_value "$crss_rt" 2>/dev/null)" != -1 ]; then
+        CPU_RT_STALL_REASON="kernel.sched_rt_runtime_us could not be set to -1 (it is '$(kernel_attribute_value "$crss_rt" 2>/dev/null)')"
+        cpu_rt_stall_stop
+        return 1
+    fi
+    if ! chrt -f -p "$(($2 + 1))" "$$" >/dev/null 2>&1; then
+        CPU_RT_STALL_REASON="chrt could not raise the controlling shell $$ to SCHED_FIFO $(($2 + 1))"
+        cpu_rt_stall_stop
+        return 1
+    fi
+    crss_up=$(awk '{ printf "%d\n", $1 }' /proc/uptime 2>/dev/null) || crss_up=0
+    crss_end=$((crss_up + $1))
+    for crss_cpu in $(get_online_cpus); do
+        # shellcheck disable=SC2016 # Expanded by the loop shell.
+        chrt -f "$2" taskset -c "$crss_cpu" sh -c '
+            while read -r up _ </proc/uptime && [ "${up%%.*}" -lt "$1" ]; do :; done
+        ' rt-stall "$crss_end" >/dev/null 2>&1 &
+        CPU_RT_STALL_PIDS="${CPU_RT_STALL_PIDS:+$CPU_RT_STALL_PIDS }$!"
+        CPU_RT_STALL_CPUS="${CPU_RT_STALL_CPUS:+$CPU_RT_STALL_CPUS,}$crss_cpu"
+    done
+    sleep 1
+    for crss_pid in $CPU_RT_STALL_PIDS; do
+        kill -0 "$crss_pid" 2>/dev/null && continue
+        CPU_RT_STALL_REASON="the SCHED_FIFO loop $crss_pid exited at once (CPUs $CPU_RT_STALL_CPUS)"
+        cpu_rt_stall_stop
+        return 1
+    done
+    [ -n "$CPU_RT_STALL_PIDS" ] || {
+        CPU_RT_STALL_REASON="no online CPU was found"
+        cpu_rt_stall_stop
+        return 1
+    }
+    return 0
+}
+
+# cpu_rt_stall_stop
+# Stop and reap the cpu_rt_stall_start loops, restore
+# kernel.sched_rt_runtime_us and return the calling shell to SCHED_OTHER.
+# Safe to call twice. Returns 1 when the runtime limit could not be
+# restored.
+# shellcheck disable=SC2317
+cpu_rt_stall_stop() {
+    for crsp_pid in ${CPU_RT_STALL_PIDS:-}; do
+        kill "$crsp_pid" 2>/dev/null || true
+        wait "$crsp_pid" 2>/dev/null || true
+    done
+    CPU_RT_STALL_PIDS=""
+    chrt -o -p 0 "$$" >/dev/null 2>&1 || true
+    [ -n "${CPU_RT_STALL_SAVED:-}" ] || return 0
+    crsp_rt=/proc/sys/kernel/sched_rt_runtime_us
+    sysfs_attr_write "$crsp_rt" "$CPU_RT_STALL_SAVED" /dev/null || true
+    [ "$(kernel_attribute_value "$crsp_rt" 2>/dev/null)" = "$CPU_RT_STALL_SAVED" ] || return 1
+    CPU_RT_STALL_SAVED=""
+    return 0
+}
+
+# sched_fair_server_disable
+# Since the fair-class deadline server (kernel/sched/deadline.c, 50 ms of
+# every 1 s per CPU by default), SCHED_OTHER tasks keep running while
+# SCHED_FIFO tasks use a CPU even with kernel.sched_rt_runtime_us=-1, so a
+# real-time stall no longer starves them. Save the runtime of each online
+# CPU's debugfs sched/fair_server/cpuN/runtime (nanoseconds) in
+# SCHED_FAIR_SERVER_SAVED ("cpu:ns ...") and write 0 to each, which the
+# kernel logs as "Fair server disabled on CPU N". Mounts debugfs when none is
+# mounted (debugfs_root_mount_owned). Undo with sched_fair_server_restore,
+# also from cleanup. Sets SCHED_FAIR_SERVER_REASON. Returns 0 when every CPU
+# reads 0; 2 when debugfs has no sched/fair_server (a kernel without the
+# server, where RT throttling alone decides); 1 when debugfs is unavailable
+# or a write did not take, after restoring what was changed.
+# shellcheck disable=SC2034,SC2317 # SCHED_FAIR_SERVER_* are output for the caller.
+sched_fair_server_disable() {
+    SCHED_FAIR_SERVER_SAVED=""
+    SCHED_FAIR_SERVER_REASON=""
+    if ! debugfs_root_mount_owned; then
+        SCHED_FAIR_SERVER_REASON="debugfs is not mounted and cannot be mounted on /sys/kernel/debug (CONFIG_DEBUG_FS=$(kernel_config_state CONFIG_DEBUG_FS 2>/dev/null || printf 'unknown'))"
+        return 1
+    fi
+    sfsd_dir="$DEBUGFS_ROOT/sched/fair_server"
+    if [ ! -d "$sfsd_dir" ]; then
+        SCHED_FAIR_SERVER_REASON="$sfsd_dir is absent: this kernel has no fair deadline server"
+        debugfs_release_owned_mount || true
+        return 2
+    fi
+    for sfsd_cpu in $(get_online_cpus); do
+        sfsd_file="$sfsd_dir/cpu$sfsd_cpu/runtime"
+        sfsd_old=$(kernel_attribute_value "$sfsd_file" 2>/dev/null) || sfsd_old=""
+        if ! is_unsigned_number "$sfsd_old"; then
+            SCHED_FAIR_SERVER_REASON="$sfsd_file is unreadable ('$sfsd_old')"
+            sched_fair_server_restore || true
+            return 1
+        fi
+        SCHED_FAIR_SERVER_SAVED="${SCHED_FAIR_SERVER_SAVED:+$SCHED_FAIR_SERVER_SAVED }$sfsd_cpu:$sfsd_old"
+        if ! sysfs_attr_write "$sfsd_file" 0 /dev/null || [ "$(kernel_attribute_value "$sfsd_file" 2>/dev/null)" != 0 ]; then
+            SCHED_FAIR_SERVER_REASON="$sfsd_file could not be set to 0 (it reads '$(kernel_attribute_value "$sfsd_file" 2>/dev/null)')"
+            sched_fair_server_restore || true
+            return 1
+        fi
+    done
+    SCHED_FAIR_SERVER_DIR=$sfsd_dir
+    return 0
+}
+
+# sched_fair_server_restore
+# Write back the runtimes saved by sched_fair_server_disable, check that each
+# reads back, and release a debugfs mount it made. Safe to call twice.
+# Returns 1 when a runtime was not restored.
+# shellcheck disable=SC2317
+sched_fair_server_restore() {
+    sfsr_rc=0
+    for sfsr_pair in ${SCHED_FAIR_SERVER_SAVED:-}; do
+        sfsr_file="${SCHED_FAIR_SERVER_DIR:-$DEBUGFS_ROOT/sched/fair_server}/cpu${sfsr_pair%%:*}/runtime"
+        sysfs_attr_write "$sfsr_file" "${sfsr_pair#*:}" /dev/null || true
+        [ "$(kernel_attribute_value "$sfsr_file" 2>/dev/null)" = "${sfsr_pair#*:}" ] || sfsr_rc=1
+    done
+    [ "$sfsr_rc" -ne 0 ] || SCHED_FAIR_SERVER_SAVED=""
+    debugfs_release_owned_mount || true
+    return "$sfsr_rc"
+}
+
 # block_read_load_start <device-node> <sysfs-block-dir>
 # Start one background reader that keeps the device's DMA path busy until
 # block_read_load_stop: after a 1 MiB probe read, dd reads 4 MiB at offsets
@@ -23815,6 +23969,78 @@ kernel_log_new_errors() {
     return 1
 }
 
+# kernel_log_scan_report <before-dir> <after-dir> <module-regex> <output> <label> <line-regex> <fault-regex> <errors>
+# Print the parameters, the benign and counted lines and the summary of a
+# kernel_log_new_errors check, so that its verdict can be judged from the
+# console. <output> holds the counted lines: its first <errors> lines are new
+# module errors or attributed fault lines, the rest matched <line-regex>.
+# Benign are the lines the baseline capture in <before-dir> already held and
+# the new lines the exclusion regex dropped (dmesg_benign.log of
+# scan_dmesg_errors). Prints at most 20 lines of each kind, with the number
+# not shown. Always returns 0.
+# shellcheck disable=SC2317
+kernel_log_scan_report() {
+    klsr_before="$1"
+    klsr_after="$2"
+    klsr_max=20
+    klsr_snap=$(wc -l <"$klsr_after/dmesg_snapshot.log" 2>/dev/null | tr -d '[:space:]')
+    log_info "Kernel log scan ($5): source=${DMESG_ACCESS_PROVIDER:-unknown}, snapshot lines=${klsr_snap:-0}, window=lines not in the baseline capture $klsr_before, module regex='$3', error patterns='${DMESG_ERROR_PATTERNS:-unknown}', benign: baseline lines and exclusion regex='${DMESG_EXCLUDE_REGEX:-unknown}', fault regex='$7', line regex='${6:-none}'"
+    : >"$4.benign-baseline"
+    if [ -s "$klsr_before/dmesg_errors.log" ] && [ -r "$klsr_after/dmesg_errors.log" ]; then
+        grep -xFf "$klsr_before/dmesg_errors.log" "$klsr_after/dmesg_errors.log" >>"$4.benign-baseline" 2>/dev/null || true
+    fi
+    if [ -n "$6" ] && [ -s "$klsr_before/dmesg_snapshot.log" ]; then
+        kernel_log_select_lines "$klsr_before/dmesg_snapshot.log" "$6" >>"$4.benign-baseline" 2>/dev/null || true
+    fi
+    : >"$4.benign-excluded"
+    if [ -s "$klsr_after/dmesg_benign.log" ]; then
+        if [ -s "$klsr_before/dmesg_benign.log" ]; then
+            grep -vxFf "$klsr_before/dmesg_benign.log" "$klsr_after/dmesg_benign.log" >"$4.benign-excluded" 2>/dev/null || true
+        else
+            cat "$klsr_after/dmesg_benign.log" >"$4.benign-excluded"
+        fi
+    fi
+    klsr_b1=$(wc -l <"$4.benign-baseline" | tr -d '[:space:]')
+    klsr_b2=$(wc -l <"$4.benign-excluded" | tr -d '[:space:]')
+    klsr_c=$(wc -l <"$4" 2>/dev/null | tr -d '[:space:]')
+    klsr_n=0
+    while IFS= read -r klsr_line; do
+        klsr_n=$((klsr_n + 1))
+        if [ "$klsr_n" -le "$klsr_max" ]; then
+            log_info "KERNEL-BENIGN rule=in the baseline capture (logged before the test): $klsr_line"
+        fi
+    done <"$4.benign-baseline"
+    if [ "$klsr_n" -gt "$klsr_max" ]; then
+        log_info "KERNEL-BENIGN baseline: $((klsr_n - klsr_max)) more in $4.benign-baseline"
+    fi
+    klsr_n=0
+    while IFS= read -r klsr_line; do
+        klsr_n=$((klsr_n + 1))
+        if [ "$klsr_n" -le "$klsr_max" ]; then
+            log_info "KERNEL-BENIGN rule=exclusion regex: $klsr_line"
+        fi
+    done <"$4.benign-excluded"
+    if [ "$klsr_n" -gt "$klsr_max" ]; then
+        log_info "KERNEL-BENIGN exclusion: $((klsr_n - klsr_max)) more in $4.benign-excluded"
+    fi
+    klsr_n=0
+    while IFS= read -r klsr_line; do
+        klsr_n=$((klsr_n + 1))
+        klsr_rule="module error or attributed fault"
+        if [ "$klsr_n" -gt "$8" ]; then
+            klsr_rule="line regex"
+        fi
+        if [ "$klsr_n" -le "$klsr_max" ]; then
+            log_info "KERNEL-COUNTED rule=$klsr_rule: $klsr_line"
+        fi
+    done <"$4"
+    if [ "$klsr_n" -gt "$klsr_max" ]; then
+        log_info "KERNEL-COUNTED: $((klsr_n - klsr_max)) more in $4"
+    fi
+    log_info "Kernel log scan summary ($5): collected=$((klsr_b1 + klsr_b2 + klsr_c)) benign=$((klsr_b1 + klsr_b2)) (baseline=$klsr_b1 excluded=$klsr_b2) counted=${klsr_c:-0}"
+    return 0
+}
+
 # kernel_log_record_new_errors <before-dir> <after-dir> <module-regex> <output> <label> [line-regex] [fault-regex]
 # Record the kernel log verdict of a test step with test_result_record,
 # using kernel_log_new_errors against the scan_dmesg_errors baseline in
@@ -23831,9 +24057,15 @@ kernel_log_new_errors() {
 kernel_log_record_new_errors() {
     kernel_log_new_errors "$1" "$2" "$3" "$4" "${7:-$3}"
     klrne_rc=$?
-    if [ "$klrne_rc" -ne 2 ] && [ -n "${6:-}" ] &&
-       kernel_log_select_lines "$2/dmesg_snapshot.log" "$6" "$1/dmesg_snapshot.log" >>"$4"; then
-        klrne_rc=0
+    if [ "$klrne_rc" -ne 2 ]; then
+        klrne_errors=$(wc -l <"$4" 2>/dev/null | tr -d '[:space:]')
+        : >"$4.line-regex"
+        if [ -n "${6:-}" ] &&
+           kernel_log_select_lines "$2/dmesg_snapshot.log" "$6" "$1/dmesg_snapshot.log" >"$4.line-regex"; then
+            cat "$4.line-regex" >>"$4"
+            klrne_rc=0
+        fi
+        kernel_log_scan_report "$1" "$2" "$3" "$4" "$5" "${6:-}" "${7:-$3}" "${klrne_errors:-0}"
     fi
     case "$klrne_rc" in
         0)

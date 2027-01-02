@@ -1,0 +1,26 @@
+metadata:
+  name: Watchdog_Bark_Latency_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Destructive, opt-in: run only on a board reserved for destructive tests, in a fresh_boot job; a failed governor switch or keepalive resets the board. Selects the noop pretimeout governor and measures SAMPLES times the delay from a keepalive to 'watchdogN: pretimeout event' (/dev/kmsg time against CLOCK_MONOTONIC_RAW through a kmsg marker) against timeout - pretimeout, pinging at once after each bark. Prints every sample, median, min and max in ms and the bark_latency.csv rows; FAIL for a missed bark or a sample off by more than TOLERANCE_MS. Restores timeout, pretimeout and governor. Watchdogs without WDIOF_PRETIMEOUT (Gunyah) record SKIP. Needs root and python3. Base build, iq-9075-evk (lemans-evk)."
+  os:
+    - linux
+  scope:
+    - performance
+  level: kpi
+  area: Kernel/KPI
+  requirements:
+    - PR40250
+
+params:
+  SAMPLES: "5"  # Barks to measure
+  TIMEOUT: "10"  # Watchdog timeout, capped to max_timeout
+  PRETIMEOUT: "5"  # Pretimeout, capped to timeout/2
+  TOLERANCE_MS: "500"  # Largest allowed deviation of any sample from timeout - pretimeout
+  RELEASE_SYSTEMD: "1"  # 1 hands a systemd RuntimeWatchdogSec hold over to the test and restores it
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/KPI/Watchdog_Bark_Latency_KPI
+    - ./run.sh --samples "${SAMPLES}" --timeout "${TIMEOUT}" --pretimeout "${PRETIMEOUT}" --tolerance-ms "${TOLERANCE_MS}" --release-systemd "${RELEASE_SYSTEMD}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Watchdog_Bark_Latency_KPI.res || true

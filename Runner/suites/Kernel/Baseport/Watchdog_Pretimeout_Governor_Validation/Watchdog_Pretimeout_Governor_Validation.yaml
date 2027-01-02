@@ -1,0 +1,25 @@
+metadata:
+  name: Watchdog_Pretimeout_Governor_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Destructive, opt-in: run only on a board reserved for destructive tests, in a fresh_boot job; a failed governor switch or keepalive resets the board. Selects and reads back every governor of pretimeout_available_governors, checks an unknown name is refused with EINVAL, selects noop, arms the watchdog (timeout TIMEOUT, pretimeout PRETIMEOUT, capped to max_timeout and timeout/2), stops pinging until 'watchdogN: pretimeout event' is logged about timeout - pretimeout after the last keepalive (TOLERANCE_MS) with the wdt_bark IRQ count rising, pings before the bite, feeds it one more bark period without a second bark, restores timeout, pretimeout and governor, stops it with the magic close and checks the boot_id is unchanged. Watchdogs without WDIOF_PRETIMEOUT (Gunyah) or with nowayout=1 record SKIP. Needs root and python3. Base build, iq-9075-evk (lemans-evk)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+  requirements:
+    - PR40250
+
+params:
+  TIMEOUT: "20"  # Watchdog timeout for the bark test, capped to max_timeout
+  PRETIMEOUT: "10"  # Pretimeout for the bark test, capped to timeout/2
+  TOLERANCE_MS: "1000"  # Allowed bark delay difference from timeout - pretimeout
+  RELEASE_SYSTEMD: "1"  # 1 hands a systemd RuntimeWatchdogSec hold over to the test and restores it
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Watchdog_Pretimeout_Governor_Validation
+    - ./run.sh --timeout "${TIMEOUT}" --pretimeout "${PRETIMEOUT}" --tolerance-ms "${TOLERANCE_MS}" --release-systemd "${RELEASE_SYSTEMD}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Watchdog_Pretimeout_Governor_Validation.res || true
