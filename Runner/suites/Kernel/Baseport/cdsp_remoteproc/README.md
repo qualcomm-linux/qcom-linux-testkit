@@ -11,6 +11,17 @@ cd Runner/suites/Kernel/Baseport/cdsp_remoteproc
 ./run.sh --boot-to 0
 ```
 
+`--firmware` and `--testname` let another DSP reuse this runner. The defaults are
+`cdsp` and `cdsp_remoteproc`, so a plain run is unchanged. The test name selects
+the suite directory that receives `<testname>.res` and the `results/<testname>/`
+diagnostics, and accepts letters, digits, underscore and hyphen only. For example,
+`lmcu_remoteproc` runs `../cdsp_remoteproc/run.sh --firmware lpaicp --testname lmcu_remoteproc`.
+
+An enabled PAS node whose compatible is `qcom,<soc>-<firmware>-pas` also marks the
+DSP as present when it has no `firmware-name`, so a node that failed to register
+is reported as a failure and not as not applicable. A pending bounded stop or
+start is cancelled before an interrupted SSR run restores the processor.
+
 `--boot-to` sets a passive deadline per discovered instance, default 10 seconds.
 Zero requests an immediate state check. `--poll-i` defaults to 1 second and must
 be positive. `--boot-to` uses whole decimal seconds without leading zeros, at most
