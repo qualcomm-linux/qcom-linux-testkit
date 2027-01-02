@@ -115,7 +115,7 @@ fastcv_prepare_runtime_packages() {
     done
 
     if ! pkg_package_recovery_supported_os "$fcprp_os_id"; then
-        log_info "[FASTCV-PACKAGES] action=image-provided os=$fcprp_os_id sets=$fcprp_sets"
+        log_info "[FASTCV-PACKAGES] action=image-managed os=$fcprp_os_id sets=$fcprp_sets (not checked or installed here; the image decides what is present)"
         return 2
     fi
 
