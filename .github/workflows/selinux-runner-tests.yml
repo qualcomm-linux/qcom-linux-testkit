@@ -1,0 +1,37 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+name: SELinux Runner Regression Tests
+
+on:
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - "Runner/init_env"
+      - "Runner/utils/functestlib.sh"
+      - "Runner/utils/lib_selinux.sh"
+      - "Runner/suites/System/SELinux_*/run.sh"
+      - "tests/selinux_runners.sh"
+      - ".github/workflows/selinux-runner-tests.yml"
+
+  push:
+    branches: [ "main" ]
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  selinux-runners:
+    name: SELinux runners against fake proc, sys and etc trees
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Run regression cases with dash
+        run: dash tests/selinux_runners.sh

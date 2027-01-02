@@ -1,0 +1,36 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+metadata:
+  name: SELinux_Mode_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Repeated re-checks: the mode stays the same, getenforce exits 0 and reports it every time, the policy change sequence (no policy load or boolean commit) does not move and the open file descriptors stay stable. SELinux images only: runs only on `qcom-distro-catchall` in the lab (meta-qcom-distro qcom-distro-selinux.inc: packagegroup-core-selinux, DEFAULT_ENFORCING=enforcing; qcom-distro-selinux builds as well). The expected mode is read from the image (/etc/selinux/config, kernel command line). SKIPs with the evidence where the image does not enable SELinux (default qcom-distro, Debian, Ubuntu, CentOS kiwi image)."
+  maintainer:
+    - "Qualcomm Linux Testkit"
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: System
+  requirements:
+    - PR77283
+    - PR79824
+    - PR79894
+
+params:
+  EXPECTED_MODE: "auto"
+  ITERATIONS: "50"
+  DURATION: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/SELinux_Mode_Stability"
+    - rm -f SELinux_Mode_Stability.res
+    - chmod +x ./run.sh
+    - ./run.sh --expected-mode "${EXPECTED_MODE}" --iterations "${ITERATIONS}" --duration "${DURATION}" || true
+    - grep -Eq '^SELinux_Mode_Stability (PASS|FAIL|SKIP)$' SELinux_Mode_Stability.res
+    - cat SELinux_Mode_Stability.res
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" SELinux_Mode_Stability.res --strict --expected-testcase-id SELinux_Mode_Stability'
+    - if grep -Eq '^SELinux_Mode_Stability FAIL$' SELinux_Mode_Stability.res; then lava-test-raise 'SELinux_Mode_Stability failed'; fi

@@ -1,0 +1,36 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+metadata:
+  name: SELinux_Mode_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Parallel readers of selinuxfs and getenforce must all see the declared mode with the policy loaded. SELinux images only: runs only on `qcom-distro-catchall` in the lab (meta-qcom-distro qcom-distro-selinux.inc: packagegroup-core-selinux, DEFAULT_ENFORCING=enforcing; qcom-distro-selinux builds as well). The expected mode is read from the image (/etc/selinux/config, kernel command line). SKIPs with the evidence where the image does not enable SELinux (default qcom-distro, Debian, Ubuntu, CentOS kiwi image)."
+  maintainer:
+    - "Qualcomm Linux Testkit"
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: System
+  requirements:
+    - PR77283
+    - PR79824
+    - PR79894
+
+params:
+  EXPECTED_MODE: "auto"
+  WORKERS: "auto"
+  ITERATIONS: "50"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/SELinux_Mode_Concurrency"
+    - rm -f SELinux_Mode_Concurrency.res
+    - chmod +x ./run.sh
+    - ./run.sh --expected-mode "${EXPECTED_MODE}" --workers "${WORKERS}" --iterations "${ITERATIONS}" || true
+    - grep -Eq '^SELinux_Mode_Concurrency (PASS|FAIL|SKIP)$' SELinux_Mode_Concurrency.res
+    - cat SELinux_Mode_Concurrency.res
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" SELinux_Mode_Concurrency.res --strict --expected-testcase-id SELinux_Mode_Concurrency'
+    - if grep -Eq '^SELinux_Mode_Concurrency FAIL$' SELinux_Mode_Concurrency.res; then lava-test-raise 'SELinux_Mode_Concurrency failed'; fi
