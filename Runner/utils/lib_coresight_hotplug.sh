@@ -143,7 +143,7 @@ esac
 if [ "$HOTPLUG_FD_CHECK" -eq 1 ] && ! command -v cpufreq_fd_count >/dev/null 2>&1; then
     test_result_finish FAIL "HOTPLUG_FD_CHECK=1 needs cpufreq_fd_count: $TESTNAME/run.sh must source lib_performance.sh"
 fi
-for fn in coresight_idle_hold_all cpuidle_hold_shallow cpuidle_release cpuidle_state_report cpu_hotplug_boot_cpu_last cpu_hotplug_without_boot_cpu; do
+for fn in coresight_idle_hold_all cpuidle_hold_shallow cpuidle_release cpuidle_state_report cpu_hotplug_boot_cpu_last cpu_hotplug_without_boot_cpu kernel_log_scan_annotate; do
     command -v "$fn" >/dev/null 2>&1 ||
         test_result_finish FAIL "$fn is not defined: Runner/utils (functestlib.sh, coresight_common.sh) is older than this engine, use the matching Testkit tree"
 done
@@ -296,6 +296,39 @@ for flag in "$CS_ROOT"/*/enable_source; do
     fi
 done
 
+# report_kernel_scan <label> <mark> <log> <counted> [known] [unrelated]
+# Print one kernel-log scan of this test: its parameters (window, lines
+# read, the counted and benign rules), each counted line with the rule it
+# matched, each collected line that was not counted with the rule that
+# dropped it, and the collected/benign/counted summary. [known] holds the
+# CoreSight known-issue lines (CORESIGHT_KNOWN_FAULT_REGEX), [unrelated]
+# the fault headers outside CoreSight and the CPU hotplug path. Annotation
+# only: the caller's scan decides the verdict.
+report_kernel_scan() {
+    rks_read=$(awk 'END { print NR }' "$3" 2>/dev/null)
+    rks_counted=$(awk 'END { print NR }' "$4" 2>/dev/null)
+    rks_known=0
+    [ -z "${5:-}" ] || rks_known=$(awk 'END { print NR }' "$5" 2>/dev/null)
+    rks_other=0
+    [ -z "${6:-}" ] || rks_other=$(awk 'END { print NR }' "$6" 2>/dev/null)
+    rks_benign=$(( ${rks_known:-0} + ${rks_other:-0} ))
+    log_info "[$1] window: kernel log since mark '$2', lines_read=${rks_read:-0}, log=$3"
+    rks_cs=""
+    rks_csk=""
+    if [ -n "${5:-}" ]; then
+        rks_cs="CoreSight fault blocks and CoreSight device error/fail/timeout/unable messages (coresight_kernel_faults); "
+        rks_csk="'$CORESIGHT_KNOWN_FAULT_REGEX' ($CORESIGHT_KNOWN_FAULT_ISSUE); "
+    fi
+    log_info "[$1] counted: ${rks_cs}CPU hotplug, PSCI, cpuidle, stall and lockup messages and fault blocks in the hotplug path (cpu_hotplug_scan_kernel_faults)"
+    log_info "[$1] benign: ${rks_csk}BUG/WARNING/Oops/panic headers outside the counted rules"
+    kernel_log_scan_annotate "$1-COUNTED" 'rule?' "$4" 40 'coresight|tmc_|etm|CPU[0-9]+|psci|cpuidle|cpuhp|blocked for more than|soft lockup|hard LOCKUP|stall|workqueue lockup'
+    [ -z "${5:-}" ] || kernel_log_scan_annotate "$1-BENIGN" rule "$5" 20 "$CORESIGHT_KNOWN_FAULT_REGEX"
+    [ -z "${6:-}" ] || kernel_log_scan_annotate "$1-BENIGN" rule "$6" 20 'BUG:|WARNING:|Oops|Internal error:|Unable to handle kernel|Kernel panic|kernel BUG at'
+    rks_verdict=clean
+    [ "${rks_counted:-0}" -eq 0 ] || rks_verdict=fault
+    log_info "[$1] summary: collected=$(( ${rks_counted:-0} + rks_benign )) benign=$rks_benign counted=${rks_counted:-0} verdict=$rks_verdict"
+}
+
 # A CPU found offline, such as the boot CPU0 lost by an earlier run
 # (qualcomm-linux/kernel#1744), leaves the system degraded: on glymur-crd,
 # offlining CPU1 while CPU0 was lost reset the SoC and the run published no
@@ -335,8 +368,10 @@ done
 if [ -n "$start_lost" ]; then
     start_note=""
     if kernel_log_since "$start_mark" "$OUT_DIR/start-kernel.log"; then
-        cpu_hotplug_scan_kernel_faults "$OUT_DIR/start-kernel.log" "$OUT_DIR/start-hotplug-faults.log" &&
-            log_file_with_label "start-kernel-fault" "$OUT_DIR/start-hotplug-faults.log" 20
+        cpu_hotplug_scan_kernel_faults "$OUT_DIR/start-kernel.log" "$OUT_DIR/start-hotplug-faults.log" \
+            "$OUT_DIR/start-other-faults.log" || :
+        report_kernel_scan START-KERNEL-SCAN "$start_mark" "$OUT_DIR/start-kernel.log" \
+            "$OUT_DIR/start-hotplug-faults.log" "" "$OUT_DIR/start-other-faults.log"
     fi
     # The whole log of this boot: a CPU not retried failed before the run.
     kernel_log_since 0 "$OUT_DIR/boot-kernel.log" 2>/dev/null || : >"$OUT_DIR/boot-kernel.log"
@@ -475,9 +510,10 @@ check_kernel() {
     if [ "$ck_bad" -eq 0 ] && [ -s "$ck_dir/kernel-unrelated.log" ]; then
         log_warn "Kernel faults outside CoreSight and the CPU hotplug path were logged during the cycle, not counted: $(head -n 1 "$ck_dir/kernel-unrelated.log"), see $ck_dir/kernel-unrelated.log"
     fi
+    report_kernel_scan KERNEL-SCAN "$ck_mark" "$ck_dir/kernel.log" "$ck_dir/kernel-faults.log" \
+        "$ck_dir/kernel-known-issues.log" "$ck_dir/kernel-unrelated.log"
     if [ "$ck_bad" -eq 1 ]; then
         CYCLE_FAIL="${CYCLE_FAIL:+$CYCLE_FAIL; }kernel fault during the hotplug cycle: $(head -n 1 "$ck_dir/kernel-faults.log")"
-        log_file_with_label "kernel-fault" "$ck_dir/kernel-faults.log" 40
         return 1
     fi
     return 0
