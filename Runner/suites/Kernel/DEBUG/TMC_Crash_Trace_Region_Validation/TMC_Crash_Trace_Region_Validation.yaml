@@ -1,7 +1,7 @@
 metadata:
   name: TMC_Crash_Trace_Region_Validation
   format: "Lava-Test Test Definition 1.0"
-  description: "Debug build validation of the CoreSight TMC crash-data path: the tracedata and metadata reserved-memory regions and the /dev/crash_tmc_* nodes exist when the crash_tmc driver is present; FAILs naming qualcomm-linux/kernel#1779 when a region is missing. Does not crash the target."
+  description: "Debug build validation of the CoreSight TMC crash-data setup: each TMC DT node names the tracedata and metadata regions in memory-region-names, they resolve to sized reserved-memory nodes and the ETR offers the resrv buffer mode; FAILs naming qualcomm-linux/kernel#1779 when the TMC driver is bound and no TMC node names both regions. SKIPs when the target has no TMC or the kernel no crash-data code. Does not crash the target."
   os:
     - linux
   scope:
