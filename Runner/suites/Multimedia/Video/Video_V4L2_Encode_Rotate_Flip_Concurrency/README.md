@@ -51,7 +51,9 @@ suite. With `--workers auto` (the default; YAML `WORKERS: null`):
    Any other errno (`EINVAL` of a failed firmware session open, `ETIMEDOUT`, `EIO`,
    `EBUSY` of an errored instance), a refused open below the instance capacity, or a
    load refusal of the first session is a failure below capacity: the cell FAILs with
-   the probe line and the codec kernel lines.
+   the probe line and the codec kernel lines since the probe started (all of them up
+   to 40, else the first 15 and the last 25), and the FAIL names the first codec
+   kernel error line.
 
 The probe prints each held session as it goes (`SESSCAP-HELD n=...`). After it closes its sessions,
 the workers start only once the node accepts N opens again (`video_m2m_wait_open_cap`, up to 15 s),

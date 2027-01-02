@@ -228,11 +228,11 @@ session_cap() {
         CELL_SOURCE="$CELL_SOURCE; 15 s after the probe closed its sessions the driver still accepted only $VIDEO_OPEN_CAP of $CELL_WORKERS opens ($VIDEO_OPEN_CAP_SOURCE): closed sessions stay counted"
         CELL_STATE=fail
     fi
-    if [ "$CELL_STATE" = fail ] && [ -n "$sc_mark" ]; then
-        kernel_log_since "$sc_mark" "$OUT_DIR/sesscap_${1}_${2}x${3}.kernel.log" || true
-        grep -E 'iris|venus|vidc|v4l2|vb2' "$OUT_DIR/sesscap_${1}_${2}x${3}.kernel.log" 2>/dev/null |
-            tail -n 20 >"$OUT_DIR/sesscap_${1}_${2}x${3}.kernel.codec" || true
-        log_file_with_label SESSCAP-KERNEL "$OUT_DIR/sesscap_${1}_${2}x${3}.kernel.codec" 20
+    if [ "$CELL_STATE" = fail ]; then
+        vrf_fail_kernel_lines "$sc_mark" "sesscap_${1}_${2}x${3}"
+        if [ -n "$VRF_KLINE_FIRST" ]; then
+            CELL_SOURCE="$CELL_SOURCE; first codec kernel error: $VRF_KLINE_FIRST"
+        fi
     fi
 }
 

@@ -329,8 +329,12 @@ vrf_kernel_faults() {
 # console carries the driver side of the failure (a stalled session, a
 # firmware error) and not only the tool's output. It decides no verdict; it
 # prints its source, window status, lines read, filter and matched count,
-# then the last 30 matched lines. Always returns 0.
+# then the first 15 and the last 25 matched lines (all of them up to 40), so
+# the line that started a burst of teardown errors is not cut. VRF_KLINE_FIRST
+# is the first matched line that reports an error (err, fail, fatal,
+# watchdog, timeout), for the FAIL reason. Always returns 0.
 vrf_fail_kernel_lines() {
+    VRF_KLINE_FIRST=""
     vfk_log="$OUT_DIR/$2.fail.kernel.log"
     vfk_re='iris|venus|vidc|video-codec|v4l2|videobuf|vb2|smmu|remoteproc'
     if [ -z "$1" ] || ! kernel_log_since "$1" "$vfk_log" 2>/dev/null; then
@@ -338,9 +342,23 @@ vrf_fail_kernel_lines() {
         return 0
     fi
     grep -iE "$vfk_re" "$vfk_log" >"$vfk_log.codec" 2>/dev/null || true
-    log_info "[KERNEL-$2] source=dmesg since the case start window=${KERNEL_LOG_SINCE_STATUS:-unknown} lines_read=$(wc -l <"$vfk_log" | tr -d ' ') filter='$vfk_re' matched=$(wc -l <"$vfk_log.codec" | tr -d ' ') shown=last 30"
-    tail -n 30 "$vfk_log.codec" >"$vfk_log.shown" 2>/dev/null || true
-    log_file_with_label_escaped "KERNEL-$2" "$vfk_log.shown" 30
+    vfk_n=$(wc -l 2>/dev/null <"$vfk_log.codec" | tr -d ' ')
+    vfk_n=${vfk_n:-0}
+    vfk_err='err|fail|fatal|watchdog|timeout'
+    VRF_KLINE_FIRST=$(grep -iE "$vfk_err" "$vfk_log.codec" 2>/dev/null | head -n 1 | tr '|' '/')
+    if [ "$vfk_n" -le 40 ]; then
+        vfk_shown="all $vfk_n"
+        cp "$vfk_log.codec" "$vfk_log.shown" 2>/dev/null || : >"$vfk_log.shown"
+    else
+        vfk_shown="first 15 and last 25 of $vfk_n"
+        {
+            head -n 15 "$vfk_log.codec"
+            printf '... %s matched lines omitted, all in %s\n' "$((vfk_n - 40))" "$vfk_log.codec"
+            tail -n 25 "$vfk_log.codec"
+        } >"$vfk_log.shown" 2>/dev/null || true
+    fi
+    log_info "[KERNEL-$2] source=dmesg since the case start window=${KERNEL_LOG_SINCE_STATUS:-unknown} lines_read=$(wc -l <"$vfk_log" | tr -d ' ') filter='$vfk_re' matched=$vfk_n shown=$vfk_shown error_rule='$vfk_err' first_error=${VRF_KLINE_FIRST:-none}"
+    log_file_with_label_escaped "KERNEL-$2" "$vfk_log.shown" 41
     return 0
 }
 
@@ -428,7 +446,7 @@ vrf_pixels() {
     if ! vrf_decode "$vp_codec" "$OUT_DIR/$vp_tag.bit" "$vp_ew" "$vp_eh" "$vp_n" "$vp_dec"; then
         log_file_tail_with_label "DECODE-$vp_tag" "$vp_dec.decode.log" 30
         vrf_fail_kernel_lines "$vp_mark" "$vp_tag.decode"
-        vrf_verdict "$vp_tag" FAIL "$VRF_DECODER could not decode the ${vp_ew}x${vp_eh} $vp_codec stream (see $vp_dec.decode.log)" "$vp_cs"
+        vrf_verdict "$vp_tag" FAIL "$VRF_DECODER could not decode the ${vp_ew}x${vp_eh} $vp_codec stream${VRF_KLINE_FIRST:+, first codec kernel error: $VRF_KLINE_FIRST} (see $vp_dec.decode.log)" "$vp_cs"
         return 1
     fi
     vp_pr=0
@@ -514,14 +532,14 @@ vrf_case() {
         # The tool ORs its setup return codes and still encodes, so a refused
         # control or parameter is only named by its own line.
         vc_setup=$(grep -m 1 -E 'setCo[n]?trol failed|setParm failed' "$OUT_DIR/$vc_tag.log" 2>/dev/null | tr '|' '/') || vc_setup=""
-        vrf_verdict "$vc_tag" FAIL "encode failed (rotate=$vc_rot hflip=$vc_hf vflip=$vc_vf ${vc_w}x${vc_h} $vc_codec)${vc_setup:+, tool setup: $vc_setup} on $VRF_NODE, see $OUT_DIR/$vc_tag.log" "$vc_cs"
+        vrf_verdict "$vc_tag" FAIL "encode failed (rotate=$vc_rot hflip=$vc_hf vflip=$vc_vf ${vc_w}x${vc_h} $vc_codec)${vc_setup:+, tool setup: $vc_setup}${VRF_KLINE_FIRST:+, first codec kernel error: $VRF_KLINE_FIRST} on $VRF_NODE, see $OUT_DIR/$vc_tag.log" "$vc_cs"
         return 1
     fi
     if [ ! -s "$vc_bit" ] || ! "$VRF_PY" "$VRF_CLIENT" sps "$vc_bit" "$vc_codec" >"$OUT_DIR/$vc_tag.sps" 2>&1; then
         log_file_with_label "SPS-$vc_tag" "$OUT_DIR/$vc_tag.sps" 10
         log_file_tail_with_label "ENC-$vc_tag" "$OUT_DIR/$vc_tag.log" 40
         vrf_fail_kernel_lines "$vc_mark" "$vc_tag"
-        vrf_verdict "$vc_tag" FAIL "$vc_bit is missing, empty or has no parsable $vc_codec SPS" "$vc_cs"
+        vrf_verdict "$vc_tag" FAIL "$vc_bit is missing, empty or has no parsable $vc_codec SPS${VRF_KLINE_FIRST:+, first codec kernel error: $VRF_KLINE_FIRST}" "$vc_cs"
         return 1
     fi
     log_file_with_label "SPS-$vc_tag" "$OUT_DIR/$vc_tag.sps" 10

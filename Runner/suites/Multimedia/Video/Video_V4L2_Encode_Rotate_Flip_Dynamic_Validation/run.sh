@@ -175,7 +175,7 @@ dyn_case() {
     if [ "$dc_rc" -ne 0 ]; then
         log_file_tail_with_label "ENC-$dc_tag" "$OUT_DIR/$dc_tag.log" 30
         vrf_fail_kernel_lines "$dc_mark" "$dc_tag"
-        test_result_record FAIL "$dc_tag encode with dynamic $4 at frame $FLIP_FRAME failed on $VRF_NODE (see $OUT_DIR/$dc_tag.log)"
+        test_result_record FAIL "$dc_tag encode with dynamic $4 at frame $FLIP_FRAME failed on $VRF_NODE${VRF_KLINE_FIRST:+, first codec kernel error: $VRF_KLINE_FIRST} (see $OUT_DIR/$dc_tag.log)"
         return
     fi
     # The tool can exit 0 without a failure marker and still leave no
@@ -184,7 +184,7 @@ dyn_case() {
         log_file_with_label "SPS-$dc_tag" "$OUT_DIR/$dc_tag.sps" 10
         log_file_tail_with_label "ENC-$dc_tag" "$OUT_DIR/$dc_tag.log" 40
         vrf_fail_kernel_lines "$dc_mark" "$dc_tag"
-        test_result_record FAIL "$dc_tag encode with dynamic $4 at frame $FLIP_FRAME left $dc_bit missing, empty ($(wc -c 2>/dev/null <"$dc_bit" || echo 0) bytes) or without a parsable $1 SPS"
+        test_result_record FAIL "$dc_tag encode with dynamic $4 at frame $FLIP_FRAME left $dc_bit missing, empty ($(wc -c 2>/dev/null <"$dc_bit" || echo 0) bytes) or without a parsable $1 SPS${VRF_KLINE_FIRST:+, first codec kernel error: $VRF_KLINE_FIRST}"
         return
     fi
     log_file_with_label "SPS-$dc_tag" "$OUT_DIR/$dc_tag.sps" 10
@@ -192,7 +192,7 @@ dyn_case() {
     if ! vrf_decode "$1" "$dc_bit" "$2" "$3" "$FRAMES" "$dc_dec"; then
         log_file_tail_with_label "DECODE-$dc_tag" "$dc_dec.decode.log" 30
         vrf_fail_kernel_lines "$dc_mark" "$dc_tag"
-        test_result_record FAIL "$dc_tag $VRF_DECODER could not decode the stream (see $dc_dec.decode.log)"
+        test_result_record FAIL "$dc_tag $VRF_DECODER could not decode the stream${VRF_KLINE_FIRST:+, first codec kernel error: $VRF_KLINE_FIRST} (see $dc_dec.decode.log)"
         return
     fi
     dc_fr=0
