@@ -1,0 +1,25 @@
+metadata:
+  name: Systemd_Boot_Order_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Repeat the boot ordering validation (default 10 iterations, optional duration) and check each round, immutability of boot timestamps and that PID 1 keeps its identity and descriptor count. Base build, systemd image, root."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: System
+  requirements:
+    - PR69536
+
+params:
+  BOOT_TO: "180"
+  ITERATIONS: "10"
+  DURATION: "0"
+  FD_GROWTH_MAX: "10"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Systemd_Boot_Order_Stability
+    - ./run.sh --boot-timeout "${BOOT_TO}" --iterations "${ITERATIONS}" --duration "${DURATION}" --fd-growth-max "${FD_GROWTH_MAX}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Systemd_Boot_Order_Stability.res || true
