@@ -111,6 +111,11 @@ if ! mkdir -p "$RESULT_DIR"; then
     test_result_finish FAIL "$TESTNAME FAIL: cannot create evidence directory $RESULT_DIR"
 fi
 
+# Seed the clock before the first log line, so every result line carries a
+# sane timestamp; durations stay monotonic because NTP can still step it.
+ensure_reasonable_clock || log_warn "System clock is still unreasonable, durations stay monotonic"
+wait_for_time_sync || log_info "Time sync not confirmed, durations stay monotonic"
+
 log_info "--------------------------------------------------------------------------"
 log_info "Starting $TESTNAME"
 log_info "[FASTCV-KPI] metric=fastcv_simple_test64 process run time (start to exit, monotonic ms) warmup=$WARMUP samples=$SAMPLES timeout=${TIMEOUT}s max_median_ms=${MAX_MEDIAN_MS:-report-only} evidence=$RESULT_DIR"
@@ -137,10 +142,6 @@ case $? in
 esac
 
 trap 'bounded_timeout_cancel >/dev/null 2>&1; test_result_finalize FAIL "$TESTNAME FAIL: interrupted"; exit 1' INT TERM
-
-# Durations are monotonic, the clock is only made sane for log timestamps.
-ensure_reasonable_clock || log_warn "System clock is still unreasonable, durations stay monotonic"
-wait_for_time_sync || log_info "Time sync not confirmed, durations stay monotonic"
 
 failures=0
 first_failure=""

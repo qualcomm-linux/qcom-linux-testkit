@@ -128,6 +128,11 @@ if ! mkdir -p "$RESULT_DIR"; then
     test_result_finish FAIL "$TESTNAME FAIL: cannot create evidence directory $RESULT_DIR"
 fi
 
+# Seed the clock before the first log line, so every result line carries a
+# sane timestamp; durations stay monotonic because NTP can still step it.
+ensure_reasonable_clock || log_warn "System clock is still unreasonable, durations stay monotonic"
+wait_for_time_sync || log_info "Time sync not confirmed, durations stay monotonic"
+
 log_info "--------------------------------------------------------------------------"
 log_info "Starting $TESTNAME"
 log_info "[FASTCV-CONCURRENCY] policy clients=$CLIENTS ($CLIENTS_SRC) duration=${DURATION}s timeout=${TIMEOUT}s cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || printf unknown) evidence=$RESULT_DIR"
@@ -153,11 +158,8 @@ case $? in
         ;;
 esac
 
-# Durations are monotonic, the clock is only made sane for log timestamps.
-ensure_reasonable_clock || log_warn "System clock is still unreasonable, durations stay monotonic"
-wait_for_time_sync || log_info "Time sync not confirmed, durations stay monotonic"
-
-scan_dmesg_errors "$RESULT_DIR/kernel-before" "$KERNEL_REGEX" "" >/dev/null 2>&1 || true
+log_info "[FASTCV-KLOG] baseline kernel-log scan: source=dmesg modules=$KERNEL_REGEX, lines already present are not judged"
+scan_dmesg_errors "$RESULT_DIR/kernel-before" "$KERNEL_REGEX" "" || true
 procs_before=$(fastcv_simple_process_count)
 
 trap 'stop_clients; test_result_finalize FAIL "$TESTNAME FAIL: interrupted"; exit 1' INT TERM
@@ -250,6 +252,6 @@ fi
 KERNEL_LOG_JOURNAL_FALLBACK=1
 export KERNEL_LOG_JOURNAL_FALLBACK
 kernel_log_record_new_errors "$RESULT_DIR/kernel-before" "$RESULT_DIR/kernel-after" \
-    "$KERNEL_REGEX" "$RESULT_DIR/kernel-new-errors.log" "$CLIENTS concurrent fastcv_simple_test64 clients" >/dev/null || true
+    "$KERNEL_REGEX" "$RESULT_DIR/kernel-new-errors.log" "$CLIENTS concurrent fastcv_simple_test64 clients" || true
 
 test_result_finish

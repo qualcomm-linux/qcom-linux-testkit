@@ -110,6 +110,11 @@ if ! mkdir -p "$RESULT_DIR"; then
     test_result_finish FAIL "$TESTNAME FAIL: cannot create evidence directory $RESULT_DIR"
 fi
 
+# Seed the clock before the first log line, so every result line carries a
+# sane timestamp; durations stay monotonic because NTP can still step it.
+ensure_reasonable_clock || log_warn "System clock is still unreasonable, durations stay monotonic"
+wait_for_time_sync || log_info "Time sync not confirmed, durations stay monotonic"
+
 log_info "--------------------------------------------------------------------------"
 log_info "Starting $TESTNAME"
 log_info "[FASTCV-STABILITY] policy iterations=$ITERATIONS timeout=${TIMEOUT}s max_mem_drop_kb=${MAX_MEM_DROP_KB:-report-only} evidence=$RESULT_DIR"
@@ -137,11 +142,8 @@ esac
 
 trap 'bounded_timeout_cancel >/dev/null 2>&1; test_result_finalize FAIL "$TESTNAME FAIL: interrupted"; exit 1' INT TERM
 
-# Durations are monotonic, the clock is only made sane for log timestamps.
-ensure_reasonable_clock || log_warn "System clock is still unreasonable, durations stay monotonic"
-wait_for_time_sync || log_info "Time sync not confirmed, durations stay monotonic"
-
-scan_dmesg_errors "$RESULT_DIR/kernel-before" "$KERNEL_REGEX" "" >/dev/null 2>&1 || true
+log_info "[FASTCV-KLOG] baseline kernel-log scan: source=dmesg modules=$KERNEL_REGEX, lines already present are not judged"
+scan_dmesg_errors "$RESULT_DIR/kernel-before" "$KERNEL_REGEX" "" || true
 procs_before=$(fastcv_simple_process_count)
 mem_before=$(meminfo_kb MemAvailable || true)
 log_info "[FASTCV-STABILITY] baseline processes=$procs_before mem_available_kb=${mem_before:-unreadable}"
@@ -201,6 +203,6 @@ fi
 KERNEL_LOG_JOURNAL_FALLBACK=1
 export KERNEL_LOG_JOURNAL_FALLBACK
 kernel_log_record_new_errors "$RESULT_DIR/kernel-before" "$RESULT_DIR/kernel-after" \
-    "$KERNEL_REGEX" "$RESULT_DIR/kernel-new-errors.log" "$ITERATIONS fastcv_simple_test64 runs" >/dev/null || true
+    "$KERNEL_REGEX" "$RESULT_DIR/kernel-new-errors.log" "$ITERATIONS fastcv_simple_test64 runs" || true
 
 test_result_finish

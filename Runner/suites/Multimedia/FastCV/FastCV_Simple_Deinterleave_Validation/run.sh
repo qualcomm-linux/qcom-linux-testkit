@@ -115,6 +115,11 @@ if ! mkdir -p "$RESULT_DIR"; then
         "$TESTNAME FAIL: cannot create retained evidence directory $RESULT_DIR"
 fi
 
+# Seed the clock before the first log line, so every result line carries a
+# sane timestamp; durations stay monotonic because NTP can still step it.
+ensure_reasonable_clock || log_warn "System clock is still unreasonable, durations stay monotonic"
+wait_for_time_sync || log_info "Time sync not confirmed, durations stay monotonic"
+
 log_info "--------------------------------------------------------------------------"
 log_info "Starting $TESTNAME"
 log_info "Evidence directory: $RESULT_DIR"
@@ -205,7 +210,7 @@ if [ "${DMESG_ACCESS_STATUS:-unknown}" != "available" ]; then
 elif [ "$dmesg_rc" -eq 0 ]; then
     test_result_record \
         "FAIL" \
-        "FastRPC-related kernel errors were found during FastCV validation, artifact=$RESULT_DIR/kernel/dmesg_errors.log"
+        "FastRPC-related kernel errors were found during FastCV validation, first: $(head -n 1 "$RESULT_DIR/kernel/dmesg_errors.log") artifact=$RESULT_DIR/kernel/dmesg_errors.log"
 else
     test_result_record \
         "PASS" \
