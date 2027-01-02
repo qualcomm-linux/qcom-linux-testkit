@@ -1,0 +1,30 @@
+metadata:
+  name: Docker_Compose_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base image validation with docker-compose (qcom-multimedia-image, virtualization feature): Docker Compose timing KPI: project start until the first verified fetch, restart until the next verified fetch and teardown time, median/min/max over several samples after warm-up."
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: System
+  requirements:
+    - PR77291
+
+params:
+  IMAGE: ""  # image whose busybox has wget plus httpd or nc -l; empty builds a local image from the DUT busybox (plus the DUT python3 responder when that busybox has neither)
+  REQUIRE_COMPOSE: "false"  # true turns a missing docker CLI or compose into FAIL
+  PULL_TIMEOUT: "60"
+  UP_TIMEOUT: "120"
+  SAMPLES: "5"  # measured cycles (1..100)
+  WARMUP: "1"  # discarded warm-up cycles (0..10)
+  MAX_UP_MS: ""  # goal for the median start time in ms, empty: report only
+  MAX_RESTART_MS: ""  # goal for the median restart time in ms, empty: report only
+  MAX_DOWN_MS: ""  # goal for the median teardown time in ms, empty: report only
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Docker_Compose_KPI
+    - ./run.sh ${IMAGE:+--image "${IMAGE}"} --require-compose "${REQUIRE_COMPOSE}" --pull-timeout "${PULL_TIMEOUT}" --up-timeout "${UP_TIMEOUT}" --samples "${SAMPLES}" --warmup "${WARMUP}" ${MAX_UP_MS:+--max-up-ms "${MAX_UP_MS}"} ${MAX_RESTART_MS:+--max-restart-ms "${MAX_RESTART_MS}"} ${MAX_DOWN_MS:+--max-down-ms "${MAX_DOWN_MS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Docker_Compose_KPI.res || true
