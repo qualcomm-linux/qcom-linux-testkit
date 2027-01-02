@@ -49,7 +49,6 @@ RESULT_DIR="$SCRIPT_DIR/results/$TESTNAME/run-$(date '+%Y%m%d-%H%M%S')-$$"
 RUN_LOG="$RESULT_DIR/fastcv_simple_test.log"
 BINARY_REPORT="$RESULT_DIR/fastcv_binary.log"
 SUCCESS_MARKER="Results match, Deinterleave Test passed"
-FAILURE_MARKER="Results mismatch, Deinterleave Test failed"
 
 if [ -n "$FASTCV_BINARY" ]; then
     FASTCV_BINARY_SOURCE="environment"
@@ -116,6 +115,11 @@ if ! mkdir -p "$RESULT_DIR"; then
         "$TESTNAME FAIL: cannot create retained evidence directory $RESULT_DIR"
 fi
 
+# Seed the clock before the first log line, so every result line carries a
+# sane timestamp; durations stay monotonic because NTP can still step it.
+ensure_reasonable_clock || log_warn "System clock is still unreasonable, durations stay monotonic"
+wait_for_time_sync || log_info "Time sync not confirmed, durations stay monotonic"
+
 log_info "--------------------------------------------------------------------------"
 log_info "Starting $TESTNAME"
 log_info "Evidence directory: $RESULT_DIR"
@@ -131,7 +135,7 @@ case "$FASTCV_TIMEOUT" in
         ;;
 esac
 
-fastcv_prepare_runtime_packages
+fastcv_prepare_runtime_packages fastcv-runtime fastcv-utils
 fastcv_package_rc=$?
 case "$fastcv_package_rc" in
     0|2)
@@ -139,60 +143,29 @@ case "$fastcv_package_rc" in
     *)
         test_result_record \
             "FAIL" \
-            "FastCV runtime package preparation failed, os=$(pkg_detect_os_id) set=fastcv-runtime"
+            "FastCV runtime package preparation failed, os=$(pkg_detect_os_id) sets=fastcv-runtime fastcv-utils"
         test_result_finish
         ;;
 esac
 
-FASTCV_BINARY_PATH=""
-if [ -n "$FASTCV_BINARY" ]; then
-    case "$FASTCV_BINARY" in
-        */*)
-            FASTCV_BINARY_PATH="$FASTCV_BINARY"
-            ;;
-        *)
-            FASTCV_BINARY_PATH=$(command -v "$FASTCV_BINARY" 2>/dev/null || true)
-            ;;
-    esac
-else
-    FASTCV_BINARY_PATH=$(command -v fastcv_simple_test64 2>/dev/null || true)
-    if [ -n "$FASTCV_BINARY_PATH" ]; then
-        FASTCV_BINARY_SOURCE="path-discovery"
-    fi
+if [ "$FASTCV_BINARY_SOURCE" = "dynamic-discovery" ]; then
+    FASTCV_BINARY_SOURCE=""
 fi
-
-if [ -z "$FASTCV_BINARY_PATH" ] || [ ! -e "$FASTCV_BINARY_PATH" ]; then
-    log_info "[FASTCV-DISCOVERY] selected=none source=$FASTCV_BINARY_SOURCE path_candidate=fastcv_simple_test64"
-    case "$FASTCV_BINARY_SOURCE" in
-        cli|environment)
-            test_result_record \
-                "FAIL" \
-                "Requested FastCV utility is not present, requested=${FASTCV_BINARY:-empty} source=$FASTCV_BINARY_SOURCE"
-            ;;
-        *)
-            test_result_record \
-                "SKIP" \
-                "FastCV utility fastcv_simple_test64 is not installed in PATH"
-            ;;
-    esac
-    test_result_finish
-fi
-
-if [ ! -f "$FASTCV_BINARY_PATH" ]; then
-    log_info "[FASTCV-DISCOVERY] selected=$FASTCV_BINARY_PATH source=$FASTCV_BINARY_SOURCE regular_file=0"
-    test_result_record \
-        "FAIL" \
-        "FastCV utility path is not a regular file, binary=$FASTCV_BINARY_PATH source=$FASTCV_BINARY_SOURCE"
-    test_result_finish
-fi
-
-if [ ! -x "$FASTCV_BINARY_PATH" ]; then
-    log_info "[FASTCV-DISCOVERY] selected=$FASTCV_BINARY_PATH source=$FASTCV_BINARY_SOURCE executable=0"
-    test_result_record \
-        "FAIL" \
-        "FastCV utility exists but is not executable, binary=$FASTCV_BINARY_PATH source=$FASTCV_BINARY_SOURCE"
-    test_result_finish
-fi
+fastcv_simple_select_binary "$FASTCV_BINARY" "$FASTCV_BINARY_SOURCE"
+case $? in
+    0)
+        ;;
+    1)
+        test_result_record "SKIP" "$FASTCV_SIMPLE_REASON"
+        test_result_finish
+        ;;
+    *)
+        test_result_record "FAIL" "$FASTCV_SIMPLE_REASON"
+        test_result_finish
+        ;;
+esac
+FASTCV_BINARY_PATH="$FASTCV_SIMPLE_BIN"
+FASTCV_BINARY_SOURCE="$FASTCV_SIMPLE_SOURCE"
 
 {
     printf 'binary=%s\n' "$FASTCV_BINARY_PATH"
@@ -201,62 +174,25 @@ fi
     ls -l "$FASTCV_BINARY_PATH" 2>&1
 } >"$BINARY_REPORT"
 
-log_info "[FASTCV-DISCOVERY] selected=$FASTCV_BINARY_PATH source=$FASTCV_BINARY_SOURCE executable=1 artifact=$BINARY_REPORT"
+log_info "[FASTCV-DISCOVERY] artifact=$BINARY_REPORT"
 log_file_with_label "FASTCV-BINARY" "$BINARY_REPORT" 10
 log_info "[FASTCV-FUNCTIONAL] phase=start binary=$FASTCV_BINARY_PATH timeout=${FASTCV_TIMEOUT}s expected_marker=$SUCCESS_MARKER"
 
-run_with_timeout_log "$FASTCV_TIMEOUT" "$RUN_LOG" "$FASTCV_BINARY_PATH"
-fastcv_rc=$?
+trap 'bounded_timeout_cancel >/dev/null 2>&1; test_result_finalize FAIL "$TESTNAME FAIL: interrupted"; exit 1' INT TERM
+fastcv_simple_run_timed "$FASTCV_TIMEOUT" "$RUN_LOG" "$FASTCV_BINARY_PATH"
+fastcv_verdict=$?
 log_file_with_label "FASTCV-OUTPUT" "$RUN_LOG" 80
 
-success_count=$(grep -F -c "$SUCCESS_MARKER" "$RUN_LOG" 2>/dev/null || true)
-failure_count=$(grep -F -c "$FAILURE_MARKER" "$RUN_LOG" 2>/dev/null || true)
-module_cli_count=$(grep -E -c '^USAGE: .*test_data_directory' "$RUN_LOG" 2>/dev/null || true)
-output_bytes=$(wc -c <"$RUN_LOG" 2>/dev/null | tr -d '[:space:]')
+log_info "[FASTCV-FUNCTIONAL] phase=complete rc=$FASTCV_SIMPLE_RC wall_ms=$FASTCV_SIMPLE_WALL_MS success_markers=$FASTCV_SIMPLE_SUCCESS_COUNT failure_markers=$FASTCV_SIMPLE_FAILURE_COUNT module_cli_markers=$FASTCV_SIMPLE_MODULE_CLI_COUNT output_bytes=$FASTCV_SIMPLE_OUTPUT_BYTES artifact=$RUN_LOG"
 
-case "$success_count" in
-    ''|*[!0-9]*)
-        success_count=0
-        ;;
-esac
-case "$failure_count" in
-    ''|*[!0-9]*)
-        failure_count=0
-        ;;
-esac
-case "$module_cli_count" in
-    ''|*[!0-9]*)
-        module_cli_count=0
-        ;;
-esac
-case "$output_bytes" in
-    ''|*[!0-9]*)
-        output_bytes=0
-        ;;
-esac
-
-log_info "[FASTCV-FUNCTIONAL] phase=complete rc=$fastcv_rc success_markers=$success_count failure_markers=$failure_count module_cli_markers=$module_cli_count output_bytes=$output_bytes artifact=$RUN_LOG"
-
-if [ "$module_cli_count" -gt 0 ]; then
+if [ "$fastcv_verdict" -ne 0 ]; then
     test_result_record \
         "FAIL" \
-        "Selected executable exposes the fastcv_test module CLI instead of the packaged fastcv_simple_test64 deinterleave contract, binary=$FASTCV_BINARY_PATH artifact=$RUN_LOG"
-elif [ "$fastcv_rc" -ne 0 ]; then
-    test_result_record \
-        "FAIL" \
-        "FastCV utility failed or exceeded the ${FASTCV_TIMEOUT}s execution bound, rc=$fastcv_rc artifact=$RUN_LOG"
-elif [ "$failure_count" -gt 0 ]; then
-    test_result_record \
-        "FAIL" \
-        "FastCV utility reported a deinterleave data mismatch, failure_markers=$failure_count artifact=$RUN_LOG"
-elif [ "$success_count" -eq 0 ]; then
-    test_result_record \
-        "FAIL" \
-        "FastCV utility exited successfully but did not report the required deinterleave success marker, artifact=$RUN_LOG"
+        "$FASTCV_SIMPLE_REASON timeout=${FASTCV_TIMEOUT}s binary=$FASTCV_BINARY_PATH"
 else
     test_result_record \
         "PASS" \
-        "FastCV completed deinterleave data-integrity validation, success_markers=$success_count binary=$FASTCV_BINARY_PATH"
+        "FastCV completed deinterleave data-integrity validation, success_markers=$FASTCV_SIMPLE_SUCCESS_COUNT binary=$FASTCV_BINARY_PATH"
 fi
 
 KERNEL_LOG_JOURNAL_FALLBACK=1
@@ -274,7 +210,7 @@ if [ "${DMESG_ACCESS_STATUS:-unknown}" != "available" ]; then
 elif [ "$dmesg_rc" -eq 0 ]; then
     test_result_record \
         "FAIL" \
-        "FastRPC-related kernel errors were found during FastCV validation, artifact=$RESULT_DIR/kernel/dmesg_errors.log"
+        "FastRPC-related kernel errors were found during FastCV validation, first: $(head -n 1 "$RESULT_DIR/kernel/dmesg_errors.log") artifact=$RESULT_DIR/kernel/dmesg_errors.log"
 else
     test_result_record \
         "PASS" \

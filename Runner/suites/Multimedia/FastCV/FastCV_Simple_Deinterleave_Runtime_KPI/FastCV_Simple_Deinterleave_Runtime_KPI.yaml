@@ -1,0 +1,26 @@
+metadata:
+  name: FastCV_Simple_Deinterleave_Runtime_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Run time of fastcv_simple_test64 (process start to exit, monotonic ms, 10 ms resolution): WARMUP unmeasured runs, then SAMPLES measured runs that must all report matching deinterleave results; prints min, median, max and p90 and FAILs only when MAX_MEDIAN_MS is set and exceeded. Needs the packaged fastcv_simple_test64 (CPU path of libfastcvopt): Debian and Ubuntu qcom-fastcv-utils, CentOS qcom-fastcv-binaries-utils, installed by the suite when missing; on Yocto the fastcv-apps package, which the meta-qcom-distro images do not install, so Yocto SKIPs naming the package unless --binary names a pushed copy."
+  os:
+    - linux
+  scope:
+    - performance
+  level: kpi
+  area: Multimedia/FastCV
+  requirements:
+    - PR32669
+
+params:
+  FASTCV_BINARY: null
+  WARMUP: "1"
+  SAMPLES: "10"
+  TIMEOUT: "60"
+  MAX_MEDIAN_MS: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastCV/FastCV_Simple_Deinterleave_Runtime_KPI
+    - ./run.sh ${FASTCV_BINARY:+--binary "${FASTCV_BINARY}"} --warmup "${WARMUP}" --samples "${SAMPLES}" --timeout "${TIMEOUT}" ${MAX_MEDIAN_MS:+--max-median-ms "${MAX_MEDIAN_MS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastCV_Simple_Deinterleave_Runtime_KPI.res

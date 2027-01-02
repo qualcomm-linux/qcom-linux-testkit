@@ -10,7 +10,8 @@ presence as a functional pass.
 The suite:
 
 - discovers `fastcv_simple_test64` using CLI, environment, then `PATH`
-  precedence;
+  precedence, through the shared `lib_fastcv.sh` selection used by the
+  stability, KPI and concurrency suites;
 - runs the utility with a configurable timeout;
 - requires a zero process status;
 - requires the exact `Results match, Deinterleave Test passed` marker;
@@ -19,10 +20,13 @@ The suite:
 - captures one FastRPC-related kernel-log snapshot through
   `scan_dmesg_errors`.
 
-The public meta-qcom 1.8.9 recipe packages this utility in `fastcv-apps` and
-installs it as `/usr/bin/fastcv_simple_test64`. General-purpose distribution
-package layouts can differ, so the suite verifies the installed executable
-after runtime package preparation.
+The meta-qcom `qcom-fastcv-binaries` recipe packages this utility in
+`fastcv-apps` and installs it as `/usr/bin/fastcv_simple_test64`. The
+meta-qcom and meta-qcom-distro images do not install `fastcv-apps`, so on
+those images the suite reports SKIP naming the package unless the image adds
+it or `--binary` names a pushed copy. Debian and Ubuntu ship the utility in
+`qcom-fastcv-utils`, CentOS in `qcom-fastcv-binaries-utils`. The suite
+verifies the installed executable after runtime package preparation.
 
 The inspected 1.8.9 utility selects FastCV CPU performance mode. This suite
 therefore proves FastCV API execution and deinterleave data integrity, but it
@@ -41,7 +45,7 @@ libraries and `fastcv_simple_test64`.
 On Debian and Ubuntu, the suite checks and installs these missing packages:
 
 ```text
-qcom-fastcv-binaries libfastcvopt-dev
+qcom-fastcv-binaries libfastcvopt-dev qcom-fastcv-utils
 ```
 
 On CentOS Stream 10 and compatible Red Hat Enterprise Linux 10 aarch64 systems,
@@ -58,7 +62,7 @@ When needed, their definitions are written to
 cleanup and cache refresh before it checks and installs:
 
 ```text
-qcom-fastcv-binaries libfastcvopt-devel
+qcom-fastcv-binaries libfastcvopt-devel qcom-fastcv-binaries-utils
 ```
 
 No installed package is upgraded. Package recovery needs root privileges,
