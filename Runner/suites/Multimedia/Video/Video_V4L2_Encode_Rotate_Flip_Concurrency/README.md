@@ -42,8 +42,9 @@ suite. With `--workers auto` (the default; YAML `WORKERS: null`):
    (64, or the open-file limit minus 32) stops the probe on a driver without an
    instance limit and is logged as such.
 2. For each codec and resolution, `video_rf_client.py sessions` holds up to that many
-   sessions configured like the encode (`S_FMT` on both queues, `REQBUFS`, `STREAMON`
-   on both queues) until the driver refuses one for load: `ENOMEM` or `ENOSPC` at
+   sessions configured like the encode (`S_FMT` on both queues, the `OUTPUT` crop set
+   to the frame size with `S_SELECTION`, 32 buffers per queue with `REQBUFS`,
+   `STREAMON` on both queues) until the driver refuses one for load: `ENOMEM` or `ENOSPC` at
    `REQBUFS` or `STREAMON` (the in-kernel iris driver sums the core load in
    `queue_setup` and again at `STREAMON` and returns `ENOMEM` over it). The held count
    is the worker count of that cell; that refusal at the limit is the expected result.

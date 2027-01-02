@@ -21,8 +21,10 @@
   nv12-crop IN OUT W H FRAMES      crop a decoder dump stored at an aligned size (16..128)
                                    to W x H NV12; prints decoded_dims, exit 1 if no layout fits
   sessions NODE avc|hevc W H MAX   hold up to MAX encoder sessions of W x H on NODE at once,
-                                   each opened, formatted (S_FMT on both queues), given
-                                   buffers (REQBUFS) and started (STREAMON on both queues),
+                                   each opened, formatted (S_FMT on both queues),
+                                   cropped to W x H (S_SELECTION on OUTPUT), given
+                                   the encode's 32 buffers per queue (REQBUFS) and
+                                   started (STREAMON on both queues),
                                    until the driver refuses one for load (ENOMEM/ENOSPC at
                                    REQBUFS/STREAMON); prints "SESSCAP status=refused|all|
                                    error accepted=N [stage=S errno=E]", error for any other
@@ -493,8 +495,11 @@ def cmd_nv12_crop(args):
 
 
 CAP_MP, OUT_MP, MEM_MMAP = 9, 10, 1
-FMT_SIZE, REQ_SIZE = 208, 20
+# struct v4l2_selection takes the single-planar type: VIDEO_OUTPUT (2)
+SEL_OUT, SEL_TGT_CROP = 2, 0
+FMT_SIZE, REQ_SIZE, SEL_SIZE = 208, 20, 64
 VIDIOC_S_FMT = (3 << 30) | (FMT_SIZE << 16) | (ord("V") << 8) | 5
+VIDIOC_S_SELECTION = (3 << 30) | (SEL_SIZE << 16) | (ord("V") << 8) | 95
 VIDIOC_REQBUFS = (3 << 30) | (REQ_SIZE << 16) | (ord("V") << 8) | 8
 VIDIOC_STREAMON = (1 << 30) | (4 << 16) | (ord("V") << 8) | 18
 CODED = {"avc": b"H264", "hevc": b"HEVC"}
@@ -506,6 +511,10 @@ CODED = {"avc": b"H264", "hevc": b"HEVC"}
 # a failed firmware session open, ETIMEDOUT, EIO, EBUSY of an errored
 # instance) is a failure, not the capacity.
 LOAD_REFUSAL = (errno.ENOMEM, errno.ENOSPC)
+# Buffers per queue, as the encode asks for (lib_video_rf.sh vrf_write_cfg
+# InputBufferCount/OutputBufferCount), so the held sessions also hold the
+# memory the overlapping encodes need.
+ENC_BUFFERS = 32
 LOAD_STAGES = ("REQBUFS", "STREAMON")
 
 
@@ -519,18 +528,29 @@ def fmt_mp(qtype, fourcc, w, h, sizeimage=0):
     return b
 
 
+def sel_crop(w, h):
+    b = bytearray(SEL_SIZE)
+    struct.pack_into("=IIIiiII", b, 0, SEL_OUT, SEL_TGT_CROP, 0, 0, 0, w, h)
+    return b
+
+
 def encoder_session(node, codec, w, h):
     """Open one encoder session configured like the encode: S_FMT on both
-    queues, two MMAP buffers each, STREAMON on both. Returns (fd, None) or
-    (None, (stage, errno)); the fd is closed on a refusal."""
+    queues, the OUTPUT crop set to W x H (S_SELECTION, as the stateful encoder
+    interface and the encode tool do: S_FMT of the raw queue leaves the coded
+    size at the aligned height, 736 for 720, and the out-of-tree msm_vidc
+    driver refuses that at STREAMON as an upscale), ENC_BUFFERS MMAP buffers
+    each, STREAMON on both. Returns (fd, None) or (None, (stage, errno)); the fd is
+    closed on a refusal."""
     try:
         fd = os.open(node, os.O_RDWR | os.O_NONBLOCK)
     except OSError as e:
         return None, ("open", e.errno)
     steps = [("S_FMT", VIDIOC_S_FMT, fmt_mp(CAP_MP, CODED[codec], w, h, w * h * 3 // 2)),
              ("S_FMT", VIDIOC_S_FMT, fmt_mp(OUT_MP, b"NV12", w, h)),
-             ("REQBUFS", VIDIOC_REQBUFS, bytearray(struct.pack("=IIII4x", 2, OUT_MP, MEM_MMAP, 0))),
-             ("REQBUFS", VIDIOC_REQBUFS, bytearray(struct.pack("=IIII4x", 2, CAP_MP, MEM_MMAP, 0))),
+             ("S_SELECTION", VIDIOC_S_SELECTION, sel_crop(w, h)),
+             ("REQBUFS", VIDIOC_REQBUFS, bytearray(struct.pack("=IIII4x", ENC_BUFFERS, OUT_MP, MEM_MMAP, 0))),
+             ("REQBUFS", VIDIOC_REQBUFS, bytearray(struct.pack("=IIII4x", ENC_BUFFERS, CAP_MP, MEM_MMAP, 0))),
              ("STREAMON", VIDIOC_STREAMON, bytearray(struct.pack("=I", OUT_MP))),
              ("STREAMON", VIDIOC_STREAMON, bytearray(struct.pack("=I", CAP_MP)))]
     for stage, req, buf in steps:
@@ -564,6 +584,7 @@ def cmd_sessions(args):
 
 def cmd_selftest(args):
     print("queryctrl_size=%d request=0x%08x" % (QC_SIZE, VIDIOC_QUERYCTRL))
+    assert VIDIOC_S_SELECTION == 0xc040565f and len(sel_crop(1280, 720)) == SEL_SIZE
     rows = [bytes([1, 2, 3]), bytes([4, 5, 6])]
     assert rot_cw(rows) == [bytes([4, 1]), bytes([5, 2]), bytes([6, 3])]
     assert rot_ccw(rows) == [bytes([3, 6]), bytes([2, 5]), bytes([1, 4])]
