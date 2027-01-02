@@ -10580,17 +10580,21 @@ smp2p_runtime_devices() {
 ###############################################################################
 smp2p_tracepoints_available() {
     trace_root=""
+    trace_system=""
+    # trace-smp2p.h names the trace system qcom_smp2p.
     for candidate in /sys/kernel/tracing /sys/kernel/debug/tracing; do
-        if [ -d "$candidate/events/smp2p" ]; then
-            trace_root="$candidate"
-            break
-        fi
+        for trace_system in qcom_smp2p smp2p; do
+            if [ -d "$candidate/events/$trace_system" ]; then
+                trace_root="$candidate"
+                break 2
+            fi
+        done
     done
     [ -n "$trace_root" ] || return 1
 
     found=0
     for tracepoint in smp2p_negotiate smp2p_ssr_ack smp2p_notify_in smp2p_update_bits; do
-        if [ -d "$trace_root/events/smp2p/$tracepoint" ]; then
+        if [ -d "$trace_root/events/$trace_system/$tracepoint" ]; then
             printf '%s\n' "$tracepoint"
             found=1
         fi
@@ -11053,6 +11057,69 @@ remoteproc_boot_attempted() {
     grep -Eq -- "remoteproc $2: (powering up |Booting fw image )" "$1"
 }
 
+# smp2p_trace_summary <trace-file> <smp2p-device>
+# Count the qcom_smp2p trace events of one SMP2P device in an ftrace buffer
+# dump and print "notify_in=<n> rising=<n> falling=<n> ssr_ack=<n>
+# update_bits=<n> out_changed=<n>". notify_in counts inbound notifications,
+# rising and falling those in which a changed bit was set or cleared by the
+# remote processor, ssr_ack the restart acknowledgements and out_changed the
+# outbound updates that changed a bit, such as the q6v5 stop request.
+# Returns 1 when the file is unreadable.
+smp2p_trace_summary() {
+    [ -r "$1" ] || return 1
+    awk -v dev="$2" '
+        function hex(s,    i, c, v) {
+            sub(/^0x/, "", s)
+            v = 0
+            for (i = 1; i <= length(s); i++) {
+                c = index("0123456789abcdef", tolower(substr(s, i, 1)))
+                if (c == 0) break
+                v = v * 16 + c - 1
+            }
+            return v
+        }
+        function anybit(a, b,    i) {
+            for (i = 0; i < 32; i++) {
+                if (a % 2 && b % 2) return 1
+                a = int(a / 2)
+                b = int(b / 2)
+            }
+            return 0
+        }
+        {
+            where = index($0, " " dev ": ")
+            if (!where) next
+        }
+        / smp2p_notify_in: / {
+            notify++
+            st = ""; val = ""
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^status:/) st = substr($i, 8)
+                if ($i ~ /^val:/) val = substr($i, 5)
+            }
+            s = hex(st)
+            v = hex(val)
+            if (s > 0 && anybit(s, v)) rise++
+            if (s > 0 && anybit(s, 4294967295 - v)) fall++
+            next
+        }
+        / smp2p_ssr_ack: / { ack++; next }
+        / smp2p_update_bits: / {
+            upd++
+            o = ""; nv = ""
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^orig:/) o = substr($i, 6)
+                if ($i ~ /^new:/) nv = substr($i, 5)
+            }
+            if (hex(o) != hex(nv)) changed++
+        }
+        END {
+            printf "notify_in=%d rising=%d falling=%d ssr_ack=%d update_bits=%d out_changed=%d\n",
+                notify, rise, fall, ack, upd, changed
+        }
+    ' "$1"
+}
+
 # Find the remoteproc path for a given firmware substring (e.g., "adsp", "cdsp", "gdsp").
 # Logic:
 #   - grep -n over /sys/class/remoteproc/remoteproc*/firmware (one line per remoteproc)
@@ -11115,12 +11182,14 @@ wait_remoteproc_state() {
         *)      rpath="/sys/class/remoteproc/$rp" ;;
     esac
  
-    start_ts=$(date +%s)
+    # Boot time, not the wall clock: an NTP step during the wait (boards
+    # without an RTC boot at the epoch) must not end or extend it.
+    start_ts=$(get_monotonic_seconds)
     while :; do
         cur=$(get_remoteproc_state "$rpath")
         [ "$cur" = "$want" ] && return 0
  
-        now_ts=$(date +%s)
+        now_ts=$(get_monotonic_seconds)
         [ $((now_ts - start_ts)) -ge "$to" ] && {
             log_info "Waiting for state='$want' timed out (got='$cur')..."
             return 1
@@ -11617,6 +11686,593 @@ remoteproc_crash_recover() {
         [ "$rcr_elapsed" -lt "$rcr_timeout" ] || return 1
         sleep 1
     done
+}
+
+# remoteproc_crash_restartable <remoteproc-sysfs-path>
+# Check, without changing anything, that a debugfs crash report on the
+# processor is followed by the kernel's automatic recovery: the recovery
+# policy is enabled, the coredump policy is not inline (an inline dump waits
+# for a reader before recovering) and the debugfs crash control exists. Sets
+# REMOTEPROC_CRASH_POLICY to "recovery=<v> coredump=<v> crash_control=<path>"
+# for the caller's log or SKIP reason. Returns 0 when usable, 1 otherwise.
+# shellcheck disable=SC2034 # REMOTEPROC_CRASH_POLICY is read by the caller.
+remoteproc_crash_restartable() {
+    rcrs_recovery=$(remoteproc_policy "$1" recovery 2>/dev/null) || rcrs_recovery=unknown
+    rcrs_coredump=$(remoteproc_policy "$1" coredump 2>/dev/null) || rcrs_coredump=unknown
+    rcrs_debugfs=$(remoteproc_debugfs_path "$1" 2>/dev/null) || rcrs_debugfs=""
+    REMOTEPROC_CRASH_POLICY="recovery=$rcrs_recovery coredump=$rcrs_coredump crash_control=${rcrs_debugfs:-absent}/crash"
+    [ "$rcrs_recovery" = enabled ] && [ "$rcrs_coredump" != inline ] &&
+        [ -n "$rcrs_debugfs" ] && [ -e "$rcrs_debugfs/crash" ]
+}
+
+# remoteproc_select_restartable <processors> <targets-file> <rejected-file>
+# Select the remote processors that a test may stop and start, without
+# changing anything. <processors> is a comma-separated list of remoteproc
+# names; empty selects every processor except modem, whose restart drops the
+# cellular stack. A processor qualifies when it is running, its state control
+# is writable and it has a parent platform device. Writes
+# "<sysfs-path><TAB><name><TAB><device>" per selected processor to
+# <targets-file>, and "<name><TAB><reason>" per processor that was named in
+# <processors> but does not qualify, or is not a remoteproc at all, to
+# <rejected-file>. Prints the number of running remoteprocs. Returns 0 when
+# a processor was selected, 1 when none was and 3 for invalid arguments.
+remoteproc_select_restartable() {
+    rsr_list=$1
+    rsr_targets=$2
+    rsr_rejected=$3
+    [ -n "$rsr_targets" ] && [ -n "$rsr_rejected" ] || return 3
+    case "$rsr_list" in
+        *[!A-Za-z0-9_,-]*) return 3 ;;
+    esac
+    : >"$rsr_targets" || return 3
+    : >"$rsr_rejected" || return 3
+    rsr_running=0
+    rsr_all=""
+    for rsr_path in /sys/class/remoteproc/remoteproc*; do
+        [ -d "$rsr_path" ] || continue
+        rsr_name=""
+        [ -r "$rsr_path/name" ] && IFS= read -r rsr_name <"$rsr_path/name"
+        [ -n "$rsr_name" ] || continue
+        rsr_all="$rsr_all,$rsr_name"
+        rsr_state=$(get_remoteproc_state "$rsr_path")
+        [ "$rsr_state" = running ] && rsr_running=$((rsr_running + 1))
+        remoteproc_name_selected "$rsr_list" "$rsr_name" || continue
+        rsr_device=$(remoteproc_parent_device "$rsr_path" 2>/dev/null) || rsr_device=""
+        rsr_reason=""
+        if [ "$rsr_state" != running ]; then
+            rsr_reason="is ${rsr_state:-unreadable}, not running; only a processor that Linux booted and that runs now is restarted"
+        elif [ ! -w "$rsr_path/state" ]; then
+            rsr_reason="has no writable state control at $rsr_path/state"
+        elif [ -z "$rsr_device" ]; then
+            rsr_reason="has no parent device, so its kernel messages cannot be attributed"
+        fi
+        if [ -n "$rsr_reason" ]; then
+            [ -z "$rsr_list" ] || printf '%s\t%s\n' "$rsr_name" "$rsr_reason" >>"$rsr_rejected"
+            continue
+        fi
+        printf '%s\t%s\t%s\n' "$rsr_path" "$rsr_name" "$rsr_device" >>"$rsr_targets"
+    done
+    if [ -n "$rsr_list" ]; then
+        for rsr_name in $(printf '%s\n' "$rsr_list" | tr ',' ' '); do
+            case "$rsr_all," in
+                *",$rsr_name,"*) ;;
+                *) printf '%s\tis not a remoteproc on this target (remoteprocs: %s)\n' \
+                    "$rsr_name" "${rsr_all#,}" >>"$rsr_rejected" ;;
+            esac
+        done
+    fi
+    printf '%s\n' "$rsr_running"
+    [ -s "$rsr_targets" ]
+}
+
+# remoteproc_linux_boot_failures <processors> <out-file>
+# Find the remote processors that Linux powered up in this boot and that do
+# not run now, without changing anything. <processors> is a comma-separated
+# list of remoteproc names; empty checks every processor except modem, as
+# remoteproc_select_restartable does. For a processor that is not running the
+# kernel log decides (remoteproc_core.c): rproc_boot() logs "powering up
+# <name>", rproc_boot_recovery() logs "recovering <name>" and rproc_stop()
+# logs "stopped remote processor <name>", for a shutdown and inside a
+# recovery alike. A stop that follows "recovering <name>" belongs to the
+# recovery; any other stop is a shutdown. When the last event is a power-up,
+# a recovery or "is now up", Linux booted the processor and nobody shut it
+# down, so an offline or crashed state now is a failed boot or recovery,
+# never an inapplicable target. A processor whose last event is a shutdown,
+# or that this log never shows powered up (no auto-boot, attached or
+# firmware-managed), is not counted. Prints the scan
+# parameters, each collected line with the rule that counted it or treated it
+# as benign, and the summary. Writes "<name><TAB><state><TAB><deciding line>"
+# per counted processor to <out-file> and sets REMOTEPROC_BOOT_FAILURE_REASON
+# to a one-line reason naming each counted processor, its state and the
+# deciding kernel line, for the caller's FAIL. A processor without any event
+# while the log lost the boot (KERNEL_LOG_SINCE_STATUS not exact) is neither
+# benign nor counted: it is logged as undetermined, named in
+# REMOTEPROC_BOOT_SCAN_NOTE for the caller's SKIP reason and listed, one name
+# per line, in <out-file>.undetermined. Returns 0 when a processor was
+# counted, 1 when none was and 3 for invalid arguments or an unreadable log.
+# shellcheck disable=SC2034 # REMOTEPROC_BOOT_FAILURE_REASON is read by the caller.
+remoteproc_linux_boot_failures() {
+    rlbf_list=$1
+    rlbf_out=$2
+    REMOTEPROC_BOOT_FAILURE_REASON=""
+    REMOTEPROC_BOOT_SCAN_NOTE=""
+    [ -n "$rlbf_out" ] || return 3
+    case "$rlbf_list" in
+        *[!A-Za-z0-9_,-]*) return 3 ;;
+    esac
+    : >"$rlbf_out" || return 3
+    : >"$rlbf_out.undetermined" || return 3
+    rlbf_log="$rlbf_out.kernel.log"
+    kernel_log_since 0 "$rlbf_log" || {
+        log_warn "[REMOTEPROC-BOOT-SCAN] the kernel log is unavailable, boot failures cannot be told apart from stopped processors"
+        return 3
+    }
+    log_info "[REMOTEPROC-BOOT-SCAN] source=dmesg (whole boot, window=$KERNEL_LOG_SINCE_STATUS) lines=$(awk 'END { print NR }' "$rlbf_log") processors=${rlbf_list:-all but modem} rules: counted=the last event of the processor is 'powering up', 'recovering' or 'is now up' while it is not running; benign=the last event is a shutdown ('stopped remote processor' outside a recovery), or no power-up line"
+    rlbf_collected=0
+    rlbf_benign=0
+    rlbf_counted=0
+    rlbf_undetermined=""
+    for rlbf_path in /sys/class/remoteproc/remoteproc*; do
+        [ -d "$rlbf_path" ] || continue
+        rlbf_name=""
+        [ -r "$rlbf_path/name" ] && IFS= read -r rlbf_name <"$rlbf_path/name"
+        [ -n "$rlbf_name" ] || continue
+        remoteproc_name_selected "$rlbf_list" "$rlbf_name" || continue
+        rlbf_state=$(get_remoteproc_state "$rlbf_path")
+        [ "$rlbf_state" = running ] && continue
+        # "<kind><TAB><line>" of the last event; the name is matched as the
+        # last word (or before "is now up"), so that cdsp does not match cdsp1.
+        rlbf_last=$(awk -v name="$rlbf_name" '
+            { sub(/\r$/, "") }
+            $NF == name && /: powering up [^ ]+$/ { kind = "up-request"; last = $0; rec = 0; next }
+            $NF == name && /: recovering [^ ]+$/ { kind = "recovery"; last = $0; rec = 1; next }
+            / remote processor [^ ]+ is now up$/ && $(NF - 3) == name { kind = "up"; last = $0; rec = 0; next }
+            $NF == name && /: stopped remote processor [^ ]+$/ {
+                if (!rec) { kind = "shutdown"; last = $0 }
+                next
+            }
+            END { if (last != "") printf "%s\t%s\n", kind, last }
+        ' "$rlbf_log")
+        rlbf_kind=${rlbf_last%%"$(printf '\t')"*}
+        rlbf_last=${rlbf_last#*"$(printf '\t')"}
+        case "$rlbf_kind" in
+            up-request|recovery|up)
+                rlbf_collected=$((rlbf_collected + 1))
+                rlbf_counted=$((rlbf_counted + 1))
+                printf '%s\t%s\t%s\n' "$rlbf_name" "${rlbf_state:-unreadable}" "$rlbf_last" >>"$rlbf_out"
+                log_info "[REMOTEPROC-BOOT-SCAN] counted processor=$rlbf_name state=${rlbf_state:-unreadable} rule=booted-by-linux-not-shut-down (last event: $rlbf_kind): $rlbf_last"
+                awk -v name="$rlbf_name" '{ sub(/\r$/, "") } index($0, "remoteproc") && (index($0, " in " name ":") || index($0, " in " name " ") || $NF == name)' \
+                    "$rlbf_log" | tail -n 8 >"$rlbf_out.$rlbf_name.log" 2>/dev/null || true
+                log_file_with_label_escaped "REMOTEPROC-BOOT-SCAN $rlbf_name" "$rlbf_out.$rlbf_name.log" 8
+                ;;
+            '')
+                if [ "$KERNEL_LOG_SINCE_STATUS" = exact ]; then
+                    rlbf_benign=$((rlbf_benign + 1))
+                    log_info "[REMOTEPROC-BOOT-SCAN] benign processor=$rlbf_name state=${rlbf_state:-unreadable} rule=never-powered-up-by-linux: no 'powering up $rlbf_name' line in the whole boot log"
+                else
+                    rlbf_undetermined="$rlbf_undetermined,$rlbf_name"
+                    printf '%s\n' "$rlbf_name" >>"$rlbf_out.undetermined"
+                    log_warn "[REMOTEPROC-BOOT-SCAN] undetermined processor=$rlbf_name state=${rlbf_state:-unreadable}: no event line, and the kernel log no longer holds the boot (window=$KERNEL_LOG_SINCE_STATUS)"
+                fi
+                ;;
+            *)
+                rlbf_collected=$((rlbf_collected + 1))
+                rlbf_benign=$((rlbf_benign + 1))
+                log_info "[REMOTEPROC-BOOT-SCAN] benign processor=$rlbf_name state=${rlbf_state:-unreadable} rule=shut-down-after-boot: $rlbf_last"
+                ;;
+        esac
+    done
+    log_info "[REMOTEPROC-BOOT-SCAN] summary collected=$rlbf_collected benign=$rlbf_benign counted=$rlbf_counted undetermined=${rlbf_undetermined#,}"
+    REMOTEPROC_BOOT_SCAN_NOTE=""
+    [ -z "$rlbf_undetermined" ] ||
+        REMOTEPROC_BOOT_SCAN_NOTE="; whether Linux booted ${rlbf_undetermined#,} is undetermined, the kernel log no longer holds the boot"
+    REMOTEPROC_BOOT_FAILURE_REASON=$(awk -F '\t' '
+        { printf "%s%s is %s although Linux booted it in this boot and never shut it down (last kernel line: %s)", sep, $1, $2, $3; sep = "; " }
+    ' "$rlbf_out")
+    [ "$rlbf_counted" -gt 0 ]
+}
+
+# remoteproc_record_boot_failures <processors> <out-file>
+# Record one FAIL (test_result_record) for every processor that
+# remoteproc_linux_boot_failures counts, so that a suite goes on with the
+# processors that run while its verdict keeps each failed boot or recovery.
+# <processors> and <out-file> are those of remoteproc_linux_boot_failures;
+# the counted names are in the first column of <out-file>, for the caller to
+# leave out of its SKIP records. Returns 0 when a FAIL was recorded, else 1.
+remoteproc_record_boot_failures() {
+    remoteproc_linux_boot_failures "$1" "$2" || return 1
+    while IFS="$(printf '\t')" read -r rrbf_name rrbf_state rrbf_line; do
+        test_result_record FAIL "$rrbf_name is $rrbf_state although Linux booted it in this boot and never shut it down (last kernel line: $rrbf_line)"
+    done <"$2"
+    return 0
+}
+
+# remoteproc_listed_in <name> <file>
+# Return 0 when <name> is the first tab-separated field of a line of <file>.
+remoteproc_listed_in() {
+    [ -r "$2" ] || return 1
+    awk -F '\t' -v n="$1" '$1 == n { f = 1 } END { exit !f }' "$2"
+}
+
+# remoteproc_rpmsg_channels <remoteproc-sysfs-path>
+# Print the name of every RPMsg channel device of a remote processor, one per
+# line and sorted, for example "fastrpcglink-apps-dsp" or "IPCRTR". The GLINK
+# and SMD edges of qcom_common.c are registered as children of the remoteproc
+# device, so their channel devices go away when it stops and come back once
+# its firmware opens them again. Prints nothing without a channel. Returns 1
+# when the remoteproc path cannot be resolved.
+remoteproc_rpmsg_channels() {
+    rrc_root=$(readlink -f "$1" 2>/dev/null) || return 1
+    [ -d "$rrc_root" ] || return 1
+    for rrc_dev in /sys/bus/rpmsg/devices/*; do
+        [ -e "$rrc_dev" ] || continue
+        rrc_real=$(readlink -f "$rrc_dev" 2>/dev/null) || continue
+        case "$rrc_real" in
+            "$rrc_root"/*) ;;
+            *) continue ;;
+        esac
+        rrc_name=""
+        [ -r "$rrc_real/name" ] && IFS= read -r rrc_name <"$rrc_real/name"
+        printf '%s\n' "${rrc_name:-${rrc_real##*/}}"
+    done | sort
+}
+
+# remoteproc_wait_rpmsg_channels <remoteproc-sysfs-path> <expected-file> <timeout-seconds> [current-file]
+# Poll every 100 ms until the remote processor has at least the RPMsg
+# channels listed in <expected-file>, as remoteproc_rpmsg_channels printed
+# them, or the timeout passes. Writes the last listing to [current-file]
+# when given. Sets REMOTEPROC_RPMSG_WAIT_END_MS to get_monotonic_ms when they
+# were all present. Returns 0 when present, 1 at the timeout and 3 for
+# invalid arguments.
+# shellcheck disable=SC2034 # The variables set here are read by the caller.
+remoteproc_wait_rpmsg_channels() {
+    rwrc_current=${4:-$2.current}
+    REMOTEPROC_RPMSG_WAIT_END_MS=""
+    case "$3" in
+        ''|*[!0-9]*) return 3 ;;
+    esac
+    [ -r "$2" ] || return 3
+    rwrc_deadline=$(($(get_monotonic_ms) + $3 * 1000))
+    while :; do
+        remoteproc_rpmsg_channels "$1" >"$rwrc_current" 2>/dev/null || : >"$rwrc_current"
+        rwrc_now=$(get_monotonic_ms)
+        # Each expected line, counted with repeats, must be listed again.
+        if awk 'FILENAME == ARGV[1] { want[$0]++; next } { have[$0]++ }
+                END { for (n in want) if (have[n] < want[n]) exit 1 }' "$2" "$rwrc_current"; then
+            REMOTEPROC_RPMSG_WAIT_END_MS=$rwrc_now
+            return 0
+        fi
+        [ "$rwrc_now" -lt "$rwrc_deadline" ] || return 1
+        sleep 0.1 2>/dev/null || sleep 1
+    done
+}
+
+# remoteproc_state_write <remoteproc-sysfs-path> <stop|start> <want-state> <timeout-seconds> <evidence-file>
+# Write <stop|start> to the state control of a remote processor and wait
+# until the state reads <want-state>, polling every 50 ms so that the time
+# is measured to that resolution: run_with_bounded_timeout polls once a
+# second. The write is synchronous in the kernel; one still blocked at the
+# timeout leaves its process state in <evidence-file>, replayed in the log
+# with the given step label, and is stopped like a bounded_timeout child.
+# Sets REMOTEPROC_WRITE_MS to the milliseconds from the write until
+# <want-state>. Returns 0 on <want-state>, 1 when the write failed or the
+# state did not follow, 124 at the timeout and 125 when the write could not
+# be stopped or another bounded child is still owned.
+# shellcheck disable=SC2034 # The variables set here are read by the caller.
+remoteproc_state_write() {
+    REMOTEPROC_WRITE_MS=-
+    # shellcheck disable=SC2031 # Only the diagnostic reader subshell clears it.
+    [ -z "${BOUNDED_TIMEOUT_PID:-}" ] || return 125
+    rsw_begin=$(get_monotonic_ms)
+    rsw_deadline=$((rsw_begin + $4 * 1000))
+    # The writer leaves its status in a file: polling it does not read
+    # /proc/<pid>/status, whose read fails once the writer exits.
+    rm -f "$5.rc"
+    (
+        printf '%s\n' "$2" >"$1/state" 2>"$5.write"
+        printf '%s\n' "$?" >"$5.rc"
+    ) &
+    BOUNDED_TIMEOUT_PID=$!
+    while [ ! -s "$5.rc" ]; do
+        if [ "$(get_monotonic_ms)" -ge "$rsw_deadline" ]; then
+            BOUNDED_TIMEOUT_EXPIRED=1
+            log_warn "Writing $2 to $1/state did not return within $4s"
+            bounded_timeout_capture_process_state "$BOUNDED_TIMEOUT_PID" "$5" || true
+            bounded_timeout_log_wait_state "REMOTEPROC-$2" "$5"
+            bounded_timeout_cancel || return 125
+            return 124
+        fi
+        sleep 0.05 2>/dev/null || sleep 1
+    done
+    wait "$BOUNDED_TIMEOUT_PID" 2>/dev/null
+    BOUNDED_TIMEOUT_PID=""
+    rsw_rc=1
+    IFS= read -r rsw_rc <"$5.rc" || rsw_rc=1
+    if [ "$rsw_rc" != 0 ]; then
+        log_warn "Writing $2 to $1/state failed: $(cat "$5.write" 2>/dev/null)"
+        return 1
+    fi
+    while :; do
+        rsw_now=$(get_monotonic_ms)
+        if [ "$(get_remoteproc_state "$1")" = "$3" ]; then
+            REMOTEPROC_WRITE_MS=$((rsw_now - rsw_begin))
+            return 0
+        fi
+        if [ "$rsw_now" -ge "$rsw_deadline" ]; then
+            log_warn "$1 is $(get_remoteproc_state "$1") instead of $3 after writing $2, another user may hold it"
+            remoteproc_log_state_writers
+            return 1
+        fi
+        sleep 0.05 2>/dev/null || sleep 1
+    done
+}
+
+# remoteproc_log_state_writers
+# Print every udev rule line of the image that writes a remoteproc state
+# attribute (ATTR{state}="start"). Such a rule calls rproc_boot() on top of
+# the kernel's own boot, so a later stop only drops the extra reference and
+# the processor keeps running. Diagnostic only; always returns 0.
+remoteproc_log_state_writers() {
+    rlsw_found=0
+    for rlsw_dir in /etc/udev/rules.d /run/udev/rules.d /usr/lib/udev/rules.d /lib/udev/rules.d; do
+        [ -d "$rlsw_dir" ] || continue
+        for rlsw_rule in "$rlsw_dir"/*.rules; do
+            [ -r "$rlsw_rule" ] || continue
+            while IFS= read -r rlsw_line; do
+                [ -n "$rlsw_line" ] || continue
+                log_info "[REMOTEPROC-STATE-WRITER] $rlsw_rule: $rlsw_line"
+                rlsw_found=1
+            done <<EOF_RLSW
+$(grep -n 'remoteproc' "$rlsw_rule" 2>/dev/null | grep 'ATTR{state}="' || true)
+EOF_RLSW
+        done
+    done
+    [ "$rlsw_found" = 1 ] || log_info "[REMOTEPROC-STATE-WRITER] no udev rule writes a remoteproc state attribute"
+    return 0
+}
+
+# remoteproc_restart <remoteproc-sysfs-path> <stop-start|crash> <timeout-seconds> <evidence-dir>
+# Restart a running remote processor and wait until it runs again.
+# stop-start writes stop and then start to the sysfs state control, the
+# graceful shutdown that sysmon acknowledges; each write is bounded by the
+# timeout and a hung write keeps its kernel stack in <evidence-dir>. crash
+# reports a watchdog crash through remoteproc_inject_crash and polls the state
+# every 50 ms until the kernel's automatic recovery left running and returned
+# to it. Sets these get_monotonic_ms based values (milliseconds):
+#   REMOTEPROC_RESTART_BEGIN_MS  when the stop or the crash was requested
+#   REMOTEPROC_RESTART_UP_REQUEST_MS  when the start was requested, the crash
+#                                report time in crash mode
+#   REMOTEPROC_STOP_MS, REMOTEPROC_START_MS  duration of each write until
+#                                offline and running, "-" in crash mode
+#   REMOTEPROC_RESTART_MS        request until running again
+# and REMOTEPROC_RESTART_STEP to the step that failed: stop, start, inject or
+# recover. Returns 0 when running again, 1 when a step failed, 2 when the
+# crash control is unavailable and 3 for invalid arguments.
+# shellcheck disable=SC2034 # The variables set here are read by the caller.
+remoteproc_restart() {
+    rrs_path=$1
+    rrs_mode=$2
+    rrs_timeout=$3
+    rrs_dir=$4
+    REMOTEPROC_STOP_MS=-
+    REMOTEPROC_START_MS=-
+    REMOTEPROC_RESTART_MS=-
+    REMOTEPROC_RESTART_STEP=""
+    case "$rrs_timeout" in
+        ''|*[!0-9]*|0) return 3 ;;
+    esac
+    [ -d "$rrs_dir" ] || return 3
+    # The launch line, printed before the clock starts: the rerunnable writes.
+    case "$rrs_mode" in
+        stop-start)
+            log_info "[REMOTEPROC-RESTART] run: echo stop >$rrs_path/state (until offline, bound ${rrs_timeout}s); echo start >$rrs_path/state (until running, bound ${rrs_timeout}s)"
+            ;;
+        crash)
+            log_info "[REMOTEPROC-RESTART] run: echo 1 >$(remoteproc_debugfs_path "$rrs_path" 2>/dev/null || printf '<debugfs>')/crash (watchdog crash report); poll $rrs_path/state every 50 ms until it leaves and returns to running (bound ${rrs_timeout}s)"
+            ;;
+    esac
+    REMOTEPROC_RESTART_BEGIN_MS=$(get_monotonic_ms)
+    REMOTEPROC_RESTART_UP_REQUEST_MS=$REMOTEPROC_RESTART_BEGIN_MS
+    case "$rrs_mode" in
+        stop-start)
+            if ! remoteproc_state_write "$rrs_path" stop offline "$rrs_timeout" "$rrs_dir/stop-write.state"; then
+                REMOTEPROC_RESTART_STEP=stop
+                return 1
+            fi
+            REMOTEPROC_STOP_MS=$REMOTEPROC_WRITE_MS
+            REMOTEPROC_RESTART_UP_REQUEST_MS=$(get_monotonic_ms)
+            if ! remoteproc_state_write "$rrs_path" start running "$rrs_timeout" "$rrs_dir/start-write.state"; then
+                REMOTEPROC_RESTART_STEP=start
+                return 1
+            fi
+            REMOTEPROC_START_MS=$REMOTEPROC_WRITE_MS
+            rrs_end=$(get_monotonic_ms)
+            ;;
+        crash)
+            remoteproc_inject_crash "$rrs_path" 1
+            rrs_rc=$?
+            if [ "$rrs_rc" -ne 0 ]; then
+                REMOTEPROC_RESTART_STEP=inject
+                [ "$rrs_rc" -eq 2 ] && return 2
+                return 1
+            fi
+            rrs_deadline=$((REMOTEPROC_RESTART_BEGIN_MS + rrs_timeout * 1000))
+            rrs_down=0
+            while :; do
+                rrs_state=$(get_remoteproc_state "$rrs_path")
+                rrs_end=$(get_monotonic_ms)
+                if [ "$rrs_state" != running ]; then
+                    rrs_down=1
+                elif [ "$rrs_down" -eq 1 ]; then
+                    break
+                fi
+                if [ "$rrs_end" -ge "$rrs_deadline" ]; then
+                    REMOTEPROC_RESTART_STEP=recover
+                    return 1
+                fi
+                sleep 0.05 2>/dev/null || sleep 1
+            done
+            ;;
+        *)
+            return 3
+            ;;
+    esac
+    REMOTEPROC_RESTART_MS=$((rrs_end - REMOTEPROC_RESTART_BEGIN_MS))
+    return 0
+}
+
+# remoteproc_q6v5_irq_snapshot <remoteproc-sysfs-path> <output-file>
+# Save the q6v5 interrupt totals of a processor as "<action> <count> [chip]"
+# lines: wdog and fatal over every processor, and ready, handover and stop
+# counted only on the processor's own SMP2P device (remoteproc_smp2p_device),
+# or over every processor when that device cannot be found. An action that no
+# line names is saved as "none". Returns 1 when the file cannot be written.
+remoteproc_q6v5_irq_snapshot() {
+    rqis_smp2p=$(remoteproc_smp2p_device "$1" 2>/dev/null) || rqis_smp2p=""
+    : >"$2" || return 1
+    for rqis_action in wdog fatal ready handover stop; do
+        case "$rqis_action" in
+            wdog|fatal) rqis_chip="" ;;
+            *) rqis_chip=$rqis_smp2p ;;
+        esac
+        rqis_count=$(interrupt_action_total "q6v5 $rqis_action" "$rqis_chip" 2>/dev/null) ||
+            rqis_count=none
+        printf '%s %s %s\n' "$rqis_action" "$rqis_count" "$rqis_chip" >>"$2"
+    done
+}
+
+# remoteproc_q6v5_irq_deltas <before-file>
+# Print "<action>_delta=<n>" for every action of a remoteproc_q6v5_irq_snapshot
+# file that had a count, comparing it with the current /proc/interrupts, on
+# one line. Returns 1 when the file is unreadable.
+remoteproc_q6v5_irq_deltas() {
+    [ -r "$1" ] || return 1
+    rqid_line=""
+    while read -r rqid_action rqid_before rqid_chip; do
+        [ "$rqid_before" != none ] || continue
+        rqid_after=$(interrupt_action_total "q6v5 $rqid_action" "$rqid_chip" 2>/dev/null) ||
+            rqid_after=$rqid_before
+        rqid_line="$rqid_line ${rqid_action}_delta=$((rqid_after - rqid_before))"
+    done <"$1"
+    printf '%s\n' "${rqid_line# }"
+}
+
+# remoteproc_restart_problems <kernel-log> <name> <stop-start|crash> <irq-before-file> [fault-regex]
+# Check the kernel log and the q6v5 interrupts of one remoteproc_restart of
+# processor <name>, and set REMOTEPROC_RESTART_PROBLEMS to the space-separated
+# problems found, empty when there is none:
+#   no-boot-log            no "remote processor <name> is now up"
+#   no-crash-handling-log  crash mode without "handling crash #N in <name>"
+#   sysmon-errors          a qcom_sysmon request or event failed
+#   stop-handshake-errors  a q6v5 driver logged "timed out on wait" (the
+#                          remote never acknowledged the SMP2P stop request
+#                          of qcom_q6v5_request_stop), "port failed halt" or
+#                          "failed to shutdown[ dtb]: <err>"
+#   kernel-fault           a fault block (BUG, WARNING, Oops, lockup, hung
+#                          task, ...) in the restart window. <kernel-log>
+#                          holds only that window, and a restart reaches every
+#                          client driver of the processor (audio, sensors,
+#                          WLAN, charger), so by default every block counts;
+#                          [fault-regex] narrows the attribution
+#   unexpected-wdog-irq, unexpected-fatal-irq  stop-start mode only, as
+#                          neither path makes the firmware raise them
+#   no-ready-irq           the processor's SMP2P ready interrupt did not fire
+# Also sets REMOTEPROC_IRQ_DELTAS (remoteproc_q6v5_irq_deltas) and
+# REMOTEPROC_KERNEL_BOOT_MS, the printk time from "powering up <name>", or
+# from "handling crash #" in crash mode, to "is now up", "-" when either line
+# is missing. Writes the lines that name <name> as a whole word to
+# <kernel-log>.processor, the sysmon error lines to <kernel-log>.sysmon, the
+# stop handshake errors to <kernel-log>.stop and the fault blocks to
+# <kernel-log>.faults, and REMOTEPROC_RESTART_EVIDENCE to the deciding line or
+# value of the first problem ("rule=<problem>: <kernel line>" for the log
+# rules), for the caller's FAIL line. Returns 0 without a problem, else 1.
+# shellcheck disable=SC2034 # The variables set here are read by the caller.
+remoteproc_restart_problems() {
+    rrp_log=$1
+    rrp_name=$2
+    rrp_modules=${5:-.}
+    REMOTEPROC_RESTART_PROBLEMS=""
+    REMOTEPROC_RESTART_EVIDENCE=""
+    REMOTEPROC_KERNEL_BOOT_MS=-
+    REMOTEPROC_IRQ_DELTAS=""
+    # remoteproc_core.c logs these as "<driver> <device>: ... <name>". The
+    # name must be a whole word, so that cdsp does not match cdsp1.
+    awk -v name="$rrp_name" '
+        { sub(/\r$/, ""); for (i = 1; i <= NF; i++) if ($i == name) { print; next } }
+    ' "$rrp_log" >"$rrp_log.processor" 2>/dev/null || : >"$rrp_log.processor"
+    if [ "$3" = crash ]; then
+        rrp_from=$(kernel_log_line_uptime_ms "$rrp_log.processor" "handling crash #") || rrp_from=""
+        grep -q "handling crash #[0-9]* in $rrp_name\$" "$rrp_log.processor" ||
+            REMOTEPROC_RESTART_PROBLEMS="$REMOTEPROC_RESTART_PROBLEMS no-crash-handling-log"
+    else
+        rrp_from=$(kernel_log_line_uptime_ms "$rrp_log.processor" "powering up $rrp_name") || rrp_from=""
+    fi
+    if grep -qF "remote processor $rrp_name is now up" "$rrp_log.processor"; then
+        rrp_up=$(kernel_log_line_uptime_ms "$rrp_log.processor" "remote processor $rrp_name is now up" "${rrp_from:-0}") ||
+            rrp_up=""
+        [ -n "$rrp_from" ] && [ -n "$rrp_up" ] && REMOTEPROC_KERNEL_BOOT_MS=$((rrp_up - rrp_from))
+    else
+        REMOTEPROC_RESTART_PROBLEMS="$REMOTEPROC_RESTART_PROBLEMS no-boot-log"
+    fi
+    grep -E 'failed to send sysmon event|timeout waiting for sysmon ack|unexpected response to sysmon|send sysmon shutdown request failed|timeout waiting for shutdown ack|failed to send shutdown request|timeout waiting for shutdown response|shutdown request rejected|failed to send subsystem event|timeout waiting for subsystem event response|subsystem event rejected|timeout waiting for ssctl service' \
+        "$rrp_log" >"$rrp_log.sysmon" 2>/dev/null &&
+        REMOTEPROC_RESTART_PROBLEMS="$REMOTEPROC_RESTART_PROBLEMS sysmon-errors"
+    # qcom_q6v5_pas.c, _adsp.c, _mss.c, _wcss.c and qcom_wcnss.c log these
+    # when the stop handshake or the TrustZone shutdown failed, and the stop
+    # still completes, so the state alone does not show it.
+    grep -E ': (timed out on wait|port failed halt|failed to shutdown( dtb)?: -?[0-9]+)'"$(printf '\r')"'?$' \
+        "$rrp_log" >"$rrp_log.stop" 2>/dev/null &&
+        REMOTEPROC_RESTART_PROBLEMS="$REMOTEPROC_RESTART_PROBLEMS stop-handshake-errors"
+    kernel_log_filter_faults "$rrp_log" "$rrp_modules" >"$rrp_log.faults" 2>/dev/null || true
+    [ -s "$rrp_log.faults" ] && REMOTEPROC_RESTART_PROBLEMS="$REMOTEPROC_RESTART_PROBLEMS kernel-fault"
+    REMOTEPROC_IRQ_DELTAS=$(remoteproc_q6v5_irq_deltas "$4" 2>/dev/null || true)
+    if [ "$3" != crash ]; then
+        for rrp_action in wdog fatal; do
+            rrp_delta=$(system_resource_field "$REMOTEPROC_IRQ_DELTAS" "${rrp_action}_delta")
+            [ -n "$rrp_delta" ] && [ "$rrp_delta" -ne 0 ] &&
+                REMOTEPROC_RESTART_PROBLEMS="$REMOTEPROC_RESTART_PROBLEMS unexpected-$rrp_action-irq"
+        done
+    fi
+    rrp_delta=$(system_resource_field "$REMOTEPROC_IRQ_DELTAS" ready_delta)
+    [ -n "$rrp_delta" ] && [ "$rrp_delta" -lt 1 ] &&
+        REMOTEPROC_RESTART_PROBLEMS="$REMOTEPROC_RESTART_PROBLEMS no-ready-irq"
+    REMOTEPROC_RESTART_PROBLEMS=${REMOTEPROC_RESTART_PROBLEMS# }
+    # The scan's parameters, each counted line with its rule, and the summary.
+    # No rule drops a line as benign: the window holds only this restart.
+    rrp_lines=$(awk 'END { print NR }' "$rrp_log" 2>/dev/null) || rrp_lines=0
+    rrp_own=$(awk 'END { print NR }' "$rrp_log.processor" 2>/dev/null) || rrp_own=0
+    log_info "[REMOTEPROC-KLOG-SCAN] processor=$rrp_name mode=$3 source=$rrp_log (kernel log of this restart, window=${KERNEL_LOG_SINCE_STATUS:-unknown}) lines=$rrp_lines processor_lines=$rrp_own fault_modules=$rrp_modules rules: sysmon-errors (qcom_sysmon request or event failures), stop-handshake-errors (q6v5 'timed out on wait', 'port failed halt', 'failed to shutdown'), kernel-fault (kernel_log_filter_faults blocks); benign rules: none"
+    : >"$rrp_log.counted" 2>/dev/null || true
+    for rrp_rule in sysmon:sysmon-errors stop:stop-handshake-errors faults:kernel-fault; do
+        [ -s "$rrp_log.${rrp_rule%%:*}" ] || continue
+        awk -v rule="${rrp_rule#*:}" '{ sub(/\r$/, ""); print "rule=" rule ": " $0 }' \
+            "$rrp_log.${rrp_rule%%:*}" >>"$rrp_log.counted" 2>/dev/null || true
+    done
+    rrp_counted=$(awk 'END { print NR }' "$rrp_log.counted" 2>/dev/null) || rrp_counted=0
+    log_file_with_label_escaped "REMOTEPROC-KLOG-SCAN counted" "$rrp_log.counted" 30
+    # The deciding evidence of the first problem, for the caller's FAIL line.
+    for rrp_problem in $REMOTEPROC_RESTART_PROBLEMS; do
+        case "$rrp_problem" in
+            sysmon-errors|stop-handshake-errors|kernel-fault)
+                REMOTEPROC_RESTART_EVIDENCE=$(grep -m 1 "^rule=$rrp_problem: " "$rrp_log.counted" | sed 's/<LAVA_/< LAVA_/g')
+                ;;
+            no-boot-log)
+                REMOTEPROC_RESTART_EVIDENCE="no 'remote processor $rrp_name is now up' line in the $rrp_lines-line restart window"
+                ;;
+            no-crash-handling-log)
+                REMOTEPROC_RESTART_EVIDENCE="no 'handling crash #N in $rrp_name' line in the $rrp_lines-line restart window"
+                ;;
+            unexpected-wdog-irq|unexpected-fatal-irq|no-ready-irq)
+                rrp_action=${rrp_problem#unexpected-}
+                rrp_action=${rrp_action#no-}
+                rrp_action=${rrp_action%-irq}
+                REMOTEPROC_RESTART_EVIDENCE="q6v5 ${rrp_action}_delta=$(system_resource_field "$REMOTEPROC_IRQ_DELTAS" "${rrp_action}_delta")"
+                ;;
+        esac
+        [ -z "$REMOTEPROC_RESTART_EVIDENCE" ] || break
+    done
+    log_info "[REMOTEPROC-KLOG-SCAN] summary processor=$rrp_name collected=$rrp_lines benign=0 counted=$rrp_counted boot_log=$(grep -qF "remote processor $rrp_name is now up" "$rrp_log.processor" && printf yes || printf no) kernel_boot_ms=$REMOTEPROC_KERNEL_BOOT_MS irq={$REMOTEPROC_IRQ_DELTAS} problems=${REMOTEPROC_RESTART_PROBLEMS:-none}"
+    [ -z "$REMOTEPROC_RESTART_PROBLEMS" ]
 }
 
 # Validate remoteproc running state with retries and logging
@@ -24195,4 +24851,127 @@ path_block_device() {
     pbd_sys=$(readlink -f "/sys/dev/block/$pbd_majmin" 2>/dev/null) || return 1
     [ -n "$pbd_sys" ] && [ -e "$pbd_sys" ] || return 1
     printf '%s\n' "${pbd_sys##*/}"
+}
+
+# kernel_log_line_uptime_ms <log-file> <fixed-text> [after-ms]
+# Print the timestamp in milliseconds of the first line of <log-file> that
+# contains <fixed-text> and is stamped at or after [after-ms], read from the
+# "[ seconds.micro]" prefix that printk adds with CONFIG_PRINTK_TIME. The
+# stamp counts from boot like /proc/uptime. Returns 1 when no stamped line
+# matches.
+# shellcheck disable=SC2317
+kernel_log_line_uptime_ms() {
+    [ -r "$1" ] || return 1
+    awk -v want="$2" -v after="${3:-0}" '
+        index($0, want) {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            if (line !~ /^\[[[:space:]]*[0-9]+\.[0-9]+\]/) next
+            sub(/^\[[[:space:]]*/, "", line)
+            sub(/\].*/, "", line)
+            ms = int(line * 1000 + 0.5)
+            if (ms < after + 0) next
+            print ms
+            found = 1
+            exit
+        }
+        END { exit !found }
+    ' "$1"
+}
+
+# system_resource_settled_snapshot <samples> <interval-seconds>
+# Print a system_resource_snapshot line whose counters are the minimum of
+# <samples> snapshots taken <interval-seconds> apart, so that short-lived
+# file handles and tasks, such as the clients reconnecting right after a
+# remote processor restart, do not count, while a leak stays in every
+# snapshot. An unreadable counter prints -1.
+# shellcheck disable=SC2317
+system_resource_settled_snapshot() {
+    srss_n=0
+    srss_all=""
+    while [ "$srss_n" -lt "$1" ]; do
+        [ "$srss_n" -gt 0 ] && sleep "$2"
+        srss_all="$srss_all$(system_resource_snapshot)
+"
+        srss_n=$((srss_n + 1))
+    done
+    printf '%s' "$srss_all" | awk '
+        {
+            for (i = 1; i <= NF; i++) {
+                split($i, kv, "=")
+                if (!(kv[1] in v)) { order[++n] = kv[1]; v[kv[1]] = kv[2] }
+                else if (kv[2] + 0 >= 0 && (v[kv[1]] + 0 < 0 || kv[2] + 0 < v[kv[1]] + 0)) v[kv[1]] = kv[2]
+            }
+        }
+        END {
+            for (i = 1; i <= n; i++) printf "%s%s=%s", (i > 1 ? " " : ""), order[i], v[order[i]]
+            printf "\n"
+        }'
+}
+
+# process_fd_counts <file>
+# Write one "<pid> <comm> <open-fds>" line per process to <file>, to tell
+# which process holds the file handles that system_resource_snapshot counts.
+# Returns 0.
+# shellcheck disable=SC2317
+process_fd_counts() {
+    : >"$1"
+    for pfc_dir in /proc/[0-9]*; do
+        [ -d "$pfc_dir/fd" ] || continue
+        pfc_comm=""
+        [ -r "$pfc_dir/comm" ] && pfc_comm=$(cat "$pfc_dir/comm" 2>/dev/null)
+        pfc_n=0
+        for pfc_fd in "$pfc_dir"/fd/*; do
+            [ -e "$pfc_fd" ] || [ -L "$pfc_fd" ] || continue
+            pfc_n=$((pfc_n + 1))
+        done
+        printf '%s %s %s\n' "${pfc_dir#/proc/}" "${pfc_comm:-?}" "$pfc_n" >>"$1"
+    done
+    return 0
+}
+
+# process_fd_growth <before-file> <after-file> [count]
+# Print the [count] (default 10) processes whose open file descriptors grew
+# most between two process_fd_counts files, as "<comm>[<pid>] <before> ->
+# <after>", new processes counting from 0, and a last line with the summed
+# growth of the processes of <after-file>. Returns 0.
+# shellcheck disable=SC2317
+process_fd_growth() {
+    awk -v max="${3:-10}" '
+        FILENAME == ARGV[1] { before[$1 " " $2] = $3; next }
+        {
+            key = $1 " " $2
+            d = $3 - (key in before ? before[key] : 0)
+            total += d
+            if (d > 0) printf "%d %s[%s] %d -> %d\n", d, $2, $1, (key in before ? before[key] : 0), $3
+        }
+        END { printf "%d total\n", total }
+    ' "$1" "$2" | sort -rn | awk -v max="${3:-10}" '
+        $2 == "total" { total = $1; next }
+        n < max { sub(/^[0-9]+ /, ""); print; n++ }
+        END { printf "total process fd growth: %d\n", total }
+    '
+    return 0
+}
+
+# file_wait_lines_above <file> <count> <timeout-seconds>
+# Wait until <file> has more than <count> lines, as when a background client
+# appends one line per completed request. Prints the last line count seen.
+# Returns 0 when the count grew, 1 at the timeout. Uses the monotonic clock.
+# shellcheck disable=SC2317
+file_wait_lines_above() {
+    fwl_end=$(( $(get_monotonic_seconds) + $3 ))
+    while :; do
+        fwl_n=0
+        [ -r "$1" ] && fwl_n=$(wc -l <"$1" | tr -d ' ')
+        if [ "$fwl_n" -gt "$2" ]; then
+            printf '%s\n' "$fwl_n"
+            return 0
+        fi
+        if [ "$(get_monotonic_seconds)" -ge "$fwl_end" ]; then
+            printf '%s\n' "$fwl_n"
+            return 1
+        fi
+        sleep 0.2 2>/dev/null || sleep 1
+    done
 }
