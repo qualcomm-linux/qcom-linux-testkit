@@ -1,0 +1,29 @@
+metadata:
+  name: SSH_Server_Loopback_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base build. Measures ssh login-plus-command latency (ms) and scp upload/download throughput (decimal MB/s, 10^6 bytes per second, of a SIZE_MB MiB payload) of the device sshd over 127.0.0.1 with an ephemeral key: WARMUP discarded runs, SAMPLES measured runs, every transfer verified by sha256, median/min/max in a table. MAX_LOGIN_MS and MIN_MBPS are optional goals (0 = report only). SKIP when sshd is not installed (REQUIRE_SSHD=true makes that a FAIL)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: kpi
+  area: System
+  requirements:
+    - PR78572
+
+params:
+  REQUIRE_SSHD: "false"  # FAIL instead of SKIP when sshd is not installed
+  SSH_PORT: ""  # sshd TCP port, empty = from sshd -T else 22
+  SSHLB_TIMEOUT: "30"  # bound in seconds of every ssh/scp command
+  SAMPLES: "10"  # measured samples
+  WARMUP: "2"  # discarded warm-up runs
+  SIZE_MB: "8"  # MiB per scp transfer
+  MAX_LOGIN_MS: "0"  # optional goal: median login latency ceiling in ms, 0 disables
+  MIN_MBPS: "0"  # optional goal: median scp MB/s floor, 0 disables
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/SSH_Server_Loopback_KPI
+    - ./run.sh ${REQUIRE_SSHD:+--require-sshd "${REQUIRE_SSHD}"} ${SSH_PORT:+--port "${SSH_PORT}"} ${SSHLB_TIMEOUT:+--timeout "${SSHLB_TIMEOUT}"} ${SAMPLES:+--samples "${SAMPLES}"} ${WARMUP:+--warmup "${WARMUP}"} ${SIZE_MB:+--size-mb "${SIZE_MB}"} ${MAX_LOGIN_MS:+--max-login-ms "${MAX_LOGIN_MS}"} ${MIN_MBPS:+--min-mbps "${MIN_MBPS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh SSH_Server_Loopback_KPI.res || true

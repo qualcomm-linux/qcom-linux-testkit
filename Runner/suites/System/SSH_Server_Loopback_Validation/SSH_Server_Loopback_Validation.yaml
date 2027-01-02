@@ -1,0 +1,25 @@
+metadata:
+  name: SSH_Server_Loopback_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base build. Sanity: log in to the device sshd with an ephemeral ed25519 key over 127.0.0.1 and a global IPv4 address of the device (an interface not on USB preferred); the remote command must echo a unique token and the same uname -r as the local kernel, report the logged-in user and the server address in SSH_CONNECTION, propagate its exit status, and stream 512 KiB of random data back over the channel with size and sha256 checked on the client side. Key and temporary user are removed afterwards. SKIP when sshd is not installed (REQUIRE_SSHD=true makes that a FAIL) or neither root login nor a temporary user is possible."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR78572
+
+params:
+  REQUIRE_SSHD: "false"  # FAIL instead of SKIP when sshd is not installed
+  SSH_PORT: ""  # sshd TCP port, empty = from sshd -T else 22
+  SSHLB_TIMEOUT: "30"  # bound in seconds of every ssh/scp command
+  REQUIRE_GLOBAL_IP: "false"  # FAIL when the device has no global IPv4 address served by sshd
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/SSH_Server_Loopback_Validation
+    - ./run.sh ${REQUIRE_SSHD:+--require-sshd "${REQUIRE_SSHD}"} ${SSH_PORT:+--port "${SSH_PORT}"} ${SSHLB_TIMEOUT:+--timeout "${SSHLB_TIMEOUT}"} ${REQUIRE_GLOBAL_IP:+--require-global-ip "${REQUIRE_GLOBAL_IP}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh SSH_Server_Loopback_Validation.res || true

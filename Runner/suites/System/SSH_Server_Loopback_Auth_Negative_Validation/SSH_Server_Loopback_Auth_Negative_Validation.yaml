@@ -1,0 +1,24 @@
+metadata:
+  name: SSH_Server_Loopback_Auth_Negative_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base build. Negative and boundary paths of the device sshd over loopback: a key that is not authorized, an unknown user and a closed port are rejected with the expected errors, and removing the authorized_keys line revokes a previously working key (restored and working again afterwards). SKIP when sshd is not installed (REQUIRE_SSHD=true makes that a FAIL) or no key login is possible."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR78572
+
+params:
+  REQUIRE_SSHD: "false"  # FAIL instead of SKIP when sshd is not installed
+  SSH_PORT: ""  # sshd TCP port, empty = from sshd -T else 22
+  SSHLB_TIMEOUT: "30"  # bound in seconds of every ssh/scp command
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/SSH_Server_Loopback_Auth_Negative_Validation
+    - ./run.sh ${REQUIRE_SSHD:+--require-sshd "${REQUIRE_SSHD}"} ${SSH_PORT:+--port "${SSH_PORT}"} ${SSHLB_TIMEOUT:+--timeout "${SSHLB_TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh SSH_Server_Loopback_Auth_Negative_Validation.res || true

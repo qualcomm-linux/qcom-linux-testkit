@@ -1,0 +1,27 @@
+metadata:
+  name: SSH_Server_Loopback_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base build. N truly overlapping ssh/scp clients (default auto: the session capacity of the serving sshd minus 2 free slots, at most 32: systemd MaxConnections for a socket with Accept=yes, which runs sshd -i per connection, otherwise the sshd MaxStartups start value; fewer than 2 is a SKIP) hold sessions open together on 127.0.0.1 and the global IPv4 address; each must get its own token back, a distinct remote shell pid and a matching sha256 round trip, and the wall time must prove overlap. Repeated under CPU background load. SKIP when sshd is not installed (REQUIRE_SSHD=true makes that a FAIL)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: concurrency
+  area: System
+  requirements:
+    - PR78572
+
+params:
+  REQUIRE_SSHD: "false"  # FAIL instead of SKIP when sshd is not installed
+  SSH_PORT: ""  # sshd TCP port, empty = from sshd -T else 22
+  SSHLB_TIMEOUT: "30"  # bound in seconds of every ssh/scp command
+  CLIENTS: "auto"  # overlapping clients (>= 2), auto = detected sshd session capacity; a number is capped the same way
+  HOLD_SECONDS: "3"  # seconds every session stays open
+  MIXED_LOAD: "true"  # repeat the run under CPU background load
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/SSH_Server_Loopback_Concurrency
+    - ./run.sh ${REQUIRE_SSHD:+--require-sshd "${REQUIRE_SSHD}"} ${SSH_PORT:+--port "${SSH_PORT}"} ${SSHLB_TIMEOUT:+--timeout "${SSHLB_TIMEOUT}"} ${CLIENTS:+--clients "${CLIENTS}"} ${HOLD_SECONDS:+--hold "${HOLD_SECONDS}"} ${MIXED_LOAD:+--load "${MIXED_LOAD}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh SSH_Server_Loopback_Concurrency.res || true

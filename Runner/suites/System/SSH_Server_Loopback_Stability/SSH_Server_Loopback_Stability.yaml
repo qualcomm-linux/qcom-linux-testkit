@@ -1,0 +1,26 @@
+metadata:
+  name: SSH_Server_Loopback_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base build. Bounded repetition (ITERATIONS, default 20, or DURATION seconds) of a key login plus a 64 KiB scp round trip over loopback; every iteration checks token and sha256, and the run checks that sshd session processes drain to the baseline, the listener stays up, the suite file descriptors do not grow and no kernel fault is attributed to sshd. SKIP when sshd is not installed (REQUIRE_SSHD=true makes that a FAIL)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: stability
+  area: System
+  requirements:
+    - PR78572
+
+params:
+  REQUIRE_SSHD: "false"  # FAIL instead of SKIP when sshd is not installed
+  SSH_PORT: ""  # sshd TCP port, empty = from sshd -T else 22
+  SSHLB_TIMEOUT: "30"  # bound in seconds of every ssh/scp command
+  ITERATIONS: "20"  # login and transfer cycles (ignored when --duration is set)
+  DURATION: "0"  # seconds of sustained operation, 0 uses --iterations
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/SSH_Server_Loopback_Stability
+    - ./run.sh ${REQUIRE_SSHD:+--require-sshd "${REQUIRE_SSHD}"} ${SSH_PORT:+--port "${SSH_PORT}"} ${SSHLB_TIMEOUT:+--timeout "${SSHLB_TIMEOUT}"} ${ITERATIONS:+--iterations "${ITERATIONS}"} ${DURATION:+--duration "${DURATION}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh SSH_Server_Loopback_Stability.res || true
