@@ -21571,6 +21571,42 @@ kernel_log_window_faults() {
     [ -s "$2.faults" ]
 }
 
+# kernel_log_window_scan <label> <window-file> <error-regex> <fault-module-regex>
+# Scan a kernel-log window already saved by kernel_log_since for the lines
+# matching the extended, case-insensitive <error-regex> and the fault blocks
+# kernel_log_filter_faults attributes to <fault-module-regex>. There are no
+# benign rules: every collected line is counted.
+# Console: "[<label>] scan:" with the parameters (window status from
+# KERNEL_LOG_SINCE_STATUS, lines read, patterns), each counted line with the
+# rule it matched (kernel_log_scan_annotate), and "[<label>] summary:" with
+# the collected, benign and counted numbers.
+# Writes <window-file>.errors (error lines, then fault-block lines) and sets
+# KERNEL_LOG_WINDOW_COUNT (counted lines) and KERNEL_LOG_WINDOW_FIRST (the
+# first counted line, "<LAVA_" escaped, at most 300 characters, empty when
+# clean). Returns 0 when lines were counted, 1 for a clean window and 2 when
+# <window-file> cannot be read, so a clean window cannot be claimed.
+kernel_log_window_scan() {
+    KERNEL_LOG_WINDOW_COUNT=0
+    KERNEL_LOG_WINDOW_FIRST=""
+    [ -r "$2" ] || return 2
+    klws_read=$(awk 'END { print NR }' "$2" 2>/dev/null)
+    log_info "[$1] scan: source=$2 window=${KERNEL_LOG_SINCE_STATUS:-unknown} lines_read=${klws_read:-0} error_pattern='$3' fault_modules='$4' benign_rules=none"
+    grep -Ei -- "$3" "$2" >"$2.error-lines" 2>/dev/null || true
+    kernel_log_filter_faults "$2" "$4" >"$2.fault-lines" 2>/dev/null || true
+    klws_errors=$(awk 'END { print NR }' "$2.error-lines" 2>/dev/null)
+    klws_faults=$(awk 'END { print NR }' "$2.fault-lines" 2>/dev/null)
+    kernel_log_scan_annotate "$1" pattern "$2.error-lines" 50 "$3"
+    klws_headers=${KERNEL_FAULT_HEADER_ERE#\(}
+    klws_headers=${klws_headers%\)}
+    kernel_log_scan_annotate "$1" 'header?' "$2.fault-lines" 50 "$klws_headers"
+    cat "$2.error-lines" "$2.fault-lines" >"$2.errors" 2>/dev/null || return 2
+    KERNEL_LOG_WINDOW_COUNT=$(( ${klws_errors:-0} + ${klws_faults:-0} ))
+    KERNEL_LOG_WINDOW_FIRST=$(sed -n '1{s/<LAVA_/< LAVA_/g;p;q;}' "$2.errors" 2>/dev/null | cut -c1-300)
+    export KERNEL_LOG_WINDOW_COUNT KERNEL_LOG_WINDOW_FIRST
+    log_info "[$1] summary: collected=$KERNEL_LOG_WINDOW_COUNT benign=0 counted=$KERNEL_LOG_WINDOW_COUNT error_lines=${klws_errors:-0} fault_lines=${klws_faults:-0} errors=$2.errors"
+    [ "$KERNEL_LOG_WINDOW_COUNT" -gt 0 ]
+}
+
 # kernel_log_unseen_errors <log-file> <error-regex> <baseline-log> <output-file>
 # Write to <output-file> the <log-file> lines matching <error-regex> whose
 # message, without the kernel timestamp, does not appear among the
