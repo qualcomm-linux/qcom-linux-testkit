@@ -11026,12 +11026,15 @@ get_remoteproc_path_by_firmware() {
 }
 
 # Get remoteproc state
+# get_remoteproc_state <remoteproc-sysfs-path|instance>
+# An absolute path is read as given, an instance name below
+# /sys/class/remoteproc.
 get_remoteproc_state() {
     rp="$1"
     [ -z "$rp" ] && { printf '\n'; return 1; }
  
     case "$rp" in
-        /sys/*) rpath="$rp" ;;
+        /*) rpath="$rp" ;;
         *)      rpath="/sys/class/remoteproc/$rp" ;;
     esac
  
@@ -11050,7 +11053,7 @@ wait_remoteproc_state() {
     rp="$1"; want="$2"; to=${3:-10}; poll=${4:-1}
  
     case "$rp" in
-        /sys/*) rpath="$rp" ;;
+        /*) rpath="$rp" ;;
         *)      rpath="/sys/class/remoteproc/$rp" ;;
     esac
  
@@ -11416,9 +11419,14 @@ start_remoteproc() {
 # remoteproc_debugfs_path <remoteproc-sysfs-path>
 # Print <debugfs>/remoteproc/<instance> for a remoteproc when debugfs is
 # mounted and the kernel created that directory. Does not mount debugfs.
-# Returns 0 when found, 1 otherwise.
+# REMOTEPROC_DEBUGFS_ROOT, when set, replaces the mounted debugfs root, for
+# host fixtures. Returns 0 when found, 1 otherwise.
 remoteproc_debugfs_path() {
-    rdp_root=$(socinfra_debugfs_root) || return 1
+    if [ -n "${REMOTEPROC_DEBUGFS_ROOT:-}" ]; then
+        rdp_root=$REMOTEPROC_DEBUGFS_ROOT
+    else
+        rdp_root=$(socinfra_debugfs_root) || return 1
+    fi
     rdp_dir="$rdp_root/remoteproc/${1##*/}"
     [ -d "$rdp_dir" ] || return 1
     printf '%s\n' "$rdp_dir"
@@ -11507,32 +11515,45 @@ remoteproc_name_selected() {
     return 1
 }
 
-# remoteproc_crash_recover <remoteproc-sysfs-path> <timeout-seconds> <kernel-log-file>
-# Report a watchdog crash through remoteproc_inject_crash and wait for the
+# remoteproc_crash_recover <remoteproc-sysfs-path> <timeout-seconds> <kernel-log-file> [crash-type]
+# Report a crash of [crash-type] (default 1, watchdog; see
+# remoteproc_inject_crash) through remoteproc_inject_crash and wait for the
 # kernel's automatic recovery of that instance: after a kernel log mark,
 # "handling crash #N in <name>" followed by "remote processor <name> is now
 # up" on the same remoteproc device, with the sysfs state back to running.
 # The callers check remoteproc_policy first, a disabled recovery policy is
 # never changed. The kernel log from the injection on is saved to
-# <kernel-log-file>. Sets REMOTEPROC_RECOVERY_SECONDS.
+# <kernel-log-file>. Sets REMOTEPROC_RECOVERY_SECONDS (monotonic, 1 s
+# polling), REMOTEPROC_RECOVERY_KERNEL_MS, the milliseconds between the
+# kernel timestamps of the two lines, or "-" when the log has no timestamps,
+# and REMOTEPROC_LOG_MARK, the kernel_log_mark taken before the injection, so
+# a caller can rescan the window after later steps.
 # Returns 0 when recovered, 1 when not recovered within the timeout, 2 when
 # the crash control is unavailable and 3 for invalid input, a failed crash
 # write or an unreadable kernel log, so that recovery cannot be attributed.
-# shellcheck disable=SC2034 # REMOTEPROC_RECOVERY_SECONDS is read by callers.
+# shellcheck disable=SC2034 # REMOTEPROC_RECOVERY_* are read by callers.
 remoteproc_crash_recover() {
     rcr_path=$1
     rcr_timeout=$2
     rcr_log=$3
+    rcr_type=${4:-1}
     REMOTEPROC_RECOVERY_SECONDS=-
+    REMOTEPROC_RECOVERY_KERNEL_MS=-
+    REMOTEPROC_LOG_MARK=""
     case "$rcr_timeout" in
         ''|*[!0-9]*|0*) return 3 ;;
+    esac
+    case "$rcr_type" in
+        0|1|2) ;;
+        *) return 3 ;;
     esac
     rcr_name=""
     [ -r "$rcr_path/name" ] && IFS= read -r rcr_name <"$rcr_path/name"
     [ -n "$rcr_name" ] || return 3
     rcr_mark=$(kernel_log_mark) || return 3
+    REMOTEPROC_LOG_MARK=$rcr_mark
     rcr_begin=$(get_monotonic_seconds)
-    remoteproc_inject_crash "$rcr_path" 1
+    remoteproc_inject_crash "$rcr_path" "$rcr_type"
     rcr_rc=$?
     case "$rcr_rc" in
         0) ;;
@@ -11544,18 +11565,81 @@ remoteproc_crash_recover() {
         rcr_elapsed=$(($(get_monotonic_seconds) - rcr_begin))
         # remoteproc_core.c logs both lines against the rproc device.
         if [ "$(get_remoteproc_state "$rcr_path")" = running ] &&
-           awk -v inst=" ${rcr_path##*/}: " -v name="$rcr_name" '
+           rcr_ms=$(awk -v inst=" ${rcr_path##*/}: " -v name="$rcr_name" '
+               function stamp(line) {
+                   if (match(line, /^\[ *[0-9]+\.[0-9]+\]/)) {
+                       line = substr(line, RSTART + 1, RLENGTH - 2)
+                       sub(/^ +/, "", line)
+                       return line
+                   }
+                   return ""
+               }
                { sub(/\r$/, "") }
-               index($0, inst "handling crash #") && substr($0, length($0) - length(name) - 3) == " in " name { crashed = 1 }
-               crashed && index($0, inst "remote processor " name " is now up") { up = 1 }
-               END { exit !up }
-           ' "$rcr_log"; then
+               !up && index($0, inst "handling crash #") && substr($0, length($0) - length(name) - 3) == " in " name { crashed = 1; t0 = stamp($0) }
+               crashed && !up && index($0, inst "remote processor " name " is now up") { up = 1; t1 = stamp($0) }
+               END {
+                   if (!up) exit 1
+                   if (t0 != "" && t1 != "") printf "%.0f\n", (t1 - t0) * 1000
+                   else print "-"
+               }
+           ' "$rcr_log"); then
             REMOTEPROC_RECOVERY_SECONDS=$rcr_elapsed
+            REMOTEPROC_RECOVERY_KERNEL_MS=$rcr_ms
             return 0
         fi
         [ "$rcr_elapsed" -lt "$rcr_timeout" ] || return 1
         sleep 1
     done
+}
+
+# remoteproc_crash_candidates [sysfs-root]
+# Print one tab-separated row per remoteproc instance below [sysfs-root]
+# (default REMOTEPROC_SYSFS_ROOT when set, for host fixtures, else
+# /sys/class/remoteproc): sysfs path, instance, name, state,
+# recovery policy, coredump policy and "yes" or "no" for a writable debugfs
+# crash control. Unreadable values print as "unknown". Read-only. Returns 1
+# when no instance exists.
+remoteproc_crash_candidates() {
+    rcc_found=1
+    for rcc_path in "${1:-${REMOTEPROC_SYSFS_ROOT:-/sys/class/remoteproc}}"/remoteproc*; do
+        [ -d "$rcc_path" ] || continue
+        rcc_name=""
+        [ -r "$rcc_path/name" ] && IFS= read -r rcc_name <"$rcc_path/name"
+        rcc_state=$(get_remoteproc_state "$rcc_path")
+        rcc_recovery=$(remoteproc_policy "$rcc_path" recovery 2>/dev/null) || rcc_recovery=unknown
+        rcc_coredump=$(remoteproc_policy "$rcc_path" coredump 2>/dev/null) || rcc_coredump=unknown
+        rcc_crash=no
+        if rcc_dir=$(remoteproc_debugfs_path "$rcc_path") && [ -w "$rcc_dir/crash" ]; then
+            rcc_crash=yes
+        fi
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$rcc_path" "${rcc_path##*/}" \
+            "${rcc_name:-unknown}" "${rcc_state:-unknown}" "$rcc_recovery" "$rcc_coredump" "$rcc_crash"
+        rcc_found=0
+    done
+    return "$rcc_found"
+}
+
+# remoteproc_crash_candidate_rows <candidates-file> [name]
+# Print the remoteproc_crash_candidates rows of <candidates-file> that can be
+# crash-recovered: state running or attached, recovery enabled and a
+# writable debugfs crash control, limited to the processor called [name]
+# when given. Read-only. Returns 1 when no row qualifies.
+remoteproc_crash_candidate_rows() {
+    awk -F '\t' -v want="${2:-}" '
+        ($4 == "running" || $4 == "attached") && $5 == "enabled" && $7 == "yes" &&
+        (want == "" || $3 == want) { print; found = 1 }
+        END { exit !found }' "$1"
+}
+
+# process_resource_sample <pid>
+# Print "<open-fds> <threads> <rss-kb>" of a live process from /proc, with 0
+# for a field that cannot be read. Returns 1 when /proc/<pid> is absent.
+process_resource_sample() {
+    [ -d "/proc/$1" ] || return 1
+    prs_fds=$(find "/proc/$1/fd" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ')
+    prs_status=$(awk '$1 == "Threads:" { t = $2 } $1 == "VmRSS:" { r = $2 } END { printf "%d %d\n", t, r }' \
+        "/proc/$1/status" 2>/dev/null) || prs_status="0 0"
+    printf '%s %s\n' "${prs_fds:-0}" "${prs_status:-0 0}"
 }
 
 # Validate remoteproc running state with retries and logging
@@ -23462,6 +23546,94 @@ block_read_load_verify() {
     done
     [ $((brlv_after - $2)) -ge $((brlv_min * 2048)) ] || return 2
     return 0
+}
+
+# mixed_load_start <seconds> <dir>
+# Start a CPU, memory and storage load that lasts <seconds>, for suites that
+# check a service keeps working under load. With stress-ng installed: one
+# CPU worker per online CPU, two virtual-memory workers of a buffer sized by
+# memory_load_size_mib (at most 256 MiB each) and one iomix worker writing
+# at most 64 MiB below <dir>. Without stress-ng, the shell fallbacks: a busy
+# loop per online CPU (cpu_load_start), two memory bandwidth workers
+# (memory_load_workers_start) and a direct reader of the first readable
+# whole block device that iommu_block_device_candidates lists (one whose
+# controller sits in an IOMMU group), through block_read_load_start.
+# Sets MIXED_LOAD_TOOL (stress-ng or shell), MIXED_LOAD_DESC (what runs) and
+# MIXED_LOAD_STRESS_PID. A storage fallback that finds no readable device
+# leaves the CPU and memory load running and says so in MIXED_LOAD_DESC.
+# Stop it with mixed_load_stop. Returns 0 when the load runs, 1 when the CPU
+# or memory part could not start and 3 for invalid input.
+# shellcheck disable=SC2034 # MIXED_LOAD_* are read by callers.
+mixed_load_start() {
+    MIXED_LOAD_TOOL=""
+    MIXED_LOAD_DESC=""
+    MIXED_LOAD_STRESS_PID=""
+    is_unsigned_number "${1:-}" && [ "$1" -gt 0 ] && [ -d "${2:-}" ] || return 3
+    mls_cpus=$(online_cpu_count)
+    mls_mib=$(memory_load_size_mib 2 256) || mls_mib=64
+    if command -v stress-ng >/dev/null 2>&1; then
+        stress-ng --cpu "$mls_cpus" --vm 2 --vm-bytes "${mls_mib}M" \
+            --iomix 1 --iomix-bytes 64M --temp-path "$2" \
+            --timeout "${1}s" --metrics-brief >"$2/stress-ng.log" 2>&1 &
+        MIXED_LOAD_STRESS_PID=$!
+        sleep 2
+        if kill -0 "$MIXED_LOAD_STRESS_PID" 2>/dev/null; then
+            MIXED_LOAD_TOOL=stress-ng
+            MIXED_LOAD_DESC="stress-ng --cpu $mls_cpus --vm 2 --vm-bytes ${mls_mib}M --iomix 1 --iomix-bytes 64M --timeout ${1}s, output $2/stress-ng.log"
+            return 0
+        fi
+        wait "$MIXED_LOAD_STRESS_PID" 2>/dev/null || true
+        MIXED_LOAD_STRESS_PID=""
+        log_warn "stress-ng exited at start, see $2/stress-ng.log; using the shell load fallbacks"
+    fi
+    MIXED_LOAD_TOOL=shell
+    # Word splitting of the CPU list into arguments is intended.
+    # shellcheck disable=SC2046
+    cpu_load_start $(get_online_cpus) || { mixed_load_stop; return 1; }
+    memory_load_workers_start bandwidth "$1" 2 "$mls_mib" "$2" || { mixed_load_stop; return 1; }
+    mls_io="no readable whole block device, storage not loaded"
+    if iommu_block_device_candidates >"$2/mixed-load-block.txt" 2>/dev/null; then
+        while IFS='|' read -r mls_dev mls_sys _ _ _; do
+            [ -n "$mls_dev" ] || continue
+            if block_read_load_start "$mls_dev" "$mls_sys"; then
+                mls_io="direct reads of $mls_dev ($BLOCK_READ_LOAD_MODE)"
+                break
+            fi
+        done <"$2/mixed-load-block.txt"
+    fi
+    MIXED_LOAD_DESC="busy loop on $mls_cpus CPUs, 2 memory workers of ${mls_mib} MiB ($MEMORY_LOAD_TOOL), $mls_io"
+    return 0
+}
+
+# mixed_load_running
+# Return 0 while the load mixed_load_start started still runs: the
+# stress-ng process, or every CPU busy loop of the shell fallback.
+mixed_load_running() {
+    if [ -n "${MIXED_LOAD_STRESS_PID:-}" ]; then
+        kill -0 "$MIXED_LOAD_STRESS_PID" 2>/dev/null
+        return
+    fi
+    [ -n "${CPU_LOAD_PIDS:-}" ] || return 1
+    for mlr_pid in $CPU_LOAD_PIDS; do
+        kill -0 "$mlr_pid" 2>/dev/null || return 1
+    done
+    return 0
+}
+
+# mixed_load_stop
+# Stop and reap the load mixed_load_start started. Safe to call twice.
+mixed_load_stop() {
+    if [ -n "${MIXED_LOAD_STRESS_PID:-}" ]; then
+        kill -TERM "$MIXED_LOAD_STRESS_PID" 2>/dev/null || true
+        wait_pids_bounded 10 /dev/null "$MIXED_LOAD_STRESS_PID" || true
+        MIXED_LOAD_STRESS_PID=""
+    fi
+    cpu_load_stop
+    if [ -n "${MEMORY_LOAD_PIDS:-}" ]; then
+        memory_load_workers_stop "$MEMORY_LOAD_DIR/memory-load-status.txt" >/dev/null 2>&1 || true
+        MEMORY_LOAD_PIDS=""
+    fi
+    block_read_load_stop
 }
 
 # text_file_diff <old-file> <new-file>

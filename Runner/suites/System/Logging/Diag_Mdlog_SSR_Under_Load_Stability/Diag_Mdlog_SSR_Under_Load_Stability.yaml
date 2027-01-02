@@ -1,0 +1,29 @@
+metadata:
+  name: Diag_Mdlog_SSR_Under_Load_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Stability: diag_mdlog logs test_diag traffic under CPU, memory and storage load while every running remoteproc with recovery enabled (or PROCESSORS) is crash-recovered ITERATIONS times through the remoteproc debugfs crash control; each recovery needs every processor running at the start running again, diag_mdlog and diag-router alive, new output and no kernel fault attributed to remoteproc, glink, smp2p, sysmon, qrtr or DIAG. Destructive: crashes remote processors and the suite sequences each crash and recovery itself; dispatch on lemans-evk (iq-9075) with fresh_boot only. Config 2/overlay image only: libdiag-bin (diag_mdlog, test_diag, diag_klog, diag_dci_sample) and diag-router are installed only by qcom-multimedia-proprietary-image (CORE_IMAGE_BASE_INSTALL), so dispatch with image_type=overlay; the base image SKIPs."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: System/Logging
+  requirements:
+    - PR45507
+
+params:
+  ITERATIONS: "3"
+  PROCESSORS: ""
+  RECOVERY_TIMEOUT: "60"
+  GROWTH_TIMEOUT: "30"
+  CRASH_TYPE: "1"
+  TRAFFIC_ITERATIONS: "4"
+  STOP_TIMEOUT: "10"
+  KEEP_LOGS: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Logging/Diag_Mdlog_SSR_Under_Load_Stability
+    - ./run.sh ${ITERATIONS:+--iterations "${ITERATIONS}"} ${PROCESSORS:+--processors "${PROCESSORS}"} ${RECOVERY_TIMEOUT:+--recovery-timeout "${RECOVERY_TIMEOUT}"} ${GROWTH_TIMEOUT:+--growth-timeout "${GROWTH_TIMEOUT}"} ${CRASH_TYPE:+--crash-type "${CRASH_TYPE}"} ${TRAFFIC_ITERATIONS:+--traffic-iterations "${TRAFFIC_ITERATIONS}"} ${STOP_TIMEOUT:+--stop-timeout "${STOP_TIMEOUT}"} ${KEEP_LOGS:+--keep-logs "${KEEP_LOGS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Diag_Mdlog_SSR_Under_Load_Stability.res
