@@ -54,6 +54,16 @@ if [ -f "$TOOLS/functestlib.sh" ]; then
     . "$TOOLS/functestlib.sh" >/dev/null 2>&1 || true
 fi
 
+# --- Seed the wall clock once per boot (no NTP wait, only /run is written) ---
+# Boards without a usable RTC boot at 1970. Seed before the stdout capture file
+# is named and before any suite step, so file names and console timestamps can
+# be matched with the kernel log. The result line is printed after the capture
+# starts (end of this file).
+__CLOCK_SEED_LOG=""
+if command -v clock_seed_once_per_boot >/dev/null 2>&1; then
+    __CLOCK_SEED_LOG=$(clock_seed_once_per_boot 2>&1) || true
+fi
+
 ###############################################################################
 # Stdout/stderr capture (per-test folder)
 #
@@ -177,3 +187,9 @@ if [ "${RUN_STDOUT_ENABLE:-1}" -eq 1 ] && [ -z "${__RUN_STDOUT_ACTIVE:-}" ]; the
         trap '_runner_stdout_cleanup 129' HUP
     fi
 fi
+
+# Print the clock seed result, now that it reaches the console and the capture.
+if [ -n "${__CLOCK_SEED_LOG:-}" ]; then
+    printf '%s\n' "$__CLOCK_SEED_LOG"
+fi
+unset __CLOCK_SEED_LOG
