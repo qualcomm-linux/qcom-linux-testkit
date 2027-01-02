@@ -1,0 +1,29 @@
+metadata:
+  name: CPUFreq_Governor_Load_Residency_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Check that the dynamic CPUFreq governor (schedutil by default) follows the load from each policy's frequency residency (stats/time_in_state, else sampled scaling_cur_freq): idle and light-load windows (one CPU per policy busy 10-20 ms every 200 ms) must spend less than HIGH_MAX_PCT of the time at or above BAND_PCT of the effective maximum, a window with every CPU busy at least FULL_MIN_PCT, and a performance-governor control window must be seen in the top band or the evidence is blind. Governors are restored. Base build."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/DCVS
+
+params:
+  RESIDENCY_GOVERNOR: "schedutil"  # dynamic governor to judge
+  CPUFREQ_POLICIES: null  # space separated policy names, default every policy
+  RESIDENCY_IDLE_SECONDS: "120"  # idle window
+  RESIDENCY_LIGHT_SECONDS: "120"  # light-load window, 0 skips it
+  RESIDENCY_FULL_SECONDS: "30"  # every-CPU-busy window, 0 skips it
+  RESIDENCY_CONTROL_SECONDS: "10"  # performance-governor control window, 0 skips it
+  RESIDENCY_SETTLE_SECONDS: "10"  # wait after the governor switch and between windows
+  RESIDENCY_BAND_PCT: "90"  # top band, % of the effective maximum
+  RESIDENCY_HIGH_MAX_PCT: "50"  # idle/light fail at this share in the top band
+  RESIDENCY_FULL_MIN_PCT: "50"  # full load fails below this share in the top band
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/CPUFreq_Governor_Load_Residency_Validation
+    - ./run.sh ${RESIDENCY_GOVERNOR:+--governor "${RESIDENCY_GOVERNOR}"} ${CPUFREQ_POLICIES:+--policies "${CPUFREQ_POLICIES}"} ${RESIDENCY_IDLE_SECONDS:+--idle-seconds "${RESIDENCY_IDLE_SECONDS}"} ${RESIDENCY_LIGHT_SECONDS:+--light-seconds "${RESIDENCY_LIGHT_SECONDS}"} ${RESIDENCY_FULL_SECONDS:+--full-seconds "${RESIDENCY_FULL_SECONDS}"} ${RESIDENCY_CONTROL_SECONDS:+--control-seconds "${RESIDENCY_CONTROL_SECONDS}"} ${RESIDENCY_SETTLE_SECONDS:+--settle-seconds "${RESIDENCY_SETTLE_SECONDS}"} ${RESIDENCY_BAND_PCT:+--band-pct "${RESIDENCY_BAND_PCT}"} ${RESIDENCY_HIGH_MAX_PCT:+--high-max-pct "${RESIDENCY_HIGH_MAX_PCT}"} ${RESIDENCY_FULL_MIN_PCT:+--full-min-pct "${RESIDENCY_FULL_MIN_PCT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CPUFreq_Governor_Load_Residency_Validation.res || true
