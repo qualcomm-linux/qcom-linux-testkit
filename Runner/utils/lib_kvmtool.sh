@@ -32,16 +32,20 @@ kvmtool_min_uint() {
     [ "$1" -ge "$2" ]
 }
 
-# kvmtool_find_bin [explicit]: set KT_BIN to lkvm or kvmtool. Returns 1 when absent.
+# kvmtool_find_bin [explicit]: set KT_BIN to the explicit path, lkvm or kvmtool
+# from PATH, /usr/bin or /usr/local/bin, then the staged payload directory
+# APP_FALLBACK_DIR (lkvm or bin/lkvm). Returns 1 when absent.
 kvmtool_find_bin() {
-    for kt_c in "${1:-}" lkvm kvmtool /usr/bin/lkvm /usr/local/bin/lkvm; do
+    kt_fb="${APP_FALLBACK_DIR:-}"
+    for kt_c in "${1:-}" lkvm kvmtool /usr/bin/lkvm /usr/local/bin/lkvm \
+                ${kt_fb:+"$kt_fb/lkvm"} ${kt_fb:+"$kt_fb/bin/lkvm"}; do
         [ -n "$kt_c" ] || continue
         if command -v "$kt_c" >/dev/null 2>&1; then
             KT_BIN=$(command -v "$kt_c")
             return 0
         fi
     done
-    KT_SKIP_REASON="lkvm (kvmtool) is not installed on this image (not in packagegroup-qcom-virtualization), searched PATH for lkvm and kvmtool"
+    KT_SKIP_REASON="lkvm (kvmtool) is not installed on this image (not in packagegroup-qcom-virtualization) and not staged: searched ${1:+$1, }PATH for lkvm and kvmtool, /usr/bin/lkvm, /usr/local/bin/lkvm${kt_fb:+, $kt_fb/lkvm, $kt_fb/bin/lkvm}"
     return 1
 }
 
@@ -50,9 +54,11 @@ kvmtool_find_bin() {
 kvmtool_find_assets() {
     if [ -z "$KT_KERNEL" ]; then
         kt_rel=$(uname -r 2>/dev/null || true)
+        kt_fb="${APP_FALLBACK_DIR:-}"
         for kt_c in /usr/share/qcom-kvm/Image /usr/share/kvm-guest/Image /opt/kvm-guest/Image \
                     /var/lib/libvirt/images/Image /boot/Image "/boot/Image-$kt_rel" \
-                    "/boot/vmlinuz-$kt_rel" /boot/vmlinuz "/lib/modules/$kt_rel/Image"; do
+                    "/boot/vmlinuz-$kt_rel" /boot/vmlinuz "/lib/modules/$kt_rel/Image" \
+                    ${kt_fb:+"$kt_fb/Image"}; do
             if [ -f "$kt_c" ] && [ -s "$kt_c" ]; then
                 KT_KERNEL="$kt_c"
                 break
@@ -60,8 +66,13 @@ kvmtool_find_assets() {
         done
     fi
     if [ -z "$KT_KERNEL" ]; then
-        KT_SKIP_REASON="no guest kernel: pass --kernel or install an Image in /usr/share/qcom-kvm, /boot or /opt/kvm-guest"
+        KT_SKIP_REASON="no guest kernel: pass --kernel (GUEST_KERNEL), install an Image in /usr/share/qcom-kvm, /usr/share/kvm-guest, /opt/kvm-guest, /var/lib/libvirt/images, /boot or /lib/modules/$kt_rel, or stage one as APP_FALLBACK_DIR/Image${APP_FALLBACK_DIR:+ (APP_FALLBACK_DIR=$APP_FALLBACK_DIR)}"
         return 1
+    fi
+    # A staged payload may carry the initramfs next to its Image.
+    if [ -z "$KT_INITRD" ] && [ -n "${APP_FALLBACK_DIR:-}" ] && \
+       [ "$KT_KERNEL" = "$APP_FALLBACK_DIR/Image" ] && [ -s "$APP_FALLBACK_DIR/initramfs.cpio.gz" ]; then
+        KT_INITRD="$APP_FALLBACK_DIR/initramfs.cpio.gz"
     fi
     if [ ! -r "$KT_KERNEL" ] || [ ! -s "$KT_KERNEL" ]; then
         KT_SKIP_REASON="guest kernel $KT_KERNEL is not a readable non-empty file"
@@ -273,19 +284,59 @@ kvmtool_fdcount() {
     printf '%s\n' "$kt_fd"
 }
 
-# kvmtool_kernel_faults <mark> <outdir>: returns 0 when a KVM fault was found.
+# KVM error lines: the kvm_kernel_log_faults rule (lib_kvm.sh), kept here so
+# the scan can print which rule counted each line.
+KT_FAULT_ERE='(^|[^[:alnum:]_])kvm([[:space:]]+\[[0-9]+\])?:.*(error|fail|invalid|unexpected|bug)'
+KT_FAULT_FIRST=""
+
+# kvmtool_kernel_faults <mark> <outdir>: scan the kernel log window since <mark>
+# for KVM faults with the kvm_kernel_log_faults rules: kvm-prefixed error lines
+# and oops/WARN blocks attributed to kvm or vgic. Console: [KVM-FAULT-SCAN]
+# parameters (source, window, lines read, patterns, benign rule), each counted
+# line with the rule it matched ([KVM-FAULT-ERROR], [KVM-FAULT-BLOCK]) and a
+# collected/benign/counted summary. Sets KT_FAULT_FIRST to the first counted
+# line for the FAIL reason. Returns 0 when a KVM fault was found.
 kvmtool_kernel_faults() {
-    kernel_log_since "$1" "$2/kernel-window.log" >/dev/null 2>&1 || {
-        log_warn "kernel log window unavailable, KVM faults not checked"
+    KT_FAULT_FIRST=""
+    kt_win="$2/kernel-window.log"
+    kt_faults="$2/kvm-faults.log"
+    kt_heads="$2/kvm-fault-heads.log"
+    log_info "[KVM-FAULT-SCAN] source=dmesg window='lines after mark ${1:-<none>}' (kernel_log_since) window_log=$kt_win"
+    if ! kernel_log_since "$1" "$kt_win" >/dev/null 2>&1; then
+        log_warn "[KVM-FAULT-SCAN] kernel log window unavailable (status=${KERNEL_LOG_SINCE_STATUS:-unknown}), KVM faults not checked"
         return 1
-    }
-    kvm_kernel_log_faults "$2/kernel-window.log" >"$2/kvm-faults.log" 2>/dev/null || true
-    if [ -s "$2/kvm-faults.log" ]; then
-        log_fail "KVM faults in kernel log during the run:"
-        head -n 30 "$2/kvm-faults.log"
+    fi
+    kt_read=$(awk 'END { print NR }' "$kt_win" 2>/dev/null)
+    log_info "[KVM-FAULT-SCAN] lines_read=${kt_read:-0} error_pattern='$KT_FAULT_ERE' (case-insensitive)"
+    log_info "[KVM-FAULT-SCAN] fault_regex='kvm|vgic' (fault blocks: kernel_log_filter_faults, kvm or vgic in a header or stack symbol) fault_header_regex='$KERNEL_FAULT_HEADER_ERE'"
+    log_info "[KVM-FAULT-SCAN] benign_regex=none (no collected line is dropped as benign)"
+    grep -Ei "$KT_FAULT_ERE" "$kt_win" >"$kt_faults" 2>/dev/null || true
+    kt_counted=$(awk 'END { print NR }' "$kt_faults" 2>/dev/null)
+    : >"$kt_heads"
+    kernel_log_filter_faults "$kt_win" 'kvm|vgic' "" "" "" "$kt_heads" >>"$kt_faults" 2>/dev/null || true
+    kt_total=$(awk 'END { print NR }' "$kt_faults" 2>/dev/null)
+    kt_flines=$(( ${kt_total:-0} - ${kt_counted:-0} ))
+    kt_blocks=0
+    if [ "$kt_flines" -gt 0 ]; then
+        kt_blocks=$(awk 'END { print NR }' "$kt_heads" 2>/dev/null)
+        case "$kt_blocks" in ''|*[!0-9]*|0) kt_blocks=1 ;; esac
+    fi
+    if [ "${kt_counted:-0}" -gt 0 ]; then
+        kernel_log_scan_annotate KVM-FAULT-ERROR pattern "$kt_faults" 50 "$KT_FAULT_ERE" 1 "$kt_counted"
+    fi
+    if [ "$kt_flines" -gt 0 ]; then
+        kt_hdr=${KERNEL_FAULT_HEADER_ERE#\(}
+        kt_hdr=${kt_hdr%\)}
+        kernel_log_scan_annotate KVM-FAULT-BLOCK 'header?' "$kt_faults" 50 "$kt_hdr" "$(( ${kt_counted:-0} + 1 ))"
+    fi
+    kt_verdict=clean
+    [ -s "$kt_faults" ] && kt_verdict=faults
+    log_info "[KVM-FAULT-SCAN] summary: collected=${kt_counted:-0} benign=0 counted=${kt_counted:-0} fault_blocks=$kt_blocks (fault_lines=$kt_flines) faults_log=$kt_faults verdict=$kt_verdict"
+    if [ -s "$kt_faults" ]; then
+        KT_FAULT_FIRST=$(sed -n '1{s/<LAVA_/< LAVA_/g;p;q;}' "$kt_faults" 2>/dev/null | cut -c1-300)
+        log_fail "[KVM-FAULT-SCAN] first counted: $KT_FAULT_FIRST"
         return 0
     fi
-    log_info "no KVM/vGIC fault in the kernel log window ($(wc -l <"$2/kernel-window.log" 2>/dev/null || echo 0) lines scanned)"
     return 1
 }
 

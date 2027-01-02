@@ -238,7 +238,7 @@ end_guest "$g" "$KT_PID" "$glog" || true
 
 if [ -n "$KMARK" ]; then
     if kvmtool_kernel_faults "$KMARK" "$RESULT_DIR"; then
-        note_fail "KVM fault in the kernel log during the run, see $RESULT_DIR/kvm-faults.log"
+        note_fail "KVM fault in the kernel log during the run: ${KT_FAULT_FIRST:-see $RESULT_DIR/kvm-faults.log}"
     fi
 fi
 if [ "$FAILS" -gt 0 ]; then

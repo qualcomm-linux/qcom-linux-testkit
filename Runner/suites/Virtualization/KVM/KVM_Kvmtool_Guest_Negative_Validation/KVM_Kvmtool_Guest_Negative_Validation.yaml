@@ -23,10 +23,11 @@ params:
     BOOT_TIMEOUT: null  # seconds to boot marker, default 120
     STOP_TIMEOUT: null  # seconds for lkvm stop, default 20
     LKVM: null  # lkvm binary, default from PATH
+    APP_FALLBACK_DIR: null  # staged kvmtool payload directory (lkvm or bin/lkvm, Image, optional initramfs.cpio.gz), searched after the image
 
 run:
     steps:
         - REPO_PATH=$PWD
         - cd Runner/suites/Virtualization/KVM/KVM_Kvmtool_Guest_Negative_Validation
-        - ./run.sh ${GUEST_KERNEL:+--kernel "${GUEST_KERNEL}"} ${GUEST_INITRAMFS:+--initrd "${GUEST_INITRAMFS}"} ${GUEST_CMDLINE:+--cmdline "${GUEST_CMDLINE}"} ${GUEST_MEM_MB:+--mem-mb "${GUEST_MEM_MB}"} ${BOOT_TIMEOUT:+--boot-timeout "${BOOT_TIMEOUT}"} ${STOP_TIMEOUT:+--stop-timeout "${STOP_TIMEOUT}"} ${LKVM:+--lkvm "${LKVM}"} || true
+        - APP_FALLBACK_DIR="${APP_FALLBACK_DIR:-}" ./run.sh ${GUEST_KERNEL:+--kernel "${GUEST_KERNEL}"} ${GUEST_INITRAMFS:+--initrd "${GUEST_INITRAMFS}"} ${GUEST_CMDLINE:+--cmdline "${GUEST_CMDLINE}"} ${GUEST_MEM_MB:+--mem-mb "${GUEST_MEM_MB}"} ${BOOT_TIMEOUT:+--boot-timeout "${BOOT_TIMEOUT}"} ${STOP_TIMEOUT:+--stop-timeout "${STOP_TIMEOUT}"} ${LKVM:+--lkvm "${LKVM}"} || true
         - $REPO_PATH/Runner/utils/send-to-lava.sh KVM_Kvmtool_Guest_Negative_Validation.res || true

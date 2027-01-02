@@ -6,7 +6,8 @@ Stability of repeated kvmtool guest boot and lkvm stop cycles: every iteration m
 
 Level: stability. Build requirement: Yocto base image with `lkvm` (kvmtool) and
 `/dev/kvm`. kvmtool is not in `packagegroup-qcom-virtualization` yet, so the
-suite SKIPs on images without it.
+suite SKIPs on images without it unless the job stages `lkvm` and a guest
+`Image` in `APP_FALLBACK_DIR`.
 
 ## Cases
 
@@ -20,7 +21,8 @@ suite SKIPs on images without it.
 
 | Option | Environment / YAML | Default |
 |---|---|---|
-| `--lkvm` | `LKVM` | `lkvm` from PATH |
+| `--lkvm` | `LKVM` | `lkvm` or `kvmtool` from PATH, `/usr/bin/lkvm`, `/usr/local/bin/lkvm`, then the staged payload |
+| - | `APP_FALLBACK_DIR` | unset; a staged kvmtool payload directory: `lkvm` or `bin/lkvm`, `Image` and an optional `initramfs.cpio.gz`, used only after the image |
 | `--kernel` | `GUEST_KERNEL` | `/usr/share/qcom-kvm/Image`, `/boot/Image`, host `/boot/vmlinuz*` |
 | `--initrd` | `GUEST_INITRAMFS` | none |
 | `--cmdline` | `GUEST_CMDLINE` | `console=ttyS0 loglevel=8 panic=0` |
@@ -62,4 +64,9 @@ needs SIGTERM or SIGKILL is a FAIL.
 
 - PASS: every case passed and no KVM fault was logged.
 - FAIL: a case failed, an option is invalid, or `/dev/kvm` exists but is unusable.
-- SKIP: `lkvm`, `/dev/kvm` or a guest kernel is absent.
+- SKIP: `/dev/kvm` is absent, or `lkvm` or a guest kernel is in neither the
+  image nor `APP_FALLBACK_DIR`; the reason lists every path searched.
+
+The KVM fault scan prints its window, lines read, patterns, each counted line
+with the rule it matched (`[KVM-FAULT-ERROR]`, `[KVM-FAULT-BLOCK]`) and a
+collected/benign/counted summary; a FAIL names the first counted line.
