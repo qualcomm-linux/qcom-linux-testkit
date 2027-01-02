@@ -1,0 +1,37 @@
+metadata:
+  name: OpenCV_Module_Accuracy_imgproc
+  format: "Lava-Test Test Definition 1.0"
+  description: "Run the OpenCV imgproc accuracy gtest binary alone (base image with opencv_test_* installed), in its own definition with a 900 s budget: it needs up to 411 s on slow targets. Publishes OpenCV_imgproc; a test that only lacks opencv_extra testdata is not evaluated and is named; the module PASSes on the tests that ran."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia
+  requirements:
+    - PR78020
+
+params:
+  BIN_LIST: "imgproc"
+  BUILD_DIR: "."
+  CWD: "."
+  TESTDATA_PATH: ""
+  DATA_MODULES: ""
+  GTEST_FILTER: "-tracking_GOTURN.GOTURN/*"
+  TIMEOUT_SECS: "900"
+  REPEAT: ""
+  SHUFFLE: "0"
+  SEED: ""
+  MIN_PASS: ""
+  MAX_SECS: "900"
+  EXTRA_ARGS: ""
+  SHARD: ""
+  RES_SUFFIX: "imgproc"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/OpenCV_Module_Accuracy
+    - ./run.sh --bin-list "${BIN_LIST}" --build-dir "${BUILD_DIR}" --cwd "${CWD}" --testdata "${TESTDATA_PATH}" --data-modules "${DATA_MODULES}" --filter "${GTEST_FILTER}" --timeout "${TIMEOUT_SECS}" --repeat "${REPEAT}" --shuffle "${SHUFFLE}" --seed "${SEED}" --min-pass "${MIN_PASS}" --max-secs "${MAX_SECS}" --args "${EXTRA_ARGS}" ${SHARD:+--shard "${SHARD}"} ${RES_SUFFIX:+--res-suffix "${RES_SUFFIX}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh OpenCV_Module_Accuracy${RES_SUFFIX:+_${RES_SUFFIX}}_modules.res || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh OpenCV_Module_Accuracy${RES_SUFFIX:+_${RES_SUFFIX}}.res

@@ -1,0 +1,37 @@
+metadata:
+  name: OpenCV_Module_Accuracy_core_1of3
+  format: "Lava-Test Test Definition 1.0"
+  description: "Run shard 1 of 3 of the OpenCV core accuracy gtest binary (gtest sharding, GTEST_TOTAL_SHARDS=3 GTEST_SHARD_INDEX=0; base image with opencv_test_* installed) with a 900 s budget: the whole binary needs up to 1476 s on slow targets, more than one 20-minute definition. Publishes OpenCV_core_shard1of3. A test that only lacks opencv_extra testdata is not evaluated and is named; the shard PASSes on the tests that ran."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Multimedia
+  requirements:
+    - PR78020
+
+params:
+  BIN_LIST: "core"
+  BUILD_DIR: "."
+  CWD: "."
+  TESTDATA_PATH: ""
+  DATA_MODULES: ""
+  GTEST_FILTER: "-tracking_GOTURN.GOTURN/*"
+  TIMEOUT_SECS: "900"
+  REPEAT: ""
+  SHUFFLE: "0"
+  SEED: ""
+  MIN_PASS: ""
+  MAX_SECS: "900"
+  EXTRA_ARGS: ""
+  SHARD: "1/3"
+  RES_SUFFIX: "core_1of3"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/OpenCV_Module_Accuracy
+    - ./run.sh --bin-list "${BIN_LIST}" --build-dir "${BUILD_DIR}" --cwd "${CWD}" --testdata "${TESTDATA_PATH}" --data-modules "${DATA_MODULES}" --filter "${GTEST_FILTER}" --timeout "${TIMEOUT_SECS}" --repeat "${REPEAT}" --shuffle "${SHUFFLE}" --seed "${SEED}" --min-pass "${MIN_PASS}" --max-secs "${MAX_SECS}" --args "${EXTRA_ARGS}" ${SHARD:+--shard "${SHARD}"} ${RES_SUFFIX:+--res-suffix "${RES_SUFFIX}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh OpenCV_Module_Accuracy${RES_SUFFIX:+_${RES_SUFFIX}}_modules.res || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh OpenCV_Module_Accuracy${RES_SUFFIX:+_${RES_SUFFIX}}.res
