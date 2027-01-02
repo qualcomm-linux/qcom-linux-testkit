@@ -1,0 +1,34 @@
+metadata:
+  format: Lava-Test Test Definition 1.0
+  name: FastRPC_CPZ_Stability
+  description: "Config 2/overlay build required (FastRPC/DSP, image_type overlay only). Repeats migrate_to_cpz for ITERATIONS runs (or DURATION seconds) per domain x PD, checking every run, the kernel log, the remoteproc state, leftover processes and MemAvailable drift. No image ships migrate_to_cpz: CPZ_BIN (pushed to the target) or APP_FALLBACK_DIR (the CI-staged fastrpc-cpz.tar.gz) provides it, otherwise the suite SKIPs naming both; when the FastRPC driver has no CPZ path (no fastrpc symbol naming cpz or migrat in /proc/kallsyms, as on qcom-next), a run in which the DSP or kernel refused the migration (an unsupported reply or 0x80000414, the QuRT CPZ codes 0x80000559/0x80000555, or a refused secure-heap allocation; paths and the tool's own name are ignored) SKIPs quoting the probe and that line, while any other failed run, a loader, argument or FastRPC open error, a hang, a crash or a kernel fault FAILs."
+  maintainer:
+    - smuppand@qualcomm.com
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: Multimedia
+  requirements:
+    - PR54672
+
+params:
+  CPZ_BIN: null   # optional migrate_to_cpz pushed to the target (binary or its directory), used before APP_FALLBACK_DIR
+  APP_FALLBACK_DIR: null   # top directory of the CI-staged fastrpc-cpz.tar.gz
+  SKEL_NAME: null   # DSP skeleton the binary loads, default libmigrate_to_cpz_skel.so
+  ARGS: null   # argument template, @DOMAIN@ and @PD@ are substituted, default "-d @DOMAIN@ -U @PD@"
+  SUCCESS_REGEX: null   # success line, default: success or a [PASS] line
+  DOMAIN_NAME: null   # one domain, default every discovered domain
+  PD_MODE: "both"
+  TIMEOUT: "120"
+  ITERATIONS: "5"
+  DURATION: "0"
+  MAX_MEM_DROP_KB: "0"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_CPZ_Stability
+    - ./run.sh ${CPZ_BIN:+--bin "${CPZ_BIN}"} ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} ${SKEL_NAME:+--skel-name "${SKEL_NAME}"} ${ARGS:+--args "${ARGS}"} ${SUCCESS_REGEX:+--success-regex "${SUCCESS_REGEX}"} ${DOMAIN_NAME:+--domain-name "${DOMAIN_NAME}"} --pd-mode "${PD_MODE}" --timeout "${TIMEOUT}" --iterations "${ITERATIONS}" --duration "${DURATION}" --max-mem-drop-kb "${MAX_MEM_DROP_KB}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_CPZ_Stability.res

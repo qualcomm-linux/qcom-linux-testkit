@@ -181,6 +181,103 @@ test_resolve_executable() {
     return 0
 }
 
+# test_resolve_payload <entry> <explicit-path> <staged-dir> [<image-candidate>...]
+# Locate an externally supplied test payload (a tool or a data tree the image
+# may not ship) without downloading anything, in this order: the path the user
+# pushed to the target (a CLI option and its YAML parameter), then the
+# directory the CI controller staged the hosted payload in (APP_FALLBACK_DIR),
+# then the image.
+# <entry> is the file or directory the payload holds, relative to its top
+# directory (the tool name for a standalone tool). <explicit-path> is either
+# that entry itself under any name or a top directory that holds <entry>.
+# <staged-dir> is a top directory that holds <entry>. An image candidate is an
+# absolute path of the entry or a command name looked up in PATH.
+# Sets TEST_PAYLOAD_PATH (absolute entry path), TEST_PAYLOAD_ROOT (absolute top
+# directory: the given directory, else the directory holding the entry),
+# TEST_PAYLOAD_SOURCE (explicit, staged or image) and TEST_PAYLOAD_REASON (the
+# locations tried, or why the explicit path is unusable).
+# Returns: 0 found, 1 not provided anywhere, 2 explicit path missing or not
+# holding <entry>. Executability is left to the caller (test_resolve_executable).
+# shellcheck disable=SC2034 # TEST_PAYLOAD_* are read by the caller.
+test_resolve_payload() {
+    trp_entry=$1
+    trp_explicit=${2:-}
+    trp_staged=${3:-}
+    if [ "$#" -ge 3 ]; then
+        shift 3
+    else
+        shift "$#"
+    fi
+    TEST_PAYLOAD_PATH=""
+    TEST_PAYLOAD_ROOT=""
+    TEST_PAYLOAD_SOURCE=""
+    TEST_PAYLOAD_REASON=""
+    trp_root=""
+    trp_path=""
+    if [ -n "$trp_explicit" ]; then
+        TEST_PAYLOAD_SOURCE=explicit
+        if [ -d "$trp_explicit" ]; then
+            if [ ! -e "$trp_explicit/$trp_entry" ]; then
+                TEST_PAYLOAD_REASON="$trp_explicit does not hold $trp_entry"
+                return 2
+            fi
+            trp_root=$trp_explicit
+        elif [ -f "$trp_explicit" ]; then
+            trp_path=$trp_explicit
+        else
+            TEST_PAYLOAD_REASON="$trp_explicit does not exist on the target"
+            return 2
+        fi
+    elif [ -n "$trp_staged" ] && [ -e "$trp_staged/$trp_entry" ]; then
+        TEST_PAYLOAD_SOURCE=staged
+        trp_root=$trp_staged
+    else
+        for trp_c in "$@"; do
+            case "$trp_c" in
+                /*)
+                    [ -e "$trp_c" ] && trp_path=$trp_c
+                    ;;
+                *)
+                    trp_path=$(command -v "$trp_c" 2>/dev/null) || trp_path=""
+                    case "$trp_path" in
+                        /*) ;;
+                        *) trp_path="" ;;
+                    esac
+                    ;;
+            esac
+            [ -n "$trp_path" ] && break
+        done
+        if [ -z "$trp_path" ]; then
+            if [ -n "$trp_staged" ]; then
+                TEST_PAYLOAD_REASON="no user path given, $trp_staged holds no $trp_entry"
+            else
+                TEST_PAYLOAD_REASON="no user path given, no staged payload directory"
+            fi
+            if [ "$#" -gt 0 ]; then
+                TEST_PAYLOAD_REASON="$TEST_PAYLOAD_REASON, not in the image ($*)"
+            else
+                TEST_PAYLOAD_REASON="$TEST_PAYLOAD_REASON, not shipped by the image"
+            fi
+            return 1
+        fi
+        TEST_PAYLOAD_SOURCE=image
+    fi
+    if [ -n "$trp_root" ]; then
+        TEST_PAYLOAD_ROOT=$(CDPATH='' cd "$trp_root" 2>/dev/null && pwd -P) || {
+            TEST_PAYLOAD_REASON="cannot enter $trp_root"
+            return 2
+        }
+        TEST_PAYLOAD_PATH=$TEST_PAYLOAD_ROOT/$trp_entry
+    else
+        TEST_PAYLOAD_ROOT=$(CDPATH='' cd "$(dirname "$trp_path")" 2>/dev/null && pwd -P) || {
+            TEST_PAYLOAD_REASON="cannot enter the directory of $trp_path"
+            return 2
+        }
+        TEST_PAYLOAD_PATH=$TEST_PAYLOAD_ROOT/${trp_path##*/}
+    fi
+    return 0
+}
+
 # test_result_init <test-name> <result-file>
 # Initializes shared testcase result state and removes any stale result file.
 test_result_init() {
