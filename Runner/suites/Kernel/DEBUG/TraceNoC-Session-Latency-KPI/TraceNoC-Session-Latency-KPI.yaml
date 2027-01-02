@@ -1,0 +1,27 @@
+metadata:
+  name: TraceNoC-Session-Latency-KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Debug build validation (distro=debug) of TraceNoC trace session latency on one TPDM to TraceNoC route: microseconds the kernel takes for one session start and stop (enable_sink on the sink, enable_source on the TPDM, which builds and enables the path through the TraceNoC, then enable_source=0 and enable_sink=0), timed over BATCH sessions per sample with the clock-read cost removed, WARMUP discarded and SAMPLES measured samples, median/min/max reported, plus an informational per-write breakdown. MAX_CYCLE_US is an optional goal."
+  os:
+    - linux
+  scope:
+    - kpi
+    - coresight
+  level: kpi
+  area: Kernel/DEBUG
+  requirements:
+    - PR78513
+
+params:
+  SAMPLES: "10"
+  WARMUP: "1"
+  BATCH: "10"
+  TPDM: null
+  MAX_CYCLE_US: null
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DEBUG/TraceNoC-Session-Latency-KPI
+    - ./run.sh --samples "${SAMPLES}" --warmup "${WARMUP}" --batch "${BATCH}" ${TPDM:+--tpdm "${TPDM}"} ${MAX_CYCLE_US:+--max-cycle-us "${MAX_CYCLE_US}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh TraceNoC-Session-Latency-KPI.res || true
