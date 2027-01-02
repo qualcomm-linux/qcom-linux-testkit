@@ -1,0 +1,251 @@
+{
+  "ExecutionMode": "Sequential",
+  "TestCases": [
+    {
+      "Name": "Test 1",
+      "TestConfigs": {
+        "VideoDevice": "/dev/video1",
+        "Domain": "Encoder",
+        "InputPath": "/usr/v4l2/input/spincalendar_720p_30000_nv12_ubwc.yuv",
+        "NumFrames": 300,
+        "CodecName": "AVC",
+        "PixelFormat": "QC08C",
+        "Width": 1280,
+        "Height": 720,
+        "Outputpath": "../Video_V4L2_config1/H264_Encoder_QC08C_LTR_1280x720.264",
+        "UseMinBufferCtrl": false,
+        "InputBufferCount": 32,
+        "OutputBufferCount": 32,
+        "OperatingRate": 30,
+        "FrameRate": 30,
+        "StaticControls": [
+          {
+            "Id": "Profile",
+            "Vtype": "String",
+            "Value": "HIGH"
+          },
+          {
+            "Id": "Level",
+            "Vtype": "String",
+            "Value": "5.0"
+          },
+          {
+            "Id": "FrameRC",
+            "Vtype": "Int",
+            "Value": 0
+          },
+          {
+            "Id": "BitRate",
+            "Vtype": "Int",
+            "Value": 2048000
+          },
+          {
+            "Id": "BitRateMode",
+            "Vtype": "String",
+            "Value": "RC_OFF"
+          },
+          {
+            "Id": "PrefixHeaderMode",
+            "Vtype": "String",
+            "Value": "JOINED"
+          },
+          {
+            "Id": "EntropyCoding",
+            "Vtype": "String",
+            "Value": "CABAC"
+          },
+          {
+            "Id": "GOPSize",
+            "Vtype": "Int",
+            "Value": 29999
+          },
+          {
+            "Id": "IQP",
+            "Vtype": "Int",
+            "Value": 30
+          },
+          {
+            "Id": "PQP",
+            "Vtype": "Int",
+            "Value": 30
+          },
+          {
+            "Id": "BQP",
+            "Vtype": "Int",
+            "Value": 0
+          },
+          {
+            "Id": "LTRCount",
+            "Vtype": "Int",
+            "Value": 2
+          }
+        ],
+        "DynamicControls": [
+          {
+            "Id": "LTRIndex",
+            "Vtype": "Int",
+            "Value": 0,
+            "Fnum": 0
+          },
+          {
+            "Id": "LTRIndex",
+            "Vtype": "Int",
+            "Value": 1,
+            "Fnum": 10
+          },
+          {
+            "Id": "UseLTR",
+            "Vtype": "Int",
+            "Value": 2,
+            "Fnum": 15
+          },
+          {
+            "Id": "UseLTR",
+            "Vtype": "Int",
+            "Value": 2,
+            "Fnum": 16
+          },
+          {
+            "Id": "UseLTR",
+            "Vtype": "Int",
+            "Value": 2,
+            "Fnum": 17
+          },
+          {
+            "Id": "LTRIndex",
+            "Vtype": "Int",
+            "Value": 1,
+            "Fnum": 20
+          },
+          {
+            "Id": "LTRIndex",
+            "Vtype": "Int",
+            "Value": 0,
+            "Fnum": 30
+          },
+          {
+            "Id": "UseLTR",
+            "Vtype": "Int",
+            "Value": 2,
+            "Fnum": 30
+          },
+          {
+            "Id": "UseLTR",
+            "Vtype": "Int",
+            "Value": 2,
+            "Fnum": 31
+          },
+          {
+            "Id": "UseLTR",
+            "Vtype": "Int",
+            "Value": 2,
+            "Fnum": 32
+          },
+          {
+            "Id": "LTRIndex",
+            "Vtype": "Int",
+            "Value": 0,
+            "Fnum": 40
+          },
+          {
+            "Id": "UseLTR",
+            "Vtype": "Int",
+            "Value": 1,
+            "Fnum": 45
+          },
+          {
+            "Id": "UseLTR",
+            "Vtype": "Int",
+            "Value": 1,
+            "Fnum": 46
+          },
+          {
+            "Id": "UseLTR",
+            "Vtype": "Int",
+            "Value": 1,
+            "Fnum": 47
+          },
+          {
+            "Id": "LTRIndex",
+            "Vtype": "Int",
+            "Value": 1,
+            "Fnum": 50
+          },
+          {
+            "Id": "LTRIndex",
+            "Vtype": "Int",
+            "Value": 0,
+            "Fnum": 60
+          },
+          {
+            "Id": "UseLTR",
+            "Vtype": "Int",
+            "Value": 2,
+            "Fnum": 61
+          },
+          {
+            "Id": "LTRIndex",
+            "Vtype": "Int",
+            "Value": 0,
+            "Fnum": 70
+          },
+          {
+            "Id": "UseLTR",
+            "Vtype": "Int",
+            "Value": 2,
+            "Fnum": 75
+          },
+          {
+            "Id": "UseLTR",
+            "Vtype": "Int",
+            "Value": 2,
+            "Fnum": 76
+          },
+          {
+            "Id": "UseLTR",
+            "Vtype": "Int",
+            "Value": 2,
+            "Fnum": 77
+          },
+          {
+            "Id": "LTRIndex",
+            "Vtype": "Int",
+            "Value": 0,
+            "Fnum": 80
+          },
+          {
+            "Id": "LTRIndex",
+            "Vtype": "Int",
+            "Value": 1,
+            "Fnum": 90
+          },
+          {
+            "Id": "UseLTR",
+            "Vtype": "Int",
+            "Value": 2,
+            "Fnum": 90
+          },
+          {
+            "Id": "UseLTR",
+            "Vtype": "Int",
+            "Value": 2,
+            "Fnum": 91
+          },
+          {
+            "Id": "UseLTR",
+            "Vtype": "Int",
+            "Value": 2,
+            "Fnum": 92
+          },
+          {
+            "Id": "LTRIndex",
+            "Vtype": "Int",
+            "Value": 1,
+            "Fnum": 100
+          }
+        ],
+        "MemoryType": "MMAP"
+      }
+    }
+  ]
+}

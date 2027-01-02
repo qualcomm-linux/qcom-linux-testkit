@@ -1,0 +1,81 @@
+{
+  "ExecutionMode": "Sequential",
+  "TestCases": [
+    {
+      "Name": "Test 1",
+      "TestConfigs": {
+        "VideoDevice": "/dev/video1",
+        "Domain": "Encoder",
+        "InputPath": "/usr/v4l2/input/1080p24_ParkScene_nv12.yuv",
+        "NumFrames": 240,
+        "CodecName": "HEVC",
+        "PixelFormat": "NV12",
+        "Width": 1920,
+        "Height": 1080,
+        "Outputpath": "../Video_V4L2_config1/MiscDynamicProps_Encoder_NV12_1920x1080.265",
+        "UseMinBufferCtrl": false,
+        "InputBufferCount": 32,
+        "OutputBufferCount": 32,
+        "OperatingRate": 30,
+        "FrameRate": 30,
+        "StaticControls": [
+          {
+            "Id": "Profile",
+            "Vtype": "String",
+            "Value": "MAIN"
+          },
+          {
+            "Id": "Level",
+            "Vtype": "String",
+            "Value": "5.0"
+          },
+          {
+            "Id": "FrameRC",
+            "Vtype": "Int",
+            "Value": 1
+          },
+          {
+            "Id": "BitRate",
+            "Vtype": "Int",
+            "Value": 10000000
+          },
+          {
+            "Id": "BitRateMode",
+            "Vtype": "String",
+            "Value": "VBR"
+          },
+          {
+            "Id": "PrefixHeaderMode",
+            "Vtype": "String",
+            "Value": "JOINED"
+          },
+          {
+            "Id": "Tier",
+            "Vtype": "String",
+            "Value": "HIGH"
+          },
+          {
+            "Id": "GOPSize",
+            "Vtype": "Int",
+            "Value": 29
+          }
+        ],
+        "DynamicControls": [
+          {
+            "Id": "BitRate",
+            "Vtype": "Int",
+            "Value": 10000000,
+            "Fnum": 100
+          },
+          {
+            "Id": "BitRate",
+            "Vtype": "Int",
+            "Value": 20000000,
+            "Fnum": 160
+          }
+        ],
+        "MemoryType": "MMAP"
+      }
+    }
+  ]
+}
