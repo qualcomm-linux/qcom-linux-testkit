@@ -22,7 +22,8 @@ sub-case in its own process (struct layouts from the public `msm_kgsl.h`,
 
 Every sub-case also requires the per-process counters under
 `/sys/class/kgsl/kgsl/proc/<pid>/` and the fd count to return to baseline, and
-a final check scans the kernel log window with `gpu_kernel_log_faults`.
+a final check scans the kernel log window with `gpu_kernel_fault_scan`, which
+prints each counted kernel line with its rule; a FAIL names the first one.
 `page_alloc` is system-wide and is only logged.
 
 ## Standalone usage
@@ -49,6 +50,8 @@ The result is `KGSL_User_Memory_Import_Validation.res`, logs are retained under
   EOPNOTSUPP, `/dev/dma_heap/system` is absent.
 
 A refused illegal import is PASS only with an errno in EINVAL, EFAULT, ENOMEM,
-EBADF, EPERM, EACCES, EOPNOTSUPP or ENOENT, an accepted illegal import FAILs.
+EBADF, EPERM, EACCES, EOPNOTSUPP, ENOENT or the kernel-internal ENOTSUPP (524,
+what KGSL returns for an unsupported memory type); an accepted illegal import
+FAILs.
 The GPU-write-to-readonly-import fault case needs a command submission client
 and is not part of this suite.

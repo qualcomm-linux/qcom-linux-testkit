@@ -17,7 +17,8 @@ cd Runner/suites/Multimedia/Graphics/KGSL_User_Memory_Import_Concurrency
 
 The YAML params `WORKERS` and `TIMEOUT` map to the options. The result is
 `KGSL_User_Memory_Import_Concurrency.res`; logs are under `results/KGSL_User_Memory_Import_Concurrency/run-*`. A final check scans the kernel log
-window with `gpu_kernel_log_faults` and fails on KGSL/GPU fault lines.
+window with `gpu_kernel_fault_scan`, which prints each counted kernel line
+with its rule, and fails on KGSL/GPU fault lines, naming the first one.
 
 SKIP: `/dev/kgsl-3d0` absent (base image, msm DRM owns the GPU), `python3`
 missing, or the import ioctl unsupported (ENOTTY). A present but misbehaving

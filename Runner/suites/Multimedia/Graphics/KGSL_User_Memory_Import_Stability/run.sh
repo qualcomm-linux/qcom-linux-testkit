@@ -98,6 +98,10 @@ fi
 if ! CHECK_DEPS_NO_EXIT=1 check_dependencies grep sed tr awk mkdir mktemp; then
     test_result_finish SKIP "Required shell tools are unavailable"
 fi
+# Seed the clock (the boards boot at 1970 or the build date) before the
+# first step; durations stay on the monotonic helpers.
+ensure_reasonable_clock || log_warn "clock could not be seeded, log timestamps may read 1970 or the build date"
+wait_for_time_sync || log_info "clock not synchronized yet, durations use the monotonic clock"
 OUT_DIR=$(test_create_run_directory "$PWD/results/$TESTNAME") ||
     test_result_finish FAIL "Cannot create retained evidence under CWD=$PWD"
 
@@ -118,6 +122,7 @@ fi
 if ! log_mark=$(kernel_log_mark); then
     test_result_finish SKIP "Fault attribution needs a readable kernel log (dmesg)"
 fi
+log_info "kernel log mark: $log_mark (the GPU fault scan reads the lines after it)"
 tail_pid=""
 trap '[ -z "$tail_pid" ] || kill "$tail_pid" 2>/dev/null; test_result_finish FAIL "KGSL user-memory import validation interrupted"' HUP INT TERM
 
@@ -128,6 +133,7 @@ for c in $CASE; do
     # hard reset of the board still leaves the last iteration in the job log.
     tail -n +1 -f "$OUT_DIR/$c.log" 2>/dev/null &
     tail_pid=$!
+    log_info "run: python3 -u $CLIENT case $c $COUNT (bound ${TIMEOUT}s)"
     run_with_bounded_timeout "$TIMEOUT" python3 -u "$CLIENT" case "$c" "$COUNT" >"$OUT_DIR/$c.log" 2>&1
     rc=$?
     sleep 1
@@ -159,13 +165,12 @@ fi
 if ! kernel_log_since "$log_mark" "$OUT_DIR/kernel-window.log"; then
     test_result_record FAIL "Kernel log became unavailable after the import sub-cases"
 else
-    gpu_kernel_log_faults "$OUT_DIR/kernel-window.log" >"$OUT_DIR/gpu-faults.log"
-    if [ -s "$OUT_DIR/gpu-faults.log" ]; then
-        log_file_with_label GPU-faults "$OUT_DIR/gpu-faults.log"
-        test_result_record FAIL "KGSL/GPU fault lines logged during user-memory import, inspect $OUT_DIR/gpu-faults.log"
-    else
-        test_result_record PASS "No KGSL/GPU fault lines in the kernel log window"
-    fi
+    gpu_kernel_fault_scan "$OUT_DIR/kernel-window.log" "$OUT_DIR/gpu-faults.log"
+    case $? in
+        0) test_result_record FAIL "KGSL/GPU fault during user-memory import, first counted line: $GPU_FAULT_FIRST ($GPU_FAULT_COUNT counted line(s) above)" ;;
+        1) test_result_record PASS "No KGSL/GPU fault lines in the kernel log window" ;;
+        *) test_result_record FAIL "GPU fault scan could not run: $GPU_FAULT_ERROR" ;;
+    esac
 fi
 
 test_result_finish
