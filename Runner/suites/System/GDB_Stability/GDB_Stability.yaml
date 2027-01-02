@@ -1,0 +1,29 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+metadata:
+  name: gdb_stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Repeat gdb attach, pc read and detach against one test-owned sleep ITERATIONS times; target must keep running every cycle and file descriptors must not grow. Base build (packagegroup-qcom-utilities)."
+  maintainer:
+    - "Qualcomm Linux Testkit"
+  level: stability
+  area: System
+  requirements:
+    - PR77283
+
+params:
+  REQUIRE_GDB: "true"
+  GDB_TIMEOUT: "60"
+  ITERATIONS: "10"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/GDB_Stability"
+    - rm -f gdb_stability.res
+    - ./run.sh --require-gdb "${REQUIRE_GDB}" --timeout "${GDB_TIMEOUT}" ${ITERATIONS:+--iterations "${ITERATIONS}"} || true
+    - grep -Eq '^gdb_stability (PASS|FAIL|SKIP)$' gdb_stability.res
+    - cat gdb_stability.res
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" gdb_stability.res --strict --expected-testcase-id gdb_stability'
+    - if grep -Eq '^gdb_stability FAIL$' gdb_stability.res; then lava-test-raise 'gdb_stability failed'; fi
