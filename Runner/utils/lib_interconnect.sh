@@ -548,7 +548,10 @@ bwmon_update_events_phase_text() {
 # 0, and append, for every snapshot, one
 # "<phase> <consumer> <peak-kBps> <ms-since-t0>" line per consumer matching
 # <consumer-ere>, its highest request peak as interconnect_summary_consumer_peaks
-# reports it. With ICC_TRACE_KEEP_RAW=1 the raw snapshots, each after an
+# reports it. With ICC_TRACE_NODE_ERE set, only the requests on nodes whose
+# name fully matches that extended regular expression count, for a consumer
+# with several paths (a CPU votes its DDR and its L3 path). With
+# ICC_TRACE_KEEP_RAW=1 the raw snapshots, each after an
 # "@ <ns>" line, are appended to <out>.raw. Adds the number of snapshots to
 # ICC_TRACE_POLLS (reset it to 0 to count one trace). Call it directly, not in
 # a command substitution. Returns 1 when the clock or the summary is
@@ -571,13 +574,16 @@ interconnect_vote_trace() {
         [ "$5" -gt 0 ] || break
     done
     ICC_TRACE_POLLS=$((ICC_TRACE_POLLS + ivt_n))
-    ICT_WANT="^(${3})\$" awk -v phase="$1" -v t0="$4" '
+    ICT_WANT="^(${3})\$" ICT_NODE="^(${ICC_TRACE_NODE_ERE:-.*})\$" awk -v phase="$1" -v t0="$4" '
         function flush(    i) {
             for (i = 1; i <= n; i++) printf "%s %s %s %.0f\n", phase, order[i], peak[order[i]], ms
             n = 0
             split("", peak)
         }
-        BEGIN { want = ENVIRON["ICT_WANT"] }
+        BEGIN {
+            want = ENVIRON["ICT_WANT"]
+            nwant = ENVIRON["ICT_NODE"]
+        }
         $1 == "@" && NF == 2 {
             if (started) flush()
             started = 1
@@ -586,7 +592,7 @@ interconnect_vote_trace() {
             next
         }
         /^[^[:space:]]/ {
-            node = (NF == 3) ? $1 : ""
+            node = (NF == 3 && $1 ~ nwant) ? $1 : ""
             next
         }
         node != "" && NF == 4 && $1 ~ want && $4 ~ /^[0-9]+$/ {
