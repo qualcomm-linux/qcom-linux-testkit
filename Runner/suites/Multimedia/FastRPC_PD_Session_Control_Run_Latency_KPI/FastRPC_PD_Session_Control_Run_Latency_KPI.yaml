@@ -1,0 +1,36 @@
+metadata:
+  name: FastRPC_PD_Session_Control_Run_Latency_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Config 2/overlay build required. KPI of the wall time of one complete FastRPC session run (open, tests, close) per runnable domain and PD in ms: warm-up, several samples, median, min and max."
+  maintainer:
+    - smuppand@qualcomm.com
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Multimedia
+  requirements:
+    - PR54672
+    - PR54674
+
+params:
+  DOMAIN_NAME: ""  # Optional DSP domain name (adsp, cdsp, cdsp1, gdsp0 or gdsp1); empty = every runnable domain
+  PD_MODE: both  # both, signed-only or unsigned-only
+  TIMEOUT: 120  # Bound of one test-binary run (s)
+  BIN_DIR: /usr/bin  # Directory of the image fastrpc_test
+  FASTRPC_TEST_BIN: ""  # Payload test binary with the PD/session groups
+  FASTRPC_TEST_SKEL_DIR: ""  # DSP test skeletons of the payload
+  FASTRPC_TEST_URL: ""  # Tarball with the payload, used when FASTRPC_TEST_BIN is empty
+  FASTRPC_TEST_GROUP_FLAG: -g  # Payload option that selects a group
+  SAMPLES: 5  # Measured runs per target
+  WARMUP: 1  # Discarded runs per target
+  GROUP: remote_session_control  # Payload group (image fastrpc_test when the payload is absent)
+  MAX_MEDIAN_MS: ""  # Optional goal for the median run time (ms)
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_PD_Session_Control_Run_Latency_KPI
+    # Publish only when this invocation completed and wrote its own result.
+    - if ./run.sh ${DOMAIN_NAME:+--domain-name "${DOMAIN_NAME}"} ${PD_MODE:+--pd-mode "${PD_MODE}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${BIN_DIR:+--bin-dir "${BIN_DIR}"} ${FASTRPC_TEST_BIN:+--payload-bin "${FASTRPC_TEST_BIN}"} ${FASTRPC_TEST_SKEL_DIR:+--payload-skel-dir "${FASTRPC_TEST_SKEL_DIR}"} ${FASTRPC_TEST_URL:+--payload-url "${FASTRPC_TEST_URL}"} ${FASTRPC_TEST_GROUP_FLAG:+--group-flag "${FASTRPC_TEST_GROUP_FLAG}"} ${SAMPLES:+--samples "${SAMPLES}"} ${WARMUP:+--warmup "${WARMUP}"} ${GROUP:+--group "${GROUP}"} ${MAX_MEDIAN_MS:+--max-median-ms "${MAX_MEDIAN_MS}"}; then $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_PD_Session_Control_Run_Latency_KPI.res || true; else echo "[ERROR] FastRPC_PD_Session_Control_Run_Latency_KPI aborted before writing a result, nothing published"; fi
