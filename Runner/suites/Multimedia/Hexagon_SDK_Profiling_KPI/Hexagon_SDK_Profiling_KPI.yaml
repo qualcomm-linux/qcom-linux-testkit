@@ -1,0 +1,31 @@
+metadata:
+  name: Hexagon_SDK_Profiling_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "KPI of the Hexagon SDK profiling example HLOS round-trip time (us): one warm-up and several samples per domain and PD, median/min/max table. Config 2/overlay build required; SDK payload must be present or the suite SKIPs."
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: Multimedia
+  requirements:
+    - PR54670
+    - PR54674
+
+params:
+  SDK_DIR: null   # optional Hexagon SDK example tree pushed to the target (<dir>/<example>/<example>), used before APP_FALLBACK_DIR
+  APP_FALLBACK_DIR: null   # top directory of the CI-staged hexagon-sdk-examples.tar.gz
+  EXAMPLE_NAME: "profiling"
+  SKEL_NAME: "libprofiling_skel.so"
+  DOMAIN_NAME: null   # optional domain name (adsp, cdsp, ...); empty runs every supported domain
+  PD_MODE: "both"
+  TIMEOUT: "120"
+  SAMPLES: "5"
+  GOAL_US: null   # optional median round-trip goal in us; empty records the KPI without a goal
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Hexagon_SDK_Profiling_KPI
+    - ./run.sh ${SDK_DIR:+--sdk-dir "${SDK_DIR}"} ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} --example "${EXAMPLE_NAME}" --skel "${SKEL_NAME}" ${DOMAIN_NAME:+--domain-name "${DOMAIN_NAME}"} --pd-mode "${PD_MODE}" --timeout "${TIMEOUT}" --samples "${SAMPLES}" ${GOAL_US:+--goal-us "${GOAL_US}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Hexagon_SDK_Profiling_KPI.res
