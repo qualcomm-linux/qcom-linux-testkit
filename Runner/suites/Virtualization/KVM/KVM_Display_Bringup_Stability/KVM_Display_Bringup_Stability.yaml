@@ -1,0 +1,35 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: KVM_Display_Bringup_Stability
+    description: >-
+        Base build. Repeats the display-with-KVM-guest check for ITERATIONS rounds and asserts every round passes and process count does not leak; MemAvailable is reported.
+    maintainer:
+        - smuppand@qualcomm.com
+    os:
+        - openembedded
+    scope:
+        - stability
+    level: stability
+    area: Virtualization/KVM
+    requirements:
+        - FR94995
+        - FR94996
+
+params:
+    ITERATIONS: "5"
+    GUEST_SECONDS: "20"
+    STALL_SECONDS: "10"
+    CONNECTOR: ""
+
+run:
+    steps:
+        - REPO_PATH=$(pwd)
+        - cd "$REPO_PATH/Runner/suites/Virtualization/KVM/KVM_Display_Bringup_Stability"
+        - |
+          set --
+          [ -n "${ITERATIONS}" ] && set -- "$@" --iterations "${ITERATIONS}"
+          [ -n "${GUEST_SECONDS}" ] && set -- "$@" --guest-seconds "${GUEST_SECONDS}"
+          [ -n "${STALL_SECONDS}" ] && set -- "$@" --stall-seconds "${STALL_SECONDS}"
+          [ -n "${CONNECTOR}" ] && set -- "$@" --connector "${CONNECTOR}"
+          ./run.sh "$@"
+        - '"$REPO_PATH/Runner/utils/send-to-lava.sh" "KVM_Display_Bringup_Stability.res"'

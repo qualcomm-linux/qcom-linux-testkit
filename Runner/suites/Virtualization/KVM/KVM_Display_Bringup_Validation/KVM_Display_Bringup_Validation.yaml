@@ -1,0 +1,39 @@
+metadata:
+    format: Lava-Test Test Definition 1.0
+    name: KVM_Display_Bringup_Validation
+    description: >-
+        Base build. With a connected HDMI/DP display, checks that the DRM connector is
+        connected, enabled and in a mode, then that it stays up and keeps presenting
+        frames while KVM guest runs execute on the host. SKIP without a connected connector.
+    maintainer:
+        - smuppand@qualcomm.com
+    os:
+        - openembedded
+    scope:
+        - functional
+    level: functional
+    area: Virtualization/KVM
+    requirements:
+        - FR94995
+        - FR94996
+
+params:
+    GUEST_SECONDS: "20"
+    BASE_SECONDS: "4"
+    SAMPLE_SECONDS: "2"
+    STALL_SECONDS: "10"
+    CONNECTOR: ""
+
+run:
+    steps:
+        - REPO_PATH=$(pwd)
+        - cd "$REPO_PATH/Runner/suites/Virtualization/KVM/KVM_Display_Bringup_Validation"
+        - |
+          set --
+          [ -n "${GUEST_SECONDS}" ] && set -- "$@" --guest-seconds "${GUEST_SECONDS}"
+          [ -n "${BASE_SECONDS}" ] && set -- "$@" --base-seconds "${BASE_SECONDS}"
+          [ -n "${SAMPLE_SECONDS}" ] && set -- "$@" --sample-seconds "${SAMPLE_SECONDS}"
+          [ -n "${STALL_SECONDS}" ] && set -- "$@" --stall-seconds "${STALL_SECONDS}"
+          [ -n "${CONNECTOR}" ] && set -- "$@" --connector "${CONNECTOR}"
+          ./run.sh "$@"
+        - '"$REPO_PATH/Runner/utils/send-to-lava.sh" "KVM_Display_Bringup_Validation.res"'
