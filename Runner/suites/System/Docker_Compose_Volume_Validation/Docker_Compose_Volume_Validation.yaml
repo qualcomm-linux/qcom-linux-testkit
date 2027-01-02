@@ -1,0 +1,25 @@
+metadata:
+  name: Docker_Compose_Volume_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base image validation with docker-compose (qcom-multimedia-image, virtualization feature): Docker Compose named-volume persistence: data survives container recreation, stop/start and down without -v, is not overwritten by a changed configuration and is removed only by down -v."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR77291
+
+params:
+  IMAGE: ""  # image whose busybox has wget plus httpd or nc -l; empty builds a local image from the DUT busybox (plus the DUT python3 responder when that busybox has neither)
+  REQUIRE_COMPOSE: "false"  # true turns a missing docker CLI or compose into FAIL
+  PULL_TIMEOUT: "60"
+  UP_TIMEOUT: "120"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Docker_Compose_Volume_Validation
+    - ./run.sh ${IMAGE:+--image "${IMAGE}"} --require-compose "${REQUIRE_COMPOSE}" --pull-timeout "${PULL_TIMEOUT}" --up-timeout "${UP_TIMEOUT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Docker_Compose_Volume_Validation.res || true
