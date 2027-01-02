@@ -1,0 +1,21 @@
+metadata:
+  name: Ptest_Package_Negative_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Image that installs ptest-runner and the package ptest (ptest distro feature plus the ptest-pkgs image feature; no current qcom image does): drive ptest-runner with synthetic passing, failing, hanging and unknown ptests to check the markers, counters, exit status and timeout handling the package suites depend on."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: System
+  requirements:
+    - PR77283
+
+params:
+  FIXTURE_TIMEOUT: "3"  # runner timeout for the hanging fixture
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Ptest_Package_Negative_Validation
+    - ./run.sh ${FIXTURE_TIMEOUT:+--fixture-timeout "${FIXTURE_TIMEOUT}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Ptest_Package_Negative_Validation.res || true

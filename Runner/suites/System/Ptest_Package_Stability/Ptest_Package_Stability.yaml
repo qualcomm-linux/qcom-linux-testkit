@@ -1,0 +1,24 @@
+metadata:
+  name: Ptest_Package_Stability
+  format: "Lava-Test Test Definition 1.0"
+  description: "Image that installs ptest-runner and the package ptest (ptest distro feature plus the ptest-pkgs image feature; no current qcom image does): repeat ptest-runner for PACKAGE, requiring the same test total, no unexpected FAIL and no leftover ptest process on every iteration."
+  os:
+    - linux
+  scope:
+    - stability
+  level: stability
+  area: System
+  requirements:
+    - PR77283
+
+params:
+  PACKAGE: "strace"  # package under test
+  TIMEOUT: "900"  # ptest-runner -t timeout in seconds
+  EXPECTED_FAIL: ""  # comma separated FAIL names accepted as known
+  ITERATIONS: "2"  # repeated runs
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Ptest_Package_Stability
+    - ./run.sh ${PACKAGE:+--package "${PACKAGE}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${EXPECTED_FAIL:+--expected-fail "${EXPECTED_FAIL}"} ${ITERATIONS:+--iterations "${ITERATIONS}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Ptest_Package_Stability.res || true
