@@ -2033,3 +2033,266 @@ coresight_restore_attrs() {
     : >"$1"
     return "$cra_rc"
 }
+
+
+# Qualcomm Trigger Generation Unit (TGU, drivers/hwtracing/qcom/tgu.c).
+# The dataset registers are exposed under step<N>_<kind>/reg<M>, plus
+# step<N>_condition_select/default. Stores only update a shadow table that
+# the driver programs into hardware when enable_tgu is set.
+TGU_DRIVER="qcom-tgu"
+TGU_CONDITION_DECODE_NOT="0x1000000"
+# Evidence directory of the running suite, set by tgu_select_devices; the
+# logged sysfs writes keep their errno file there.
+TGU_OUT_DIR="."
+
+# tgu_dataset_files <tgu-device-dir>
+# Prints the dataset register paths relative to the device, one per line.
+# Returns 1 when the device exposes none.
+tgu_dataset_files() {
+    tdf_found=1
+    for tdf_file in "$1"/step*_*/*; do
+        [ -f "$tdf_file" ] || continue
+        printf '%s\n' "${tdf_file#"$1"/}"
+        tdf_found=0
+    done
+    return "$tdf_found"
+}
+
+# tgu_dataset_layout <tgu-device-dir>
+# Checks the dataset groups against the TGU sysfs ABI: steps numbered from 0,
+# every step with the same groups and register counts, numbered registers
+# contiguous from reg0 and within the hardware limits (8 steps, 18 priority,
+# 4 condition decode, 4 condition select plus default, 2 timer and 2 counter
+# registers), all four priority groups or none, and a condition select
+# default in every step. Prints "steps=N priority=R decode=D select=S
+# timer=T counter=C" followed by one "problem: ..." line per violation.
+# Returns 0 when the layout is valid and 1 otherwise.
+tgu_dataset_layout() {
+    tgu_dataset_files "$1" | awk -F/ '
+        function problem(msg) { print "problem: " msg; bad = 1 }
+        {
+            g = $1; f = $2
+            if (g !~ /^step[0-9]+_/) { problem("unexpected group " g); next }
+            s = substr(g, 5) + 0
+            k = g; sub(/^step[0-9]+_/, "", k)
+            if (!(s in steps)) { steps[s] = 1; nsteps++ }
+            if (s > maxs) maxs = s
+            if (!(k in kinds)) { kinds[k] = 1; kindlist[++nk] = k }
+            seen[s, k] = 1
+            if (f == "default") { def[s, k] = 1; next }
+            if (f !~ /^reg[0-9]+$/) { problem("unexpected attribute " $0); next }
+            r = substr(f, 4) + 0
+            n[s, k]++
+            if (r + 1 > top[s, k]) top[s, k] = r + 1
+        }
+        END {
+            if (!nsteps) { print "steps=0"; print "problem: no dataset groups exposed"; exit 1 }
+            limit["priority0"] = limit["priority1"] = limit["priority2"] = limit["priority3"] = 18
+            limit["condition_decode"] = 4; limit["condition_select"] = 4
+            limit["timer"] = 2; limit["counter"] = 2
+            if (maxs > 7) problem("step" maxs " exceeds the 8 steps the TGU supports")
+            for (s = 0; s <= maxs; s++)
+                if (!(s in steps)) problem("step" s " is missing below step" maxs)
+            npri = 0
+            for (i = 1; i <= nk; i++) {
+                k = kindlist[i]
+                if (!(k in limit)) { problem("unknown group kind " k); continue }
+                if (k ~ /^priority/) npri++
+                for (s = 0; s <= maxs; s++) {
+                    if (!(s in steps)) continue
+                    if (!((s, k) in seen)) { problem("step" s " lacks " k); continue }
+                    if (n[s, k] + 0 != top[s, k] + 0)
+                        problem("step" s "_" k " registers are not contiguous from reg0")
+                    if (top[s, k] > limit[k])
+                        problem("step" s "_" k " has " top[s, k] " registers, at most " limit[k])
+                    if (n[s, k] + 0 != n[0, k] + 0)
+                        problem("step" s "_" k " has " n[s, k] + 0 " registers, step0 has " n[0, k] + 0)
+                    if (k == "condition_select" && !((s, k) in def))
+                        problem("step" s "_condition_select has no default register")
+                }
+            }
+            if (npri && npri != 4) problem(npri " of the 4 priority groups are exposed")
+            if (!("condition_select" in kinds)) problem("no condition_select group is exposed")
+            printf "steps=%d priority=%d decode=%d select=%d timer=%d counter=%d\n", maxs + 1,
+                n[0, "priority0"], n[0, "condition_decode"], n[0, "condition_select"],
+                n[0, "timer"], n[0, "counter"]
+            exit bad
+        }'
+}
+
+# tgu_dataset_save <tgu-device-dir> <output-file>
+# Saves "relative-path value" for every dataset register. Returns 1 when a
+# register cannot be read or the output cannot be written.
+tgu_dataset_save() {
+    tds_dev="$1"
+    : >"$2" || return 1
+    tgu_dataset_files "$tds_dev" >"$2.files" || { rm -f "$2.files"; return 1; }
+    tds_rc=0
+    while IFS= read -r tds_rel; do
+        tds_val=$(cat "$tds_dev/$tds_rel" 2>/dev/null) || { tds_rc=1; continue; }
+        printf '%s %s\n' "$tds_rel" "$tds_val" >>"$2" || tds_rc=1
+    done <"$2.files"
+    rm -f "$2.files"
+    return "$tds_rc"
+}
+
+# tgu_dataset_restore <tgu-device-dir> <saved-file>
+# Writes back every value saved by tgu_dataset_save and verifies the
+# read-back. Each write is logged to stderr with its status and read-back
+# (sysfs_attr_write_logged). Prints each register that could not be restored
+# to stdout. Returns 1 when any register differs afterwards.
+tgu_dataset_restore() {
+    tdr_rc=0
+    while read -r tdr_rel tdr_val; do
+        [ -n "$tdr_rel" ] || continue
+        if ! sysfs_attr_write_logged "$1/$tdr_rel" "$tdr_val" "$TGU_OUT_DIR/tgu-write-error.txt" ||
+           [ "$(cat "$1/$tdr_rel" 2>/dev/null)" != "$tdr_val" ]; then
+            printf '%s\n' "$tdr_rel"
+            tdr_rc=1
+        fi
+    done <"$2"
+    return "$tdr_rc"
+}
+
+# tgu_dataset_check_reset <tgu-device-dir>
+# Verifies that every dataset register holds the value reset_tgu sets: the
+# NOT condition (0x1000000) for condition decode registers and 0x0 for all
+# others. Prints each register that differs. Returns 1 on any difference.
+tgu_dataset_check_reset() {
+    tdc_rc=0
+    for tdc_rel in $(tgu_dataset_files "$1"); do
+        case "$tdc_rel" in
+            *_condition_decode/*) tdc_want="$TGU_CONDITION_DECODE_NOT" ;;
+            *) tdc_want="0x0" ;;
+        esac
+        tdc_got=$(cat "$1/$tdc_rel" 2>/dev/null || printf 'unreadable')
+        if [ "$tdc_got" != "$tdc_want" ]; then
+            printf '%s=%s expected %s\n' "$tdc_rel" "$tdc_got" "$tdc_want"
+            tdc_rc=1
+        fi
+    done
+    return "$tdc_rc"
+}
+
+# tgu_bound_device <dt-node>
+# Prints the device created for a qcom,tgu node. Returns 0 when it is bound
+# to qcom-tgu, 1 when it exists but is unbound or bound elsewhere, and 2 when
+# no device was created for the node.
+tgu_bound_device() {
+    tbd_any=""
+    for tbd_dev in $(find_device_for_dt_node "$1" 2>/dev/null); do
+        [ -n "$tbd_any" ] || tbd_any="$tbd_dev"
+        if [ "$(platform_device_driver_name "$tbd_dev" 2>/dev/null)" = "$TGU_DRIVER" ]; then
+            printf '%s\n' "$tbd_dev"
+            return 0
+        fi
+    done
+    [ -n "$tbd_any" ] || return 2
+    printf '%s\n' "$tbd_any"
+    return 1
+}
+
+# tgu_enable_set <tgu-device-dir> <0|1>
+# Writes enable_tgu, logging the write, its errno and the read-back to stderr
+# (sysfs_attr_write_logged), and checks the read-back. Returns 1 when the
+# write is rejected or enable_tgu reads another value.
+tgu_enable_set() {
+    sysfs_attr_write_logged "$1/enable_tgu" "$2" "$TGU_OUT_DIR/tgu-write-error.txt" || return 1
+    [ "$(cat "$1/enable_tgu" 2>/dev/null)" = "$2" ]
+}
+
+# tgu_select_devices <out-dir>
+# Lists the enabled qcom,tgu devicetree nodes in <out-dir>/tgu-nodes.txt, the
+# devices bound to qcom-tgu in <out-dir>/tgu-devices.txt and, in
+# <out-dir>/tgu-unbound.txt, "unbound <device>" or "nodevice <node>" for each
+# node without a bound device. Logs the evidence: CONFIG_QCOM_TGU, the
+# qcom-tgu driver registration, the devicetree model and the node count.
+# Records <out-dir> in TGU_OUT_DIR for the logged sysfs writes.
+# Returns 0 when at least one node is described, 2 when none is (TGU_REASON
+# holds the SKIP reason) and 1 when the lists cannot be written.
+# shellcheck disable=SC2034 # TGU_REASON and TGU_CONFIG are read by callers.
+tgu_select_devices() {
+    TGU_REASON=""
+    TGU_OUT_DIR="$1"
+    TGU_CONFIG=$(kernel_config_state CONFIG_QCOM_TGU 2>/dev/null || printf 'unknown\n')
+    # qcom-tgu is an AMBA driver (module_amba_driver in drivers/hwtracing/qcom/tgu.c),
+    # so look for its registration on every bus rather than only the platform bus.
+    tsd_drv=absent
+    for tsd_bus_drv in /sys/bus/*/drivers/"$TGU_DRIVER"; do
+        [ -d "$tsd_bus_drv" ] || continue
+        tsd_drv="registered on the $(basename "$(dirname "$(dirname "$tsd_bus_drv")")") bus"
+        break
+    done
+    tsd_model=$(tr -d '\0' 2>/dev/null </proc/device-tree/model || printf 'unknown')
+    # The UEFI applies the SoC *-staging overlays (the only TGU nodes on qcom-next)
+    # only when its VendorDtbOverlays tokens select a -staging FIT configuration.
+    # Read-only evidence; the booted configuration is in the UEFI console.
+    if ! command -v efi_read_text_variable >/dev/null 2>&1 && [ -r "${TOOLS:-}/lib_system.sh" ]; then
+        # shellcheck disable=SC1091
+        . "${TOOLS:-}/lib_system.sh"
+    fi
+    tsd_sel=$(efi_read_text_variable VendorDtbOverlays /sys/firmware/efi/efivars 2>/dev/null) || tsd_sel=""
+    [ -n "$tsd_sel" ] || tsd_sel=unavailable
+    : >"$1/tgu-devices.txt" 2>/dev/null || return 1
+    : >"$1/tgu-unbound.txt" 2>/dev/null || return 1
+    dt_list_compatible_nodes qcom,tgu >"$1/tgu-nodes.txt" 2>/dev/null || true
+    tsd_nodes=$(grep -c . "$1/tgu-nodes.txt" 2>/dev/null) || tsd_nodes=0
+    log_info "TGU evidence: CONFIG_QCOM_TGU=$TGU_CONFIG driver $TGU_DRIVER $tsd_drv, model '$tsd_model', UEFI VendorDtbOverlays '$tsd_sel', $tsd_nodes enabled qcom,tgu devicetree node(s)"
+    if [ "$tsd_nodes" -eq 0 ]; then
+        TGU_REASON="The runtime device tree of '$tsd_model' describes no enabled qcom,tgu Trigger Generation Unit (CONFIG_QCOM_TGU=$TGU_CONFIG, driver $TGU_DRIVER $tsd_drv, UEFI VendorDtbOverlays '$tsd_sel'); on qcom-next the TGU nodes are only in the SoC *-staging.dtso overlays until the upstream TGU device tree patch is merged, so boot a -staging DTB configuration (a VendorDtbOverlays value with the staging token) to run this test"
+        return 2
+    fi
+    while IFS= read -r tsd_node; do
+        log_info "TGU node: $tsd_node"
+        if tsd_dev=$(tgu_bound_device "$tsd_node"); then
+            printf '%s\n' "$tsd_dev" >>"$1/tgu-devices.txt"
+        elif [ -n "$tsd_dev" ]; then
+            printf 'unbound %s\n' "$tsd_dev" >>"$1/tgu-unbound.txt"
+        else
+            printf 'nodevice %s\n' "$tsd_node" >>"$1/tgu-unbound.txt"
+        fi
+    done <"$1/tgu-nodes.txt"
+    return 0
+}
+
+# The kernel-log rules of tgu_kernel_errors.
+TGU_LOG_NAME_RE='(qcom-tgu|[^a-z_]tgu[^a-z_])'
+TGU_LOG_ERROR_RE='fail|error|warn'
+
+# tgu_kernel_errors <kernel-log> <out-dir>
+# Scans <kernel-log> (a kernel_log_since window) for TGU errors and prints
+# the scan on stdout whatever the result: the source, the window status
+# (KERNEL_LOG_SINCE_STATUS), the lines read and both rules, every collected
+# line with the rule that made it benign or counted, and a
+# "collected=N benign=B counted=M" summary.
+#   tgu-error: a line matching TGU_LOG_NAME_RE that also matches
+#              TGU_LOG_ERROR_RE is counted; one without it is benign.
+#   tgu-fault: a fault block kernel_log_filter_faults attributes to tgu is
+#              counted.
+# Saves <out-dir>/tgu-lines.log, tgu-benign.log, tgu-errors.log and
+# kernel-faults.log. TGU_REASON holds the first counted line. Returns 0 when
+# any line is counted and 1 when none is.
+# shellcheck disable=SC2034 # TGU_REASON is read by callers.
+tgu_kernel_errors() {
+    tke_read=$(awk 'END { print NR }' "$1" 2>/dev/null) || tke_read=0
+    log_info "[TGU-SCAN] source=$1 window=${KERNEL_LOG_SINCE_STATUS:-unknown} lines_read=${tke_read:-0}"
+    log_info "[TGU-SCAN] rule tgu-error: a line matching '$TGU_LOG_NAME_RE' is collected; counted when it also matches '$TGU_LOG_ERROR_RE', benign otherwise"
+    log_info "[TGU-SCAN] rule tgu-fault: a kernel fault block attributed to 'tgu' (kernel_log_filter_faults) is counted"
+    grep -iE "$TGU_LOG_NAME_RE" "$1" >"$2/tgu-lines.log" 2>/dev/null || true
+    grep -iE "$TGU_LOG_ERROR_RE" "$2/tgu-lines.log" >"$2/tgu-errors.log" 2>/dev/null || true
+    grep -viE "$TGU_LOG_ERROR_RE" "$2/tgu-lines.log" >"$2/tgu-benign.log" 2>/dev/null || true
+    kernel_log_filter_faults "$1" 'tgu' >"$2/kernel-faults.log" 2>/dev/null || true
+    tke_benign=$(awk 'END { print NR }' "$2/tgu-benign.log" 2>/dev/null) || tke_benign=0
+    tke_errors=$(awk 'END { print NR }' "$2/tgu-errors.log" 2>/dev/null) || tke_errors=0
+    tke_faults=$(awk 'END { print NR }' "$2/kernel-faults.log" 2>/dev/null) || tke_faults=0
+    log_file_with_label "TGU-SCAN benign, rule tgu-error (no '$TGU_LOG_ERROR_RE')" "$2/tgu-benign.log" 40
+    log_file_with_label "TGU-SCAN counted, rule tgu-error" "$2/tgu-errors.log" 40
+    log_file_with_label_escaped "TGU-SCAN counted, rule tgu-fault" "$2/kernel-faults.log" 40
+    tke_counted=$((tke_errors + tke_faults))
+    log_info "[TGU-SCAN] collected=$((tke_benign + tke_counted)) benign=$tke_benign counted=$tke_counted"
+    if [ "$tke_counted" -gt 0 ]; then
+        TGU_REASON=$(cat "$2/tgu-errors.log" "$2/kernel-faults.log" | head -n 1)
+        return 0
+    fi
+    return 1
+}
