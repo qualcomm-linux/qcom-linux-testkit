@@ -1,0 +1,30 @@
+metadata:
+  name: Docker_Compose_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base image validation with docker-compose (qcom-multimedia-image, virtualization feature): Overlapping Docker Compose projects: N projects with the same service names brought up, restarted and removed at the same time from separate processes, per-project token and network isolation, repeat under CPU load."
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: System
+  requirements:
+    - PR77291
+
+params:
+  IMAGE: ""  # image whose busybox has wget plus httpd or nc -l; empty builds a local image from the DUT busybox (plus the DUT python3 responder when that busybox has neither)
+  REQUIRE_COMPOSE: "false"  # true turns a missing docker CLI or compose into FAIL
+  PULL_TIMEOUT: "60"
+  UP_TIMEOUT: "120"
+  # Overlapping compose projects (2..8): a chosen concurrency level, not target-dependent.
+  # Docker Compose has no per-host project limit to detect; each project is two small
+  # busybox containers, and the overlap is proven from the measured start/end times.
+  WORKERS: "3"
+  BG_LOAD: "1"  # CPU busy loops (nproc/2) during the second phase, 0 or 1
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/System/Docker_Compose_Concurrency
+    - ./run.sh ${IMAGE:+--image "${IMAGE}"} --require-compose "${REQUIRE_COMPOSE}" --pull-timeout "${PULL_TIMEOUT}" --up-timeout "${UP_TIMEOUT}" --workers "${WORKERS}" --bg-load "${BG_LOAD}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Docker_Compose_Concurrency.res || true
