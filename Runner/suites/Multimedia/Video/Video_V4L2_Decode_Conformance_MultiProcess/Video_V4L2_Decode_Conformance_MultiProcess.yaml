@@ -1,0 +1,42 @@
+metadata:
+  name: Video_V4L2_Decode_Conformance_MultiProcess
+  format: Lava-Test Test Definition 1.0
+  description: "CONCURRENT separate iris_v4l2_test processes released together by a start gate on one conformance stream, on the iris or venus decoder (image base and overlay), run intervals overlapped and every output bit-exact against the reference."
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: Multimedia/Video
+  requirements:
+    - PR03151
+    - PR03154
+    - PR03182
+    - PR03290
+    - PR29732
+    - PR30018
+    - PR41683
+    - PR50192
+params:
+  # Clip directory (public vectors and md5 files, or a lab clip pack) or a tar archive of it.
+  CLIP_DIR: null
+  # The lab iris clip pack the LAVA controller stages, decoded against the per-frame references of MANIFEST.
+  CLIPS_TAR: "/home/testkit-media/video_clips_iris.tar.gz"
+  # Manifest of the iris pack (references beside it); unset: CLIP_DIR/conformance_manifest.txt, else the public-vector manifest.
+  MANIFEST: "../Video_V4L2_Decode_Conformance/iris_pack_manifest.txt"
+  CODECS: "auto"
+  # Optional iris_v4l2_test path, an installed one is used when unset.
+  APP: null
+  APP_FALLBACK_DIR: "/home/testkit-media/tools/Lava_binaries"
+  TIMEOUT: "60"
+  LAST_RE: null
+  # Optional cap on the number of manifest streams run (a test selection, not a DUT capacity); unset runs every stream.
+  MAX_STREAMS: null
+  CONCURRENT: "4"
+  SIZE: "1920x1080"
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Video_V4L2_Decode_Conformance_MultiProcess
+    - ./run.sh ${CLIP_DIR:+--clip-dir "${CLIP_DIR}"} ${CLIPS_TAR:+--clips-tar "${CLIPS_TAR}"} ${MANIFEST:+--manifest "${MANIFEST}"} ${CODECS:+--codecs "${CODECS}"} ${APP:+--app "${APP}"} ${APP_FALLBACK_DIR:+--app-dir "${APP_FALLBACK_DIR}"} ${TIMEOUT:+--timeout "${TIMEOUT}"} ${LAST_RE:+--last-re "${LAST_RE}"} ${MAX_STREAMS:+--max-streams "${MAX_STREAMS}"} ${CONCURRENT:+--concurrent "${CONCURRENT}"} ${SIZE:+--size "${SIZE}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Video_V4L2_Decode_Conformance_MultiProcess.res

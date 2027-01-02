@@ -1,0 +1,25 @@
+# Default manifest of public conformance vectors, one stream per line:
+#   clip|codec|WxH|frames|md5 file|md5 format
+# '-' for WxH probes the size with ffprobe, '-' for frames takes the count from
+# the reference, '-' for the md5 file uses an FFmpeg software decode as the
+# reference. md5 format i420 (default) or nv12. A stream or md5 file that is not
+# in the clip directory is skipped for that stream only. The lab clip pack
+# (Allegro, Argon, vendor sets) uses the same format in its own
+# conformance_manifest.txt at the root of the clip directory.
+#
+# ITU-T JVT H.264 conformance (AVC), software decode as the reference
+h264/BA1_Sony_D.jsv|AVC|176x144|-|-
+h264/BA_MW_D.264|AVC|176x144|-|-
+h264/CABA1_SVA_B.264|AVC|176x144|-|-
+# JCT-VC HEVC_v1 conformance (8-bit Main), shipped yuv md5
+hevc/AMP_A_Samsung_7.bit|HEVC|-|-|hevc/AMP_A_Samsung_7_yuv.md5|i420
+hevc/PICSIZE_A_Bossen_1.bit|HEVC|-|-|hevc/PICSIZE_A_Bossen_1_yuv.md5|i420
+# libvpx vp90-2-* Profile 0 vectors, per-frame md5 files
+vp9/vp90-2-00-quantizer-00.webm|VP9|352x288|-|vp9/vp90-2-00-quantizer-00.webm.md5|i420
+vp9/vp90-2-02-size-08x08.webm|VP9|8x8|-|vp9/vp90-2-02-size-08x08.webm.md5|i420
+vp9/vp90-2-03-size-66x66.webm|VP9|66x66|-|vp9/vp90-2-03-size-66x66.webm.md5|i420
+# libaom av1-1-b8-* 8-bit Main vectors (sizes, film grain, tiles, intra-only), whole-output md5 files
+av1/av1-1-b8-01-size-16x16.ivf|AV1|16x16|-|av1/av1-1-b8-01-size-16x16.ivf.md5|i420
+av1/av1-1-b8-01-size-66x66.ivf|AV1|66x66|-|av1/av1-1-b8-01-size-66x66.ivf.md5|i420
+av1/av1-1-b8-23-film_grain-50.ivf|AV1|352x288|-|av1/av1-1-b8-23-film_grain-50.ivf.md5|i420
+av1/av1-1-b8-22-svc-L1T2.ivf|AV1|-|-|av1/av1-1-b8-22-svc-L1T2.ivf.md5|i420
