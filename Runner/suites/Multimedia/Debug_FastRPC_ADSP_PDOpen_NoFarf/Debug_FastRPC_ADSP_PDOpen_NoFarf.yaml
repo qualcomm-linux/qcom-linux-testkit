@@ -1,0 +1,23 @@
+metadata:
+  name: Debug_FastRPC_ADSP_PDOpen_NoFarf
+  format: "Lava-Test Test Definition 1.0"
+  description: "Temporary debug experiment, Config 2/overlay image only; PASS means the diagnosis was confirmed, not that the code under test passed. Repeats the image fastrpc_test on the ADSP signed PD without any .farf file (the PD session suites' command), with fastrpc_test.farf 0x1f, on the CDSP signed PD, and right after a burst of concurrent no-file ADSP clients, to test whether the ADSP PD open error 0x80000406 occurs without the runtime FARF path; a failed run prints its host library journal and FastRPC kernel lines."
+  os:
+    - linux
+  scope:
+    - functional
+
+params:
+  ROUNDS: "200"
+  ARMS: "LN LN AN"
+  BURST: "4"
+  BIN_DIR: "/usr/bin"
+  TIMEOUT: "30"
+  SETTLE: "1"
+  DEADLINE: "1500"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Debug_FastRPC_ADSP_PDOpen_NoFarf
+    - if ./run.sh --rounds "${ROUNDS}" --arms "${ARMS}" --burst "${BURST}" --bin-dir "${BIN_DIR}" --timeout "${TIMEOUT}" --settle "${SETTLE}" --deadline "${DEADLINE}"; then $REPO_PATH/Runner/utils/send-to-lava.sh Debug_FastRPC_ADSP_PDOpen_NoFarf.res || true; else echo "[ERROR] Debug_FastRPC_ADSP_PDOpen_NoFarf aborted before writing a result"; fi
