@@ -19246,6 +19246,17 @@ cpu_cluster_key() {
     printf 'unknown\n'
 }
 
+# cpu_hotplug_failure_messages <kernel-log> <output-file>
+# Save to <output-file> the CPU hotplug, PSCI and cpuidle failure messages
+# of arm64 smp.c and psci.c, kernel/cpu.c and cpuidle-psci.c in
+# <kernel-log>: lines the kernel prints for a failed bring-up or teardown,
+# not fault blocks. Returns 0 when one was found, 1 when none was.
+# shellcheck disable=SC2317
+cpu_hotplug_failure_messages() {
+    grep -E 'CPU[0-9]+: failed to (boot|come online)|failed to boot CPU[0-9]+|CPU[0-9]+: failed in unknown state|CPU[0-9]+: died during early boot|may not have shut down cleanly|CPU[0-9]+: is stuck in kernel|CPU[0-9]+: will not boot|CPU[0-9]+ failed to report (dead|alive) state|Failed to offline CPU|CPU [0-9]+ (UP|DOWN) state .* failed|failed to PSCI idle|CPUidle PSCI: .*[Ff]ailed|Error taking CPU[0-9]+ (up|down)' \
+        "$1" >"$2" 2>/dev/null
+}
+
 # cpu_hotplug_scan_kernel_faults <kernel-log> <output-file> [other-faults-file]
 # Save to <output-file> the CPU hotplug, PSCI and cpuidle failure messages of
 # arm64 smp.c and psci.c, kernel/cpu.c and cpuidle-psci.c, lockup, stall and
