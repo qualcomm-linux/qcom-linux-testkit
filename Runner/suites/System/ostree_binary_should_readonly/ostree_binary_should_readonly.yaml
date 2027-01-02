@@ -1,0 +1,23 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+metadata:
+  name: ostree_binary_should_readonly
+  level: functional
+  area: System
+  format: "Lava-Test Test Definition 1.0"
+  description: "Verify the OSTree binary resides on a read-only filesystem"
+  maintainer:
+    - "Qualcomm Linux Testkit"
+
+params: {}
+
+run:
+  steps:
+    - 'REPO_PATH=$PWD'
+    - 'TEST_DIR="$REPO_PATH/Runner/suites/System/ostree_binary_should_readonly"; RESULT_FILE="ostree_binary_should_readonly.res"; cd "$TEST_DIR" || exit 1'
+    - './run.sh || true'
+    - 'grep -Eq ''^ostree_binary_should_readonly (PASS|FAIL|SKIP)([[:space:]]|$)'' "$RESULT_FILE"'
+    - 'cat "$RESULT_FILE"'
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" "$RESULT_FILE" --strict --expected-testcase-id ostree_binary_should_readonly'
+    - 'if grep -Eq ''^ostree_binary_should_readonly FAIL([[:space:]]|$)'' "$RESULT_FILE"; then lava-test-raise ''ostree_binary_should_readonly failed''; fi'
