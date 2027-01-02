@@ -296,6 +296,54 @@ vrf_encode() {
     return 1
 }
 
+# vrf_kernel_faults <mark> <log> <tag>: the codec kernel fault scan of a case.
+# Runs kernel_log_window_faults over the kernel log since kernel_log_mark
+# printed <mark> (saved to <log>) and prints its parameters and result: the
+# source, window status, lines read, the codec attribution filter, that no
+# benign rule applies (every attributed fault block counts), the counted line
+# count and the counted lines. VRF_KFAULT_FIRST is the first counted line.
+# Returns 0 when a fault was counted, 1 for a clean window, 2 when the kernel
+# log could not be read.
+vrf_kernel_faults() {
+    vkf_re='iris|venus|vidc|v4l2|videobuf|vb2'
+    VRF_KFAULT_FIRST=""
+    vkf_rc=0
+    kernel_log_window_faults "$1" "$2" "$vkf_re" || vkf_rc=$?
+    vkf_lines=$(wc -l 2>/dev/null <"$2" | tr -d ' ') || vkf_lines=0
+    vkf_hits=$(grep -c . "$2.faults" 2>/dev/null) || vkf_hits=0
+    case "$vkf_rc" in
+        0) vkf_res=fault ;;
+        1) vkf_res=clean ;;
+        *) vkf_res="unreadable, no clean window claimed" ;;
+    esac
+    log_info "[KSCAN-$3] source=dmesg since the case start window=${KERNEL_LOG_SINCE_STATUS:-unknown} lines_read=${vkf_lines:-0} attribution='$vkf_re' blocks=oops/BUG/WARNING/panic/abort/lockup/RCU stall/hung task/UBSAN/refcount/SMMU fault benign_rules=none counted_lines=$vkf_hits result=$vkf_res"
+    if [ "$vkf_rc" -eq 0 ]; then
+        log_file_with_label_escaped "KERNEL-FAULT-$3" "$2.faults" 20
+        VRF_KFAULT_FIRST=$(head -n 1 "$2.faults" 2>/dev/null | tr '|' '/')
+    fi
+    return "$vkf_rc"
+}
+
+# vrf_fail_kernel_lines <mark> <tag>: after a failed encode or decode, print
+# the codec kernel lines logged since kernel_log_mark printed <mark>, so the
+# console carries the driver side of the failure (a stalled session, a
+# firmware error) and not only the tool's output. It decides no verdict; it
+# prints its source, window status, lines read, filter and matched count,
+# then the last 30 matched lines. Always returns 0.
+vrf_fail_kernel_lines() {
+    vfk_log="$OUT_DIR/$2.fail.kernel.log"
+    vfk_re='iris|venus|vidc|video-codec|v4l2|videobuf|vb2|smmu|remoteproc'
+    if [ -z "$1" ] || ! kernel_log_since "$1" "$vfk_log" 2>/dev/null; then
+        log_info "[KERNEL-$2] codec kernel lines unavailable: no kernel log mark or dmesg unreadable"
+        return 0
+    fi
+    grep -iE "$vfk_re" "$vfk_log" >"$vfk_log.codec" 2>/dev/null || true
+    log_info "[KERNEL-$2] source=dmesg since the case start window=${KERNEL_LOG_SINCE_STATUS:-unknown} lines_read=$(wc -l <"$vfk_log" | tr -d ' ') filter='$vfk_re' matched=$(wc -l <"$vfk_log.codec" | tr -d ' ') shown=last 30"
+    tail -n 30 "$vfk_log.codec" >"$vfk_log.shown" 2>/dev/null || true
+    log_file_with_label_escaped "KERNEL-$2" "$vfk_log.shown" 30
+    return 0
+}
+
 # vrf_decode <codec> <bitstream> <w> <h> <frames> <out-nv12>: decode the stream
 # into <frames> w x h NV12 frames with FFmpeg when installed, otherwise with
 # iris_v4l2_test on the hardware decoder (video_iris_decode_output), whose
@@ -376,8 +424,10 @@ vrf_pixels() {
         return 1
     fi
     vp_dec="$OUT_DIR/$vp_tag.nv12"
+    vp_mark=$(kernel_log_mark) || vp_mark=""
     if ! vrf_decode "$vp_codec" "$OUT_DIR/$vp_tag.bit" "$vp_ew" "$vp_eh" "$vp_n" "$vp_dec"; then
         log_file_tail_with_label "DECODE-$vp_tag" "$vp_dec.decode.log" 30
+        vrf_fail_kernel_lines "$vp_mark" "$vp_tag.decode"
         vrf_verdict "$vp_tag" FAIL "$VRF_DECODER could not decode the ${vp_ew}x${vp_eh} $vp_codec stream (see $vp_dec.decode.log)" "$vp_cs"
         return 1
     fi
@@ -411,10 +461,9 @@ vrf_case_pixels() {
     vrf_pixels "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$vcp_cs" || return 1
     if [ -n "$vcp_mark" ]; then
         vcp_k=0
-        kernel_log_window_faults "$vcp_mark" "$OUT_DIR/$1.decode.kernel.log" 'iris|venus|vidc|v4l2|videobuf|vb2' || vcp_k=$?
+        vrf_kernel_faults "$vcp_mark" "$OUT_DIR/$1.decode.kernel.log" "$1.decode" || vcp_k=$?
         if [ "$vcp_k" -eq 0 ]; then
-            log_file_with_label_escaped KERNEL-FAULT "$OUT_DIR/$1.decode.kernel.log.faults" 20
-            vrf_verdict "$1" FAIL "codec stack logged kernel faults during the pixel check decode" "$vcp_cs" "$VRF_PX_PSNR" "$VRF_PX_DIR"
+            vrf_verdict "$1" FAIL "codec stack logged kernel faults during the pixel check decode, first: $VRF_KFAULT_FIRST" "$vcp_cs" "$VRF_PX_PSNR" "$VRF_PX_DIR"
             return 1
         fi
     fi
@@ -437,6 +486,8 @@ vrf_case() {
     fi
     vrf_write_cfg "$OUT_DIR/$vc_tag.json" "$vc_codec" "$3" "$vc_w" "$vc_h" "$vc_n" "$vc_in" "$vc_bit" "$vc_rot" "$vc_hf" "$vc_vf"
     vc_mark=$(kernel_log_mark) || vc_mark=""
+    # printed before the timed window, so the KPI duration does not include it
+    log_info "[run] $VRF_APP --config $OUT_DIR/$vc_tag.json --loglevel 15 (timeout ${TIMEOUT}s, log $OUT_DIR/$vc_tag.log)"
     vc_t0=$(vrf_uptime_cs)
     vc_rc=0
     vrf_encode "$OUT_DIR/$vc_tag.json" "$OUT_DIR/$vc_tag.log" || vc_rc=$?
@@ -459,6 +510,7 @@ vrf_case() {
         log_info "[APP-ERRORS-$vc_tag] skipped $vc_scan absent-node scan lines (Failed to open video device ... No such file or directory)"
         log_file_with_label "APP-ERRORS-$vc_tag" "$OUT_DIR/$vc_tag.errors" 20
         log_file_tail_with_label "ENC-$vc_tag" "$OUT_DIR/$vc_tag.log" 30
+        vrf_fail_kernel_lines "$vc_mark" "$vc_tag"
         # The tool ORs its setup return codes and still encodes, so a refused
         # control or parameter is only named by its own line.
         vc_setup=$(grep -m 1 -E 'setCo[n]?trol failed|setParm failed' "$OUT_DIR/$vc_tag.log" 2>/dev/null | tr '|' '/') || vc_setup=""
@@ -468,6 +520,7 @@ vrf_case() {
     if [ ! -s "$vc_bit" ] || ! "$VRF_PY" "$VRF_CLIENT" sps "$vc_bit" "$vc_codec" >"$OUT_DIR/$vc_tag.sps" 2>&1; then
         log_file_with_label "SPS-$vc_tag" "$OUT_DIR/$vc_tag.sps" 10
         log_file_tail_with_label "ENC-$vc_tag" "$OUT_DIR/$vc_tag.log" 40
+        vrf_fail_kernel_lines "$vc_mark" "$vc_tag"
         vrf_verdict "$vc_tag" FAIL "$vc_bit is missing, empty or has no parsable $vc_codec SPS" "$vc_cs"
         return 1
     fi
@@ -502,10 +555,9 @@ vrf_case() {
     fi
     if [ -n "$vc_mark" ]; then
         vc_k=0
-        kernel_log_window_faults "$vc_mark" "$OUT_DIR/$vc_tag.kernel.log" 'iris|venus|vidc|v4l2|videobuf|vb2' || vc_k=$?
+        vrf_kernel_faults "$vc_mark" "$OUT_DIR/$vc_tag.kernel.log" "$vc_tag" || vc_k=$?
         if [ "$vc_k" -eq 0 ]; then
-            log_file_with_label_escaped KERNEL-FAULT "$OUT_DIR/$vc_tag.kernel.log.faults" 20
-            vrf_verdict "$vc_tag" FAIL "codec stack logged kernel faults during the encode" "$vc_cs" "$vc_psnr" "$vc_dir"
+            vrf_verdict "$vc_tag" FAIL "codec stack logged kernel faults during the encode, first: $VRF_KFAULT_FIRST" "$vc_cs" "$vc_psnr" "$vc_dir"
             return 1
         fi
     fi

@@ -165,6 +165,7 @@ dyn_case() {
     vrf_write_cfg "$OUT_DIR/$dc_tag.json" "$1" "$(profile_of "$1")" "$2" "$3" "$FRAMES" "$dc_in" "$dc_bit" 0 0 0 "$4" "$FLIP_FRAME"
     dc_mark=$(kernel_log_mark) || dc_mark=""
     dc_rc=0
+    log_info "[run] $VRF_APP --config $OUT_DIR/$dc_tag.json --loglevel 15 (timeout ${TIMEOUT}s, log $OUT_DIR/$dc_tag.log)"
     vrf_encode "$OUT_DIR/$dc_tag.json" "$OUT_DIR/$dc_tag.log" || dc_rc=$?
     if [ "$dc_rc" -eq 3 ]; then
         log_file_tail_with_label "ENC-$dc_tag" "$OUT_DIR/$dc_tag.log" 15
@@ -173,12 +174,24 @@ dyn_case() {
     fi
     if [ "$dc_rc" -ne 0 ]; then
         log_file_tail_with_label "ENC-$dc_tag" "$OUT_DIR/$dc_tag.log" 30
+        vrf_fail_kernel_lines "$dc_mark" "$dc_tag"
         test_result_record FAIL "$dc_tag encode with dynamic $4 at frame $FLIP_FRAME failed on $VRF_NODE (see $OUT_DIR/$dc_tag.log)"
         return
     fi
+    # The tool can exit 0 without a failure marker and still leave no
+    # stream, so the bitstream is checked before the decode is blamed.
+    if [ ! -s "$dc_bit" ] || ! "$VRF_PY" "$VRF_CLIENT" sps "$dc_bit" "$1" >"$OUT_DIR/$dc_tag.sps" 2>&1; then
+        log_file_with_label "SPS-$dc_tag" "$OUT_DIR/$dc_tag.sps" 10
+        log_file_tail_with_label "ENC-$dc_tag" "$OUT_DIR/$dc_tag.log" 40
+        vrf_fail_kernel_lines "$dc_mark" "$dc_tag"
+        test_result_record FAIL "$dc_tag encode with dynamic $4 at frame $FLIP_FRAME left $dc_bit missing, empty ($(wc -c 2>/dev/null <"$dc_bit" || echo 0) bytes) or without a parsable $1 SPS"
+        return
+    fi
+    log_file_with_label "SPS-$dc_tag" "$OUT_DIR/$dc_tag.sps" 10
     dc_dec="$OUT_DIR/$dc_tag.nv12"
     if ! vrf_decode "$1" "$dc_bit" "$2" "$3" "$FRAMES" "$dc_dec"; then
         log_file_tail_with_label "DECODE-$dc_tag" "$dc_dec.decode.log" 30
+        vrf_fail_kernel_lines "$dc_mark" "$dc_tag"
         test_result_record FAIL "$dc_tag $VRF_DECODER could not decode the stream (see $dc_dec.decode.log)"
         return
     fi
@@ -200,13 +213,13 @@ dyn_case() {
     else
         dc_k=0
         if [ -n "$dc_mark" ]; then
-            kernel_log_window_faults "$dc_mark" "$OUT_DIR/$dc_tag.kernel.log" 'iris|venus|vidc|v4l2|videobuf|vb2' || dc_k=$?
+            vrf_kernel_faults "$dc_mark" "$OUT_DIR/$dc_tag.kernel.log" "$dc_tag" || dc_k=$?
         else
+            log_info "[KSCAN-$dc_tag] no kernel log mark, the codec fault scan did not run"
             dc_k=1
         fi
         if [ "$dc_k" -eq 0 ]; then
-            log_file_with_label_escaped KERNEL-FAULT "$OUT_DIR/$dc_tag.kernel.log.faults" 20
-            test_result_record FAIL "$dc_tag codec stack logged kernel faults"
+            test_result_record FAIL "$dc_tag codec stack logged kernel faults, first: $VRF_KFAULT_FIRST"
         else
             test_result_record PASS "$dc_tag dynamic $4 requested at frame $FLIP_FRAME, output flipped from frame $dc_first (settle $SETTLE)"
         fi

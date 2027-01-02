@@ -187,6 +187,7 @@ session_cap() {
     fi
     sc_log="$OUT_DIR/sesscap_${1}_${2}x${3}.log"
     sc_mark=$(kernel_log_mark) || sc_mark=""
+    log_info "[run] $VRF_PY $VRF_CLIENT sessions $VRF_NODE $1 $2 $3 $OPEN_CAP (log $sc_log)"
     "$VRF_PY" "$VRF_CLIENT" sessions "$VRF_NODE" "$1" "$2" "$3" "$OPEN_CAP" >"$sc_log" 2>&1 || true
     log_file_with_label SESSCAP "$sc_log" 5
     sc_line=$(grep '^SESSCAP ' "$sc_log" | tail -n 1)
