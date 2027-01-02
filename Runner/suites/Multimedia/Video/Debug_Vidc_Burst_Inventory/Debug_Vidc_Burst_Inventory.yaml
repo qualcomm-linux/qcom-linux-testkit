@@ -1,0 +1,16 @@
+metadata:
+  name: Debug_Vidc_Burst_Inventory
+  format: Lava-Test Test Definition 1.0
+  description: >
+    Temporary debug experiment, not a product test: prints the msm_vidc module parameters,
+    debugfs entries, printk level, boot mode and video nodes, without opening a codec session.
+  os:
+    - linux
+  scope:
+    - functional
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/Video/Debug_Vidc_Burst_Inventory
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Debug_Vidc_Burst_Inventory.res
