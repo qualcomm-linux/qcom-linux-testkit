@@ -1,0 +1,36 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+metadata:
+  name: Valgrind_Memcheck_Run_Time_KPI
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base build KPI of Valgrind memcheck run time: median, min and max wall time per workload (control, leak, invalid write) after warm-up, each sample verified to have detected its defect, with the native python3 time as reference. Workloads are python3 ctypes programs."
+  maintainer:
+    - "Qualcomm Linux Testkit"
+  os:
+    - linux
+  scope:
+    - kpi
+  level: kpi
+  area: System
+  requirements:
+    - PR77289
+
+params:
+  VG_TIMEOUT: "300"  # seconds allowed for one valgrind run
+  VG_SAMPLES: "5"  # measured samples per workload
+  VG_WARMUP: "1"  # unmeasured warm-up runs per workload
+  VG_KPI_MODES: "control leak invalid_write"  # space separated workload modes to measure
+  VG_MAX_MEDIAN_MS: "0"  # optional goal: fail when a median run time exceeds it, 0 = report only
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/Valgrind_Memcheck_Run_Time_KPI"
+    - rm -f Valgrind_Memcheck_Run_Time_KPI.res
+    - chmod +x ./run.sh
+    - ./run.sh ${VG_TIMEOUT:+--timeout "${VG_TIMEOUT}"} ${VG_SAMPLES:+--samples "${VG_SAMPLES}"} ${VG_WARMUP:+--warmup "${VG_WARMUP}"} ${VG_KPI_MODES:+--modes "${VG_KPI_MODES}"} ${VG_MAX_MEDIAN_MS:+--max-median-ms "${VG_MAX_MEDIAN_MS}"} || true
+    - grep -Eq '^Valgrind_Memcheck_Run_Time_KPI (PASS|FAIL|SKIP)$' Valgrind_Memcheck_Run_Time_KPI.res
+    - cat Valgrind_Memcheck_Run_Time_KPI.res
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" Valgrind_Memcheck_Run_Time_KPI.res --strict --expected-testcase-id Valgrind_Memcheck_Run_Time_KPI'
+    - if grep -Eq '^Valgrind_Memcheck_Run_Time_KPI FAIL$' Valgrind_Memcheck_Run_Time_KPI.res; then lava-test-raise 'Valgrind_Memcheck_Run_Time_KPI failed'; fi

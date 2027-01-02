@@ -1,0 +1,35 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+
+metadata:
+  name: Valgrind_Memcheck_Detection_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "Base build validation of concurrent Valgrind memcheck instances: N valgrind runs with different defects overlap in time, each reports exactly its own defect and no other client's, idle and again under CPU busy-loop background load. Workloads are python3 ctypes programs."
+  maintainer:
+    - "Qualcomm Linux Testkit"
+  os:
+    - linux
+  scope:
+    - concurrency
+  level: concurrency
+  area: System
+  requirements:
+    - PR77289
+
+params:
+  VG_TIMEOUT: "300"  # seconds allowed for one valgrind run
+  VG_CLIENTS: "auto"  # overlapping valgrind clients per round: auto = one per online CPU, at most one per defect mode (8); a number is capped at nproc
+  VG_ROUNDS: "1"  # rounds, each idle then under CPU background load
+  VG_LOAD_WORKERS: "auto"  # busy-loop workers for the loaded phase, auto = nproc/2, min 1
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd "$REPO_PATH/Runner/suites/System/Valgrind_Memcheck_Detection_Concurrency"
+    - rm -f Valgrind_Memcheck_Detection_Concurrency.res
+    - chmod +x ./run.sh
+    - ./run.sh ${VG_TIMEOUT:+--timeout "${VG_TIMEOUT}"} ${VG_CLIENTS:+--clients "${VG_CLIENTS}"} ${VG_ROUNDS:+--rounds "${VG_ROUNDS}"} ${VG_LOAD_WORKERS:+--load-workers "${VG_LOAD_WORKERS}"} || true
+    - grep -Eq '^Valgrind_Memcheck_Detection_Concurrency (PASS|FAIL|SKIP)$' Valgrind_Memcheck_Detection_Concurrency.res
+    - cat Valgrind_Memcheck_Detection_Concurrency.res
+    - '"$REPO_PATH/Runner/utils/send-to-lava.sh" Valgrind_Memcheck_Detection_Concurrency.res --strict --expected-testcase-id Valgrind_Memcheck_Detection_Concurrency'
+    - if grep -Eq '^Valgrind_Memcheck_Detection_Concurrency FAIL$' Valgrind_Memcheck_Detection_Concurrency.res; then lava-test-raise 'Valgrind_Memcheck_Detection_Concurrency failed'; fi
