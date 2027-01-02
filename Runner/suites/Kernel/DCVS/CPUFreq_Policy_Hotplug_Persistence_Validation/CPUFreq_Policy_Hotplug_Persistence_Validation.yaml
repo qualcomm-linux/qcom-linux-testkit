@@ -1,0 +1,26 @@
+metadata:
+  name: CPUFreq_Policy_Hotplug_Persistence_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "For every CPUFreq policy whose CPUs can all go offline (CPU0 never does), set a non-default governor, mid-table limits and per-policy boost, take the policy wholly offline and back for several cycles: while inactive its directory stays and every attribute read and write answers EBUSY; after online the governor, limits and boost are kept, scaling_cur_freq is the governor target, cpufreq_stats never fall and the qcom-cpufreq-hw CPU interconnect votes match that OPP. Hotplugs CPUs, every CPU is brought back online on exit. SKIP on boards with a single policy holding CPU0. Base build."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/DCVS
+  requirements:
+    - PR43018
+
+params:
+  CPUFREQ_POLICIES: null  # space separated policy names, default every policy that can go wholly offline
+  PERSIST_CYCLES: "3"  # offline/online cycles per policy
+  PERSIST_SETTLE_MS: "500"  # wait after online before reading the policy
+  PERSIST_WRITE_TIMEOUT: "20"  # a CPU online write taking longer fails
+  PERSIST_TIME_BUDGET: "600"  # the cycles must fit in this many seconds
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/CPUFreq_Policy_Hotplug_Persistence_Validation
+    - ./run.sh ${CPUFREQ_POLICIES:+--policies "${CPUFREQ_POLICIES}"} ${PERSIST_CYCLES:+--cycles "${PERSIST_CYCLES}"} ${PERSIST_SETTLE_MS:+--settle-ms "${PERSIST_SETTLE_MS}"} ${PERSIST_WRITE_TIMEOUT:+--write-timeout "${PERSIST_WRITE_TIMEOUT}"} ${PERSIST_TIME_BUDGET:+--time-budget "${PERSIST_TIME_BUDGET}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CPUFreq_Policy_Hotplug_Persistence_Validation.res || true
