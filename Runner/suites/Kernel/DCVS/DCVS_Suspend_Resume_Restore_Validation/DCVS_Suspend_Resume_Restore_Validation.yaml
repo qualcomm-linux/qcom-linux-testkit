@@ -1,0 +1,28 @@
+metadata:
+  name: DCVS_Suspend_Resume_Restore_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Destructive: suspends the board to RAM and wakes it with an RTC alarm, run it in an isolated (fresh boot) job on a dedicated board. Pin every CPUFreq policy at a mid-table frequency, then suspend in each mem_sleep variant offered (s2idle, deep) for several cycles: each cycle counts as a suspend success, every policy comes back with its governor, limits, request, boost and frequency, cpufreq_stats never fall, the qcom-cpufreq-hw CPU interconnect votes match the frequency, and the kernel log has no cpufreq driver error and no fault attributed to cpufreq or the CPU hotplug callbacks. SKIP without suspend to RAM, suspend_stats or an RTC alarm. Base build."
+  os:
+    - linux
+  scope:
+    - functional
+    - power-management
+  level: functional
+  area: Kernel/DCVS
+  requirements:
+    - PR43018
+    - PR39960
+
+params:
+  SR_CYCLES: "3"  # suspend/resume cycles per mem_sleep variant
+  SR_SLEEP_S: "10"  # seconds suspended before the RTC alarm
+  SR_MODES: "auto"  # s2idle, deep, both, or auto for every variant offered
+  SR_RTC: "auto"  # RTC whose alarm wakes the board, such as /dev/rtc0
+  SR_TIME_BUDGET: "900"  # the cycles must fit in this many seconds
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/DCVS_Suspend_Resume_Restore_Validation
+    - ./run.sh ${SR_CYCLES:+--cycles "${SR_CYCLES}"} ${SR_SLEEP_S:+--sleep "${SR_SLEEP_S}"} ${SR_MODES:+--modes "${SR_MODES}"} ${SR_RTC:+--rtc "${SR_RTC}"} ${SR_TIME_BUDGET:+--time-budget "${SR_TIME_BUDGET}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh DCVS_Suspend_Resume_Restore_Validation.res || true

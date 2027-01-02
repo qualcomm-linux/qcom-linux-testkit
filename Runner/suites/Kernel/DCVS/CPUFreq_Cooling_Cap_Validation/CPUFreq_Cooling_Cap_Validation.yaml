@@ -1,0 +1,25 @@
+metadata:
+  name: CPUFreq_Cooling_Cap_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Drive every cpufreq-cpuN cooling device of each CPUFreq policy through its states and check the cap end to end: scaling_max_freq follows the k-th table frequency from the top, the performance governor and the hardware readback stay at or below it, the qcom-cpufreq-hw CPU interconnect votes follow the capped OPP, a user scaling_max_freq write cannot lift it, state 0 gives the user limit back, an invalid state is rejected with EINVAL and stats/total_trans counts the writes; a device already mitigating or bound to a hot zone is SKIP. Base build."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/DCVS
+  requirements:
+    - PR43018
+
+params:
+  CPUFREQ_POLICIES: null  # space separated policy names, default every policy
+  COOLING_MAX_STATES: "0"  # states checked per device spread over 1..max_state, 0 checks all
+  COOLING_SETTLE_MS: "300"  # wait after each cur_state write
+  COOLING_TIME_BUDGET: "600"  # no further state is started after this many seconds
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/DCVS/CPUFreq_Cooling_Cap_Validation
+    - ./run.sh ${CPUFREQ_POLICIES:+--policies "${CPUFREQ_POLICIES}"} ${COOLING_MAX_STATES:+--max-states "${COOLING_MAX_STATES}"} ${COOLING_SETTLE_MS:+--settle-ms "${COOLING_SETTLE_MS}"} ${COOLING_TIME_BUDGET:+--time-budget "${COOLING_TIME_BUDGET}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CPUFreq_Cooling_Cap_Validation.res || true
