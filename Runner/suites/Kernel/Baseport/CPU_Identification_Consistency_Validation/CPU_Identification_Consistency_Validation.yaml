@@ -1,0 +1,18 @@
+metadata:
+  name: CPU_Identification_Consistency_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Check that /proc/cpuinfo lists exactly the online CPUs, that the implementer, variant, part and revision of each entry are the fields of that CPU's sysfs MIDR_EL1, and that every entry reports the same Features line. Image tools only."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/CPU_Identification_Consistency_Validation
+    - rm -f CPU_Identification_Consistency_Validation.res
+    - ./run.sh || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CPU_Identification_Consistency_Validation.res || true

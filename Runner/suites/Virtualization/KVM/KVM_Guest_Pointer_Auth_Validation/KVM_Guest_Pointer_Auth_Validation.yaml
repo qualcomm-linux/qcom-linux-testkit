@@ -1,0 +1,28 @@
+metadata:
+  name: KVM_Guest_Pointer_Auth_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Run a minimal KVM guest at EL1 (idregs-arm64 pac): with the ptrauth vCPU features it programs its own keys, signs and authenticates with APIA, APIB, APDA, APDB and APGA and rejects a wrong modifier; without them it takes UNDEFs and signs nothing. SKIPs with the KVM host reason when /dev/kvm is absent (EL1 boot without the el2kvm DTB, or CONFIG_KVM off)."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Virtualization/KVM
+
+params:
+  # Optional idregs-arm64 path, an installed one is used otherwise.
+  BINARY: null
+  # Optional directory of a staged idregs-arm64, used when none is installed.
+  APP_FALLBACK_DIR: null
+  TIMEOUT: "120"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Virtualization/KVM/KVM_Guest_Pointer_Auth_Validation
+    - rm -f KVM_Guest_Pointer_Auth_Validation.res
+    - set --
+    - if [ -n "${BINARY:-}" ]; then set -- "$@" --binary "${BINARY}"; fi
+    - if [ -n "${APP_FALLBACK_DIR:-}" ]; then set -- "$@" --binary-dir "${APP_FALLBACK_DIR}"; fi
+    - ./run.sh --timeout "${TIMEOUT}" "$@" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh KVM_Guest_Pointer_Auth_Validation.res || true

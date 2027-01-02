@@ -181,6 +181,40 @@ test_resolve_executable() {
     return 0
 }
 
+# test_resolve_staged_executable <command-name> <optional-explicit-file> <optional-staged-directory>
+# Resolve a tool the image may not ship: the explicit file first, then the
+# installed command, then <staged-directory>/<command-name>, a copy the CI
+# controller staged (its file overlay lands without the execute bit, which is
+# repaired like an explicit file). Sets TEST_STAGED_SOURCE to explicit,
+# installed or staged.
+# Output: selected absolute path on stdout, diagnostics on stderr.
+# Returns: 0 when usable, 1 when none is found, 2 for an invalid explicit file
+# or an unusable staged copy.
+# shellcheck disable=SC2034 # TEST_STAGED_SOURCE is read by the caller.
+test_resolve_staged_executable() {
+    trse_name=$1
+    trse_explicit=${2:-}
+    trse_dir=${3:-}
+    TEST_STAGED_SOURCE=""
+    if [ -n "$trse_explicit" ]; then
+        TEST_STAGED_SOURCE=explicit
+        test_resolve_executable "$trse_name" "$trse_explicit"
+        return $?
+    fi
+    if trse_path=$(test_resolve_executable "$trse_name"); then
+        TEST_STAGED_SOURCE=installed
+        printf '%s\n' "$trse_path"
+        return 0
+    fi
+    [ -n "$trse_dir" ] || return 1
+    if [ ! -e "$trse_dir/$trse_name" ]; then
+        log_info "No staged $trse_name in $trse_dir" >&2
+        return 1
+    fi
+    TEST_STAGED_SOURCE=staged
+    test_resolve_executable "$trse_name" "$trse_dir/$trse_name"
+}
+
 # test_result_init <test-name> <result-file>
 # Initializes shared testcase result state and removes any stale result file.
 test_result_init() {

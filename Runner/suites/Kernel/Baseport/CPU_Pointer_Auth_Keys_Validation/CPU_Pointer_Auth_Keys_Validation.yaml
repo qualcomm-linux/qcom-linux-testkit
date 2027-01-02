@@ -1,0 +1,28 @@
+metadata:
+  name: CPU_Pointer_Auth_Keys_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "Use pointer authentication from user space with all five keys on every online CPU (idregs-arm64 pac): APIA, APIB, APDA and APDB sign and authenticate back, APGA gives a PAC, a wrong modifier faults, every CPU gives the same PACs, PR_PAC_RESET_KEYS changes every key and the paca/pacg hwcaps are set. Without FEAT_PAuth in the ID view no hwcap may be set and no CPU may sign."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+
+params:
+  # Optional idregs-arm64 path, an installed one is used otherwise.
+  BINARY: null
+  # Optional directory of a staged idregs-arm64, used when none is installed.
+  APP_FALLBACK_DIR: null
+  TIMEOUT: "120"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/CPU_Pointer_Auth_Keys_Validation
+    - rm -f CPU_Pointer_Auth_Keys_Validation.res
+    - set --
+    - if [ -n "${BINARY:-}" ]; then set -- "$@" --binary "${BINARY}"; fi
+    - if [ -n "${APP_FALLBACK_DIR:-}" ]; then set -- "$@" --binary-dir "${APP_FALLBACK_DIR}"; fi
+    - ./run.sh --timeout "${TIMEOUT}" "$@" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh CPU_Pointer_Auth_Keys_Validation.res || true
