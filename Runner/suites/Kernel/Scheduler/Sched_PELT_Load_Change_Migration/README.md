@@ -101,7 +101,6 @@ No scheduler tunable is changed. CPUs are `Cpus_allowed_list` of the shell
     or only some do. arch_topology then keeps capacity 1024 on every CPU,
     so misfit migration cannot work. This is a DT defect, reported as FAIL
     with the missing property ("add capacity-dmips-mhz to the CPU nodes");
-    on sm8750 and kaanapali it is qualcomm-linux/kernel#1794;
   - an assertion above failed in a judged cycle;
   - the workload client failed;
   - the kernel logged a fault attributed to the scheduler paths
