@@ -683,3 +683,121 @@ kvm_kernel_log_faults() {
         "$kklf_window" || true
     kernel_log_filter_faults "$kklf_window" 'kvm|vgic'
 }
+
+# Sum the display controller interrupt counts (vblank, frame done) of the
+# dpu/mdss/mdp/drm lines in /proc/interrupts. Prints the sum, or "none" when
+# no such line exists.
+display_irq_sum() {
+    awk 'tolower($0) ~ /dpu|mdss|mdp|drm/ {
+        for (i = 2; i <= NF; i++) { if ($i ~ /^[0-9]+$/) s += $i; else break }
+        f = 1
+    } END { if (f) print s + 0; else print "none" }' /proc/interrupts 2>/dev/null
+}
+
+# Frame source for display suites. An idle display raises no dpu/mdss
+# interrupts, so "keeps presenting" is only observable while a client flips
+# frames. With a running compositor the client is weston-simple-shm on its
+# socket; otherwise modetest page-flips (-v) the connector in its current mode.
+# Usage: kvm_display_frame_source_start CONNECTOR(cardN-NAME) LOGFILE [MODE]
+# Sets KVM_FRAME_PID and KVM_FRAME_DESC. Returns 0 when a source is running,
+# 1 when none could be started (KVM_FRAME_DESC names the reason).
+KVM_FRAME_PID=""
+KVM_FRAME_DESC=""
+KVM_FRAME_DIED=""
+kvm_display_frame_source_start() {
+    kfs_conn="$1"
+    kfs_log="$2"
+    kfs_mode="${3:-}"
+    KVM_FRAME_PID=""
+    KVM_FRAME_DESC="none"
+    kfs_name="${kfs_conn#card*-}"
+    if weston_is_running >/dev/null 2>&1; then
+        if ! command -v weston-simple-shm >/dev/null 2>&1; then
+            KVM_FRAME_DESC="weston running but weston-simple-shm is not installed"
+            return 1
+        fi
+        kfs_tried=""
+        for kfs_s in /run/user/*/wayland-[0-9]* /run/wayland-[0-9]*; do
+            case "$kfs_s" in *.lock) continue ;; esac
+            [ -S "$kfs_s" ] || continue
+            log_info "Frame source: XDG_RUNTIME_DIR=$(dirname "$kfs_s") WAYLAND_DISPLAY=$(basename "$kfs_s") weston-simple-shm"
+            XDG_RUNTIME_DIR=$(dirname "$kfs_s") WAYLAND_DISPLAY=$(basename "$kfs_s") \
+                weston-simple-shm >"$kfs_log" 2>&1 &
+            KVM_FRAME_PID=$!
+            sleep 2
+            if kill -0 "$KVM_FRAME_PID" >/dev/null 2>&1; then
+                KVM_FRAME_DESC="weston-simple-shm on $kfs_s"
+                return 0
+            fi
+            wait "$KVM_FRAME_PID" >/dev/null 2>&1
+            kfs_rc=$?
+            kfs_tried="$kfs_tried $kfs_s(rc=$kfs_rc: $(head -c 120 "$kfs_log" 2>/dev/null | tr '\n' ' '))"
+            log_info "Frame source on $kfs_s exited early, trying the next socket"
+            KVM_FRAME_PID=""
+        done
+        KVM_FRAME_DESC="weston running but no wayland socket accepted weston-simple-shm (tried:${kfs_tried:- none})"
+        return 1
+    else
+        if ! command -v modetest >/dev/null 2>&1; then
+            KVM_FRAME_DESC="no compositor running and modetest not installed"
+            return 1
+        fi
+        kfs_cid=$(modetest -M msm -c 2>/dev/null | awk -v n="$kfs_name" '$4 == n && $1 ~ /^[0-9]+$/ {print $1; exit}')
+        if [ -z "$kfs_cid" ]; then
+            KVM_FRAME_DESC="modetest lists no connector named $kfs_name"
+            return 1
+        fi
+        kfs_want=$(printf '%s\n' "$kfs_mode" | sed 's/^sysfs://' | grep -Eo '[0-9]+x[0-9]+' | head -n 1)
+        kfs_mname=$(modetest -M msm -c 2>/dev/null | awk -v id="$kfs_cid" -v want="$kfs_want" '
+            $1 == id && $1 ~ /^[0-9]+$/ { inc = 1; next }
+            inc && $1 ~ /^[0-9]+$/ { inc = 0 }
+            inc && $1 ~ /^#[0-9]+$/ { if (first == "") first = $2; if (want != "" && $2 == want && hit == "") hit = $2 }
+            END { if (hit != "") print hit; else print first }')
+        if [ -z "$kfs_mname" ]; then
+            KVM_FRAME_DESC="modetest lists no mode for connector $kfs_cid ($kfs_name)"
+            return 1
+        fi
+        log_info "Frame source: modetest -M msm -s ${kfs_cid}:${kfs_mname} -v (connector $kfs_name, wanted mode '${kfs_want:-preferred}')"
+        modetest -M msm -s "${kfs_cid}:${kfs_mname}" -v >"$kfs_log" 2>&1 &
+        KVM_FRAME_PID=$!
+        KVM_FRAME_DESC="modetest page flip ${kfs_cid}:${kfs_mname}"
+    fi
+    sleep 2
+    if ! kill -0 "$KVM_FRAME_PID" >/dev/null 2>&1; then
+        wait "$KVM_FRAME_PID" >/dev/null 2>&1
+        kfs_rc=$?
+        KVM_FRAME_DESC="$KVM_FRAME_DESC exited early (rc=$kfs_rc), output: $(head -c 300 "$kfs_log" 2>/dev/null | tr '\n' ' ')"
+        KVM_FRAME_PID=""
+        return 1
+    fi
+    return 0
+}
+
+# kvm_display_frame_source_alive LOGFILE: 0 while the source is running.
+# When it died, sets KVM_FRAME_DIED to its exit status and log tail, returns 1.
+# shellcheck disable=SC2034 # KVM_FRAME_DIED is read by the display suites.
+kvm_display_frame_source_alive() {
+    kfa_log="${1:-}"
+    if [ -z "$KVM_FRAME_PID" ]; then
+        KVM_FRAME_DIED="no frame source pid"
+        return 1
+    fi
+    if kill -0 "$KVM_FRAME_PID" >/dev/null 2>&1; then
+        KVM_FRAME_DIED=""
+        return 0
+    fi
+    wait "$KVM_FRAME_PID" >/dev/null 2>&1
+    kfa_rc=$?
+    KVM_FRAME_DIED="frame source pid $KVM_FRAME_PID exited (rc=$kfa_rc), log tail: $(tail -c 300 "$kfa_log" 2>/dev/null | tr '\n' ' ')"
+    KVM_FRAME_PID=""
+    return 1
+}
+
+kvm_display_frame_source_stop() {
+    if [ -n "$KVM_FRAME_PID" ]; then
+        kill "$KVM_FRAME_PID" >/dev/null 2>&1
+        wait "$KVM_FRAME_PID" >/dev/null 2>&1
+        KVM_FRAME_PID=""
+    fi
+    return 0
+}
