@@ -442,6 +442,15 @@ if [ -n "$LOG_FLAVOR" ]; then
     TOP_LEVEL_RUN="0"
 fi
 
+# --- Seed the wall clock once, before the first step ---
+# Boards boot at 1970 or at the image build date, so log stamps and TLS
+# downloads need a sane clock. The --stack both sub-runs inherit it.
+# Durations stay on the monotonic helpers: NTP can still step the clock.
+if [ "$TOP_LEVEL_RUN" = "1" ]; then
+    ensure_reasonable_clock || log_warn "System clock is still unreasonable after seeding; durations stay monotonic"
+    wait_for_time_sync || log_info "System clock is not synchronized; durations stay monotonic"
+fi
+
 # --- Opt-in local media bundle extraction (honored regardless of --config/--dir) ---
 if [ -n "$CLIPS_TAR" ]; then
     # destination resolution: explicit --clips-dest > cfg dir > --dir > testcase dir
@@ -1415,7 +1424,7 @@ while IFS= read -r cfg; do
     VIDEO_OUTPUT_MISMATCH=0
     fail_runs="0"
     rep="1"
-    start_case="$(date +%s 2>/dev/null || printf '%s' 0)"
+    start_case="$(get_monotonic_seconds)"
     logf="$LOG_DIR/${id}.log"
 
     while [ "$rep" -le "$REPEAT" ]; do
@@ -1465,7 +1474,7 @@ while IFS= read -r cfg; do
         rep=$((rep + 1))
     done
 
-    end_case="$(date +%s 2>/dev/null || printf '%s' 0)"
+    end_case="$(get_monotonic_seconds)"
     elapsed=$((end_case - start_case))
     if [ "$elapsed" -lt 0 ] 2>/dev/null; then
         elapsed=0
