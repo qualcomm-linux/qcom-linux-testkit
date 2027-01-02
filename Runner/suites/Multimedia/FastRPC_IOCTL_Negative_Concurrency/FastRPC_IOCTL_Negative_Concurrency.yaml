@@ -1,0 +1,25 @@
+metadata:
+  name: FastRPC_IOCTL_Negative_Concurrency
+  format: "Lava-Test Test Definition 1.0"
+  description: "FastRPC concurrency validation: N clients send the invalid ioctl set to one endpoint at the same time while valid GET_DSP_INFO clients run; each client must see correct rejections, none may hang, no kernel fault or remoteproc crash. Config 2/overlay build required (FastRPC and DSP firmware)."
+  os:
+    - linux
+  scope:
+    - concurrency
+  build_requirement: overlay
+  level: concurrency
+  area: Multimedia
+  requirements:
+    - PR54672
+
+params:
+  NODE: ""
+  CLIENTS: ""
+  PROBE_TIMEOUT: "30"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_IOCTL_Negative_Concurrency
+    - ./run.sh ${NODE:+--node "${NODE}"} ${CLIENTS:+--clients "${CLIENTS}"} --probe-timeout "${PROBE_TIMEOUT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_IOCTL_Negative_Concurrency.res || true

@@ -1,0 +1,25 @@
+metadata:
+  name: FastRPC_IOCTL_Negative_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "FastRPC ioctl negative validation on every accessible /dev/fastrpc-* node: unknown commands, NULL and unmapped argument pointers, invalid INIT_CREATE, MMAP, MUNMAP, MEM_MAP, MEM_UNMAP, GET_DSP_INFO and SET_OPTION requests must be rejected with an errno, without hang, kernel fault or remoteproc crash, and a valid request must still succeed afterwards. Config 2/overlay build required (FastRPC and DSP firmware)."
+  os:
+    - linux
+  scope:
+    - functional
+  build_requirement: overlay
+  level: functional
+  area: Multimedia
+  requirements:
+    - PR54672
+
+params:
+  NODE: ""
+  PROBE_TIMEOUT: "10"
+  BIN_DIR: ""
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Multimedia/FastRPC_IOCTL_Negative_Validation
+    - ./run.sh ${NODE:+--node "${NODE}"} --probe-timeout "${PROBE_TIMEOUT}" ${BIN_DIR:+--bin-dir "${BIN_DIR}"} || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh FastRPC_IOCTL_Negative_Validation.res || true
