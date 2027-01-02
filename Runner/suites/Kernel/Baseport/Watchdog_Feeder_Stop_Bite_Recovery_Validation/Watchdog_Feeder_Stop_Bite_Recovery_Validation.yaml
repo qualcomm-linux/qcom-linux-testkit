@@ -1,0 +1,33 @@
+metadata:
+  name: Watchdog_Feeder_Stop_Bite_Recovery_Validation
+  format: "Lava-Test Test Definition 1.0"
+  description: "DESTRUCTIVE: run only in a fresh_boot job on a board reserved for destructive tests. With download_mode and kdump off and the kernel healthy, systemd releases the APPS watchdog, the test opens it, pings it and closes it without the magic character ('watchdog did not stop!'). With the noop pretimeout governor the bark is only logged and the bite resets the SoC. The next boot must report WDIOF_CARDRESET and bring every remote processor that ran before back with its rpmsg channels, QRTR services and FastRPC nodes, with no new remoteproc/PIL/SCM failure and no newly failed unit. Needs a boot with qcom_scm.download_mode=0 (SDI disabled), else the arm phase SKIPs unless ALLOW_SDI=1."
+  os:
+    - linux
+  scope:
+    - functional
+  level: functional
+  area: Kernel/Baseport
+
+testkit:
+  reboot:
+    mode: warm
+    minutes: 15
+
+params:
+  PHASE: "arm"
+  STATE_DIR: null
+  DELAY: "15"  # Seconds the trigger step waits before the feeder stop
+  GOVERNOR: "noop"  # Pretimeout governor at the bark: noop or panic
+  WATCHDOG: "auto"  # auto, or the watchdogN to bite
+  ALLOW_SDI: "0"  # 1 bites even when SDI stays enabled and the target may stay in RAM dump mode
+  RECOVERY_TIMEOUT: "180"  # Seconds the verify phase waits for the subsystems
+  FALLBACK_REBOOT: "1"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Baseport/Watchdog_Feeder_Stop_Bite_Recovery_Validation
+    - ./run.sh --phase "${PHASE}" ${STATE_DIR:+--state-dir "${STATE_DIR}"} --delay "${DELAY}" --governor "${GOVERNOR}" --watchdog "${WATCHDOG}" --allow-sdi "${ALLOW_SDI}" --recovery-timeout "${RECOVERY_TIMEOUT}" --fallback-reboot "${FALLBACK_REBOOT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Watchdog_Feeder_Stop_Bite_Recovery_Validation.res || true
+    - ./run.sh --phase trigger ${STATE_DIR:+--state-dir "${STATE_DIR}"} || true

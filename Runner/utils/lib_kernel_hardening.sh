@@ -76,28 +76,12 @@ hardening_cpu_feature_state() {
     HARDENING_FEATURE_SOURCE="$3 hwcap on ${hcfs_count%% *} of ${hcfs_count##* } CPUs"
 }
 
-# hardening_config_state <CONFIG_NAME>
-# Print y, m, n or another configured value; "absent" when the readable
-# configuration does not mention the symbol (it does not exist in this kernel);
-# "unavailable" when no kernel configuration can be read.
-hardening_config_state() {
-    if ! kernel_config_source >/dev/null 2>&1; then
-        printf '%s\n' unavailable
-        return 0
-    fi
-    if hcs_line=$(kernel_config_value "$1" 2>/dev/null); then
-        printf '%s\n' "${hcs_line#*=}"
-    else
-        printf '%s\n' absent
-    fi
-}
-
 # hardening_require_config <CONFIG_NAME> <fragment-hint>
 # Record PASS when the option is y, FAIL when it is disabled or absent, and log
 # when the configuration is unreadable. The hint names where to enable it.
 # Returns 0 for y, 1 for disabled or absent, 2 for unreadable configuration.
 hardening_require_config() {
-    hrc_state=$(hardening_config_state "$1")
+    hrc_state=$(kernel_config_state_text "$1")
     case "$hrc_state" in
         y)
             test_result_record PASS "$1=y"
@@ -124,20 +108,20 @@ hardening_require_config() {
 # when the option is present (y or n) or its absence has another cause, so a
 # disabled option stays a configuration gap.
 hardening_toolchain_excludes() {
-    hte_cc=$(hardening_config_state CONFIG_CC_VERSION_TEXT)
+    hte_cc=$(kernel_config_state_text CONFIG_CC_VERSION_TEXT)
     case "$1" in
         kcfi)
             # arch/Kconfig: CFI depends on ARCH_SUPPORTS_CFI and
             # $(cc-option,-fsanitize=kcfi). Older kernels name it CFI_CLANG and
             # gate it on ARCH_SUPPORTS_CFI_CLANG and CC_IS_CLANG.
-            [ "$(hardening_config_state CONFIG_CFI)" = "absent" ] || return 1
-            [ "$(hardening_config_state CONFIG_CFI_CLANG)" = "y" ] && return 1
-            if [ "$(hardening_config_state CONFIG_ARCH_SUPPORTS_CFI)" = "y" ]; then
+            [ "$(kernel_config_state_text CONFIG_CFI)" = "absent" ] || return 1
+            [ "$(kernel_config_state_text CONFIG_CFI_CLANG)" = "y" ] && return 1
+            if [ "$(kernel_config_state_text CONFIG_ARCH_SUPPORTS_CFI)" = "y" ]; then
                 printf '%s\n' "the kernel was built with $hte_cc, which does not accept -fsanitize=kcfi, so Kconfig hides CONFIG_CFI"
                 return 0
             fi
-            if [ "$(hardening_config_state CONFIG_ARCH_SUPPORTS_CFI_CLANG)" = "y" ] &&
-                [ "$(hardening_config_state CONFIG_CC_IS_CLANG)" != "y" ]; then
+            if [ "$(kernel_config_state_text CONFIG_ARCH_SUPPORTS_CFI_CLANG)" = "y" ] &&
+                [ "$(kernel_config_state_text CONFIG_CC_IS_CLANG)" != "y" ]; then
                 printf '%s\n' "the kernel was built with $hte_cc and this kernel offers CONFIG_CFI_CLANG only for Clang"
                 return 0
             fi
@@ -146,16 +130,16 @@ hardening_toolchain_excludes() {
         bti-kernel)
             # arch/arm64/Kconfig: ARM64_BTI_KERNEL depends on !CC_IS_GCC
             # (GCC bug 106671) and on Clang older than 21 (llvm-project 215547).
-            [ "$(hardening_config_state CONFIG_ARM64_BTI_KERNEL)" = "absent" ] || return 1
-            if [ "$(hardening_config_state CONFIG_CC_IS_GCC)" = "y" ]; then
+            [ "$(kernel_config_state_text CONFIG_ARM64_BTI_KERNEL)" = "absent" ] || return 1
+            if [ "$(kernel_config_state_text CONFIG_CC_IS_GCC)" = "y" ]; then
                 printf '%s\n' "the kernel was built with $hte_cc and arch/arm64/Kconfig excludes GCC from kernel BTI (GCC bug 106671)"
                 return 0
             fi
-            hte_clang=$(hardening_config_state CONFIG_CLANG_VERSION)
+            hte_clang=$(kernel_config_state_text CONFIG_CLANG_VERSION)
             case "$hte_clang" in
                 ''|*[!0-9]*) return 1 ;;
             esac
-            if [ "$(hardening_config_state CONFIG_CC_IS_CLANG)" = "y" ] && [ "$hte_clang" -ge 210000 ]; then
+            if [ "$(kernel_config_state_text CONFIG_CC_IS_CLANG)" = "y" ] && [ "$hte_clang" -ge 210000 ]; then
                 printf '%s\n' "the kernel was built with $hte_cc and arch/arm64/Kconfig excludes Clang 21 and later from kernel BTI (llvm-project issue 215547)"
                 return 0
             fi
@@ -216,7 +200,7 @@ lkdtm_prepare() {
         return 2
     fi
     if [ ! -e "$lp_root/provoke-crash/DIRECT" ]; then
-        if [ "$(hardening_config_state CONFIG_LKDTM)" = "m" ] &&
+        if [ "$(kernel_config_state_text CONFIG_LKDTM)" = "m" ] &&
            command -v modprobe >/dev/null 2>&1 &&
            modprobe lkdtm >/dev/null 2>&1; then
             LKDTM_MODULE_LOADED=1
@@ -224,7 +208,7 @@ lkdtm_prepare() {
         fi
     fi
     if [ ! -w "$lp_root/provoke-crash/DIRECT" ]; then
-        HARDENING_REASON="LKDTM is unavailable ($lp_root/provoke-crash/DIRECT missing or not writable, CONFIG_LKDTM=$(hardening_config_state CONFIG_LKDTM)), build the kernel with CONFIG_LKDTM to run fault provocation"
+        HARDENING_REASON="LKDTM is unavailable ($lp_root/provoke-crash/DIRECT missing or not writable, CONFIG_LKDTM=$(kernel_config_state_text CONFIG_LKDTM)), build the kernel with CONFIG_LKDTM to run fault provocation"
         return 2
     fi
     LKDTM_TRIGGER="$lp_root/provoke-crash/DIRECT"
@@ -434,7 +418,7 @@ hardening_feature_absence() {
     if [ -n "$hfa_ere" ]; then
         hfa_tokens=$(tr ' ' '\n' </proc/cmdline 2>/dev/null | grep -E "^($hfa_ere)\$" | tr '\n' ' ' | sed 's/ $//')
     fi
-    hfa_state=$(hardening_config_state "$hfa_config")
+    hfa_state=$(kernel_config_state_text "$hfa_config")
     if [ -n "$hfa_tokens" ]; then
         HARDENING_REASON="the kernel command line disables it ($hfa_tokens), $hfa_cpus"
         return 0

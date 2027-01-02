@@ -89,8 +89,8 @@ trap cleanup 0
 trap 'test_result_finish FAIL "PAN validation interrupted"' HUP INT TERM
 
 BOOT_LOG="$OUT_DIR/boot-kernel.log"
-sw_pan=$(hardening_config_state CONFIG_ARM64_SW_TTBR0_PAN)
-log_info "CONFIG_ARM64_SW_TTBR0_PAN=$sw_pan CONFIG_ARM64_EPAN=$(hardening_config_state CONFIG_ARM64_EPAN)"
+sw_pan=$(kernel_config_state_text CONFIG_ARM64_SW_TTBR0_PAN)
+log_info "CONFIG_ARM64_SW_TTBR0_PAN=$sw_pan CONFIG_ARM64_EPAN=$(kernel_config_state_text CONFIG_ARM64_EPAN)"
 if kernel_boot_log_capture "$BOOT_LOG"; then
     if hardening_cpu_feature_detected "$BOOT_LOG" 'Privileged Access Never'; then
         hardening_cpu_feature_lines "$BOOT_LOG" '(Enhanced )?Privileged Access Never' |
@@ -106,7 +106,7 @@ else
 fi
 
 # Kernels before the option was removed made hardware PAN optional.
-pan_cfg=$(hardening_config_state CONFIG_ARM64_PAN)
+pan_cfg=$(kernel_config_state_text CONFIG_ARM64_PAN)
 case "$pan_cfg" in
     y) test_result_record PASS "CONFIG_ARM64_PAN=y" ;;
     absent) log_info "This kernel has no CONFIG_ARM64_PAN option, hardware PAN support is built in unconditionally" ;;

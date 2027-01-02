@@ -103,7 +103,7 @@ fi
 
 # Older kernels made LSE optional, newer kernels always build it in.
 for cfg in CONFIG_ARM64_LSE_ATOMICS CONFIG_ARM64_USE_LSE_ATOMICS; do
-    state=$(hardening_config_state "$cfg")
+    state=$(kernel_config_state_text "$cfg")
     case "$state" in
         y|absent|unavailable) log_info "$cfg: $state" ;;
         *) test_result_record FAIL "$cfg=$state, the kernel cannot use LSE atomics; enable it" ;;

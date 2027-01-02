@@ -1,0 +1,37 @@
+metadata:
+  name: Watchdog_Bite_Recovery_Under_Load
+  format: "Lava-Test Test Definition 1.0"
+  description: "DESTRUCTIVE: run only in a fresh_boot job on a board reserved for destructive tests. Same bite as Watchdog_Panic_Bite_Recovery_Validation, but the sysrq panic hits while CPU, memory and I/O load (stress-ng, else shell loops) and, where fastrpc_test works, a DSP workload run. The trigger checks the load is still running at the panic; the next boot must report WDIOF_CARDRESET and bring every remote processor that ran before back with its rpmsg channels, QRTR services and FastRPC nodes, with no new remoteproc/PIL/SCM failure and no newly failed unit. Needs a boot with qcom_scm.download_mode=0 (SDI disabled), else the arm phase SKIPs unless ALLOW_SDI=1."
+  os:
+    - linux
+  scope:
+    - functional
+  level: stress
+  area: Kernel/Stress
+
+testkit:
+  reboot:
+    mode: warm
+    minutes: 15
+
+params:
+  PHASE: "arm"
+  STATE_DIR: null
+  DELAY: "15"  # Seconds the trigger step waits before the panic
+  WATCHDOG: "auto"  # auto, or the watchdogN to bite
+  FEEDER_SECONDS: "30"  # RuntimeWatchdogSec set for the armed boot when systemd does not feed the watchdog
+  ALLOW_SDI: "0"  # 1 bites even when SDI stays enabled and the target may stay in RAM dump mode
+  RECOVERY_TIMEOUT: "180"  # Seconds the verify phase waits for the subsystems
+  VM_PERCENT: "15"  # Memory of each of the two stress-ng --vm workers, in percent
+  IO_MIB: "64"  # MiB each I/O pass writes under the suite directory
+  DSP: "auto"  # auto, 1 (a DSP workload is required) or 0
+  BIN_DIR: "/usr/bin"  # Directory with fastrpc_test
+  FALLBACK_REBOOT: "1"
+
+run:
+  steps:
+    - REPO_PATH=$PWD
+    - cd Runner/suites/Kernel/Stress/Watchdog_Bite_Recovery_Under_Load
+    - ./run.sh --phase "${PHASE}" ${STATE_DIR:+--state-dir "${STATE_DIR}"} --delay "${DELAY}" --watchdog "${WATCHDOG}" --feeder-seconds "${FEEDER_SECONDS}" --allow-sdi "${ALLOW_SDI}" --recovery-timeout "${RECOVERY_TIMEOUT}" --vm-percent "${VM_PERCENT}" --io-mib "${IO_MIB}" --dsp "${DSP}" --bin-dir "${BIN_DIR}" --fallback-reboot "${FALLBACK_REBOOT}" || true
+    - $REPO_PATH/Runner/utils/send-to-lava.sh Watchdog_Bite_Recovery_Under_Load.res || true
+    - ./run.sh --phase trigger ${STATE_DIR:+--state-dir "${STATE_DIR}"} || true
